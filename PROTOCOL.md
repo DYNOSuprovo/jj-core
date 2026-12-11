@@ -1,0 +1,339 @@
+# JJ protocol names
+
+JJ started as a Turkish project. Some names are part of data that is already signed, hashed or stored on the running
+chain, so they cannot change: if they did, existing signatures, addresses and proofs of work would no longer verify.
+These names are listed below with their English meaning. The same tables are in [`src/wire.rs`](src/wire.rs), which is
+the source; this file is generated from it.
+
+## How signing and hashing use them
+
+- **Transactions.** A transaction is a JSON object. Its signature covers the JSON text of the object without the `imza`
+  (signature) field: keys, key order and values exactly as written. That is why the field names below cannot change.
+- **Blocks.** The block hash is computed over a separate object with one-letter keys (`y`, `o`, `k`, `n`, `z`, `t`, `d`,
+  `s`, `i`), so block field names do not enter the hash. They are still the storage and exchange format.
+- **Names of other networks.** Binding a name from another network signs a text with that network's wallet, so the text is
+  fixed too.
+- **Keys.** Mailbox keys and envelope keys are derived with fixed labels.
+
+## Record kinds
+
+Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `devir`, `bag`, `deneme`) and service record kinds
+(`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`).
+
+| Name | Meaning |
+|---|---|
+| `para` | transfer |
+| `isim` | name registration |
+| `devir` | name transfer |
+| `bag` | bind a node identity to a reward address |
+| `bag-sil` | remove a bind |
+| `kutu` | mailbox announcement |
+| `site` | site announcement |
+| `deneme` | probe result (written by a prober) |
+
+## Probe work kinds
+
+| Name | Meaning |
+|---|---|
+| `site` | site |
+| `mail` | mail |
+| `mesaj` | message |
+| `isim` | name lookup |
+
+## Signed, hashed and derivation texts
+
+| Name | Meaning |
+|---|---|
+| `JJ site imzasi\nsite: {}\n{}` | site manifest signature text |
+| `JJ baglama\nisim: {}\nadres: {}\nzaman: {}` | name-bridge binding text, signed by an external wallet (Ethereum, Solana) |
+| `JJ ag {}` | root hash input of a named network |
+| `kilit\|{}` | finality vote text, signed by a finality member |
+| `JJ RandomX tohum 0` | RandomX key of the first epoch |
+| `jj posta kutusu` | HMAC label that derives a mailbox key from the seed |
+| `jj-zarf` | HKDF label of the envelope key |
+| `jj-mail\|{}` | mail tag input |
+| `jj-mesaj\|{}\|{}` | message tag input |
+
+## Work-stamp inputs
+
+| Name | Meaning |
+|---|---|
+| `kutu\|{}` | mailbox announcement stamp |
+| `mail\|{}\|{}` | mail stamp |
+| `zarf\|{}\|{}` | envelope stamp |
+
+## Wallet gateway (used by published pages)
+
+| Name | Meaning |
+|---|---|
+| `/.jj/cuzdan` | wallet requests (POST) and results (GET /<no>) |
+| `/.jj/cuzdan.js` | page-side helper script |
+| `/.jj/imza` | verify a signature |
+| `/.jj/ag` | network info |
+
+| Name | Meaning |
+|---|---|
+| `istek` | ask the wallet for a job |
+| `dogrula` | verify a signature |
+
+| Name | Meaning |
+|---|---|
+| `bekliyor` | waiting |
+| `tamam` | done |
+| `red` | rejected |
+| `yok` | unknown request |
+| `reddedildi` | rejected by the user |
+| `kaynak` | bad origin |
+| `site-yok` | no site |
+| `bozuk` | malformed |
+| `is` | unknown job |
+| `odeme` | bad payment |
+| `imza-metni` | bad text to sign |
+| `cok-istek` | too many requests |
+| `yol` | unknown path |
+| `zaman-asimi` | timed out |
+| `anahtar` | bad wallet key |
+
+## Data-directory files
+
+| Name | Meaning |
+|---|---|
+| `zincir.jsonl` | chain |
+| `kilit.json` | latest finality proof |
+| `kimlik.json` | node identity key |
+| `hizmet.jsonl` | sites, mailboxes, mail, binds |
+| `zarflar.jsonl` | message envelopes |
+| `saat.json` | clock correction |
+| `dosya` | site files (directory) |
+| `kapi-anahtari.txt` | wallet gateway key |
+| `cuzdan.json` | keystore |
+| `cuzdan-parola-unutuldu.json` | old keystore kept after a restore |
+| `deneyici.json` | prober key |
+| `bekci.json` | supervisor config |
+| `bekci.txt` | supervisor log |
+| `kazici.txt` | mining node log |
+| `zincir` | default data directory of the node |
+
+## Supervisor config (`bekci.json`)
+
+| Name | Meaning |
+|---|---|
+| `kapi` | control port |
+| `yedek` | daily backup on/off |
+| `isler` | jobs |
+| `ad` | job name |
+| `komut` | program |
+| `arg` | arguments |
+| `kayit` | log file |
+| `bekle` | restart delay |
+| `nabiz` | heartbeat URL |
+| `@jjag` | placeholder: this program |
+| `@veri` | placeholder: the data directory |
+
+## JSON field names
+
+These names are used in transaction and block bodies, data files, the keystore, messages between nodes and the HTTP API.
+
+| Name | Meaning |
+|---|---|
+| `ad` | name |
+| `bos` | free |
+| `fiyat` | price |
+| `kazmaGucu` | mining power |
+| `kazanAdresSon1000` | miner addresses of the last 1000 blocks |
+| `adres` | address |
+| `adresKutu` | address's mailbox |
+| `adresler` | addresses |
+| `agSaati` | network clock |
+| `al` | to (recipient) |
+| `alici` | recipient |
+| `aliciJj` | recipient's JJ address |
+| `anahtar` | key |
+| `arz` | supply |
+| `askida` | suspended |
+| `bag` | bind (node identity to reward address) |
+| `bagSayisi` | bind count |
+| `bakiye` | balance |
+| `basari` | success |
+| `basilan` | minted |
+| `bekle` | wait (supervisor job) |
+| `bekleyen` | pending |
+| `bekleyenIslem` | pending tx count |
+| `bekliyor` | waiting |
+| `beyan` | manifest |
+| `bicim` | format |
+| `bilinenEs` | known peer count |
+| `birim` | unit |
+| `bitis` | expiry |
+| `blok` | block |
+| `blokAraligi` | block interval |
+| `boy` | size / height |
+| `bozuk` | broken |
+| `damga` | work stamp |
+| `deneme` | probe |
+| `denemeIslemi` | probe tx count |
+| `disIsim` | external name |
+| `dolgu` | padding |
+| `dosya` | file |
+| `dosyalar` | files |
+| `dugum` | node |
+| `duranMail` | stored mail count |
+| `duranMesaj` | stored message count |
+| `durum` | state / status |
+| `eksik` | missing |
+| `esSayisi` | peer count |
+| `etiket` | tag |
+| `fark` | difference |
+| `gecerli` | valid |
+| `gecici` | temporary |
+| `gelen` | incoming |
+| `gercekIslem` | real tx count |
+| `gerekenIs` | required work |
+| `giden` | outgoing |
+| `gizli` | secret |
+| `gon` | from (sender) |
+| `govde` | body |
+| `gun` | day |
+| `gunler` | days |
+| `hata` | error |
+| `hepsi` | all |
+| `hesap` | account |
+| `ic` | inner |
+| `icerik` | content |
+| `imza` | signature |
+| `imzalar` | signatures |
+| `imzalayan` | signer |
+| `imzaTamam` | signature valid |
+| `is` | work |
+| `isim` | name |
+| `isimler` | names |
+| `isimSayisi` | name count |
+| `islem` | tx |
+| `islemTurleri` | tx kinds |
+| `isler` | jobs |
+| `istek` | request |
+| `iv` | iv |
+| `jj` | JJ address |
+| `kabul` | accepted |
+| `kalan` | remaining |
+| `kapi` | gateway port |
+| `kasa` | keystore |
+| `kayit` | log / record |
+| `kaynak` | source |
+| `kazan` | miner |
+| `kazanAdres` | miner address |
+| `kazanAdresSon1000` | miner addresses of the last 1000 blocks |
+| `kazdigi` | mined count |
+| `kazmaGucu` | mining power |
+| `kdf` | key derivation |
+| `kelimeGecerli` | mnemonic valid |
+| `kelimeler` | mnemonic |
+| `kesin` | confirmed |
+| `kesinOdul` | confirmed reward |
+| `kilit` | finality |
+| `kilitEnAz` | finality minimum |
+| `kilitUyesi` | finality member |
+| `kilitYuksekligi` | finalized height |
+| `kimden` | from |
+| `kimdenAd` | sender name |
+| `kimdenJj` | sender JJ address |
+| `kime` | to |
+| `kimlik` | identity |
+| `komut` | command |
+| `konu` | subject |
+| `kopru` | bridge |
+| `kova` | bucket |
+| `kural` | rules |
+| `kutu` | mailbox |
+| `mailEtiketi` | mail tag |
+| `maili` | the mail |
+| `mailler` | mails |
+| `mailSayisi` | mail count |
+| `mesaj` | message |
+| `mesajEtiketi` | message tag |
+| `mesaji` | the message |
+| `metin` | text |
+| `miktar` | amount |
+| `nabiz` | heartbeat URL |
+| `neden` | reason |
+| `nonce` | nonce |
+| `odeme` | payouts |
+| `odul` | reward |
+| `odulAdres` | reward address |
+| `onceki` | previous block |
+| `ozet` | hash |
+| `ozetler` | hashes |
+| `para` | transfer |
+| `parola` | password |
+| `postaKutusu` | mailbox |
+| `puan` | score |
+| `red` | rejected |
+| `ret` | rejected |
+| `saat` | clock |
+| `saatFarki` | clock difference |
+| `sahip` | owner |
+| `sec` | selection |
+| `sifre` | ciphertext |
+| `sinir` | limit |
+| `sira` | sequence number |
+| `siteIstek` | site request |
+| `siteSayisi` | site count |
+| `sonBloklar` | last blocks |
+| `sonIsim` | last name |
+| `sonuc` | result |
+| `sonZaman` | last block time |
+| `surum` | version |
+| `t` | time |
+| `tamam` | ok |
+| `tepe` | tip |
+| `tohum` | seed |
+| `toplamIs` | total work |
+| `toplamUcret` | total fees |
+| `trafik` | traffic |
+| `tur` | kind |
+| `tuz` | salt |
+| `txler` | transactions |
+| `ucret` | fee |
+| `uret` | generate |
+| `ust` | parent |
+| `uye` | member |
+| `veri` | data |
+| `yakilan` | burned |
+| `yedek` | backup |
+| `yetki` | authorization |
+| `yok` | none |
+| `yol` | path |
+| `yukseklik` | height |
+| `zaman` | time |
+| `zarf` | envelope |
+| `zincir` | chain |
+| `zorluk` | difficulty |
+
+## Rules file
+
+`rules.json` uses English keys. A data directory from before the rename has `kural.json`. The node converts it once
+at startup and leaves the old file in place:
+
+| Name | Meaning |
+|---|---|
+| `zamanliBoy` | timedHeight |
+| `blokSuresi` | blockTime |
+| `pencere` | window |
+| `ilkIs` | initialWork |
+| `puanBoyu` | scoreHeight |
+| `ucretBoyu` | feeHeight |
+| `enAzUcret` | minFee |
+| `devirBoyu` | transferHeight |
+| `zamanBoyu` | timeHeight |
+| `ileriSinir` | futureLimit |
+| `randomxBoyu` | randomxHeight |
+| `randomxSurum` | randomxVersion |
+| `randomxDonem` | randomxEpoch |
+| `randomxGecikme` | randomxLag |
+| `randomxIlkIs` | randomxInitialWork |
+| `kilitUyeleri` | finalityMembers |
+| `kilitEnAz` | finalityMin |
+| `durumDerinligi` | stateDepth |
+| `agImzaBoyu` | networkSigHeight |
+| `deneyiciler` | probers |
+| `ag` | network |

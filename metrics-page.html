@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JJ network stats</title>
+<!-- Served by the node at /metrics; reads /metrics.json every ten seconds. -->
+<style>
+  :root { --bg: #0e0a16; --layer: #171022; --line: rgba(255,255,255,.09); --text: #f1ecf7; --muted: rgba(241,236,247,.62);
+    --amber: #D97706; --teal: #0D9488; --green: #16A34A; --violet: #7C3AED; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 "Segoe UI", system-ui, sans-serif; }
+  .page { padding: 32px clamp(16px, 4vw, 64px) 56px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px 28px; padding-bottom: 22px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-weight: 300; font-size: clamp(30px, 4.4vw, 54px); letter-spacing: -.01em; }
+  .status { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 15px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #6b6478; }
+  .dot.on { background: var(--green); box-shadow: 0 0 0 4px rgba(22,163,74,.18); }
+  h2 { margin: 40px 0 14px; font-size: 13px; font-weight: 400; letter-spacing: .22em; text-transform: uppercase; color: var(--muted); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .tile { background: var(--layer); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px 16px; border-top: 2px solid var(--c, var(--line)); min-width: 0; }
+  .tile .label { font-size: 13px; color: var(--muted); }
+  .tile .value { font-size: clamp(26px, 2.6vw, 36px); font-weight: 300; line-height: 1.15; margin-top: 4px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .tile .note { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+  .a { --c: var(--amber); } .t { --c: var(--teal); } .g { --c: var(--green); } .v { --c: var(--violet); } .n { --c: #8f879c; }
+  .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
+  .chart { background: var(--layer); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; min-width: 0; }
+  .chart .label { font-size: 13px; color: var(--muted); display: flex; justify-content: space-between; gap: 12px; }
+  .bars { display: flex; align-items: flex-end; gap: 5px; height: 132px; margin-top: 14px; }
+  .bar { flex: 1; min-width: 0; background: var(--c); border-radius: 4px 4px 0 0; opacity: .86; min-height: 1px; position: relative; }
+  .bar.empty { background: rgba(255,255,255,.07); }
+  .bar:hover { opacity: 1; }
+  .axis { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .table { overflow-x: auto; background: var(--layer); border: 1px solid var(--line); border-radius: 14px; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 11px 20px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { font-size: 12px; font-weight: 400; letter-spacing: .16em; text-transform: uppercase; color: var(--muted); }
+  tr:last-child td { border-bottom: 0; }
+  td.right, th.right { text-align: right; }
+  .foot { margin-top: 28px; font-size: 13px; color: var(--muted); }
+  @media (max-width: 560px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .pair { grid-template-columns: minmax(0, 1fr); } .tile { padding: 14px 14px 12px; } th, td { padding: 10px 12px; } }
+  .error { margin-top: 18px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; color: var(--muted); display: none; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <h1 data-t="title">JJ network stats</h1>
+    <div class="status"><span class="dot" id="dot"></span><span id="status"></span></div>
+  </header>
+  <div class="error" id="error"></div>
+
+  <h2 data-t="h-chain">Chain</h2>
+  <div class="tiles" id="chain"></div>
+
+  <h2 data-t="h-usage">Usage</h2>
+  <div class="tiles" id="usage"></div>
+
+  <h2 data-t="h-days">Last 14 days</h2>
+  <div class="pair" id="days"></div>
+
+  <h2 data-t="h-blocks">Latest blocks</h2>
+  <div class="table"><table id="blocks"></table></div>
+
+  <p class="foot" data-t="foot">This page shows numbers the node reads from its own chain; it refreshes every ten seconds. Node probes (the network checking its own health) are counted apart from real transactions.</p>
+</div>
+<script>
+// UI strings. The field names read from /metrics.json (yukseklik, kesin, arz, ...) are the node's protocol keys and stay as they are.
+const STRINGS = {
+  en: { title: 'JJ network stats', 'h-chain': 'Chain', 'h-usage': 'Usage', 'h-days': 'Last 14 days', 'h-blocks': 'Latest blocks',
+    foot: 'This page shows numbers the node reads from its own chain; it refreshes every ten seconds. Node probes (the network checking its own health) are counted apart from real transactions.',
+    running: 'Network is running', unreachable: 'Node unreachable', lastBlock: 'last block', ago: 'ago', s: 's', min: 'min', h: 'h', d: 'd',
+    block: 'Block', final: 'Finalized block', finalNote: 'cannot be reverted', finalBehind: 'blocks behind', supply: 'JJ in circulation', minted: 'JJ minted', burned: 'JJ burned', burnedNote: 'name fees; nobody earns them',
+    interval: 'Block interval', intervalNote: 'last 100 blocks; target', power: 'Mining power', powerNote: 'hashes / second (from difficulty)', miners: 'Mining addresses', minersNote: 'in last 1000 blocks; all time',
+    members: 'Nodes signing finality', membersNote: 'known peer addresses', fees: 'Network fees paid', feesNote: 'minimum per transaction',
+    accounts: 'Accounts holding JJ', names: 'Names', namesNote: 'bridged outside names', sites: 'Sites', messages: 'Stored messages', messagesNote: 'kept one week', mail: 'Stored mail', mailNote: 'mailboxes',
+    txs: 'Real transactions', txsNote: 'payments, names, transfers', probes: 'Node probes', probesNote: 'the network checking itself', pending: 'Pending transactions',
+    dBlocks: 'Blocks per day', dTxs: 'Real transactions per day', dNames: 'New names per day', dProbes: 'Node probes per day', total: 'total',
+    cHeight: 'Block', cTime: 'Time', cMiner: 'Miner', cTxs: 'Txs', cWork: 'Work required' },
+};
+let last = null;
+const t = (k) => STRINGS.en[k] ?? k;
+const locale = () => 'en-US';
+const num = (x, decimals = 0) => (x ?? 0).toLocaleString(locale(), { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+const jj = (units, o) => num((units || 0) / (o.birim || 1e8), 2);
+const duration = (ms) => { const s = Math.max(0, Math.round(ms / 1000)); return s < 90 ? s + ' ' + t('s') : s < 5400 ? Math.round(s / 60) + ' ' + t('min') : s < 172800 ? Math.round(s / 3600) + ' ' + t('h') : Math.round(s / 86400) + ' ' + t('d'); };
+const tile = (color, label, value, note) => `<div class="tile ${color}"><div class="label">${label}</div><div class="value">${value}</div>${note ? `<div class="note">${note}</div>` : ''}</div>`;
+const chart = (color, label, days, field) => {
+  const max = Math.max(1, ...days.map((g) => g[field])), sum = days.reduce((a, g) => a + g[field], 0);
+  const dayName = (g) => new Date(g.gun).toLocaleDateString(locale(), { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  return `<div class="chart ${color}"><div class="label"><span>${label}</span><span>${t('total')} ${num(sum)}</span></div><div class="bars">` +
+    days.map((g) => `<div class="bar${g[field] ? '' : ' empty'}" style="height:${g[field] ? Math.max(3, 100 * g[field] / max) : 1}%" title="${dayName(g)}: ${num(g[field])}"></div>`).join('') +
+    `</div><div class="axis"><span>${dayName(days[0])}</span><span>${dayName(days[days.length - 1])}</span></div></div>`;
+};
+function draw() {
+  for (const e of document.querySelectorAll('[data-t]')) e.textContent = t(e.dataset.t);
+  document.title = t('title');
+  const o = last, dot = document.getElementById('dot'), status = document.getElementById('status');
+  if (!o) { dot.className = 'dot'; status.textContent = t('unreachable'); return; }
+  dot.className = 'dot on';
+  status.textContent = `${t('running')}   ·   ${t('block').toLowerCase()} ${num(o.yukseklik)}` + (o.sonZaman ? `   ·   ${t('lastBlock')} ${duration(o.agSaati - o.sonZaman)} ${t('ago')}` : '');
+  const behind = o.yukseklik - o.kesin;
+  document.getElementById('chain').innerHTML =
+    tile('a', t('block'), num(o.yukseklik), o.randomx ? 'RandomX' : '') +
+    tile('a', t('final'), num(o.kesin), behind > 3 ? `${num(behind)} ${t('finalBehind')}` : t('finalNote')) +
+    tile('a', t('supply'), jj(o.arz, o), `${t('minted')}: ${jj(o.basilan, o)}`) +
+    tile('v', t('burned'), jj(o.yakilan, o), t('burnedNote')) +
+    tile('a', t('interval'), o.blokAraligi ? duration(o.blokAraligi) : '–', `${t('intervalNote')} ${duration(o.blockTime)}`) +
+    tile('a', t('power'), num(o.kazmaGucu, o.kazmaGucu < 100 ? 1 : 0), t('powerNote')) +
+    tile('a', t('miners'), num(o.kazanAdresSon1000), `${t('minersNote')} ${num(o.kazanAdres)}`) +
+    tile('a', t('members'), num(o.kilitUyesi), `${t('membersNote')}: ${num(o.bilinenEs)}`) +
+    tile('a', t('fees'), num((o.toplamUcret || 0) / (o.birim || 1e8), 3) + ' JJ', `${t('feesNote')} ${num((o.minFee || 0) / (o.birim || 1e8), 3)} JJ`);
+  document.getElementById('usage').innerHTML =
+    tile('a', t('accounts'), num(o.hesap)) +
+    tile('v', t('names'), num(o.isim), `${t('namesNote')}: ${num(o.disIsim)}`) +
+    tile('v', t('sites'), num(o.site)) +
+    tile('t', t('messages'), num(o.duranMesaj), t('messagesNote')) +
+    tile('g', t('mail'), num(o.duranMail), `${t('mailNote')}: ${num(o.postaKutusu)}`) +
+    tile('a', t('txs'), num(o.gercekIslem), t('txsNote')) +
+    tile('n', t('probes'), num(o.denemeIslemi), t('probesNote')) +
+    tile('a', t('pending'), num(o.bekleyenIslem));
+  const g = o.gunler || [];
+  document.getElementById('days').innerHTML = g.length ? chart('a', t('dBlocks'), g, 'blok') + chart('a', t('dTxs'), g, 'islem') + chart('v', t('dNames'), g, 'isim') + chart('n', t('dProbes'), g, 'deneme') : '';
+  document.getElementById('blocks').innerHTML = `<tr><th>${t('cHeight')}</th><th>${t('cTime')}</th><th>${t('cMiner')}</th><th class="right">${t('cTxs')}</th><th class="right">${t('cWork')}</th></tr>` +
+    (o.sonBloklar || []).map((b) => `<tr><td>${num(b.yukseklik)}</td><td>${b.zaman ? new Date(b.zaman).toLocaleString(locale()) : '–'}</td><td>${b.kazan || '–'}</td><td class="right">${num(b.islem)}</td><td class="right">${b.is ? num(b.is) : '–'}</td></tr>`).join('');
+}
+async function load() {
+  try { const r = await fetch('/metrics.json', { cache: 'no-store' }); if (!r.ok) throw new Error(String(r.status)); last = await r.json(); if (last && last.hata) last = null; }
+  catch { last = null; }
+  draw();
+}
+load(); setInterval(load, 10000);
+</script>
+</body>
+</html>

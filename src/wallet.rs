@@ -1,0 +1,226 @@
+//! Core of the JJ wallet. Gives the SAME results as the original JavaScript wallet and prototype (envelope included):
+//! the same 24 words give the same address, a keystore written by one opens in the other, a message encrypted by one is read by the other.
+//!   24 words : BIP39 (English list, 256 bits of randomness + 8-bit checksum)
+//!   seed     : PBKDF2-HMAC-SHA512, 2048 rounds
+//!   key      : SLIP-0010 ed25519, path m/44'/19018'/<account>'/0'/0'  (19018 is PROVISIONAL, not registered)
+//!   keystore : the 24 words encrypted with a password (scrypt + AES-256-GCM); addresses stay in clear
+//!   envelope : X25519 + HKDF-SHA256 ("jj-zarf") + AES-256-GCM; mail and messages go inside, with the sender's signature
+//! SECRET RULE: the 24 words and the password are never written to the command line, to a file (unencrypted) or to a log.
+use crate::services::{is_address, file_hash, content_type, random32};
+use crate::chain::{sig_valid, work_ok, sha};
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use ed25519_dalek::{Signer, SigningKey};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256, Sha512};
+use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
+use x25519_dalek::{PublicKey as MailboxPublic, StaticSecret};
+
+pub const COIN: u32 = 19018;
+const SPKI_ED: &str = "302a300506032b6570032100";
+const SPKI_X: &str = "302a300506032b656e032100";
+
+// ---------------------------------------------------------------- 24 words (BIP39)
+pub fn word_list() -> &'static Vec<&'static str> {
+    static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        let l: Vec<&'static str> = include_str!("../assets/bip39-english.txt").lines().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        assert!(l.len() == 2048 && sha(&(l.join("\n") + "\n")) == "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda", "bip39-english.txt is not the official BIP39 list");
+        l
+    })
+}
+/// random bytes (16-32) -> words
+pub fn from_mnemonic(byte: &[u8]) -> Option<String> {
+    if ![16, 20, 24, 28, 32].contains(&byte.len()) { return None; }
+    let checksum = Sha256::digest(byte);
+    let mut bit: Vec<u8> = byte.iter().flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1)).collect();
+    bit.extend(checksum.iter().flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1)).take(byte.len() / 4));
+    let l = word_list();
+    Some(bit.chunks(11).map(|g| l[g.iter().fold(0usize, |s, b| (s << 1) | *b as usize)]).collect::<Vec<_>>().join(" "))
+}
+/// words -> random bytes; error on an unknown word or a bad checksum
+pub fn to_bytes_(mnemonic: &str) -> Result<Vec<u8>, &'static str> {
+    let k: Vec<String> = mnemonic.trim().to_lowercase().split_whitespace().map(String::from).collect();
+    if ![12, 15, 18, 21, 24].contains(&k.len()) { return Err("wrong number of words"); }
+    let l = word_list();
+    let mut bit: Vec<u8> = Vec::with_capacity(k.len() * 11);
+    for w in &k { let i = l.iter().position(|x| x == w).ok_or("a word is not in the list")?; bit.extend((0..11).rev().map(|n| ((i >> n) & 1) as u8)); }
+    let data_bits = k.len() * 11 * 32 / 33;
+    let byte: Vec<u8> = bit[..data_bits].chunks(8).map(|b| b.iter().fold(0u8, |s, x| (s << 1) | x)).collect();
+    if from_mnemonic(&byte).as_deref() != Some(k.join(" ").as_str()) { return Err("the words do not match (bad checksum)"); }
+    Ok(byte)
+}
+pub fn new_mnemonic() -> String {
+    from_mnemonic(&random32()).unwrap()
+}
+pub fn seed(mnemonic: &str, extra_password: &str) -> [u8; 64] {
+    let (k, salt): (String, String) = (mnemonic.nfkd().collect(), format!("mnemonic{}", extra_password).nfkd().collect());
+    let mut o = [0u8; 64];
+    pbkdf2::pbkdf2::<Hmac<Sha512>>(k.as_bytes(), salt.as_bytes(), 2048, &mut o).expect("pbkdf2");
+    o
+}
+
+// ---------------------------------------------------------------- key derivation (SLIP-0010, ed25519: hardened steps only)
+fn hmac512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+    let mut m = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("hmac");
+    for p in parts { m.update(p); }
+    m.finalize().into_bytes().into()
+}
+pub fn path_(no: u32) -> String {
+    format!("m/44'/{}'/{}'/0'/0'", COIN, no)
+}
+pub fn derive_(seed: &[u8], path_: &str) -> Result<[u8; 32], &'static str> {
+    let mut i = hmac512(b"ed25519 seed", &[seed]);
+    for p in path_.split('/').skip(1) {
+        let n: u32 = p.strip_suffix('\'').and_then(|x| x.parse().ok()).ok_or("every step of an ed25519 path must be hardened")?;
+        let (k, z) = (i[..32].to_vec(), i[32..].to_vec());
+        i = hmac512(&z, &[&[0u8], &k, &(n | 0x8000_0000).to_be_bytes()]);
+    }
+    Ok(i[..32].try_into().unwrap())
+}
+/// An account: signing key and its 88-character on-chain address
+pub struct Account { key: SigningKey, pub address: String, pub no: u32 }
+impl Account {
+    pub fn sign_(&self, message: &[u8]) -> String {
+        hex::encode(self.key.sign(message).to_bytes())
+    }
+    /// writes the fields in the given order and signs them: { ...fields, imza }
+    pub fn signed(&self, fields: Vec<(&str, Value)>) -> Value {
+        let mut t: Map<String, Value> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let sig = self.sign_(Value::Object(t.clone()).to_string().as_bytes());
+        t.insert("imza".into(), sig.into());
+        Value::Object(t)
+    }
+}
+/// account straight from a key seed, not from 24 words (the prober's hot key)
+pub fn account_from_seed(seed: [u8; 32]) -> Account {
+    let key = SigningKey::from_bytes(&seed);
+    let address = format!("{}{}", SPKI_ED, hex::encode(key.verifying_key().to_bytes()));
+    Account { key, address, no: 0 }
+}
+pub fn account(seed: &[u8], no: u32) -> Account {
+    let key = SigningKey::from_bytes(&derive_(seed, &path_(no)).expect("path"));
+    let address = format!("{}{}", SPKI_ED, hex::encode(key.verifying_key().to_bytes()));
+    Account { key, address, no }
+}
+
+// ---------------------------------------------------------------- keystore: the 24 words encrypted with a password; addresses in clear
+fn keystore_key(password: &str, salt: &[u8], n: u64, r: u32, p: u32) -> Result<[u8; 32], &'static str> {
+    if n < 2 || !n.is_power_of_two() { return Err("keystore is broken"); }
+    let config = scrypt::Params::new(n.trailing_zeros() as u8, r, p, 32).map_err(|_| "keystore is broken")?;
+    let (password, mut o): (String, [u8; 32]) = (password.nfkc().collect(), [0u8; 32]);
+    scrypt::scrypt(password.as_bytes(), salt, &config, &mut o).map_err(|_| "keystore is broken")?;
+    Ok(o)
+}
+/// Keystore record (same format as the `cuzdan.json` written by the original JavaScript wallet)
+pub fn write_keystore(mnemonic: &str, password: &str, count_: u32) -> Result<Value, &'static str> {
+    to_bytes_(mnemonic)?;
+    let r = random32();
+    let (salt, iv) = (&r[..16], &r[16..28]);
+    let cipher = Aes256Gcm::new_from_slice(&keystore_key(password, salt, 32768, 8, 1)?).map_err(|_| "cipher")?;
+    let c = cipher.encrypt(Nonce::from_slice(iv), mnemonic.as_bytes()).map_err(|_| "cipher")?;
+    let (data, tag) = c.split_at(c.len() - 16);
+    let t = seed(mnemonic, "");
+    Ok(json!({ "surum": 1, "ag": "JJ", "yol": "m/44'/19018'/N'/0'/0'", "kdf": { "ad": "scrypt", "N": 32768, "r": 8, "p": 1, "tuz": hex::encode(salt) },
+        "sifre": { "ad": "aes-256-gcm", "iv": hex::encode(iv), "veri": hex::encode(data), "etiket": hex::encode(tag) }, "adresler": (0..count_).map(|i| account(&t, i).address).collect::<Vec<_>>() }))
+}
+/// -> the 24 words; error if the password is wrong
+pub fn open_keystore(keystore: &Value, password: &str) -> Result<String, &'static str> {
+    let b = |v: &Value| v.as_str().and_then(|x| hex::decode(x).ok()).ok_or("keystore is broken");
+    let k = &keystore["kdf"];
+    let key = keystore_key(password, &b(&k["tuz"])?, k["N"].as_u64().ok_or("keystore is broken")?, k["r"].as_u64().ok_or("keystore is broken")? as u32, k["p"].as_u64().ok_or("keystore is broken")? as u32)?;
+    let (iv, mut data) = (b(&keystore["sifre"]["iv"])?, b(&keystore["sifre"]["veri"])?);
+    data.extend(b(&keystore["sifre"]["etiket"])?);
+    if iv.len() != 12 { return Err("keystore is broken"); }
+    let open_ = Aes256Gcm::new_from_slice(&key).map_err(|_| "keystore is broken")?.decrypt(Nonce::from_slice(&iv), data.as_ref()).map_err(|_| "wrong password")?;
+    String::from_utf8(open_).map_err(|_| "wrong password")
+}
+
+// ---------------------------------------------------------------- mailbox and encrypted envelope
+/// always the same mailbox from the 24 words: (secret, 88-character form of the public key)
+pub fn derive_mailbox(seed: &[u8], no: u32) -> (StaticSecret, String) {
+    let g: [u8; 32] = hmac512(b"jj posta kutusu", &[seed, no.to_string().as_bytes()])[..32].try_into().unwrap();
+    let secret = StaticSecret::from(g);
+    let open_ = format!("{}{}", SPKI_X, hex::encode(MailboxPublic::from(&secret).as_bytes()));
+    (secret, open_)
+}
+fn decode_mailbox_public(h: &str) -> Option<MailboxPublic> {
+    let b: [u8; 32] = hex::decode(h.strip_prefix(SPKI_X)?).ok()?.try_into().ok()?;
+    Some(MailboxPublic::from(b))
+}
+fn envelope_key(common: &[u8]) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    Hkdf::<Sha256>::new(None, common).expand(b"jj-zarf", &mut o).expect("hkdf");
+    o
+}
+/// Encrypts text to the recipient's mailbox: { gecici, iv, etiket, icerik }. Only the mailbox owner can open it.
+pub fn seal_envelope(text: &str, mailbox_public: &str) -> Option<Value> {
+    let (r1, r2) = (random32(), random32());
+    let temporary = StaticSecret::from(r1);
+    let common = temporary.diffie_hellman(&decode_mailbox_public(mailbox_public)?);
+    let c = Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.encrypt(Nonce::from_slice(&r2[..12]), text.as_bytes()).ok()?;
+    let (content, tag) = c.split_at(c.len() - 16);
+    Some(json!({ "gecici": format!("{}{}", SPKI_X, hex::encode(MailboxPublic::from(&temporary).as_bytes())), "iv": hex::encode(&r2[..12]), "etiket": hex::encode(tag), "icerik": hex::encode(content) }))
+}
+pub fn open_envelope(z: &Value, secret: &StaticSecret) -> Option<String> {
+    let b = |name: &str| z[name].as_str().and_then(|x| hex::decode(x).ok());
+    let common = secret.diffie_hellman(&decode_mailbox_public(z["gecici"].as_str()?)?);
+    let (iv, mut data) = (b("iv")?, b("icerik")?);
+    data.extend(b("etiket")?);
+    if iv.len() != 12 { return None; }
+    String::from_utf8(Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.decrypt(Nonce::from_slice(&iv), data.as_ref()).ok()?).ok()
+}
+pub fn mail_tag(mailbox_public: &str) -> String {
+    sha(&format!("jj-mail|{}", mailbox_public))[..24].to_string()
+}
+pub fn message_tag(mailbox_public: &str, day: i64) -> String {
+    sha(&format!("jj-mesaj|{}|{}", mailbox_public, day))[..24].to_string()
+}
+/// "this is my encrypted mailbox" manifest: { govde, imza }
+pub fn mailbox_manifest(h: &Account, mailbox_public: &str, version: i64) -> Value {
+    let body = json!({ "tur": "kutu", "sahip": h.address, "kutu": mailbox_public, "surum": version }).to_string();
+    json!({ "imza": h.sign_(body.as_bytes()), "govde": body })
+}
+/// Site manifest: the file list signed by the owner ({ govde, imza }); files are given as (path, content)
+pub fn site_manifest(h: &Account, files: &[(String, Vec<u8>)], version: i64) -> Value {
+    let list: Map<String, Value> = files.iter().map(|(path_, inner)| (path_.clone(), json!({ "ozet": file_hash(inner), "boy": inner.len(), "tur": content_type(path_) }))).collect();
+    let body = json!({ "tur": "site", "sahip": h.address, "surum": version, "dosyalar": list }).to_string();
+    json!({ "imza": h.sign_(body.as_bytes()), "govde": body })
+}
+/// Mail or message: carries the sender's signature inside; the node can read neither the content nor the sender
+pub fn write_mail(h: &Account, mailbox_public: &str, subject: &str, text: &str, time_: i64) -> Option<Value> {
+    let inner = json!({ "kimden": h.address, "konu": subject, "metin": text, "zaman": time_ }).to_string();
+    seal_envelope(&json!({ "ic": inner, "imza": h.sign_(inner.as_bytes()) }).to_string(), mailbox_public)
+}
+pub struct MailItem { pub sender: String, pub subject: String, pub text: String, pub time_: i64, pub sig_ok: bool }
+pub fn open_mail(envelope: &Value, secret: &StaticSecret) -> Option<MailItem> {
+    let p: Value = serde_json::from_str(&open_envelope(envelope, secret)?).ok()?;
+    let inner = p["ic"].as_str()?;
+    let g: Value = serde_json::from_str(inner).ok()?;
+    let sender = g["kimden"].as_str().unwrap_or("").to_string();
+    let sig_ok = is_address(&sender) && sig_valid(&sender, p["imza"].as_str().unwrap_or(""), inner.as_bytes());
+    Some(MailItem { sender, subject: g["konu"].as_str().unwrap_or("").to_string(), text: g["metin"].as_str().unwrap_or("").to_string(), time_: g["zaman"].as_i64().unwrap_or(0), sig_ok })
+}
+
+// ---------------------------------------------------------------- work stamp and transactions
+/// the first n for which the hash of `what|n` starts with `bit` zero bits (a short computation against spam)
+pub fn prepare_stamp(what: &str, bit: i64) -> u64 {
+    (0u64..).find(|n| work_ok(&sha(&format!("{}|{}", what, n)), bit)).unwrap()
+}
+/// On a named network appends the network name to the tx (before signing). On an unnamed network adds nothing.
+pub fn add_network<'a>(mut fields: Vec<(&'a str, Value)>, network: Option<&str>) -> Vec<(&'a str, Value)> {
+    if let Some(a) = network { fields.push(("ag", json!(a))); }
+    fields
+}
+pub fn transfer_tx_(h: &Account, get_json: &str, amount: i64, fee: i64, seq: i64, network: Option<&str>) -> Value {
+    h.signed(add_network(vec![("tur", json!("para")), ("gon", json!(h.address)), ("al", json!(get_json)), ("miktar", json!(amount)), ("ucret", json!(fee)), ("sira", json!(seq))], network))
+}
+pub fn name_tx(h: &Account, name_: &str, seq: i64, network: Option<&str>) -> Value {
+    h.signed(add_network(vec![("tur", json!("isim")), ("gon", json!(h.address)), ("isim", json!(name_)), ("sira", json!(seq))], network))
+}
+pub fn transfer_tx(h: &Account, name_: &str, get_json: &str, fee: i64, seq: i64, network: Option<&str>) -> Value {
+    h.signed(add_network(vec![("tur", json!("devir")), ("gon", json!(h.address)), ("isim", json!(name_)), ("al", json!(get_json)), ("ucret", json!(fee)), ("sira", json!(seq))], network))
+}

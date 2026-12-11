@@ -1,0 +1,111 @@
+// Name bridge, .base.eth (Basenames, Base network) and .kaia (Kaia Name Service) names: Rust nodes on this machine, ports 7921-7923,
+// mock Base (7937) and mock Kaia (7938) read endpoints, temporary folder. Does not touch the live network.
+// Usage: node tests/e2e/bridge-base-kaia-test.mjs [--live]      (--live: also reads one well-known name each from real Base and Kaia)
+import { spawn, spawnSync } from 'node:child_process';
+import http from 'node:http';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { wallet } from './lib/protocol.mjs';
+import { writeAddress } from './lib/address.mjs';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
+const NODE = bin('node'), TOOL = bin('bridge-tool');
+const tmp = mkdtempSync(join(tmpdir(), 'jj-bridge-bk-test-')), procs = new Map();
+let passed = 0, failed = 0;
+const check = (name, cond, extra = '') => { if (cond) { passed++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (extra ? '  -> ' + extra : '')); } };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const get = async (url) => { try { const r = await fetch(url, { signal: AbortSignal.timeout(5000) }); return r.ok ? await r.json() : null; } catch { return null; } };
+const post = async (url, body) => { try { const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) }); return await r.json(); } catch { return null; } };
+const u = (port) => 'http://127.0.0.1:' + port;
+const tool = (...a) => spawnSync(TOOL, a, { encoding: 'utf8' }).stdout.trim();
+const start = (port, options) => { const d = join(tmp, 'v' + port); mkdirSync(d, { recursive: true }); const s = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', d, '--discovery-interval', '2', '--peer-interval', '2', '--difficulty', '8', '--mine', '0', ...options], { stdio: 'ignore' }); procs.set(port, s); return s; };
+const until = async (cond, timeout) => { const t = Date.now(); while (Date.now() - t < timeout) { if (await cond()) return Date.now() - t; await sleep(300); } return -1; };
+const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
+
+// ---- mock read endpoints (ENS layout): the registry answers "who is this name's resolver", the resolver answers "what is its address".
+// Table: "network|name hash" -> address. If the registry address is wrong the answer is empty: if the node does not ask the right registry, the test fails.
+const REGISTRY = { base: '0xb94704422c2a1e396835a571837aa5ae53285a95', kaia: '0x0892ed3424851d2bab4ac1091fa93c9851eb5d7d' }, RESOLVER = '0x' + 'c0'.repeat(20);
+const pad = (address) => '0x' + address.replace(/^0x/, '').toLowerCase().padStart(64, '0');
+const table = new Map(), online = { base: true, kaia: true }, reads = { base: 0, kaia: 0 };
+const server = (net, port) => http.createServer((req, res) => {
+  let g = ''; req.on('data', (d) => { g += d; }); req.on('end', () => {
+    if (!online[net]) { req.socket.destroy(); return; }
+    reads[net]++;
+    const [{ to, data }] = JSON.parse(g).params, target = to.toLowerCase(), id = data.slice(10);
+    const result = target === REGISTRY[net] ? (table.has(net + '|' + id) ? RESOLVER : '0x0') : target === RESOLVER ? (table.get(net + '|' + id) || '0x0') : '0x0';
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: pad(result) }));
+  });
+}).listen(port, '127.0.0.1');
+const mocks = [server('base', 7937), server('kaia', 7938)];
+// on-chain spelling: .base.eth as is; a .kaia name lives under the .klay root on chain
+const setAddress = (net, chainName, address) => { const k = net + '|' + tool('node', chainName); address ? table.set(k, address) : table.delete(k); };
+const [A, B, C] = [7921, 7922, 7923], BRPC = 'http://127.0.0.1:7937', KRPC = 'http://127.0.0.1:7938';
+
+try {
+  const selftest = spawnSync(TOOL, ['selftest'], { encoding: 'utf8' });
+  check('name rules (which name goes to which reader) and known sample values match', selftest.status === 0, selftest.stdout.split('\n').filter((l) => /FAIL/.test(l)).join(' | '));
+  const [s1, a1] = tool('gen').split(' '), [s2, a2] = tool('gen').split(' ');      // two test Ethereum-type wallets
+  const w1 = wallet(), w2 = wallet(), j1 = writeAddress(w1.address), j2 = writeAddress(w2.address);
+  const signed = (secret, name, jj, time) => JSON.parse(tool('sign', secret, name, jj, String(time)));
+  const t0 = Date.now();
+  setAddress('base', 'example.base.eth', a1);
+  setAddress('kaia', 'example.klay', a1);
+  setAddress('kaia', 'only-under-kaia-root.kaia', a1);                               // a record under the .kaia root on chain: the node must NOT ask there
+
+  start(A, ['--base-rpc', BRPC, '--kaia-rpc', KRPC, '--bind-renew', '2']); await ready(A);
+  start(B, ['--peers', u(A), '--base-rpc', BRPC, '--kaia-rpc', KRPC, '--bind-renew', '2']); start(C, ['--peers', u(A), '--base-rpc', BRPC]); await ready(B); await ready(C);
+  check('on a node given a read endpoint the bridge is on', (await get(u(A) + '/status'))?.kopru === true && (await get(u(C) + '/status'))?.kopru === true);
+
+  console.log('.base.eth');
+  const r1 = await post(u(A) + '/bind', { bag: signed(s1, 'example.base.eth', j1, t0) });
+  const k1 = await get(u(A) + '/bind/example.base.eth');
+  check("the name's owner signed with their wallet: example.base.eth is bound to the JJ address", r1?.tamam === true && k1?.adres === w1.address && k1?.jj === j1 && k1?.sahip === a1, JSON.stringify(r1));
+  const bs = await until(async () => (await get(u(B) + '/bind/example.base.eth'))?.adres === w1.address, 15000);
+  check(`the binding reached the other node (it read Base itself, ${(bs / 1000).toFixed(1)} s)`, bs >= 0);
+  check("a binding signed with someone else's wallet was rejected", (await post(u(A) + '/bind', { bag: signed(s2, 'example.base.eth', j2, t0 + 1) }))?.hata === 'not-owner');
+  check('a .base.eth name not in the registry was rejected', (await post(u(A) + '/bind', { bag: signed(s1, 'no-such-name.base.eth', j1, t0) }))?.hata === 'no-name');
+  check('the .base.eth name was asked from Base, not Ethereum (bound although no Ethereum endpoint was given); a plain .eth name is off on this node', (await post(u(A) + '/bind', { bag: signed(s1, 'example.eth', j1, t0) }))?.hata === 'bridge-off');
+
+  console.log('.kaia');
+  const r2 = await post(u(A) + '/bind', { bag: signed(s1, 'example.kaia', j1, t0 + 2) });
+  check('example.kaia was bound (the node asked the chain with the .klay spelling)', r2?.tamam === true && (await get(u(A) + '/bind/example.kaia'))?.sahip === a1, JSON.stringify(r2));
+  check('a record that exists only under the .kaia root on chain did not count (no-name)', (await post(u(A) + '/bind', { bag: signed(s1, 'only-under-kaia-root.kaia', j1, t0) }))?.hata === 'no-name');
+  check('the .klay spelling is not accepted (one identity: .kaia)', (await post(u(A) + '/bind', { bag: signed(s1, 'example.klay', j1, t0) }))?.hata === 'name' && (await get(u(A) + '/bind/example.klay')) === null);
+  check('a node without a Kaia read endpoint does not bind a .kaia name (bridge-off) but knows the .base.eth name', (await post(u(C) + '/bind', { bag: signed(s1, 'example.kaia', j1, t0 + 3) }))?.hata === 'bridge-off' && (await until(async () => (await get(u(C) + '/bind/example.base.eth'))?.sahip === a1, 15000)) >= 0);
+  const page = async (port, name) => fetch(u(port) + '/s/' + name + '/').then((r) => r.text()).catch(() => '');
+  check('the site address resolves to the owner for both names ("not on the chain yet" page for an unbound name)', /has no page yet/.test(await page(A, 'example.base.eth')) && /has no page yet/.test(await page(A, 'example.kaia')) && /not on the chain yet/.test(await page(A, 'unbound.kaia')), (await page(A, 'example.kaia')).slice(-160));
+
+  console.log('owner change and outage');
+  online.kaia = false;
+  await sleep(6000);
+  check('while Kaia cannot be read the existing binding did not drop', (await get(u(A) + '/bind/example.kaia'))?.adres === w1.address && (await get(u(B) + '/bind/example.kaia'))?.adres === w1.address);
+  check('during the outage a new .kaia binding was not accepted (unreadable); .base.eth was not affected', (await post(u(A) + '/bind', { bag: signed(s1, 'example.kaia', j2, Date.now()) }))?.hata === 'unreadable' && (await get(u(A) + '/bind/example.base.eth'))?.adres === w1.address);
+  online.kaia = true;
+  setAddress('kaia', 'example.klay', a2);                                            // the .kaia name moved to another wallet
+  setAddress('base', 'example.base.eth', null);                                      // the .base.eth record was deleted (expired)
+  const ds = await until(async () => (await get(u(A) + '/bind/example.kaia')) === null && (await get(u(B) + '/bind/example.kaia')) === null && (await get(u(A) + '/bind/example.base.eth')) === null && (await get(u(B) + '/bind/example.base.eth')) === null, 25000);
+  check(`when the name changed hands or its record was deleted the binding dropped on both nodes (${(ds / 1000).toFixed(1)} s)`, ds >= 0);
+  check("the old owner's signature no longer passes; the new owner can bind", (await post(u(A) + '/bind', { bag: signed(s1, 'example.kaia', j1, Date.now()) }))?.hata === 'not-owner' && (await post(u(A) + '/bind', { bag: signed(s2, 'example.kaia', j2, Date.now()) }))?.tamam === true);
+  console.log(`         (the mock Base was asked ${reads.base} times, the mock Kaia ${reads.kaia} times)`);
+
+  if (process.argv.includes('--live')) {
+    console.log('real Base and Kaia (read only)');
+    const read = (command, rpc, name) => spawnSync(TOOL, [command, rpc, name], { encoding: 'utf8', timeout: 60000 }).stdout.trim();
+    const b = read('read-base', 'https://base-rpc.publicnode.com', 'jesse.base.eth');
+    check(`jesse.base.eth was read from real Base (${b})`, /^0x[0-9a-f]{40}$/.test(b), b);
+    check('a name that does not exist on real Base: none', read('read-base', 'https://base-rpc.publicnode.com', 'jj-net-no-such-name-2026.base.eth') === 'none');
+    const k = read('read-kaia', 'https://public-en.node.kaia.io', 'kns.kaia');
+    check(`kns.kaia was read from real Kaia (${k})`, /^0x[0-9a-f]{40}$/.test(k), k);
+    check('a name that does not exist on real Kaia: none', read('read-kaia', 'https://public-en.node.kaia.io', 'jj-net-no-such-name-2026.kaia') === 'none');
+  }
+} finally {
+  for (const s of procs.values()) s.kill();
+  for (const t of mocks) t.close();
+  await sleep(600);
+  try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+}
+console.log(`\n${passed} ok, ${failed} failed`);
+process.exit(failed ? 1 : 0);

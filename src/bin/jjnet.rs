@@ -1,0 +1,29 @@
+//! JJ NETWORK: one program. The node and the wallet are both inside it.
+//!   jjnet node --port 7801 --data <folder> --peers ...     runs the node (options: top of src/node.rs)
+//!   jjnet mine                                             starts a mining node paying the keystore's address (no password needed)
+//!   jjnet supervisor [status|stop|backup]                  keeps the network running: starts the node and the other jobs, restarts what stops
+//!   jjnet prober --nodes ... --key <file>                  sends probe jobs to nodes, writes the results to the chain
+//!   jjnet create | address | balance | send | name-register | msg-send | msg-read | mail-send | mail-read | site-publish | ...
+//!                                                          wallet commands (list: top of src/wallet_cli.rs)
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().map(|x| x == "node").unwrap_or(false) {
+        jj_core::node::run(jj_core::node::options(a[1..].to_vec()));
+        return;
+    }
+    if a.first().map(|x| x == "prober").unwrap_or(false) {          // sends probe jobs to nodes (top of src/prober.rs)
+        jj_core::prober::run(jj_core::node::options(a[1..].to_vec()));
+        return;
+    }
+    if a.first().map(|x| x == "supervisor").unwrap_or(false) {             // keeps the network running: jjnet supervisor [status|stop|backup] (top of src/supervisor.rs)
+        jj_core::supervisor::run(a[1..].to_vec());
+        return;
+    }
+    // JJ_INPUT=json: command and password are piped in as one record (the desktop app calls it this way); the command line is empty
+    let from_pipe = std::env::var("JJ_INPUT").as_deref() == Ok("json");
+    if !from_pipe && (a.is_empty() || a[0] == "help" || a[0] == "--help") {
+        println!("JJ network\n  jjnet node [options]            runs the node\n  jjnet mine                      starts a mining node paying the keystore's address\n  jjnet create                    new keystore: asks for a password, shows the 24 words once\n  jjnet restore [--file path]     rebuilds the keystore from the 24 words\n  jjnet address [account]         prints the JJ address (no password needed)\n  jjnet mnemonic                  shows the 24 words again (asks for the password)\n  jjnet balance                   balances of the accounts\n  jjnet send <to> <JJ>            sends JJ (to: jj1 address, .jj name or a bound .eth name)\n  jjnet name-register <name>      registers a .jj name · names · name-transfer <name> <to>\n  jjnet msg-send <to> \"message\" · msg-read\n  jjnet mail-send <to> \"subject\" \"text\" · mail-read · mailbox-open\n  jjnet site-publish <folder> · page-write \"title\" \"text\"\n  options: --keystore <file> --node <address> --port <port> --account <no>");
+        return;
+    }
+    if let Err(e) = jj_core::wallet_cli::run(a) { eprintln!("ERROR: {}", e); std::process::exit(1); }
+}

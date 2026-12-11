@@ -1,0 +1,1632 @@
+//! JJ node (Rust).
+//! Keeps the chain and writes it to disk, syncs with peers, propagates blocks and txs, tracks and signs block finality, mines;
+//! relays message envelopes, stores mailbox records and mail, keeps and serves sites and their files, resolves names; site gateway (port + 10).
+//! NOT INCLUDED: the old "fake ledger" endpoints and the cheating node kind (used only in tests).
+//! Usage: node --port 7803 --data <dir> --peers http://127.0.0.1:7801,... [--name name] [--reward <address>] [--mine 0] [--difficulty 16] [--rate 3000]
+//!        [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
+//!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
+use crate::services::{read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
+use crate::services::is_address;
+use crate::bridge::{bind_decode, is_bridge_name, is_owner, BridgeConfig};
+use crate::randomx::{work_value, Light};
+use crate::chain::{tx_fee, block_hash, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static QUEUE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(5000);      // pending tx limit (--queue-limit; lowered for tests)
+// ---- site stake: a site stays published AS LONG AS the stake STAYS at its owner's address (1 JJ per started 8 MB; a valid name
+// counts instead of the first 1 JJ; probers exempt). The stake is not spent, it stays with the owner; if withdrawn, the site is suspended SITE_GRACE blocks later
+// (not served, files are NOT DELETED) and reopens by itself when the stake returns. Previously it was checked only at publish time: the same 1 JJ could be moved
+// from address to address to open unlimited sites. The record is not cleared until the stake has stayed in place for SITE_GRACE blocks WITHOUT INTERRUPTION: moving the same JJ
+// between addresses does not earn a fresh grace period each time; the site is suspended again the moment the stake leaves.
+const SITE_ALLOWANCE: usize = 8 * 1024 * 1024;
+static SITE_GRACE: AtomicI64 = AtomicI64::new(120);
+fn site_suspended() -> &'static Mutex<HashMap<String, (i64, bool, bool, i64)>> { static S: std::sync::OnceLock<Mutex<HashMap<String, (i64, bool, bool, i64)>>> = std::sync::OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }      // owner -> (height when the stake was first seen missing, logged as suspended?, missing right now?, first height of uninterrupted presence)
+const QUEUE_PER_SENDER: usize = 100;
+const ENVELOPE_LIMIT: usize = 200_000;
+const MAIL_BYTE_LIMIT: usize = 1_000_000_000;
+const PENDING_FILE_LIMIT: usize = 64 * 1024 * 1024;
+// files arriving with a signed site list wait in a separate pool: someone filling the unsigned pool with junk cannot block a real publish.
+// Only files listed by an owner who has stake enter this pool; one site size per owner, 256 MB in total.
+const SIGNED_FILE_LIMIT: usize = 256 * 1024 * 1024;
+const WEEK: i64 = 7 * 86_400_000;
+const MONTH: i64 = 30 * 86_400_000;
+const PEER_LIMIT: usize = 32;
+/// network traffic counters (bytes): everything this node sends and receives
+static OUTGOING: AtomicU64 = AtomicU64::new(0);
+static INCOMING: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------- low-priority mining
+// The mining thread always runs at the LOWEST priority: it yields as soon as other work on the computer needs the CPU
+// (it used to share priority with ordinary programs; mouse and windows could stutter). With --mine-low-priority 1, additionally,
+// mining drops to a quarter rate while the computer is in use (mouse or keyboard in the last 20 seconds); full rate returns when idle.
+static MINE_LOW_PRIORITY: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+mod gentle {
+    #[repr(C)] struct LastInput { height: u32, time_: u32 }
+    #[link(name = "kernel32")] extern "system" { fn GetCurrentThread() -> isize; fn SetThreadPriority(h: isize, priority: i32) -> i32; fn GetTickCount() -> u32; }
+    #[link(name = "user32")] extern "system" { fn GetLastInputInfo(p: *mut LastInput) -> i32; }
+    pub fn lowest_priority() { unsafe { SetThreadPriority(GetCurrentThread(), -15); } }      // THREAD_PRIORITY_IDLE
+    pub fn in_use() -> bool { unsafe { let mut g = LastInput { height: 8, time_: 0 }; GetLastInputInfo(&mut g) != 0 && GetTickCount().wrapping_sub(g.time_) < 20_000 } }
+}
+#[cfg(not(windows))]
+mod gentle { pub fn lowest_priority() {} pub fn in_use() -> bool { false } }
+
+// ---------------------------------------------------------------- public port (--public-port <port>): the node's internet-facing port
+// Default OFF: without the option the node listens only on 127.0.0.1, as before. When open, only node-to-node
+// traffic and public reads pass through this port (public_allowed); the wallet gateway, faucet (/pay), bridge page and binding do not. A newly added endpoint
+// is CLOSED on this port until it is added to the list. There are per-address connection and request limits. While the public port is open, the node does not connect
+// to private networks (127.x, 10.x, 192.168.x ...) from announced peer addresses: outsiders cannot use the node to probe the internal network.
+static PUBLIC_MODE: AtomicBool = AtomicBool::new(false);
+static PUBLIC_OPEN: AtomicU64 = AtomicU64::new(0);
+const PUBLIC_CONN_LIMIT: u64 = 96;         // open connections at once (all addresses)
+const PUBLIC_CONNS_PER_IP: u32 = 8;           // from one address at once
+const PUBLIC_REQS_PER_IP: u32 = 600;            // from one address per 10 seconds (so a node downloading the chain from scratch does not stall)
+struct PublicCounter { open_: u32, request: u32, window: std::time::Instant }
+fn public_counters() -> &'static Mutex<HashMap<std::net::IpAddr, PublicCounter>> { static S: std::sync::OnceLock<Mutex<HashMap<std::net::IpAddr, PublicCounter>>> = std::sync::OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }
+fn trusted_peers() -> &'static Mutex<Vec<String>> { static S: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new(); S.get_or_init(|| Mutex::new(Vec::new())) }      // addresses given by the operator with --peers
+fn trusted(url: &str) -> bool { trusted_peers().lock().unwrap().iter().any(|e| url == e || url.strip_prefix(e.as_str()).map(|k| k.starts_with('/')).unwrap_or(false)) }
+fn private_address(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(a) => { let o = a.octets(); a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified() || a.is_broadcast() || o[0] >= 224 || o[0] == 0 || (o[0] == 100 && (o[1] & 0xC0) == 64) }
+        std::net::IpAddr::V6(a) => { let b = a.segments(); a.is_loopback() || a.is_unspecified() || (b[0] & 0xfe00) == 0xfc00 || (b[0] & 0xffc0) == 0xfe80 || (b[0] & 0xff00) == 0xff00 || (b[..5] == [0, 0, 0, 0, 0] && b[5] == 0xffff) }
+    }
+}
+fn public_allowed(method: &str, full_path: &str) -> bool {
+    let path_ = full_path.split('?').next().unwrap_or("");
+    match method {
+        "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/peers" | "/pending" | "/finality-votes" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
+            || ["/block/", "/bind/", "/name/", "/names/", "/seq/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
+        "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
+        _ => false,
+    }
+}
+/// Whether to accept a connection on the public port: total and per-address limits. If accepted, it is released with public_leave.
+/// "One client" for the limits: an IPv4 address alone; for IPv6 the same /64 block (one home/server holds billions of addresses).
+fn public_key_of(ip: &std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(a) => match a.to_ipv4_mapped() { Some(v4) => std::net::IpAddr::V4(v4), None => { let s = a.segments(); std::net::IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0)) } },
+        v4 => *v4,
+    }
+}
+struct PublicConn { who: std::net::IpAddr, started: std::time::Instant, stream: TcpStream }
+fn public_registry() -> &'static Mutex<HashMap<u64, PublicConn>> { static S: std::sync::OnceLock<Mutex<HashMap<u64, PublicConn>>> = std::sync::OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }
+/// New client while all slots are full: the oldest connection of the client holding the most slots is closed and the newcomer gets in.
+/// So someone taking all 96 slots with slow connections from a handful of addresses cannot shut the port: a client with few slots always gets in.
+fn public_make_room(ip: &std::net::IpAddr) -> bool {
+    if PUBLIC_OPEN.load(Ordering::SeqCst) < PUBLIC_CONN_LIMIT { return false; }
+    let (at_most, mine_) = {
+        let m = public_counters().lock().unwrap();
+        let mine_ = match m.get(ip) { Some(s) if s.open_ >= PUBLIC_CONNS_PER_IP || (s.request >= PUBLIC_REQS_PER_IP && s.window.elapsed() < Duration::from_secs(10)) => return false, Some(s) => s.open_, None => 0 };
+        match m.iter().max_by_key(|(_, s)| s.open_) { Some((k, s)) if s.open_ > mine_ + 1 => (*k, mine_), _ => return false }
+    };
+    let _ = mine_;
+    { let mut log = public_registry().lock().unwrap();
+      let victim = log.iter().filter(|(_, b)| b.who == at_most).min_by_key(|(_, b)| b.started).map(|(n, _)| *n);
+      match victim.and_then(|n| log.remove(&n)) { Some(b) => { let _ = b.stream.shutdown(std::net::Shutdown::Both); } None => return false } }
+    let mut m = public_counters().lock().unwrap();
+    let s = m.entry(*ip).or_insert(PublicCounter { open_: 0, request: 0, window: std::time::Instant::now() });
+    if s.window.elapsed() >= Duration::from_secs(10) { s.window = std::time::Instant::now(); s.request = 0; }
+    s.open_ += 1; s.request += 1; PUBLIC_OPEN.fetch_add(1, Ordering::SeqCst); true
+}
+fn public_enter(ip: &std::net::IpAddr) -> bool {
+    if PUBLIC_OPEN.load(Ordering::SeqCst) >= PUBLIC_CONN_LIMIT { return false; }
+    let mut m = public_counters().lock().unwrap();
+    if m.len() > 4096 { m.retain(|_, s| s.open_ > 0 || s.window.elapsed() < Duration::from_secs(10)); }
+    let s = m.entry(*ip).or_insert(PublicCounter { open_: 0, request: 0, window: std::time::Instant::now() });
+    if s.window.elapsed() >= Duration::from_secs(10) { s.window = std::time::Instant::now(); s.request = 0; }
+    if s.open_ >= PUBLIC_CONNS_PER_IP || s.request >= PUBLIC_REQS_PER_IP { return false; }
+    s.open_ += 1; s.request += 1; PUBLIC_OPEN.fetch_add(1, Ordering::SeqCst); true
+}
+fn public_leave(ip: &std::net::IpAddr) {
+    if let Some(s) = public_counters().lock().unwrap().get_mut(ip) { s.open_ = s.open_.saturating_sub(1); }
+    PUBLIC_OPEN.fetch_sub(1, Ordering::SeqCst);
+}
+/// peer addresses: grows while the node runs (nodes learn about each other from their peers)
+type Peers = Arc<Mutex<Vec<String>>>;
+/// can this be a peer address: http://host:port, no path
+fn is_peer_address(u: &str) -> bool {
+    match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false), None => false }
+}
+
+// ---------------------------------------------------------------- helpers
+fn local_time() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+fn clock_text() -> String {
+    let s = (local_time() / 1000) % 86400;
+    format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+}
+/// command line: --name value pairs (an option without a value counts as "1")
+pub fn options(a: Vec<String>) -> HashMap<String, String> {
+    let mut o = HashMap::new();
+    let mut i = 0;
+    while i < a.len() {
+        if let Some(name) = a[i].strip_prefix("--") {
+            if i + 1 < a.len() && !a[i + 1].starts_with("--") { o.insert(name.to_string(), a[i + 1].clone()); i += 1; } else { o.insert(name.to_string(), "1".into()); }
+        }
+        i += 1;
+    }
+    o
+}
+fn lower_hex(s: &str, height: usize) -> bool {
+    s.len() == height && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+/// the form JavaScript gives a value when it is appended to a string (only when building an identity key)
+fn js_text(v: &Value) -> String {
+    match v { Value::String(s) => s.clone(), Value::Null => "undefined".into(), x => x.to_string() }
+}
+/// a small random number generator (only for picking peers and the starting nonce; not for security)
+struct Rng(u64);
+impl Rng {
+    fn new_() -> Rng { Rng(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) ^ ((std::process::id() as u64) << 32) | 1) }
+    fn next_(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
+}
+
+// ---------------------------------------------------------------- HTTP (client)
+fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
+    let (mut o, mut i) = (Vec::new(), 0usize);
+    loop {
+        let last_ = v.get(i..)?.windows(2).position(|w| w == b"\r\n")? + i;
+        let height = usize::from_str_radix(String::from_utf8_lossy(&v[i..last_]).split(';').next()?.trim(), 16).ok()?;
+        if height == 0 { return Some(o); }
+        let start = last_ + 2;
+        o.extend_from_slice(v.get(start..start + height)?);
+        i = start + height + 2;
+    }
+}
+/// sends a request to `http://host:port/path`; returns (status code, body)
+fn http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> {
+    let remaining = url.strip_prefix("http://")?;
+    let (server, path_) = match remaining.find('/') { Some(i) => (&remaining[..i], &remaining[i..]), None => (remaining, "/") };
+    let address = server.to_socket_addrs().ok()?.next()?;
+    if PUBLIC_MODE.load(Ordering::SeqCst) && private_address(&address.ip()) && !trusted(url) { return None; }      // announced address points into the internal network: not followed
+    let duration = Duration::from_millis(duration_ms);
+    let mut b = TcpStream::connect_timeout(&address, duration).ok()?;
+    b.set_read_timeout(Some(duration)).ok()?;
+    b.set_write_timeout(Some(duration)).ok()?;
+    let g = body.unwrap_or("");
+    let request = format!("{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", method, path_, server, g.len(), g);
+    b.write_all(request.as_bytes()).ok()?;
+    OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
+    // response: total time limit (twice the requested duration) and 32 MB limit. A server that trickles or never ends the response cannot hold the thread.
+    let (mut response, mut part, expiry) = (Vec::new(), [0u8; 65536], std::time::Instant::now() + duration * 2);
+    loop {
+        if std::time::Instant::now() > expiry || response.len() > HTTP_RESPONSE_LIMIT { return None; }
+        match b.read(&mut part) { Ok(0) => break, Ok(n) => response.extend_from_slice(&part[..n]), Err(_) => return None }
+    }
+    INCOMING.fetch_add(response.len() as u64, Ordering::Relaxed);
+    let separator = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let start = String::from_utf8_lossy(&response[..separator]).to_string();
+    let code_: u16 = start.split_whitespace().nth(1)?.parse().ok()?;
+    let mut body = response[separator + 4..].to_vec();
+    if start.to_ascii_lowercase().contains("transfer-encoding: chunked") { body = parse_parts(&body)?; }
+    Some((code_, body))
+}
+const HTTP_RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
+fn get_json(url: &str, duration_ms: u64) -> Option<Value> {
+    let (code_, body) = http("GET", url, None, duration_ms)?;
+    if (200..300).contains(&code_) { serde_json::from_slice(&body).ok() } else { None }
+}
+fn get_binary(url: &str, duration_ms: u64) -> Option<Vec<u8>> {
+    let (code_, body) = http("GET", url, None, duration_ms)?;
+    if (200..300).contains(&code_) { Some(body) } else { None }
+}
+
+// ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
+struct Reply { code_: u16, kind: String, body: Vec<u8>, extra: Vec<(&'static str, String)> }
+fn j(code_: u16, v: Value) -> Reply {
+    Reply { code_, kind: "application/json; charset=utf-8".into(), body: v.to_string().into_bytes(), extra: vec![("access-control-allow-origin", "*".into())] }
+}
+fn ok_() -> Reply { j(200, json!({ "tamam": true })) }
+fn error(what: &str) -> Reply { j(400, json!({ "hata": what })) }
+/// WALLET GATEWAY: a job a site asks of the wallet. The site leaves the request with the node (/.jj/cuzdan on the gateway); the wallet window on this computer
+/// (live picture) sees the request (/wallet-requests), asks the user, has the wallet program do the job, and leaves the result back (/wallet-result).
+/// Neither the key nor the password ever reaches the node or the site. state: 0 waiting, 1 ok, 2 rejected
+struct GatewayRequest { no: String, site: String, owner: String, work: Value, time_: i64, state: u8, result: Value }
+/// jobs sites may request (everything else is rejected)
+const GATEWAY_JOBS: [&str; 5] = ["kimlik", "mail-oku", "mail-gonder", "ode", "imzala"];
+/// converts a payment amount (a number or text like "1,5"; at most 8 decimals) to units; None if invalid
+fn gateway_amount(v: &Value) -> Option<i64> {
+    let s = match v { Value::String(s) => s.trim().replace(',', "."), Value::Number(n) => n.to_string(), _ => return None };
+    if s.is_empty() || s.len() > 24 || !s.chars().all(|c| c.is_ascii_digit() || c == '.') || s.matches('.').count() > 1 { return None; }
+    let (full, fraction) = s.split_once('.').unwrap_or((&s, ""));
+    if fraction.len() > 8 || (full.is_empty() && fraction.is_empty()) { return None; }
+    let full: i64 = if full.is_empty() { 0 } else { full.parse().ok()? };
+    let b = full.checked_mul(UNIT)?.checked_add(format!("{:0<8}", fraction).parse::<i64>().ok()?)?;
+    if b > 0 { Some(b) } else { None }
+}
+/// writes units in a single form ("2.5"): the window shows exactly the text the wallet sends
+fn gateway_amount_text(b: i64) -> String { format!("{}.{:08}", b / UNIT, b % UNIT).trim_end_matches('0').trim_end_matches('.').to_string() }
+fn none() -> Reply { j(404, json!({ "hata": "none" })) }
+/// when the name or page does not exist yet: an explanatory page that refreshes itself
+fn wait_page(header: &str, description: &str) -> Reply {
+    let body = format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"8\"><title>{b}</title><body style=\"margin:0;background:#1A0D2E;color:#e9e4f5;font:18px/1.7 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh\"><div style=\"max-width:32em;padding:2em;border-left:2px solid #7C3AED\"><h1 style=\"font-weight:300;margin:0 0 .5em\">{b}</h1><p style=\"color:#cfc8de\">{a}</p><p style=\"color:#8d86a0\">This page refreshes itself.</p></div></body>", b = header, a = description);
+    Reply { code_: 404, kind: "text/html; charset=utf-8".into(), body: body.into_bytes(), extra: vec![("cache-control", "no-store".into())] }
+}
+enum Query { BlockKnown(String), StateKnown(String) }
+enum Event {
+    Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, response: mpsc::Sender<Reply> },
+    Block { block: Value, sender: Option<String>, propagate: bool, response: Option<mpsc::Sender<Option<String>>> },
+    Sig { hash_: String, address: String, sig: String, sender: Option<String> },
+    Query { what: Query, response: mpsc::Sender<bool> },
+    FileEntry(Vec<u8>),
+    Clock(i64),
+    /// name bridge: verified bind record (signature and name owner checked in the calling thread)
+    Bind { log: Value, owner: String, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
+    /// name bridge: the name's owner changed, the bind is dropped
+    Unbind { name_: String, owner: String },
+    /// miner endpoint: current job for this reward address (None if the RandomX rule is not active)
+    MiningJob { reward: String, response: mpsc::Sender<Option<Value>> },
+    /// miner endpoint: the result found by the miner
+    MiningResult { no: u64, nonce: u32, response: mpsc::Sender<Result<(), String>> },
+}
+fn ask(main_: &mpsc::Sender<Event>, what: Query) -> bool {
+    let (g, a) = mpsc::channel();
+    main_.send(Event::Query { what, response: g }).is_ok() && a.recv().unwrap_or(false)
+}
+/// Hands a request to the node. If files of a site manifest are missing (internal code 599), downloads them from the node that sent the manifest, hands them to the node and retries.
+fn make_request(main_: &mpsc::Sender<Event>, method: &str, path_: &str, body: Vec<u8>) -> Option<Reply> { make_request_from(main_, method, path_, body, None) }
+/// who: sender's address if the request came via the public port (for limits and the RandomX penalty); None for internal requests
+fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, body: Vec<u8>, who: Option<std::net::IpAddr>) -> Option<Reply> {
+    for kind in 0..2 {
+        let (g, a) = mpsc::channel();
+        main_.send(Event::Request { method: method.into(), path_: path_.into(), body: body.clone(), who, response: g }).ok()?;
+        let y = a.recv().ok()?;
+        if y.code_ != 599 { return Some(y); }
+        if kind == 1 { break; }
+        let v: Value = serde_json::from_slice(&y.body).ok()?;
+        let sender = v["kimden"].as_str().unwrap_or("");
+        for x in v["eksik"].as_array().cloned().unwrap_or_default() {
+            let (hash_, height) = (x["ozet"].as_str().unwrap_or(""), x["boy"].as_u64().unwrap_or(0) as usize);
+            match get_binary(&format!("{}/file/{}", sender, hash_), 15000) { Some(inner) if inner.len() == height && file_hash(&inner) == hash_ => { main_.send(Event::FileEntry(inner)).ok()?; } _ => return Some(error("missing-file")) }
+        }
+    }
+    Some(error("missing-file"))
+}
+/// NAME BRIDGE: verifies a bind record and hands it to the node. The signer is recovered from the signature, the name's current address is read from Ethereum
+/// (a network request, so it runs in the requesting thread, not in the chain thread); the record is valid if the two match.
+fn apply_bind(main_: &mpsc::Sender<Event>, bridge: &BridgeConfig, log: &Value, sender: Option<String>) -> Reply {
+    let binding = match bind_decode(log) { Ok(b) => b, Err(n) => return error(n) };
+    match is_owner(bridge, &binding.name_, &binding.signer) { Err("unreadable") => return j(503, json!({ "hata": "unreadable" })), Err(n) => return error(n), Ok(None) => return error("no-name"), Ok(Some(false)) => return error("not-owner"), Ok(Some(true)) => {} }
+    let owner = binding.signer.clone();
+    let (g, a) = mpsc::channel();
+    if main_.send(Event::Bind { log: log.clone(), owner, sender, response: g }).is_err() { return error("closed"); }
+    match a.recv() { Ok(Ok(())) | Ok(Err("old-version")) => ok_(), Ok(Err(n)) => error(n), Err(_) => error("closed") }
+}
+/// Downloads missing ancestors from a peer and hands them to the node in order (however long the chain is)
+/// Downloads missing blocks from a peer going backwards; once a known state is reached, hands them all to the node in order. Limits against attacks:
+///  - every downloaded block must have the requested hash (the hash must match its content) and a height exactly one below the previous one
+///  - floor: never goes below the pruned state or finality (if no known state is reached by then, this chain cannot be accepted anyway)
+///  - a sync started by a block pushed from outside uses a separate slot and lasts at most 10 minutes: internal syncing (peer polling) does not wait for it
+fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b: Value, floor_: i64, from_public: bool) {
+    if busy.swap(true, Ordering::SeqCst) { return; }
+    let started = Instant::now();
+    let mut heap = vec![b];
+    loop {
+        let last_ = heap.last().unwrap();
+        let (prev, last_height) = (last_["onceki"].as_str().unwrap_or("").to_string(), last_["yukseklik"].as_i64().unwrap_or(-1));
+        if ask(&main_, Query::StateKnown(prev.clone())) { break; }
+        let drop_it = |m: &Arc<AtomicBool>| m.store(false, Ordering::SeqCst);
+        if last_height - 1 <= floor_ || !lower_hex(&prev, 64) || heap.len() > 5_000_000 || (from_public && started.elapsed() > Duration::from_secs(600)) { drop_it(&busy); return; }
+        match get_json(&format!("{}/block/{}", peer, prev), 3000) {
+            Some(x) if x["hash"].as_str() == Some(prev.as_str()) && crate::chain::block_hash(&x) == prev && x["yukseklik"].as_i64() == Some(last_height - 1) => heap.push(x),
+            _ => { drop_it(&busy); return; }
+        }
+    }
+    for y in heap.into_iter().rev() { let _ = main_.send(Event::Block { block: y, sender: None, propagate: false, response: None }); }
+    busy.store(false, Ordering::SeqCst);
+}
+/// Hands a block to the node and waits for its decision (None: accepted)
+fn serve_block(main_: &mpsc::Sender<Event>, block: Value, sender: Option<String>) -> Option<String> {
+    let (g, a) = mpsc::channel();
+    if main_.send(Event::Block { block, sender, propagate: true, response: Some(g) }).is_err() { return Some("closed".into()); }
+    a.recv().unwrap_or(Some("closed".into()))
+}
+
+// ---------------------------------------------------------------- node
+struct SiteRecord { manifest: Value, version: i64, files: Vec<SiteFile>, height: usize }
+struct MailboxRecord { manifest: Value, version: i64, stamp: Option<Value> }
+/// a name on another network bound to a JJ address (name bridge)
+struct BindRecord { log: Value, address: String, time_: i64, owner: String }
+/// who: reconciliation id (short_id); nodes find each other's missing records by this number
+struct EnvelopeRecord { envelope: Value, time_: i64, stamp: Option<Value>, who: u64 }
+struct MailRecord { envelope: Value, time_: i64, stamp: Option<Value>, who: u64 }
+/// Reconciliation id: 64 bits of the hash of the record's "seen" key. Same on every node (does not depend on local time).
+fn short_id(key: &str) -> u64 { u64::from_str_radix(&sha(key)[..16], 16).unwrap_or(0) }
+/// key for "all buckets of this kind" in the reconciliation memory (real bucket numbers are 0-15)
+const ALL_BUCKETS: usize = 99;
+/// Trace of the DIFFERENCE of two fingerprints ([count, xor]): count difference and xor of the xors. When two nodes receive the same new record this value does not change;
+/// so as long as the difference set stays the same (e.g. old records that could not be fetched), there is no need to fetch the list again.
+fn diff_trace(theirs: &Value, our: &Value) -> String {
+    let x = |v: &Value| u64::from_str_radix(v[1].as_str().unwrap_or("0"), 16).unwrap_or(0);
+    format!("{}|{:016x}", theirs[0].as_i64().unwrap_or(0) - our[0].as_i64().unwrap_or(0), x(theirs) ^ x(our))
+}
+fn envelope_key(tag: &str, content: &str) -> String { format!("{}|{}", tag, content.chars().take(48).collect::<String>()) }
+/// Fingerprint of a record set: [count, XOR of the ids]. Order does not matter; the same records on two nodes give the same value.
+fn mail_trace(whom: &[u64], bucketed: bool) -> Value {
+    let trace = |l: &[u64]| json!([l.len(), format!("{:016x}", l.iter().fold(0u64, |x, k| x ^ k))]);
+    if !bucketed { return trace(whom); }
+    let mut bucket: Vec<Vec<u64>> = vec![Vec::new(); 16];
+    for k in whom { bucket[(k >> 60) as usize].push(*k); }
+    json!({ "hepsi": trace(whom), "kova": bucket.iter().map(|l| trace(l)).collect::<Vec<_>>() })
+}
+struct Node {
+    z: Chain, name: String, self_addr: String, port: u16, peers: Peers, candidates: Peers, rules: Value, difficulty: i64,
+    data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String,
+    sigs: HashMap<String, Vec<(String, String)>>, sig_order: VecDeque<String>, signed_by_me: HashMap<i64, String>,
+    clock_diff: i64, clock_offset: i64, mined: u64,
+    envelopes: HashMap<String, Vec<EnvelopeRecord>>, envelope_seen: HashSet<String>,
+    mailboxes: BTreeMap<String, MailboxRecord>, mails: HashMap<String, Vec<MailRecord>>, mail_seen: HashSet<String>, mail_bytes: usize,
+    sites: BTreeMap<String, SiteRecord>, memory_files: HashMap<String, Vec<u8>>, pending_files: HashMap<String, (usize, i64, Option<String>)>, site_request: u64, file_hold: i64,
+    binds: BTreeMap<String, BindRecord>, bridge_on: bool,
+    gateway_requests: Vec<GatewayRequest>, gateway_key: String, gateway_wait: i64,
+    /// miner endpoint: issued jobs (no -> candidate block, for which tip, job sent to the miner) and the last job of each reward address
+    mining_jobs: HashMap<u64, (Value, String, Value)>, mining_last: HashMap<String, (u64, usize, Instant)>, mining_counter: u64,
+    main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>,
+    /// slot for syncs started by a block pushed from outside (internal syncing does not wait for it) and the RandomX budget (window start, count)
+    busy_public: Arc<AtomicBool>, rx_window: (Instant, u32),
+    /// public-port address of the request being handled now; under RandomX, senders of fake proof of work (penalty expiry) and senders of valid blocks
+    request_from: Option<std::net::IpAddr>, rx_penalty: HashMap<std::net::IpAddr, Instant>, rx_good: HashSet<std::net::IpAddr>,
+}
+const RX_PUBLIC_BUDGET: u32 = 20;
+fn balance_json(d: &State) -> Value {
+    Value::Object(d.balance.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
+}
+/// { name: value } object; a field without a value (None) is not written (like undefined in JavaScript)
+fn object(fields: Vec<(&str, Option<Value>)>) -> Value {
+    Value::Object(fields.into_iter().filter_map(|(k, v)| v.map(|v| (k.to_string(), v))).collect())
+}
+impl Node {
+    fn local(&self) -> i64 { local_time() + self.clock_offset }
+    fn now_(&self) -> i64 { self.local() + self.clock_diff }
+    fn write_(&self, m: &str) { println!("{} {} {}", clock_text(), self.name, m); }
+    fn file_(&self, name: &str) -> Option<PathBuf> { self.data.as_ref().map(|v| v.join(name)) }
+    fn add(&self, name: &str, line_: &Value) {
+        if let Some(d) = self.file_(name) { if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d) { let _ = f.write_all(format!("{}\n", line_).as_bytes()); } }
+    }
+    /// a block, tx or service record goes to everyone except the peer it came from
+    fn broadcast(&self, path_: &str, mut body: Value, except: Option<&str>) {
+        body["kimden"] = self.self_addr.clone().into();
+        for peer in self.peers.lock().unwrap().iter() {
+            if Some(peer.as_str()) == except { continue; }
+            let (u, g) = (format!("{}{}", peer, path_), body.to_string());
+            std::thread::spawn(move || { http("POST", &u, Some(&g), 2000); });
+        }
+    }
+    fn height(&self) -> i64 { self.z.height_[&self.z.tip] }
+    /// an unknown node announced itself: not added immediately; the discovery thread probes it first (is it up, is it on the same network)
+    fn add_candidate(&self, u: &str) {
+        if !is_peer_address(u) || u == self.self_addr || self.peers.lock().unwrap().iter().any(|e| e == u) { return; }
+        if PUBLIC_MODE.load(Ordering::SeqCst) && !trusted(u) {            // public port open: an address clearly pointing to a private network does not even become a candidate (those given by name are checked when connecting)
+            let server = u.trim_start_matches("http://"); let host = server.rsplit_once(':').map(|(e, _)| e).unwrap_or(server).trim_matches(|c| c == '[' || c == ']');
+            if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().map(|ip| private_address(&ip)).unwrap_or(false) { return; }
+        }
+        let mut a = self.candidates.lock().unwrap();
+        if a.len() < 50 && !a.iter().any(|e| e == u) { a.push(u.to_string()); }
+    }
+    fn strict(&self) -> bool {
+        self.rules.get("feeHeight").and_then(|v| v.as_i64()).filter(|&b| b != 0).map(|b| self.height() + 1 >= b).unwrap_or(false)
+    }
+    fn seq(&self, address: &str) -> i64 {
+        self.z.state().seq.get(address).copied().unwrap_or(0) + self.z.pending.iter().filter(|t| t["gon"].as_str() == Some(address)).count() as i64
+    }
+    fn chain_add(&mut self, b: &Value) -> Result<(), &'static str> {
+        let r = self.z.add_block(b, self.now_());
+        if r.is_ok() { self.add("zincir.jsonl", b); }
+        r
+    }
+    /// None: accepted
+    /// Whether the proof of work of a block from the public port will be computed with RandomX (yes if the cheap pre-checks passed)
+    fn rx_needed(&self, b: &Value) -> bool {
+        let (y, o, h) = match (b["yukseklik"].as_i64(), b["onceki"].as_str(), b["hash"].as_str()) { (Some(y), Some(o), Some(h)) => (y, o, h), _ => return false };
+        self.z.rx_on(y) && self.z.states.contains_key(o) && !self.z.blocks.contains_key(h) && b["is"].as_f64() == Some(self.z.next_work(o))
+    }
+    /// Who gets a RandomX computation: an address that sent fake proof of work is penalized for 10 minutes (no more computing for it);
+    /// an address that has brought a valid block before never waits; unknown addresses share 20 computations per 10 seconds.
+    /// So someone flooding fake blocks neither wears out the node nor delays honest peers' blocks: each of its addresses gets one computation.
+    fn rx_budget(&mut self, who: &std::net::IpAddr) -> bool {
+        let now_ = Instant::now();
+        if self.rx_penalty.get(who).map(|t| *t > now_).unwrap_or(false) { return false; }
+        if self.rx_good.contains(who) { return true; }
+        if now_.duration_since(self.rx_window.0) >= Duration::from_secs(10) { self.rx_window = (now_, 0); }
+        if self.rx_window.1 >= RX_PUBLIC_BUDGET { return false; }
+        self.rx_window.1 += 1; true
+    }
+    fn rx_result(&mut self, who: std::net::IpAddr, good: bool) {
+        if good { if self.rx_good.len() < 10_000 { self.rx_good.insert(who); } self.rx_penalty.remove(&who); return; }
+        self.rx_good.remove(&who);
+        let now_ = Instant::now();
+        if self.rx_penalty.len() > 100_000 { self.rx_penalty.retain(|_, t| *t > now_); }
+        self.rx_penalty.insert(who, now_ + Duration::from_secs(600));
+    }
+    fn block_arrived(&mut self, b: &Value, sender: Option<&str>, propagate: bool) -> Option<String> { self.block_arrived_inner(b, sender, propagate, false) }
+    fn block_arrived_inner(&mut self, b: &Value, sender: Option<&str>, propagate: bool, from_public: bool) -> Option<String> {
+        let rx_from = if from_public && self.rx_needed(b) { self.request_from } else { None };
+        if let Some(k) = rx_from { if !self.rx_budget(&k) { return Some("busy".into()); } }
+        // plausible height: tip + (blocks expected in the time since the last block) x 10 + 1000. A made-up high chain is not followed.
+        let tip_height = self.height();
+        let ceiling = match self.z.blocks.get(&self.z.tip).and_then(|x| x.time_) {
+            Some(tz) => { let duration = self.z.config.block_time.unwrap_or(crate::chain::BLOCK_TIME).max(1.0); tip_height + (((self.now_() - tz).max(0) as f64 / duration) * 10.0) as i64 + 1000 }
+            None => tip_height + 2_000_000,
+        };
+        if b["yukseklik"].as_i64().map(|y| y > ceiling).unwrap_or(false) { return Some("height".into()); }
+        let result = self.chain_add(b);
+        if let Some(k) = rx_from { match &result { Ok(()) => self.rx_result(k, true), Err("bad-pow") => self.rx_result(k, false), _ => {} } }
+        match result {
+            Ok(()) => {
+                if propagate { self.broadcast("/block", json!({ "blok": b }), sender); }
+                if let Some(h) = b["hash"].as_str() { let h = h.to_string(); self.finality_check(&h); self.finality_sign(&h, b["yukseklik"].as_i64().unwrap_or(0)); }
+                None
+            }
+            Err("unknown-parent") if sender.is_some() => {
+                let floor_ = (self.height() - self.z.config.state_depth.unwrap_or(300)).max(self.z.finalized_height);
+                let (main_, busy, peer, b) = (self.main_.clone(), if from_public { self.busy_public.clone() } else { self.busy.clone() }, sender.unwrap().to_string(), b.clone());
+                std::thread::spawn(move || sync_chain(main_, busy, peer, b, floor_, from_public));
+                Some("unknown-parent".into())
+            }
+            Err(n) => Some(n.to_string()),
+        }
+    }
+    // ---- block finality: working nodes (message score above the threshold) sign every new block; a block is finalized once more than two thirds have signed
+    fn members(&self, h: &str) -> Vec<String> {
+        let d = match self.z.blocks.get(h).and_then(|b| self.z.states.get(&b.prev)) { Some(d) => d, None => return Vec::new() };
+        let u: Vec<String> = d.score.get("mesaj").map(|m| m.iter().filter(|(_, p)| **p >= THRESHOLD).map(|(a, _)| a.clone()).collect()).unwrap_or_default();
+        if u.len() >= self.finality_min { u } else { Vec::new() }
+    }
+    fn finality_check(&mut self, h: &String) {
+        if !self.finality_on || self.z.finality_votes.contains(h) || !self.z.blocks.contains_key(h) { return; }
+        let sigs: Vec<Value> = match self.sigs.get(h) { Some(l) => l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect(), None => return };
+        let members = self.members(h);
+        if members.is_empty() { return; }
+        self.z.config.finality_members = members;
+        let sigs = Value::Array(sigs);
+        if self.z.finality(h, &sigs) {
+            let height = self.z.height_[h];
+            self.write_(&format!("finalized {} {}", height, &h[..10]));
+            if self.z.finality_tip.as_deref() == Some(h.as_str()) { if let Some(d) = self.file_("kilit.json") { let _ = std::fs::write(d, json!({ "ozet": h, "yukseklik": height, "imzalar": sigs }).to_string()); } }
+        }
+    }
+    fn add_sig(&mut self, h: &str, address: &str, sig: &str, sender: Option<&str>) {
+        if !lower_hex(h, 64) || !lower_hex(address, 88) || !lower_hex(sig, 128) { return; }
+        if !self.sigs.contains_key(h) {
+            if self.sigs.len() > 5000 { if let Some(old) = self.sig_order.pop_front() { self.sigs.remove(&old); } }
+            self.sigs.insert(h.to_string(), Vec::new());
+            self.sig_order.push_back(h.to_string());
+        }
+        let l = self.sigs.get_mut(h).unwrap();
+        if l.iter().any(|(a, _)| a == address) { return; }
+        l.push((address.to_string(), sig.to_string()));
+        self.broadcast("/finality", json!({ "ozet": h, "adres": address, "imza": sig }), sender);
+        self.finality_check(&h.to_string());
+    }
+    /// sign the new block at the tip: only one block is signed per height (the first one seen)
+    fn finality_sign(&mut self, h: &str, height_field: i64) {
+        if !self.finality_on || h != self.z.tip || self.signed_by_me.contains_key(&height_field) || !self.members(h).contains(&self.identity.address) { return; }
+        self.signed_by_me.insert(height_field, h.to_string());
+        let (address, sig) = (self.identity.address.clone(), self.identity.sign_(format!("kilit|{}", h).as_bytes()));
+        self.add_sig(h, &address, &sig, None);
+    }
+    /// a tx signed with the node's identity: fields are written in the given order, the signature is appended last
+    fn signed_tx(&self, fields: Vec<(&str, Value)>) -> Value {
+        let mut t: Map<String, Value> = fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        if let Some(a) = &self.z.config.network { if !t.contains_key("ag") { t.insert("ag".into(), json!(a)); } }       // on a named network a tx carries the network name
+        let sig = self.identity.sign_(Value::Object(t.clone()).to_string().as_bytes());
+        t.insert("imza".into(), sig.into());
+        Value::Object(t)
+    }
+    /// reward bind: the node binds its identity to the reward address on chain once, so the service share also goes to the wallet
+    fn reward_bind(&mut self) {
+        let me = self.identity.address.clone();
+        if self.reward == me || self.z.state().reward_address.get(&me) == Some(&self.reward) || self.z.pending.iter().any(|t| t["tur"] == "bag" && t["gon"].as_str() == Some(&me)) { return; }
+        let mut fields = vec![("tur", json!("bag")), ("gon", json!(me)), ("odul", json!(self.reward)), ("sira", json!(self.seq(&me)))];
+        if let Some(a) = &self.z.config.network { fields.push(("ag", json!(a))); }       // BEFORE the stamp: the stamp must be the last field of the body
+        if self.rules.get("feeHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {       // when the rule is active it requires a work stamp
+            let pre = { let mut m: Map<String, Value> = fields.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(); m.insert("damga".into(), json!(0)); let s = Value::Object(m).to_string(); s[..s.len() - 2].to_string() };
+            let stamp = (0u64..).find(|n| work_ok(&sha(&format!("{}{}}}", pre, n)), BIND_BITS as i64)).unwrap();
+            fields.push(("damga", json!(stamp)));
+        }
+        let tx = self.signed_tx(fields);
+        if self.z.add_tx(&tx).is_none() { self.broadcast("/tx", json!({ "tx": tx }), None); self.write_("reward bind sent"); }
+    }
+
+    // ---- MINER ENDPOINT: serves RandomX jobs in the protocol xmrig speaks; the reward goes to the address the miner gave at login
+    /// Current job for this reward address. Renewed when the tip or the pending txs change, or after 20 s (so the block time does not go stale).
+    fn mining_job(&mut self, reward: &str) -> Option<Value> {
+        let height = self.height() + 1;
+        if !self.z.rx_on(height) { return None; }
+        if let Some((no, queue, t)) = self.mining_last.get(reward) {
+            if let Some((_, tip, work)) = self.mining_jobs.get(no) { if *tip == self.z.tip && *queue == self.z.pending.len() && t.elapsed() < Duration::from_secs(20) { return Some(work.clone()); } }
+        }
+        let (b, work) = self.z.candidate(reward, 200, self.now_());
+        let key = self.z.rx_key(&self.z.tip, height)?;
+        let v2 = self.z.config.randomx_version == 2;
+        self.mining_counter += 1;
+        let no = self.mining_counter;
+        let target = u64::MAX / work.unwrap_or(1).max(1) as u64;
+        let json = json!({ "blob": hex::encode(rx_blob(&b, v2, 0)), "job_id": no.to_string(), "target": hex::encode(target.to_le_bytes()), "algo": if v2 { "rx/2" } else { "rx/0" }, "height": height, "seed_hash": hex::encode(key), "is": work.unwrap_or(1) });
+        self.mining_jobs.insert(no, (b, self.z.tip.clone(), json.clone()));
+        self.mining_jobs.retain(|n, _| *n + 256 > no);
+        if self.mining_last.len() > 2000 { self.mining_last.clear(); }
+        self.mining_last.insert(reward.to_string(), (no, self.z.pending.len(), Instant::now()));
+        Some(json)
+    }
+    fn mining_result(&mut self, no: u64, nonce: u32) -> Result<(), String> {
+        let mut b = match self.mining_jobs.get(&no) { None => return Err("Unknown job".into()), Some((_, tip, _)) if *tip != self.z.tip => return Err("Block expired".into()), Some((candidate, _, _)) => candidate.clone() };
+        b["nonce"] = nonce.into();
+        let h = block_hash(&b);
+        b["hash"] = h.into();
+        match self.block_arrived(&b, None, true) {
+            None => { self.mined += 1; self.write_(&format!("miner found block {} {}", b["yukseklik"], &b["hash"].as_str().unwrap_or("")[..10])); Ok(()) }
+            Some(n) if n == "bad-pow" => Err("Low difficulty share".into()),
+            Some(n) => Err(format!("Rejected: {}", n)),
+        }
+    }
+
+    // ---- files: stored by the hash of their content
+    fn file_path(&self, hash_: &str) -> Option<PathBuf> { self.data.as_ref().map(|v| v.join("dosya").join(hash_)) }
+    fn file_exists(&self, hash_: &str) -> bool { match self.file_path(hash_) { Some(y) => y.exists(), None => self.memory_files.contains_key(hash_) } }
+    fn read_file(&self, hash_: &str) -> Option<Vec<u8>> { match self.file_path(hash_) { Some(y) => std::fs::read(y).ok(), None => self.memory_files.get(hash_).cloned() } }
+    fn put_file(&mut self, content: &[u8]) -> String {
+        let hash_ = file_hash(content);
+        if !self.file_exists(&hash_) { match self.file_path(&hash_) { Some(y) => { let _ = std::fs::write(y, content); } None => { self.memory_files.insert(hash_.clone(), content.to_vec()); } } }
+        hash_
+    }
+    fn used(&self) -> HashSet<String> { self.sites.values().flat_map(|s| s.files.iter().map(|d| d.hash_.clone())).collect() }
+    /// stray files: a file not listed by any site is deleted when the hold time expires
+    fn clean_files(&mut self) {
+        if !self.strict() { return; }
+        let (k, now_, hold) = (self.used(), local_time(), self.file_hold);
+        self.pending_files.retain(|own_hash, (_, time_, _)| !k.contains(own_hash) && now_ - *time_ <= hold);
+        let mut deleted = 0;
+        if let Some(dir) = self.file_("dosya") {
+            for g in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = g.file_name().to_string_lossy().to_string();
+                if !lower_hex(&name, 64) || k.contains(&name) { continue; }
+                let age = g.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| SystemTime::now().duration_since(t).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+                if age > hold && std::fs::remove_file(g.path()).is_ok() { deleted += 1; }
+            }
+        } else {
+            let pending = &self.pending_files;
+            let before = self.memory_files.len();
+            self.memory_files.retain(|own_hash, _| k.contains(own_hash) || pending.contains_key(own_hash));
+            deleted = before - self.memory_files.len();
+        }
+        if deleted > 0 { self.write_(&format!("stray files deleted: {}", deleted)); }
+    }
+
+    // ---- site, mailbox, mail: content arrives signed by a wallet; the node stores it, spreads it to peers, serves it on request
+    /// Ok(None): stored · Ok(Some(missing)): files missing, must be downloaded first · Err: reason
+    fn site_quota(&self, owner: &str, height: usize) -> bool {
+        if self.z.config.probers.iter().any(|d| d == owner) { return true; }
+        let (d, height_) = (self.z.state(), self.height());
+        let share = ((height + SITE_ALLOWANCE - 1) / SITE_ALLOWANCE).max(1) as i64;
+        let named = d.names.values().any(|k| k.owner == owner && k.expiry >= height_);
+        d.balance.get(owner).copied().unwrap_or(0) >= (share - if named { 1 } else { 0 }) * UNIT
+    }
+    fn is_site_suspended(&self, owner: &str) -> bool { site_suspended().lock().unwrap().get(owner).map(|(first_, _, missing, _)| *missing && self.height() - *first_ > SITE_GRACE.load(Ordering::Relaxed)).unwrap_or(false) }
+    /// The stake is checked continuously (in the cleanup round): if missing, a counter starts and the site is suspended when the grace period ends; it reopens when the stake returns.
+    fn check_site_stake(&mut self) {
+        if !self.strict() { return; }
+        let (height, grace) = (self.height(), SITE_GRACE.load(Ordering::Relaxed));
+        let states: Vec<(String, bool)> = self.sites.iter().map(|(s, x)| (s.clone(), self.site_quota(s, x.height))).collect();
+        let mut log = Vec::new();
+        { let mut a = site_suspended().lock().unwrap();
+          for (s, quota) in states {
+              let short = write_address(&s).map(|j| j.chars().take(12).collect::<String>()).unwrap_or_default();
+              match (quota, a.get(&s).copied()) {
+                  (true, Some((first_, reported, true, _))) => { a.insert(s, (first_, false, false, height)); if reported { log.push(format!("site reopened: stake returned ({}…)", short)); } }
+                  (true, Some((_, _, false, good))) if height - good > grace => { a.remove(&s); }
+                  (false, None) => { a.insert(s, (height, false, true, 0)); }
+                  (false, Some((first_, false, _, _))) if height - first_ > grace => { a.insert(s, (first_, true, true, 0)); log.push(format!("site suspended: no stake ({}…); its files are kept", short)); }
+                  (false, Some((first_, b, false, _))) => { a.insert(s, (first_, b, true, 0)); }
+                  _ => {}
+              }
+          }
+          a.retain(|s, _| self.sites.contains_key(s)); }
+        for k in log { self.write_(&k); }
+    }
+    /// Before a file from outside is written to disk: is the signed list valid, is the file listed, is the version newer, does the owner have stake.
+    fn site_precheck(&self, manifest: &Value, inner: &[u8]) -> Result<crate::services::Site, &'static str> {
+        let r = verify_site(manifest)?;
+        if inner.is_empty() || inner.len() > FILE_LIMIT { return Err("size"); }
+        let own_hash = file_hash(inner);
+        if !r.files.iter().any(|x| x.hash_ == own_hash && x.height == inner.len()) { return Err("not-listed"); }
+        if self.sites.get(&r.owner).map(|o| o.version >= r.version).unwrap_or(false) { return Err("old-version"); }
+        if self.strict() && !self.site_quota(&r.owner, r.files.iter().map(|x| x.height).sum()) { return Err("no-quota"); }
+        Ok(r)
+    }
+    fn put_site(&mut self, manifest: &Value, sender: Option<&str>, from_disk: bool) -> Result<Option<Vec<Value>>, &'static str> {
+        let r = verify_site(manifest)?;
+        if self.sites.get(&r.owner).map(|o| o.version >= r.version).unwrap_or(false) { return Err("old-version"); }
+        if !from_disk && self.strict() && !self.site_quota(&r.owner, r.files.iter().map(|x| x.height).sum()) { return Err("no-quota"); }      // stake: site_quota (also checked after publishing: check_site_stake)
+        let missing: Vec<Value> = r.files.iter().filter(|x| !self.file_exists(&x.hash_)).map(|x| json!({ "ozet": x.hash_, "boy": x.height })).collect();
+        if !missing.is_empty() { return if sender.is_some() { Ok(Some(missing)) } else { Err("missing-file") }; }
+        let height = r.files.iter().map(|x| x.height).sum();
+        self.sites.insert(r.owner, SiteRecord { manifest: manifest.clone(), version: r.version, files: r.files, height });
+        if !from_disk { self.add("hizmet.jsonl", &json!({ "t": "site", "beyan": manifest })); self.broadcast("/site", json!({ "beyan": manifest }), sender); }
+        Ok(None)
+    }
+    fn put_mailbox(&mut self, manifest: &Value, sender: Option<&str>, from_disk: bool, stamp: Option<Value>) -> Result<(), &'static str> {
+        let (owner, version) = verify_mailbox_manifest(manifest)?;
+        if self.mailboxes.get(&owner).map(|o| o.version >= version).unwrap_or(false) { return Err("old-version"); }
+        if !from_disk && self.strict() && !stamp_ok(&format!("kutu|{}", sha(&manifest.to_string())), stamp.as_ref(), MAILBOX_BITS) { return Err("stamp"); }       // so nobody can pile up mailbox records by generating unlimited addresses
+        if !from_disk { self.add("hizmet.jsonl", &object(vec![("t", Some(json!("kutu"))), ("beyan", Some(manifest.clone())), ("d", stamp.clone())])); self.broadcast("/mailbox-of", object(vec![("beyan", Some(manifest.clone())), ("damga", stamp.clone())]), sender); }
+        self.mailboxes.insert(owner, MailboxRecord { manifest: manifest.clone(), version, stamp });
+        Ok(())
+    }
+    fn put_mail(&mut self, tag: &str, envelope: &Value, time_: i64, sender: Option<&str>, from_disk: bool, stamp: Option<Value>) -> Result<(), &'static str> {
+        let content = match envelope["icerik"].as_str() { Some(i) if lower_hex(tag, 24) && i.encode_utf16().count() <= 400_000 => i, _ => return Err("invalid") };
+        if !from_disk && self.strict() {
+            if !stamp_ok(&format!("mail|{}|{}", tag, sha(content)), stamp.as_ref(), MAIL_BITS) { return Err("stamp"); }
+            if self.mail_bytes > MAIL_BYTE_LIMIT { return Err("full"); }
+        }
+        if !from_disk && sender.is_some() && local_time() - time_ >= MONTH { return Err("expired"); }      // expired mail must not come back from a peer
+        let identity = format!("{}|{}|{}", tag, js_text(&envelope["iv"]), content.chars().take(32).collect::<String>());
+        let who = short_id(&identity);
+        if !self.mail_seen.insert(identity) { return Err("exists"); }
+        let l = self.mails.entry(tag.to_string()).or_default();
+        if l.len() >= 500 { return Err("mailbox-full"); }
+        l.push(MailRecord { envelope: envelope.clone(), time_, stamp: stamp.clone(), who });
+        self.mail_bytes += content.len();
+        if !from_disk {
+            self.add("hizmet.jsonl", &object(vec![("t", Some(json!("mail"))), ("e", Some(json!(tag))), ("zarf", Some(envelope.clone())), ("zaman", Some(json!(time_))), ("d", stamp.clone())]));
+            self.broadcast("/mail", object(vec![("etiket", Some(json!(tag))), ("zarf", Some(envelope.clone())), ("zaman", Some(json!(time_))), ("damga", stamp)]), sender);
+        }
+        Ok(())
+    }
+    /// Name bridge: stores and spreads a verified bind. A newer record for the same name replaces the old one.
+    fn bind_put(&mut self, log: &Value, owner: &str, sender: Option<&str>, from_disk: bool) -> Result<(), &'static str> {
+        let b = bind_decode(log)?;
+        if !from_disk && b.time_ > self.now_() + 600_000 { return Err("time"); }             // a future-dated record must not lock out later changes
+        if self.binds.get(&b.name_).map(|o| o.time_ >= b.time_).unwrap_or(false) { return Err("old-version"); }
+        if !from_disk { self.add("hizmet.jsonl", &json!({ "t": "bag", "kayit": log, "sahip": owner })); self.broadcast("/bind", json!({ "bag": log }), sender); self.write_(&format!("name bound {}", b.name_)); }
+        self.binds.insert(b.name_, BindRecord { log: log.clone(), address: b.address, time_: b.time_, owner: owner.to_string() });
+        Ok(())
+    }
+    fn envelope_count(&self) -> usize { self.envelopes.values().map(|l| l.len()).sum() }
+    fn mail_count(&self) -> usize { self.mails.values().map(|l| l.len()).sum() }
+    /// reconciliation: ids of the mail or message records on this node
+    fn mail_ids(&self, kind: &str) -> Vec<u64> {
+        if kind == "mail" { self.mails.values().flat_map(|l| l.iter().map(|x| x.who)).collect() } else { self.envelopes.values().flat_map(|l| l.iter().map(|x| x.who)).collect() }
+    }
+    /// reconciliation: records for the requested ids (at most 40 records or ~1 MB; the asking node requests the rest in the next round)
+    fn serve_mail(&self, kind: &str, wanted: &HashSet<u64>) -> Vec<Value> {
+        let (mut o, mut byte) = (Vec::new(), 0usize);
+        let mut put = |tag: &str, envelope: &Value, time_: i64, stamp: &Option<Value>, who: u64| -> bool {
+            if !wanted.contains(&who) { return true; }
+            byte += envelope["icerik"].as_str().map(|i| i.len()).unwrap_or(0);
+            o.push(object(vec![("k", Some(json!(format!("{:016x}", who)))), ("etiket", Some(json!(tag))), ("zarf", Some(envelope.clone())), ("zaman", Some(json!(time_))), ("damga", stamp.clone())]));
+            o.len() < 40 && byte < 1_000_000
+        };
+        if kind == "mail" { 'm: for (e, l) in &self.mails { for x in l { if !put(e, &x.envelope, x.time_, &x.stamp, x.who) { break 'm; } } } }
+        else { 'z: for (e, l) in &self.envelopes { for x in l { if !put(e, &x.envelope, x.time_, &x.stamp, x.who) { break 'z; } } } }
+        o
+    }
+    /// name, jj1 address or 88-hex address -> site owner
+    fn site_owner(&self, name: &str) -> Option<String> {
+        if name.len() == 62 && name.starts_with("jj1") && name.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()) { return read_address(name); }
+        if lower_hex(name, 88) { return Some(name.to_string()); }
+        if is_bridge_name(name) { return self.binds.get(name).map(|b| b.address.clone()); }           // a name on another network: the JJ address it is bound to
+        self.z.state().names.get(name.strip_suffix(".jj").unwrap_or(name)).filter(|k| k.expiry >= self.height()).map(|k| k.owner.clone())
+    }
+    /// serves a site file to the browser. An empty path means index.html; an unknown path without an extension also goes to index.html (single-page sites)
+    fn serve_site(&mut self, owner: &str, path_of: &str, limited: bool) -> Reply {
+        if self.is_site_suspended(owner) { return wait_page("This site is suspended", "The required stake is not at the owner's address. The site reopens by itself when the stake returns."); }
+        let x = match self.sites.get(owner) { Some(x) => x, None => return wait_page("This address has no page yet", "The page appears here once it is published.") };
+        let mut p = parse_percent(path_of.trim_start_matches('/')).unwrap_or_default();
+        if p.is_empty() || p.ends_with('/') { p.push_str("index.html"); }
+        let find_ = |y: &str| x.files.iter().find(|d| d.path_ == y);
+        let with_extension = p.rsplit_once('.').map(|(_, u)| (1..=12).contains(&u.len()) && u.bytes().all(|c| c.is_ascii_alphanumeric())).unwrap_or(false);
+        let log = find_(&p).or_else(|| find_(&format!("{}/index.html", p))).or_else(|| if with_extension { None } else { find_("index.html") });
+        let (log, inner) = match log.and_then(|k| self.read_file(&k.hash_).map(|inner| (k, inner))) { Some(x) => x, None => return Reply { code_: 404, kind: "text/plain; charset=utf-8".into(), body: "this file is not on this node".into(), extra: vec![] } };
+        let mut extra = vec![("x-jj-hash", log.hash_.clone()), ("x-jj-version", x.version.to_string()), ("cache-control", "no-store".into()), ("access-control-allow-origin", "*".into())];
+        if limited { extra.push(("content-security-policy", "sandbox allow-scripts".into())); }
+        let (kind, html) = (log.kind.clone(), log.kind.starts_with("text/html"));
+        if html { self.site_request += 1; }
+        Reply { code_: 200, kind, body: inner, extra }
+    }
+    /// the network's public numbers (/.jj/ag on the gateway): no balances, addresses or identities
+    /// Network metrics: the network's real numbers and the trend of the last 14 days (public info; the /metrics page shows it).
+    /// The part derived from the chain stays in memory until the tip changes; stored message, mail and peer counts are read fresh on each query.
+    /// "real tx" = para, isim, devir. The prober's probe txs are counted separately so they do not inflate activity.
+    fn metrics(&self) -> Value {
+        static MEMORY: std::sync::OnceLock<Mutex<(String, Value)>> = std::sync::OnceLock::new();
+        let memory = MEMORY.get_or_init(|| Mutex::new((String::new(), Value::Null)));
+        let (d, height) = (self.z.state(), self.height());
+        let mut chain_ = { let b = memory.lock().unwrap(); if b.0 == self.z.tip { b.1.clone() } else { Value::Null } };
+        if chain_.is_null() {
+            let path_ = self.z.path_(&self.z.tip);                               // from the tip backwards
+            let short = |a: &str| write_address(a).map(|j| if j.chars().count() > 20 { format!("{}…{}", j.chars().take(10).collect::<String>(), j.chars().skip(j.chars().count() - 6).collect::<String>()) } else { j }).unwrap_or_default();
+            let (mut kind, mut day): (BTreeMap<String, i64>, BTreeMap<i64, [i64; 4]>) = (BTreeMap::new(), BTreeMap::new());      // day: [blocks, real txs, probes, new names]
+            let (mut fee, mut burned, mut printed) = (0i64, 0i64, 0f64);
+            let (mut miners, mut last_miners): (HashSet<String>, HashSet<String>) = (HashSet::new(), HashSet::new());
+            let (mut last_blocks, mut times): (Vec<Value>, Vec<i64>) = (Vec::new(), Vec::new());
+            let empty = Vec::new();
+            for (seq, h) in path_.iter().enumerate() {
+                let b = &self.z.blocks[h];
+                let miner = b.value["kazan"].as_str().unwrap_or("").to_string();
+                let txs = b.value["txler"].as_array().unwrap_or(&empty);
+                printed += b.value["odeme"].as_object().map(|o| o.values().filter_map(|v| v.as_f64()).sum::<f64>()).unwrap_or(0.0);
+                let g = b.time_.map(|z| z.div_euclid(86_400_000));
+                if let Some(g) = g { day.entry(g).or_insert([0; 4])[0] += 1; }
+                if let Some(z) = b.time_ { if times.len() <= 100 { times.push(z); } }
+                for t in txs {
+                    let tr = t["tur"].as_str().unwrap_or("?");
+                    *kind.entry(tr.to_string()).or_insert(0) += 1;
+                    if tr == "para" || tr == "devir" { fee += t["ucret"].as_i64().unwrap_or(0); }
+                    if tr == "isim" { burned += t["isim"].as_str().filter(|i| !i.is_empty()).map(name_price).unwrap_or(0); }
+                    if let Some(g) = g { let k = day.entry(g).or_insert([0; 4]); if tr == "deneme" { k[2] += 1; } else if tr == "para" || tr == "isim" || tr == "devir" { k[1] += 1; } if tr == "isim" { k[3] += 1; } }
+                }
+                if !miner.is_empty() { if seq < 1000 { last_miners.insert(miner.clone()); } miners.insert(miner.clone()); }
+                if seq < 15 { last_blocks.push(json!({ "yukseklik": b.height_field, "zaman": b.time_, "kazan": short(&miner), "islem": txs.len(), "is": b.work })); }
+            }
+            let last_day = day.keys().next_back().copied().unwrap_or(0);
+            let days: Vec<Value> = (0..14).rev().map(|k| { let g = last_day - k; let v = day.get(&g).copied().unwrap_or([0; 4]); json!({ "gun": g * 86_400_000, "blok": v[0], "islem": v[1], "deneme": v[2], "isim": v[3] }) }).collect();
+            let interval = if times.len() >= 2 { (times[0] - times[times.len() - 1]) as f64 / (times.len() - 1) as f64 } else { 0.0 };
+            chain_ = json!({ "islemTurleri": kind, "gercekIslem": kind.get("para").copied().unwrap_or(0) + kind.get("isim").copied().unwrap_or(0) + kind.get("devir").copied().unwrap_or(0),
+                "denemeIslemi": kind.get("deneme").copied().unwrap_or(0), "toplamUcret": fee, "yakilan": burned, "basilan": printed as i64 - fee,
+                "kazanAdres": miners.len(), "kazanAdresSon1000": last_miners.len(), "gunler": days, "sonBloklar": last_blocks, "blokAraligi": interval as i64 });
+            *memory.lock().unwrap() = (self.z.tip.clone(), chain_.clone());
+        }
+        let required = if self.z.timed(height + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
+        let duration = self.rules.get("blockTime").and_then(|v| v.as_f64()).filter(|x| *x > 0.0).unwrap_or(60_000.0);
+        let live = json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": duration as i64,
+            "arz": d.supply, "hesap": d.balance.values().filter(|m| **m > 0).count(), "isim": d.names.values().filter(|k| k.expiry >= height).count(), "site": self.sites.len(),
+            "duranMesaj": self.envelope_count(), "duranMail": self.mail_count(), "postaKutusu": self.mailboxes.len(), "disIsim": self.binds.len(), "bekleyenIslem": self.z.pending.len(),
+            "kilitUyesi": self.members(&self.z.tip).len(), "bilinenEs": self.peers.lock().unwrap().len(), "gerekenIs": required as i64, "kazmaGucu": required / (duration / 1000.0),
+            "minFee": self.rules.get("minFee").and_then(|v| v.as_i64()).unwrap_or(MIN_FEE), "birim": UNIT, "randomx": self.z.rx_on(height + 1), "ad": self.name });
+        let mut all_ = live.as_object().cloned().unwrap_or_default();
+        if let Some(z) = chain_.as_object() { for (k, v) in z { all_.insert(k.clone(), v.clone()); } }
+        Value::Object(all_)
+    }
+    fn network_status(&self) -> Value {
+        let (d, height) = (self.z.state(), self.height());
+        let valid: Vec<(&String, i64)> = d.names.iter().filter(|(_, k)| k.expiry >= height).map(|(i, k)| (i, k.expiry)).collect();
+        json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": self.rules.get("blockTime").filter(|v| v.as_f64().unwrap_or(0.0) != 0.0),
+            "dugum": self.members(&self.z.tip).len(), "isimSayisi": valid.len(), "sonIsim": valid.iter().max_by_key(|(_, b)| *b).map(|(i, _)| (*i).clone()), "siteSayisi": self.sites.len(), "zarf": self.envelope_count(), "mail": self.mail_count() })
+    }
+
+    // ---- wallet gateway
+    fn gateway_authorized(&self, key: &str) -> bool { !key.is_empty() && key == self.gateway_key }
+    /// a pending request counts as rejected when it times out; finished requests are deleted after one minute
+    fn gateway_clean(&mut self) {
+        let (now_, hold) = (local_time(), self.gateway_wait);
+        for k in self.gateway_requests.iter_mut() { if k.state == 0 && now_ - k.time_ > hold { k.state = 2; k.result = json!("zaman-asimi"); k.time_ = now_; } }
+        self.gateway_requests.retain(|k| k.state == 0 || now_ - k.time_ < 60_000);
+    }
+    /// /.jj/cuzdan... on the gateway: the site's page leaves a request (POST) and asks for its result (GET /<no>). `.js`: small helper used by the page.
+    fn gateway_site(&mut self, name: &str, server: &str, method: &str, source: &str, remaining: &str, body: &[u8]) -> Reply {
+        let uncached = |mut y: Reply| { y.extra.push(("cache-control", "no-store".into())); y };
+        if remaining == ".js" { return uncached(Reply { code_: 200, kind: "text/javascript; charset=utf-8".into(), body: include_str!("../gateway.js").as_bytes().to_vec(), extra: vec![] }); }
+        self.gateway_clean();
+        if method == "POST" && remaining.is_empty() {
+            // the request must come from the site's OWN page: another site's page cannot leave a request on this site's behalf (the browser puts the source in the "origin" header)
+            if source.split("://").nth(1).unwrap_or("").to_lowercase() != server { return uncached(j(403, json!({ "hata": "kaynak" }))); }
+            let owner = match self.site_owner(name) { Some(s) => s, None => return uncached(error("site-yok")) };
+            let mut work: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(_) => return uncached(error("bozuk")) };
+            if !work["is"].as_str().map(|i| GATEWAY_JOBS.contains(&i)).unwrap_or(false) { return uncached(error("is")); }
+            match work["is"].as_str().unwrap_or("") {
+                "ode" => {          // recipient and amount are checked here; the request is stored with only these three fields
+                    let to = work["kime"].as_str().unwrap_or("").trim().to_string();
+                    let unit = match gateway_amount(&work["miktar"]) { Some(b) if !to.is_empty() && to.chars().count() <= 100 => b, _ => return uncached(error("odeme")) };
+                    work = json!({ "is": "ode", "kime": to, "miktar": gateway_amount_text(unit) });
+                }
+                "imzala" => {
+                    let text = work["metin"].as_str().unwrap_or("").to_string();
+                    if text.trim().is_empty() || text.chars().count() > 2000 { return uncached(error("imza-metni")); }
+                    work = json!({ "is": "imzala", "metin": text });
+                }
+                _ => {}
+            }
+            if self.gateway_requests.iter().filter(|k| k.state == 0 && k.site == name).count() >= 3 || self.gateway_requests.len() >= 40 { return uncached(j(429, json!({ "hata": "cok-istek" }))); }
+            let no = hex::encode(&crate::services::random32()[..16]);
+            self.gateway_requests.push(GatewayRequest { no: no.clone(), site: name.to_string(), owner, work, time_: local_time(), state: 0, result: Value::Null });
+            return uncached(j(200, json!({ "no": no })));
+        }
+        if method == "GET" {
+            if let Some(no) = remaining.strip_prefix('/') {
+                return uncached(match self.gateway_requests.iter().find(|k| k.no == no && k.site == name) {
+                    Some(k) => j(200, match k.state { 0 => json!({ "durum": "bekliyor" }), 1 => json!({ "durum": "tamam", "sonuc": k.result }), _ => json!({ "durum": "red", "neden": k.result }) }),
+                    None => j(404, json!({ "durum": "yok" })),
+                });
+            }
+        }
+        uncached(error("yol"))
+    }
+
+    // ---- endpoints
+    fn request(&mut self, method: &str, full_path: &str, body: &[u8]) -> Reply {
+        if method == "GATEWAY" {           // site gateway: each site at its own address, http://<name>.jj.localhost:<port>/
+            let mut part = full_path.splitn(4, '\n');
+            let (server, gateway_method, source, path_) = (part.next().unwrap_or(""), part.next().unwrap_or("GET"), part.next().unwrap_or(""), part.next().unwrap_or("/"));
+            let path_ = path_.split('?').next().unwrap_or("/");
+            if path_ == "/.jj/ag" { let mut y = j(200, self.network_status()); y.extra.push(("cache-control", "no-store".into())); return y; }
+            let server = server.to_lowercase();
+            let name = match server.split(':').next().unwrap_or("").strip_suffix(".localhost") { Some(a) if !a.is_empty() => a.to_string(), _ => return Reply { code_: 404, kind: "text/plain; charset=utf-8".into(), body: format!("JJ gateway. To open a site: http://<name>.jj.localhost:{}/", self.port + 10).into_bytes(), extra: vec![] } };
+            if let Some(remaining) = path_.strip_prefix("/.jj/cuzdan") { return self.gateway_site(&name, &server, gateway_method, source, remaining, body); }
+            if path_ == "/.jj/imza" {         // signature check: is a signature the wallet made for a site genuine (anyone may ask; nothing secret is returned). If no site is given, this site is used
+                let b: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let site = b["site"].as_str().unwrap_or(&name).to_string();
+                let valid = match (b["adres"].as_str(), b["metin"].as_str(), b["imza"].as_str()) { (Some(a), Some(m), Some(i)) => crate::chain::sig_valid(a, i, crate::chain::site_sig_message(&site, m).as_bytes()), _ => false };
+                let mut y = j(200, json!({ "gecerli": valid, "site": site })); y.extra.push(("cache-control", "no-store".into())); return y;
+            }
+            return match self.site_owner(&name) { Some(s) => self.serve_site(&s, path_, false), None => wait_page("This name is not on the chain yet", "If you just registered the name, wait for the next block; it takes about a minute.") };
+        }
+        let (path_, query) = full_path.split_once('?').unwrap_or((full_path, ""));
+        let height_ = self.height();
+        let outbox = method == "POST";
+        let b: Value = if outbox { match serde_json::from_slice(body) { Ok(b) => b, Err(_) if body.is_empty() => json!({}), Err(_) => return error("broken") } } else { Value::Null };
+        let sender = b["kimden"].as_str().map(String::from);
+        let sender = sender.as_deref();
+        if let Some(k) = sender { self.add_candidate(k); }
+        match (outbox, path_) {
+            (_, "/tip") => j(200, json!({ "tepe": self.z.tip, "yukseklik": height_ })),
+            (_, "/rules") => j(200, self.rules.clone()),
+            (false, "/metrics.json") => { let mut y = j(200, self.metrics()); y.extra.push(("cache-control", "no-store".into())); y }
+            (_, "/time") => j(200, json!({ "saat": self.local() })),
+            (_, "/confirmed") => j(200, json!({ "yukseklik": self.z.finalized_height, "bakiye": self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|d| balance_json(d)) })),
+            (_, "/status") => {
+                let d = self.z.state();
+                let score: Map<String, Value> = d.score.iter().map(|(work, m)| (work.clone(), Value::Object(m.iter().map(|(a, p)| (a.clone(), json!(p))).collect()))).collect();
+                let required = if self.z.timed(height_ + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
+                let final_reward = self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|k| k.balance.get(&self.reward).copied().unwrap_or(0));
+                j(200, json!({ "ad": self.name, "tur": "rust", "adres": self.identity.address, "tepe": self.z.tip, "yukseklik": height_, "kazdigi": self.mined, "arz": d.supply, "bakiye": balance_json(d), "puan": score,
+                    "zarf": self.envelope_count(), "kutu": 0, "bekleyen": self.z.pending.len(), "kilit": self.finality_on, "kilitYuksekligi": self.z.finalized_height, "uye": self.members(&self.z.tip).contains(&self.identity.address),
+                    "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
+                    "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
+                    "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock_diff,
+                    "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } }))
+            }
+            (_, "/chain") => { let mut l: Vec<&Value> = self.z.path_(&self.z.tip).iter().map(|h| &self.z.blocks[h].value).collect(); l.reverse(); j(200, json!(l)) }
+            (_, "/binds") => j(200, Value::Array(self.binds.values().take(1000).map(|b| if query.contains("full=1") { json!({ "bag": b.log, "sahip": b.owner }) } else { b.log.clone() }).collect())),
+            // wallet gateway, wallet window side: hands out pending site requests and takes results. Calls without the key are rejected.
+            (false, "/wallet-requests") => {
+                if !self.gateway_authorized(query.split('&').find_map(|p| p.strip_prefix("key=")).unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
+                self.gateway_clean();
+                j(200, Value::Array(self.gateway_requests.iter().filter(|k| k.state == 0).map(|k| json!({ "no": k.no, "site": k.site, "sahip": k.owner, "is": k.work, "zaman": k.time_ })).collect()))
+            }
+            (true, "/wallet-result") => {
+                if !self.gateway_authorized(b["anahtar"].as_str().unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
+                self.gateway_clean();
+                match self.gateway_requests.iter_mut().find(|k| k.state == 0 && Some(k.no.as_str()) == b["no"].as_str()) {
+                    Some(k) => { if b.get("red").is_some() { k.state = 2; k.result = b["red"].clone(); } else { k.state = 1; k.result = b["sonuc"].clone(); } k.time_ = local_time(); ok_() }
+                    None => error("no-request"),
+                }
+            }
+            (_, "/peers") => j(200, json!(*self.peers.lock().unwrap())),
+            (true, "/peer") => ok_(),                                      // a node announcing itself: added to the candidate list above
+            (_, "/pending") => j(200, json!(self.z.pending.iter().take(500).collect::<Vec<_>>())),
+            (_, "/finality-votes") => {
+                // ?after=<height>: the asking node already knows the finality votes up to this height; only newer ones are sent (less traffic)
+                let after: i64 = query.split('&').find_map(|p| p.strip_prefix("after=")).and_then(|x| x.parse().ok()).unwrap_or(-1);
+                let mut last_: Vec<&String> = self.z.finality_votes.iter().filter(|h| self.z.height_.get(*h).copied().unwrap_or(0) > after).collect();
+                last_.sort_by_key(|h| -self.z.height_.get(*h).copied().unwrap_or(0));
+                j(200, Value::Array(last_.into_iter().take(4).map(|h| json!({ "ozet": h, "yukseklik": self.z.height_.get(h), "imzalar": self.sigs.get(h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
+            }
+            (true, "/block") => { let r = self.block_arrived_inner(&b["blok"], sender, true, true); j(200, json!({ "sonuc": r })) }
+            (true, "/finality") => { self.add_sig(b["ozet"].as_str().unwrap_or(""), b["adres"].as_str().unwrap_or(""), b["imza"].as_str().unwrap_or(""), sender); ok_() }
+            (true, "/tx") => {
+                if self.strict() {
+                    // queue full: a new tx gets in only if it pays MORE than the cheapest in the queue (then the cheapest leaves). Validity is checked first: an invalid tx cannot push anyone out.
+                    if self.z.pending.len() >= QUEUE_LIMIT.load(Ordering::Relaxed) {
+                        if self.z.pending.iter().filter(|t| t["gon"] == b["tx"]["gon"]).count() >= QUEUE_PER_SENDER { return j(200, json!({ "sonuc": "queue-per-sender" })); }
+                        if self.z.cheapest_fee().map(|u| tx_fee(&b["tx"]) <= u).unwrap_or(true) { return j(200, json!({ "sonuc": "queue-full" })); }
+                        let r = self.z.add_tx(&b["tx"]);
+                        if r.is_none() {
+                            let leaving = self.z.remove_cheapest();
+                            if leaving.as_ref().map(|c| c["imza"] == b["tx"]["imza"]).unwrap_or(false) { return j(200, json!({ "sonuc": "queue-full" })); }
+                            self.broadcast("/tx", json!({ "tx": b["tx"] }), sender);
+                        }
+                        return j(200, json!({ "sonuc": r }));
+                    }
+                    if self.z.pending.iter().filter(|t| t["gon"] == b["tx"]["gon"]).count() >= QUEUE_PER_SENDER { return j(200, json!({ "sonuc": "queue-per-sender" })); }
+                }
+                let r = self.z.add_tx(&b["tx"]);
+                if r.is_none() { self.broadcast("/tx", json!({ "tx": b["tx"] }), sender); }
+                j(200, json!({ "sonuc": r }))
+            }
+            (true, "/pay") => {          // faucet for testing: the node sends from the JJ it mined itself
+                let fee = match b["ucret"].as_i64().filter(|&u| u != 0) { Some(u) => u, None if self.rules.get("feeHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0 => self.rules.get("minFee").and_then(|v| v.as_i64()).unwrap_or(MIN_FEE), None => 0 };
+                let tx = self.signed_tx(vec![("tur", json!("para")), ("gon", json!(self.identity.address)), ("al", b["al"].clone()), ("miktar", b["miktar"].clone()), ("ucret", json!(fee)), ("sira", json!(self.seq(&self.identity.address)))]);
+                let r = self.z.add_tx(&tx);
+                if r.is_none() { self.broadcast("/tx", json!({ "tx": tx }), None); }
+                j(200, json!({ "sonuc": r }))
+            }
+            // ---- site: file list signed by the owner + files named by their content
+            (true, "/file") => {
+                let inner = base64_decode(b["icerik"].as_str().unwrap_or(""));
+                if inner.is_empty() || inner.len() > FILE_LIMIT { return error("size"); }
+                // file arriving with a signed list: must be listed and the owner must have stake; goes into the separate (signed) pool
+                let owner = if b["beyan"].is_object() {
+                    let r = match self.site_precheck(&b["beyan"], &inner) { Ok(r) => r, Err(n) => return error(n) };
+                    Some(r.owner)
+                } else { None };
+                if self.strict() {
+                    let (k, now_) = (self.used(), local_time());
+                    let pendings = self.pending_files.iter().filter(|(own_hash, (_, time_, _))| !k.contains(*own_hash) && now_ - *time_ < self.file_hold);
+                    let (mut unsigned, mut signed, mut owners) = (0usize, 0usize, 0usize);
+                    for (_, (height, _, s)) in pendings { match s { None => unsigned += height, Some(x) => { signed += height; if Some(x) == owner.as_ref() { owners += height; } } } }
+                    let filled = match owner { None => unsigned + inner.len() > PENDING_FILE_LIMIT, Some(_) => owners + inner.len() > SITE_LIMIT };
+                    if filled { return error("full"); }
+                    // if the signed pool is full, the oldest pending files (not yet in any site) of OTHER owners are removed; the newcomer's own files are not touched.
+                    // Even if someone with stake fills the pool and holds it, real publishing does not stop: to keep their files they would have to re-upload continuously.
+                    if let Some(s) = owner.as_ref().filter(|_| signed + inner.len() > SIGNED_FILE_LIMIT) {
+                        let mut candidates: Vec<(i64, String, usize)> = self.pending_files.iter().filter(|(own_hash, (_, _, x))| !k.contains(*own_hash) && x.as_ref().map(|x| x != s).unwrap_or(false)).map(|(own_hash, (height, time_, _))| (*time_, own_hash.clone(), *height)).collect();
+                        candidates.sort();
+                        let mut required = signed + inner.len() - SIGNED_FILE_LIMIT;
+                        for (_, own_hash, height) in candidates {
+                            if required == 0 { break; }
+                            self.pending_files.remove(&own_hash);
+                            match self.file_path(&own_hash) { Some(y) => { let _ = std::fs::remove_file(y); } None => { self.memory_files.remove(&own_hash); } }
+                            required = required.saturating_sub(height);
+                        }
+                        if required > 0 { return error("full"); }
+                    }
+                }
+                let own_hash = self.put_file(&inner);
+                self.pending_files.insert(own_hash.clone(), (inner.len(), local_time(), owner));
+                j(200, json!({ "ozet": own_hash }))
+            }
+            (true, "/site") => {
+                // if content is given, a single-file (legacy) publish: the list and stake are verified first, then it is written to disk (unsigned junk never reaches the disk)
+                if let Some(inner) = b["icerik"].as_str().filter(|s| !s.is_empty()) {
+                    let inner = base64_decode(inner);
+                    if let Err(n) = self.site_precheck(&b["beyan"], &inner) { return error(n); }
+                    self.put_file(&inner);
+                }
+                match self.put_site(&b["beyan"], sender, false) { Ok(None) => ok_(), Ok(Some(missing)) => j(599, json!({ "eksik": missing, "kimden": sender })), Err(n) => error(n) }
+            }
+            (_, "/sites") => j(200, Value::Array(self.sites.iter().map(|(owner, x)| json!({ "askida": self.is_site_suspended(owner), "sahip": owner, "adres": write_address(owner), "surum": x.version, "boy": x.height, "dosya": x.files.len(), "ozetler": x.files.iter().take(40).map(|d| &d.hash_).collect::<Vec<_>>() })).collect())),
+            // ---- name (.jj): returns the record on the chain
+            (_, "/name-list") => j(200, json!(self.z.state().names.iter().filter(|(_, k)| k.expiry >= height_).map(|(i, _)| i).take(500).collect::<Vec<_>>())),
+            // ---- mailbox manifest and mail
+            (true, "/mailbox-of") => match self.put_mailbox(&b["beyan"], sender, false, b.get("damga").cloned()) { Ok(()) | Err("old-version") => ok_(), Err(n) => error(n) },
+            (_, "/mailboxes") => j(200, Value::Array(self.mailboxes.values().map(|k| k.manifest.clone()).collect())),
+            (_, "/mailboxes-stamped") => j(200, Value::Array(self.mailboxes.values().map(|k| object(vec![("beyan", Some(k.manifest.clone())), ("damga", k.stamp.clone())])).collect())),      // node-to-node reconciliation: with stamps
+            // ---- reconciliation: a node that was down fetches the mail and messages it missed from a peer. First a short fingerprint is compared;
+            //      if different, which of the 16 buckets differ, then that bucket's ids, and finally only the missing records are requested.
+            (false, "/mail-summary") => {
+                let bucketed = query.split('&').any(|p| p == "bucket=1");
+                j(200, json!({ "mail": mail_trace(&self.mail_ids("mail"), bucketed), "zarf": mail_trace(&self.mail_ids("zarf"), bucketed) }))
+            }
+            (false, "/mail-ids") | (false, "/mail-fetch") => {
+                let get_json = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name).and_then(|x| x.strip_prefix('=')));
+                let kind = match get_json("kind") { Some(t) if t == "mail" || t == "zarf" => t, _ => return error("invalid") };
+                if path_ == "/mail-ids" {
+                    let bucket = match get_json("bucket").and_then(|k| u64::from_str_radix(k, 16).ok()) { Some(k) if k < 16 => k, _ => return error("invalid") };
+                    return j(200, json!(self.mail_ids(kind).iter().filter(|k| *k >> 60 == bucket).map(|k| format!("{:016x}", k)).collect::<Vec<_>>()));
+                }
+                let wanted: HashSet<u64> = get_json("k").unwrap_or("").split(',').filter(|x| lower_hex(x, 16)).take(40).filter_map(|x| u64::from_str_radix(x, 16).ok()).collect();
+                j(200, Value::Array(self.serve_mail(kind, &wanted)))
+            }
+            (true, "/mail") => {
+                let time_ = match b["zaman"].as_f64() { Some(z) if sender.is_some() => z as i64, _ => local_time() };
+                match self.put_mail(b["etiket"].as_str().unwrap_or(""), &b["zarf"], time_, sender, false, b.get("damga").cloned()) { Ok(()) | Err("exists") => ok_(), Err(n) => error(n) }
+            }
+            // ---- message relay: stores the encrypted envelope by its tag, serves it on request. Cannot read its content or who sent it.
+            (true, "/envelope") => {
+                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= 20_000 => (e.to_string(), i), _ => return error("invalid") };
+                let env_key = envelope_key(&tag, content);
+                if self.envelope_seen.contains(&env_key) { return ok_(); }                   // same envelope: stored once, propagated once
+                // an envelope from a peer carries the time it was first seen (so the one-week lifetime does not restart as it passes from node to node)
+                let now_ = local_time();
+                let time_ = match b["zaman"].as_f64() { Some(z) if sender.is_some() => (z as i64).min(now_), _ => now_ };
+                if now_ - time_ >= WEEK { return error("expired"); }
+                let who = short_id(&env_key);
+                let stamp = b.get("damga").cloned();
+                if self.strict() {
+                    if !stamp_ok(&format!("zarf|{}|{}", tag, sha(content)), stamp.as_ref(), MESSAGE_BITS) { return error("stamp"); }
+                    if self.envelope_count() >= ENVELOPE_LIMIT { return error("full"); }
+                }
+                if self.envelope_seen.len() >= 100_000 { self.envelope_seen.clear(); }
+                self.envelope_seen.insert(env_key);
+                self.broadcast("/envelope", object(vec![("etiket", Some(json!(tag))), ("zarf", Some(b["zarf"].clone())), ("zaman", Some(json!(time_))), ("damga", stamp.clone())]), sender);
+                if self.envelopes.get(&tag).map(|l| l.len()).unwrap_or(0) < 200 {
+                    self.add("zarflar.jsonl", &object(vec![("e", Some(json!(tag))), ("z", Some(b["zarf"].clone())), ("t", Some(json!(time_))), ("d", stamp.clone())]));
+                    self.envelopes.entry(tag).or_default().push(EnvelopeRecord { envelope: b["zarf"].clone(), time_, stamp, who });
+                }
+                ok_()
+            }
+            _ => {
+                let part = |pre: &str, height: usize| path_.strip_prefix(pre).filter(|x| lower_hex(x, height));
+                if let Some(h) = part("/block/", 64) { return match self.z.blocks.get(h) { Some(b) => j(200, b.value.clone()), None => none() }; }
+                if let Some(name_) = path_.strip_prefix("/bind/").filter(|i| is_bridge_name(i)) {
+                    return match self.binds.get(name_) { Some(b) => j(200, json!({ "isim": name_, "adres": b.address, "jj": write_address(&b.address), "zaman": b.time_, "sahip": b.owner })), None => none() };
+                }
+                if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
+                if let Some(a) = part("/seq/", 88) { return j(200, json!({ "sira": self.seq(a) })); }
+                if let Some(own_hash) = part("/file/", 64) { return match self.read_file(own_hash) { Some(inner) => Reply { code_: 200, kind: "application/octet-stream".into(), body: inner, extra: vec![("access-control-allow-origin", "*".into())] }, None => none() }; }
+                if let Some(s) = part("/site/", 88) { return match self.sites.get(s) { Some(x) => j(200, json!({ "beyan": x.manifest })), None => none() }; }
+                if let Some(own_hash) = part("/site-proof/", 64) {
+                    let salt = query.split('&').find_map(|p| p.strip_prefix("salt=")).unwrap_or("");
+                    let valid = (16..=64).contains(&salt.len()) && salt.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+                    return match self.read_file(own_hash).filter(|_| valid).and_then(|inner| site_proof(&inner, salt)) { Some(k) => j(200, json!({ "kanit": k })), None => none() };
+                }
+                if let Some(s) = part("/mailbox-of/", 88) { return match self.mailboxes.get(s) { Some(k) => j(200, k.manifest.clone()), None => none() }; }
+                if let Some(e) = part("/mail/", 24) { return j(200, Value::Array(self.mails.get(e).map(|l| l.iter().map(|x| json!({ "zarf": x.envelope, "zaman": x.time_ })).collect()).unwrap_or_default())); }
+                if let Some(e) = part("/envelope/", 24) { return j(200, Value::Array(self.envelopes.get(e).map(|l| l.iter().map(|x| x.envelope.clone()).collect()).unwrap_or_default())); }
+                if let Some(a) = part("/names/", 88) { return j(200, json!(self.z.state().names.iter().filter(|(_, k)| k.owner == a && k.expiry >= height_).map(|(i, _)| i).collect::<Vec<_>>())); }
+                if let Some(name_) = path_.strip_prefix("/name/").filter(|i| (1..=32).contains(&i.len()) && i.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')) {
+                    return match self.z.state().names.get(name_).filter(|k| k.expiry >= height_) { Some(k) => j(200, json!({ "isim": name_, "sahip": k.owner, "adres": write_address(&k.owner), "bitis": k.expiry })), None => j(200, json!({ "isim": name_, "bos": true, "fiyat": name_price(name_) })) };
+                }
+                if let Some(remaining) = path_.strip_prefix("/s/") {           // path-based gateway: works in every browser; the site opens in a restricted origin
+                    let (name, lower) = match remaining.find('/') { Some(i) => (&remaining[..i], Some(&remaining[i..])), None => (remaining, None) };
+                    if (1..=88).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == b'.' || c == b'-') {
+                        let owner = match self.site_owner(name) { Some(s) => s, None => return wait_page("This name is not on the chain yet", "If you just registered the name, wait for the next block; it takes about a minute.") };
+                        return match lower { None => Reply { code_: 302, kind: "text/plain".into(), body: Vec::new(), extra: vec![("location", format!("{}/", path_))] }, Some(lower) => self.serve_site(&owner, lower, true) };
+                    }
+                }
+                none()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- miner endpoint (xmrig's protocol: line-delimited JSON; login, getjob, submit, keepalived; new jobs via the `job` notification)
+/// BUILT-IN MINER (RandomX): the node's own mining runs in a separate thread; the main loop only handles events.
+/// (While mining in the main loop, the node could answer only 11 requests per second.)
+/// Gets its work the same way as external miners: `MiningJob` (current job) and `MiningResult` (found nonce). Waits while the RandomX rule is not active.
+/// `rate`: maximum attempts per second for this thread (to limit CPU use).
+fn builtin_miner(main_: mpsc::Sender<Event>, reward: String, rate: f64, seq: u64) {
+    let mut r = Rng::new_();
+    r.0 ^= (seq + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    gentle::lowest_priority();
+    let mut machine: Option<([u8; 32], bool, Light)> = None;
+    let (mut last_no, mut no, mut nonce, mut work, mut v2, mut data) = (String::new(), 0u64, 0u32, 1i64, false, Vec::<u8>::new());
+    loop {
+        let (g, a) = mpsc::channel();
+        if main_.send(Event::MiningJob { reward: reward.clone(), response: g }).is_err() { return; }
+        let job = match a.recv() { Ok(Some(j)) => j, Ok(None) => { std::thread::sleep(Duration::from_secs(1)); continue; } Err(_) => return };
+        let job_no = job["job_id"].as_str().unwrap_or("").to_string();
+        if job_no != last_no {
+            let key: [u8; 32] = match hex::decode(job["seed_hash"].as_str().unwrap_or("")).ok().and_then(|x| x.try_into().ok()) { Some(x) => x, None => { std::thread::sleep(Duration::from_secs(1)); continue; } };
+            data = hex::decode(job["blob"].as_str().unwrap_or("")).unwrap_or_default();
+            if data.len() < RX_NONCE_OFFSET + 4 { std::thread::sleep(Duration::from_secs(1)); continue; }
+            v2 = job["algo"] == "rx/2";
+            work = job["is"].as_i64().unwrap_or(1).max(1);
+            no = job_no.parse().unwrap_or(0);
+            if machine.as_ref().map(|(k, s, _)| *k != key || *s != v2).unwrap_or(true) {
+                drop(machine.take());                                        // release the old one first
+                machine = Light::new_(&key, v2).map(|m| (key, v2, m));
+            }
+            nonce = r.next_() as u32;
+            last_no = job_no;
+        }
+        let m = match machine.as_mut() { Some(x) => &mut x.2, None => { std::thread::sleep(Duration::from_secs(1)); continue; } };
+        // one slice: at most 8 attempts (about 0.2 s), then the current job is asked for again
+        let (t0, mut done_, mut found) = (Instant::now(), 0u32, None);
+        while done_ < 8 {
+            data[RX_NONCE_OFFSET..RX_NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
+            let value = work_value(m, &data, v2);
+            done_ += 1;
+            if rx_enough(&value, work) { found = Some(nonce); break; }
+            nonce = nonce.wrapping_add(1);
+        }
+        if let Some(n) = found {
+            let (g, a) = mpsc::channel();
+            if main_.send(Event::MiningResult { no, nonce: n, response: g }).is_err() { return; }
+            let _ = a.recv();
+            last_no.clear();                                                 // a new job is taken whatever the result
+        }
+        if MINE_LOW_PRIORITY.load(Ordering::Relaxed) && gentle::in_use() { std::thread::sleep(t0.elapsed() * 3); }      // computer in use: quarter rate
+        let target = Duration::from_secs_f64(done_ as f64 / rate.max(0.1));
+        if t0.elapsed() < target { std::thread::sleep(target - t0.elapsed()); }
+    }
+}
+fn miner_connection(mut connection: TcpStream, main_: mpsc::Sender<Event>, session: u64) {
+    let _ = connection.set_read_timeout(Some(Duration::from_millis(200)));
+    let (mut buffer, mut read_bytes) = (Vec::<u8>::new(), [0u8; 4096]);
+    let (mut reward, mut announced): (Option<String>, String) = (None, String::new());
+    let write_ = |b: &mut TcpStream, v: Value| b.write_all(format!("{}\n", v).as_bytes()).is_ok();
+    let take_job = |reward: &str| -> Option<Value> { let (g, a) = mpsc::channel(); main_.send(Event::MiningJob { reward: reward.to_string(), response: g }).ok()?; a.recv().ok()? };
+    loop {
+        match connection.read(&mut read_bytes) {
+            Ok(0) => return,
+            Ok(n) => buffer.extend_from_slice(&read_bytes[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => return,
+        }
+        if buffer.len() > 65536 { return; }
+        while let Some(place) = buffer.iter().position(|&c| c == b'\n') {
+            let line_: Vec<u8> = buffer.drain(..=place).collect();
+            let request: Value = match serde_json::from_slice(&line_) { Ok(v) => v, Err(_) => continue };
+            let (id, method) = (request["id"].clone(), request["method"].as_str().unwrap_or(""));
+            let ok_ = |result: Value| json!({ "id": id, "jsonrpc": "2.0", "error": null, "result": result });
+            let error = |message: &str| json!({ "id": id, "jsonrpc": "2.0", "error": { "code": -1, "message": message } });
+            let response = match method {
+                "login" => {
+                    // login name = address the reward goes to (jj1... or the 88-hex on-chain form)
+                    let entry_ = request["params"]["login"].as_str().unwrap_or("");
+                    let address = if is_address(entry_) { Some(entry_.to_string()) } else { read_address(entry_) };
+                    match address.and_then(|a| take_job(&a).map(|work| (a, work))) {
+                        Some((a, work)) => { reward = Some(a); announced = work["job_id"].as_str().unwrap_or("").to_string(); ok_(json!({ "id": session.to_string(), "job": work, "extensions": ["algo"], "status": "OK" })) }
+                        None => { let _ = write_(&mut connection, error("Invalid payout address, or RandomX is not active on this chain")); return; }
+                    }
+                }
+                "getjob" => match reward.as_deref().and_then(|o| take_job(o)) { Some(work) => { announced = work["job_id"].as_str().unwrap_or("").to_string(); ok_(work) } None => error("Not logged in") },
+                "keepalived" => ok_(json!({ "status": "KEEPALIVED" })),
+                "submit" => {
+                    let p = &request["params"];
+                    let no = p["job_id"].as_str().and_then(|x| x.parse::<u64>().ok());
+                    let nonce = p["nonce"].as_str().filter(|x| x.len() == 8).and_then(|x| hex::decode(x).ok()).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+                    match (no, nonce) {
+                        (Some(no), Some(nonce)) if reward.is_some() => {
+                            let (g, a) = mpsc::channel();
+                            if main_.send(Event::MiningResult { no, nonce, response: g }).is_err() { return; }
+                            match a.recv() { Ok(Ok(())) => ok_(json!({ "status": "OK" })), Ok(Err(m)) => error(&m), Err(_) => return }
+                        }
+                        _ => error("Malformed submit"),
+                    }
+                }
+                _ => error("Unknown method"),
+            };
+            if !write_(&mut connection, response) { return; }
+        }
+        if let Some(o) = &reward {
+            if let Some(work) = take_job(o) { let no = work["job_id"].as_str().unwrap_or("").to_string(); if no != announced { announced = no; if !write_(&mut connection, json!({ "jsonrpc": "2.0", "method": "job", "params": work })) { return; } } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- HTTP (server)
+fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: Arc<AtomicBool>, bridge: Arc<BridgeConfig>) {
+    let _ = b.set_read_timeout(Some(Duration::from_secs(if public { 5 } else { 10 })));
+    let _ = b.set_write_timeout(Some(Duration::from_secs(if public { 10 } else { 60 })));
+    let who = if public { b.peer_addr().ok().map(|a| public_key_of(&a.ip())) } else { None };
+    let started = std::time::Instant::now(); let skip_ = |t: &std::time::Instant| public && t.elapsed() > Duration::from_secs(20);      // on the public port, a connection writing slowly is dropped after 20 seconds
+    let (mut buffer, mut read_bytes) = (Vec::<u8>::new(), [0u8; 16384]);
+    let start_end = loop {
+        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") { break i; }
+        if buffer.len() > 16384 || skip_(&started) { return; }
+        match b.read(&mut read_bytes) { Ok(0) | Err(_) => return, Ok(n) => buffer.extend_from_slice(&read_bytes[..n]) }
+    };
+    let start = String::from_utf8_lossy(&buffer[..start_end]).to_string();
+    let mut first_ = start.lines().next().unwrap_or("").split_whitespace();
+    let (method, path_) = (first_.next().unwrap_or("").to_string(), first_.next().unwrap_or("").to_string());
+    let header = |name: &str| start.lines().find_map(|l| { let (a, value) = l.split_once(':')?; if a.eq_ignore_ascii_case(name) { Some(value.trim().to_string()) } else { None } });
+    let height: usize = header("content-length").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let limit = if path_ == "/file" || path_ == "/site" { 9 * 1024 * 1024 } else if path_ == "/mail" { 600 * 1024 } else if path_ == "/tx" { 8192 } else { 256 * 1024 };
+    let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
+        let mut body = buffer[start_end + 4..].to_vec();
+        while body.len() < height { if skip_(&started) { return; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
+        let result = if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
+            else if method == "POST" && path_ == "/bind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_bind(&main_, &bridge, &v["bag"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
+            else if method == "GET" && path_.split('?').next() == Some("/metrics") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../metrics-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
+            else if method == "GET" && path_.split('?').next() == Some("/bridge") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../bridge-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
+            else { make_request_from(&main_, &method, &path_, body, who) };
+        match result { Some(y) => y, None => return }
+    };
+    let mut start = format!("HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n", reply.code_, if reply.code_ == 200 { "OK" } else { "Status" }, reply.kind, reply.body.len());
+    for (name, value) in &reply.extra { start.push_str(&format!("{}: {}\r\n", name, value)); }
+    start.push_str("\r\n");
+    INCOMING.fetch_add((start_end + 4 + height) as u64, Ordering::Relaxed);
+    OUTGOING.fetch_add((start.len() + reply.body.len()) as u64, Ordering::Relaxed);
+    let _ = b.write_all(start.as_bytes()).and_then(|_| b.write_all(&reply.body));
+}
+
+/// Runs the node; does not return (runs until the process exits).
+pub fn run(o: HashMap<String, String>) {
+    let number = |name: &str, otherwise: i64| o.get(name).and_then(|x| x.parse::<f64>().ok()).map(|x| x as i64).unwrap_or(otherwise);
+    let port = number("port", 7803) as u16;
+    let name = o.get("name").cloned().unwrap_or_else(|| format!("r{}", port));
+    let peers: Vec<String> = o.get("peers").map(|e| e.split(',').filter(|x| !x.is_empty()).map(|x| x.trim_end_matches('/').to_string()).collect()).unwrap_or_default();
+    let self_addr = o.get("address").filter(|a| is_peer_address(a)).cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", port));
+    let (common_peers, candidates): (Peers, Peers) = (Arc::new(Mutex::new(peers.clone())), Arc::new(Mutex::new(Vec::new())));
+    let finality_height = Arc::new(AtomicI64::new(0));
+    let difficulty = number("difficulty", 16);
+    let data: Option<PathBuf> = o.get("data").map(PathBuf::from);
+    if let Some(v) = &data { std::fs::create_dir_all(v.join("dosya")).expect("cannot create data directory"); }
+    let identity = match &data { Some(v) => Identity::from_file(&v.join("kimlik.json")).expect("cannot read node identity"), None => Identity::new_() };
+    let reward = o.get("reward").filter(|a| lower_hex(a, 88)).cloned().unwrap_or_else(|| identity.address.clone());
+    let mine = o.get("mine").map(|k| k != "0").unwrap_or(true);
+    let rate = number("rate", 3000).max(1) as u64;
+    let clock_offset = number("clock-offset", 0);
+    if number("queue-limit", 0) > 0 { QUEUE_LIMIT.store(number("queue-limit", 0) as usize, Ordering::Relaxed); }
+    if number("site-grace", 0) > 0 { SITE_GRACE.store(number("site-grace", 0), Ordering::Relaxed); }
+    let (main_, receiver) = mpsc::channel::<Event>();
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("cannot open port");
+    let gateway_listener = TcpListener::bind(("127.0.0.1", port + 10)).ok();
+    let ready = Arc::new(AtomicBool::new(false));
+    // name bridge: address for reading Ethereum (--eth-rpc). Without it the bridge is off; the node asks nowhere.
+    // --eth-rpc: Ethereum read address for .eth names
+    // --polygon-rpc: Polygon read address for Unstoppable Domains names (.polygon, .crypto, .x ...)
+    let read_url = |name: &str| o.get(name).filter(|u| u.starts_with("http://") || u.starts_with("https://")).cloned();
+    let bridge = Arc::new(BridgeConfig { eth_rpc: read_url("eth-rpc"), polygon_rpc: read_url("polygon-rpc"), base_rpc: read_url("base-rpc"), kaia_rpc: read_url("kaia-rpc"), sol_rpc: read_url("sol-rpc") });
+    { let (main_, ready, rpc) = (main_.clone(), ready.clone(), bridge.clone()); std::thread::spawn(move || { for b in listener.incoming().flatten() { let (a, h, r) = (main_.clone(), ready.clone(), rpc.clone()); std::thread::spawn(move || connection(b, a, false, false, clock_offset, h, r)); } }); }
+    if let Some(k) = gateway_listener { let (main_, ready) = (main_.clone(), ready.clone()); std::thread::spawn(move || { for b in k.incoming().flatten() { let (a, h) = (main_.clone(), ready.clone()); std::thread::spawn(move || connection(b, a, true, false, clock_offset, h, Arc::new(BridgeConfig::default()))); } }); }
+    // public port: opened only if --public-port is given (--public-ip selects the interface; all if omitted). Limits are in public_enter, allowed endpoints in public_allowed.
+    *trusted_peers().lock().unwrap() = peers.clone();
+    if let Some(mins) = o.get("public-port").and_then(|x| x.parse::<u16>().ok()).filter(|&k| k != 0 && k != port && k != port + 10) {
+        let ip = o.get("public-ip").cloned().unwrap_or_else(|| "0.0.0.0".to_string());
+        match TcpListener::bind((ip.as_str(), mins)) {
+            Ok(listener) => {
+                PUBLIC_MODE.store(true, Ordering::SeqCst);
+                println!("{} {} PUBLIC PORT OPEN {}:{} (node-to-node traffic and public reads; the wallet gateway and faucet do not pass through this port)", clock_text(), name, ip, mins);
+                let (main_, ready) = (main_.clone(), ready.clone());
+                std::thread::spawn(move || { for mut b in listener.incoming().flatten() {
+                    let who = match b.peer_addr() { Ok(a) => public_key_of(&a.ip()), Err(_) => continue };
+                    if !public_enter(&who) && !public_make_room(&who) { let _ = b.set_write_timeout(Some(Duration::from_millis(200))); let _ = b.write_all(b"HTTP/1.1 429 Status\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); continue; }
+                    static NUM: AtomicU64 = AtomicU64::new(0);
+                    let no = NUM.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(k) = b.try_clone() { public_registry().lock().unwrap().insert(no, PublicConn { who, started: std::time::Instant::now(), stream: k }); }
+                    let (a, h) = (main_.clone(), ready.clone());
+                    std::thread::spawn(move || { connection(b, a, false, true, clock_offset, h, Arc::new(BridgeConfig::default())); public_registry().lock().unwrap().remove(&no); public_leave(&who); });
+                } });
+            }
+            Err(e) => println!("{} {} public port FAILED TO OPEN {}:{} ({})", clock_text(), name, ip, mins, e),
+        }
+    }
+    if o.contains_key("exit-with-parent") { std::thread::spawn(|| { let mut t = [0u8; 256]; let mut g = std::io::stdin(); while let Ok(n) = g.read(&mut t) { if n == 0 { break; } } std::process::exit(0); }); }
+
+    // network clock: median of the differences to the peers' clocks; the last known correction is kept on disk
+    let clock_file = data.as_ref().map(|v| v.join("saat.json"));
+    let mut clock_diff: i64 = clock_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["fark"].as_f64()).map(|x| x as i64).unwrap_or(0);
+    let clock_measure = move |peers: &[String]| -> Option<i64> {
+        let local = || local_time() + clock_offset;
+        let mut f: Vec<f64> = vec![0.0];
+        for e in peers { let t0 = local(); if let Some(s) = get_json(&format!("{}/time", e), 3000).and_then(|r| r["saat"].as_f64()) { f.push(s - (t0 + local()) as f64 / 2.0); } }
+        if f.len() == 1 && !peers.is_empty() { return None; }
+        f.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let m = if f.len() % 2 == 1 { f[(f.len() - 1) / 2] } else { (f[f.len() / 2 - 1] + f[f.len() / 2]) / 2.0 };
+        Some((m.round() as i64).clamp(-4_200_000, 4_200_000))
+    };
+    let mut clock_ok = peers.is_empty() || clock_file.as_ref().map(|d| d.exists()).unwrap_or(false);
+    if let Some(y) = clock_measure(&peers) { clock_ok = true; if (y - clock_diff).abs() > 2000 { if let Some(f) = &clock_file { let _ = std::fs::write(f, json!({ "fark": y }).to_string()); } } clock_diff = y; }
+
+    // network name (--network <name>): separates a test network from the main network. On a new chain it is written into the rules; if the rules came from disk or a peer and their network
+    // does not match the requested one, the node does NOT START. Without a name, whatever the rules say applies (the main network has no name).
+    let wanted_network: Option<String> = o.get("network").cloned();
+    if let Some(a) = &wanted_network { if a.is_empty() || a.len() > 32 || !a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') { println!("{} {} INVALID NETWORK NAME: '{}' (lowercase letters, digits, hyphen; at most 32)", clock_text(), name, a); std::process::exit(3); } }
+    // rules: rules.json on disk -> ask peers -> (if the chain is new) --block-time
+    let rules_file = data.as_ref().map(|v| v.join("rules.json"));
+    if let (Some(d), Some(v)) = (&rules_file, data.as_ref()) { crate::wire::migrate_legacy_rules(v, d); }
+    let chain_file = data.as_ref().map(|v| v.join("zincir.jsonl"));
+    let mut rules: Value = json!({});
+    match rules_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        Some(k) => rules = k,
+        None => {
+            let probe = if o.contains_key("block-time") || chain_file.as_ref().map(|d| d.exists()).unwrap_or(false) || peers.is_empty() { 1 } else { 6 };
+            'ask: for kind in 0..probe {
+                if kind > 0 { std::thread::sleep(Duration::from_secs(1)); }
+                for e in &peers { if let Some(k) = get_json(&format!("{}/rules", e), 3000) { rules = k; break 'ask; } }
+            }
+            let timed = rules.get("timedHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
+            if !timed && o.contains_key("block-time") && !chain_file.as_ref().map(|d| d.exists()).unwrap_or(false) {
+                rules = json!({ "timedHeight": 1, "blockTime": (o["block-time"].parse::<f64>().unwrap_or(60.0) * 1000.0).round() as i64, "window": 20, "initialWork": 2f64.powi(difficulty as i32) as i64, "scoreHeight": 1 });
+                if number("fee-height", 0) != 0 { rules["feeHeight"] = number("fee-height", 0).into(); }
+                if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); }       // the network name is written into the new chain's rules (below: the root is bound to it)
+                // RandomX rule on a new chain (for test chains): --randomx-height N [--randomx-version 1|2] [--randomx-epoch] [--randomx-lag] [--randomx-initial-work]
+                if number("randomx-height", 0) != 0 {
+                    rules["randomxHeight"] = number("randomx-height", 0).into();
+                    rules["randomxVersion"] = number("randomx-version", 1).into();
+                    for (option, field) in [("randomx-epoch", "randomxEpoch"), ("randomx-lag", "randomxLag"), ("randomx-initial-work", "randomxInitialWork")] { if o.contains_key(option) { rules[field] = number(option, 0).into(); } }
+                }
+            }
+            if rules.get("timedHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0 { if let Some(d) = &rules_file { let _ = std::fs::write(d, rules.to_string()); } }
+        }
+    }
+    let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); std::process::exit(3); } }
+    let mut config = Config::from_rules(&rules, difficulty);
+    if let Some(d) = o.get("prober") { config.probers.insert(0, d.clone()); }
+    if number("score-height", 0) != 0 { config.score_height = Some(number("score-height", 0)); }
+    let finality_min = if number("finality-min", 0) != 0 { number("finality-min", 0) } else { rules.get("finalityMin").and_then(|v| v.as_i64()).filter(|&x| x != 0).unwrap_or(3) } as usize;
+
+    // wallet gateway key: renewed at each start and written to the data dir. Only the wallet window on this computer reads it; sites cannot.
+    let gateway_key = hex::encode(crate::services::random32());
+    if let Some(v) = &data { let _ = std::fs::write(v.join("kapi-anahtari.txt"), &gateway_key); }
+    let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data, finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward,
+        sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock_diff, clock_offset, mined: 0,
+        envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
+        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new() };
+
+    // chain, finality, envelopes and service records are reloaded from disk
+    let t0 = Instant::now();
+    // The finality file is read BEFORE the chain and verified the moment the finalized block is loaded: finding the members needs the state before that block,
+    // and that state is in memory only at that moment. If it were checked after the whole chain is loaded and finality is more than 300 blocks behind the tip
+    // (e.g. the second signing node has been down for days), the state would be pruned and finality FORGOTTEN: the node could accept a fork
+    // going below the finalized block (seen on the live network: finality 3592 showed as 0 with the tip at 5350).
+    let file_lock: Option<(String, Vec<Value>)> = d.file_("kilit.json").and_then(|k| std::fs::read_to_string(k).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|k| (k["ozet"].as_str().unwrap_or("").to_string(), k["imzalar"].as_array().cloned().unwrap_or_default()));
+    let mut finality_loaded = false;
+    if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {
+        let now_ = d.now_();
+        for line_ in text.lines() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
+            let _ = d.z.add_block(&b, now_);
+            if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
+                finality_loaded = true;
+                for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); }
+            } } }
+        } }
+    }
+    if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); } } }
+    if let Some(path_) = d.file_("zarflar.jsonl") {
+        if let Ok(text) = std::fs::read_to_string(&path_) {
+            let (now_, mut remaining) = (local_time(), String::new());
+            for line_ in text.lines() {
+                let x: Value = match serde_json::from_str(line_) { Ok(x) => x, Err(_) => continue };
+                let time_ = x["t"].as_i64().unwrap_or(0);
+                if now_ - time_ >= WEEK { continue; }
+                let tag = x["e"].as_str().unwrap_or("").to_string();
+                let env_key = envelope_key(&tag, x["z"]["icerik"].as_str().unwrap_or(""));
+                let who = short_id(&env_key);
+                if !d.envelope_seen.insert(env_key) { continue; }                    // if the same envelope is in the file twice, one is kept
+                d.envelopes.entry(tag).or_default().push(EnvelopeRecord { envelope: x["z"].clone(), time_, stamp: x.get("d").cloned(), who });
+                remaining.push_str(line_); remaining.push('\n');
+            }
+            let _ = std::fs::write(&path_, remaining);                               // expired ones are dropped from the file too
+        }
+    }
+    if let Some(text) = d.file_("hizmet.jsonl").and_then(|h| std::fs::read_to_string(h).ok()) {
+        let now_ = local_time();
+        for line_ in text.lines() {
+            let k: Value = match serde_json::from_str(line_) { Ok(k) => k, Err(_) => continue };
+            match k["t"].as_str() {
+                Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); d.put_file(&inner); } let _ = d.put_site(&k["beyan"], None, true); }
+                Some("kutu") => { let _ = d.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); }
+                Some("bag") => { let _ = d.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); }
+                Some("bag-sil") => { d.binds.remove(k["isim"].as_str().unwrap_or("")); }
+                Some("mail") if now_ - k["zaman"].as_i64().unwrap_or(0) < MONTH => { let _ = d.put_mail(k["e"].as_str().unwrap_or(""), &k["zarf"], k["zaman"].as_i64().unwrap_or(0), None, true, k.get("d").cloned()); }
+                _ => {}
+            }
+        }
+    }
+
+    d.write_(&format!("ready {} kind=rust address={} reward={} height={} finality={} sites={} load={} ms", d.self_addr, &d.identity.address[24..36], &d.reward[24..36], d.height(), d.z.finalized_height, d.sites.len(), t0.elapsed().as_millis()));
+    // threads polling peers: tip (catches missed broadcasts and late joining), finality votes, clock, missing sites and mailboxes, discovery
+    let pick = |peers: &Peers, r: &mut Rng| -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } };
+    {
+        let (main1, peers1, busy1, root1) = (main_.clone(), common_peers.clone(), d.busy.clone(), d.z.root.clone());
+        // a node of another network cannot be a peer: every peer in the list (including those given with --peers) is polled now and then; if the network name in its rules
+        // does not match ours, it is removed from the list. Blocks cannot be added anyway because of the root; this avoids useless traffic and reveals a wrong setup early.
+        {
+            let (peers0, my_network, name0) = (common_peers.clone(), rules_network.clone(), d.name.clone());
+            std::thread::spawn(move || {
+                let mut first_ = true;
+                loop {
+                    std::thread::sleep(Duration::from_secs(if first_ { 1 } else { 15 }));
+                    first_ = false;
+                    let list: Vec<String> = peers0.lock().unwrap().clone();
+                    for e in list {
+                        let k = match get_json(&format!("{}/rules", e), 2000) { Some(k) => k, None => continue };
+                        let its = k.get("network").and_then(|v| v.as_str()).unwrap_or("");
+                        if its != my_network {
+                            peers0.lock().unwrap().retain(|x| *x != e);
+                            trusted_peers().lock().unwrap().retain(|x| *x != e);
+                            println!("{} {} PEER REMOVED (other network): {} network '{}', ours '{}'", clock_text(), name0, e, its, my_network);
+                        }
+                    }
+                }
+            });
+        }
+        std::thread::spawn(move || {
+            let mut r = Rng::new_();
+            loop {
+                std::thread::sleep(Duration::from_millis(2500));
+                let peer = match pick(&peers1, &mut r) { Some(e) => e, None => continue };
+                let tip = match get_json(&format!("{}/tip", peer), 3000).and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) if t != root1 => t, _ => continue };
+                if busy1.load(Ordering::SeqCst) || ask(&main1, Query::BlockKnown(tip.clone())) { continue; }
+                if let Some(b) = get_json(&format!("{}/block/{}", peer, tip), 3000) { serve_block(&main1, b, Some(peer)); }
+            }
+        });
+        if d.finality_on {
+            let (main2, peers2, busy2, finality_height2) = (main_.clone(), common_peers.clone(), d.busy.clone(), finality_height.clone());
+            std::thread::spawn(move || {
+                let mut r = Rng::new_();
+                loop {
+                    std::thread::sleep(Duration::from_millis(2000));
+                    let peer = match pick(&peers2, &mut r) { Some(e) => e, None => continue };
+                    for k in get_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                        let hash_ = match k["ozet"].as_str() { Some(o) => o.to_string(), None => continue };
+                        if !ask(&main2, Query::BlockKnown(hash_.clone())) {
+                            let b = match get_json(&format!("{}/block/{}", peer, hash_), 3000) { Some(b) => b, None => continue };
+                            if serve_block(&main2, b, Some(peer.clone())).as_deref() == Some("unknown-parent") {
+                                let t = Instant::now();       // syncing runs in another thread; wait until it finishes
+                                while (busy2.load(Ordering::SeqCst) || !ask(&main2, Query::BlockKnown(hash_.clone()))) && t.elapsed() < Duration::from_secs(120) { std::thread::sleep(Duration::from_millis(100)); }
+                            }
+                        }
+                        for i in k["imzalar"].as_array().cloned().unwrap_or_default() {
+                            let _ = main2.send(Event::Sig { hash_: hash_.clone(), address: i["adres"].as_str().unwrap_or("").into(), sig: i["imza"].as_str().unwrap_or("").into(), sender: Some(peer.clone()) });
+                        }
+                    }
+                }
+            });
+        }
+        let (main3, peers3) = (main_.clone(), common_peers.clone());
+        let first_measure = clock_ok;
+        std::thread::spawn(move || { let mut measured = first_measure; loop { std::thread::sleep(Duration::from_secs(if measured { 20 } else { 1 })); let l = peers3.lock().unwrap().clone(); if l.is_empty() { continue; } if let Some(y) = clock_measure(&l) { measured = true; let _ = main3.send(Event::Clock(y)); } } });
+        // fill in missing pages and mailboxes from peers: a node that joined late or was down catches up this way
+        let (main4, peers4, interval, rpc4) = (main_.clone(), common_peers.clone(), number("peer-interval", 20).max(1) as u64, bridge.clone());
+        std::thread::spawn(move || {
+            let mut r = Rng::new_();
+            // mail reconciliation memory: this bucket of this peer was checked in this state (not asked again until it changes); records that could not be stored are not requested again
+            let (mut checked, mut rejected): (HashMap<(String, &'static str, usize), String>, HashSet<String>) = (HashMap::new(), HashSet::new());
+            loop {
+                std::thread::sleep(Duration::from_secs(interval));
+                let peer = match pick(&peers4, &mut r) { Some(e) => e, None => continue };
+                // missed mail and messages: first a short fingerprint; if equal, nothing else is asked
+                let from_us = |path_: &str| -> Value { make_request(&main4, "GET", path_, Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).unwrap_or(Value::Null) };
+                if let Some(them) = get_json(&format!("{}/mail-summary", peer), 3000) {
+                    let us = from_us("/mail-summary");
+                    let different: Vec<&'static str> = ["mail", "zarf"].into_iter().filter(|t| them[*t].is_array() && them[*t] != us[*t] && checked.get(&(peer.clone(), *t, ALL_BUCKETS)) != Some(&diff_trace(&them[*t], &us[*t]))).collect();
+                    let (ok, bucket_map) = if different.is_empty() { (Value::Null, Value::Null) } else { (get_json(&format!("{}/mail-summary?bucket=1", peer), 3000).unwrap_or(Value::Null), from_us("/mail-summary?bucket=1")) };
+                    for kind in different {
+                        let mut everything = ok[kind]["kova"].is_array();      // were all differing buckets checked (if so, the bucket summary for this kind is not asked again until either side changes)
+                        for bucket in 0..16usize {
+                            let o = &ok[kind]["kova"][bucket];
+                            if !o.is_array() || *o == bucket_map[kind]["kova"][bucket] { continue; }
+                            let (key, trace) = ((peer.clone(), kind, bucket), diff_trace(o, &bucket_map[kind]["kova"][bucket]));
+                            if checked.get(&key) == Some(&trace) { continue; }
+                            let identity_path = format!("/mail-ids?kind={}&bucket={:x}", kind, bucket);
+                            let theirs = match get_json(&format!("{}{}", peer, identity_path), 5000).and_then(|v| v.as_array().cloned()) { Some(l) => l, None => { everything = false; continue; } };
+                            let list = |v: &Value| -> HashSet<String> { v.as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+                            let our = list(&from_us(&identity_path));
+                            let missing: Vec<String> = theirs.iter().filter_map(|x| x.as_str()).filter(|k| lower_hex(k, 16) && !our.contains(*k) && !rejected.contains(*k)).map(String::from).take(2000).collect();
+                            let (mut done, mut tried) = (missing.len() < 2000, Vec::new());
+                            for part in missing.chunks(40) {
+                                let logs = match get_json(&format!("{}/mail-fetch?kind={}&k={}", peer, kind, part.join(",")), 8000).and_then(|v| v.as_array().cloned()) { Some(l) => l, None => { done = false; break; } };
+                                if logs.len() < part.len() { done = false; }           // partial reply: the rest in the next round
+                                for x in logs {
+                                    if let Some(k) = x["k"].as_str() { tried.push(k.to_string()); }
+                                    let body = object(vec![("etiket", Some(x["etiket"].clone())), ("zarf", Some(x["zarf"].clone())), ("zaman", Some(x["zaman"].clone())), ("damga", x.get("damga").cloned()), ("kimden", Some(json!(peer)))]);
+                                    make_request(&main4, "POST", if kind == "mail" { "/mail" } else { "/envelope" }, body.to_string().into_bytes());
+                                }
+                            }
+                            if !tried.is_empty() {            // a record that was served but did not get stored here (no stamp, mailbox full, expired) is not requested again
+                                let now_ours = list(&from_us(&identity_path));
+                                if rejected.len() > 200_000 { rejected.clear(); }
+                                for k in tried { if !now_ours.contains(&k) { rejected.insert(k); } }
+                            }
+                            if done { if checked.len() > 20_000 { checked.clear(); } checked.insert(key, trace); } else { everything = false; }
+                        }
+                        if everything { checked.insert((peer.clone(), kind, ALL_BUCKETS), diff_trace(&them[kind], &from_us("/mail-summary")[kind])); }
+                    }
+                }
+                let ours: HashMap<String, i64> = make_request(&main4, "GET", "/sites", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|x| (x["sahip"].as_str().unwrap_or("").to_string(), x["surum"].as_i64().unwrap_or(0))).collect();
+                for x in get_json(&format!("{}/sites", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                    let owner = x["sahip"].as_str().unwrap_or("");
+                    if ours.get(owner).copied().unwrap_or(0) >= x["surum"].as_i64().unwrap_or(0) || !lower_hex(owner, 88) { continue; }
+                    if let Some(y) = get_json(&format!("{}/site/{}", peer, owner), 8000) { make_request(&main4, "POST", "/site", json!({ "beyan": y["beyan"], "kimden": peer }).to_string().into_bytes()); }
+                }
+                for b in get_json(&format!("{}/mailboxes-stamped", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                    make_request(&main4, "POST", "/mailbox-of", object(vec![("beyan", Some(b["beyan"].clone())), ("damga", b.get("damga").cloned()), ("kimden", Some(json!(peer)))]).to_string().into_bytes());
+                }
+                if rpc4.open_() {            // name binds: those we lack or that are newer are taken after verifying them ourselves
+                    let ours: HashMap<String, i64> = make_request(&main4, "GET", "/binds", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|x| (x["isim"].as_str().unwrap_or("").to_string(), x["zaman"].as_i64().unwrap_or(0))).collect();
+                    for x in get_json(&format!("{}/binds", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                        if ours.get(x["isim"].as_str().unwrap_or("")).copied().unwrap_or(0) < x["zaman"].as_i64().unwrap_or(0) { apply_bind(&main4, &rpc4, &x, Some(peer.clone())); }
+                    }
+                }
+            }
+        });
+        // DISCOVERY: nodes learn about each other from their peers. Knowing a single peer is enough; the rest is found by asking the network.
+        // A new address is not added immediately: it is probed first (is it up) and its rules are compared with ours (a node of another network is not added).
+        // In the same round the peer's pending txs are fetched too: a tx missed while down catches up this way.
+        let (main5, peers5, candidates5, self_addr5, rules5, interval5) = (main_.clone(), common_peers.clone(), candidates.clone(), self_addr.clone(), d.rules.clone(), number("discovery-interval", 30).max(1) as u64);
+        std::thread::spawn(move || {
+            let mut r = Rng::new_();
+            let report = |peer: &str| { http("POST", &format!("{}/peer", peer), Some(&json!({ "kimden": self_addr5 }).to_string()), 2000); };
+            let beginning = peers5.lock().unwrap().clone();
+            for peer in beginning { report(&peer); }
+            let mut first_ = true;
+            loop {
+                std::thread::sleep(Duration::from_secs(if first_ { 1 } else { interval5 }));
+                first_ = false;
+                let mut to_check: Vec<String> = candidates5.lock().unwrap().drain(..).collect();
+                let peer = pick(&peers5, &mut r);
+                if let Some(peer) = &peer { to_check.extend(get_json(&format!("{}/peers", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).take(20)); }
+                for u in to_check {
+                    let known = { let l = peers5.lock().unwrap(); l.iter().any(|e| *e == u) || l.len() >= PEER_LIMIT };       // the lock is taken once and released immediately
+                    if !is_peer_address(&u) || u == self_addr5 || known { continue; }
+                    let alive = get_json(&format!("{}/tip", u), 2000).map(|t| t["tepe"].is_string()).unwrap_or(false);
+                    if !alive || get_json(&format!("{}/rules", u), 2000).as_ref() != Some(&rules5) { continue; }
+                    peers5.lock().unwrap().push(u.clone());
+                    report(&u);
+                }
+                if let Some(peer) = peer {
+                    let ours: HashSet<String> = make_request(&main5, "GET", "/pending", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|t| t["imza"].to_string()).collect();
+                    for t in get_json(&format!("{}/pending", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                        if !ours.contains(&t["imza"].to_string()) { make_request(&main5, "POST", "/tx", json!({ "tx": t, "kimden": peer }).to_string().into_bytes()); }
+                    }
+                }
+            }
+        });
+    }
+
+    // name bridge: owners of bound names are re-read periodically; if a name changed hands (or its address was removed), the bind is dropped.
+    // If Ethereum could not be read (network error), the bind is NOT dropped.
+    if bridge.open_() {
+        let rpc = bridge.clone();
+        let (main6, interval6) = (main_.clone(), number("bind-renew", 600).max(1) as u64);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(interval6));
+            for x in make_request(&main6, "GET", "/binds?full=1", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                let (name_, owner) = (x["bag"]["isim"].as_str().unwrap_or("").to_string(), x["sahip"].as_str().unwrap_or("").to_string());
+                match is_owner(&rpc, &name_, &owner) { Ok(Some(true)) => {} Ok(_) => { let _ = main6.send(Event::Unbind { name_, owner }); } Err(_) => {} }
+            }
+        });
+    }
+    // miner endpoint: --stratum 1 (port + 20) or --stratum <port>. Accepts connections only from this computer.
+    if let Some(k) = o.get("stratum") {
+        let gateway = if k == "1" { port + 20 } else { k.parse().unwrap_or(port + 20) };
+        match TcpListener::bind(("127.0.0.1", gateway)) {
+            Ok(listener) => { d.write_(&format!("miner endpoint 127.0.0.1:{}", gateway)); let main_ = main_.clone(); std::thread::spawn(move || { let mut session = 0u64; for b in listener.incoming().flatten() { session += 1; let (a, n) = (main_.clone(), session); std::thread::spawn(move || miner_connection(b, a, n)); } }); }
+            Err(e) => d.write_(&format!("cannot open miner endpoint: {}", e)),
+        }
+    }
+    // built-in miner: if the chain's rules have RandomX and the node mines. --mining-thread N (default 1; 0: external miners only).
+    // --rate sets the total attempts-per-second limit at RandomX height (split among the threads); the default 3000 sets no limit.
+    if mine && d.z.config.randomx_height.is_some() {
+        let n = number("mining-thread", 1).clamp(0, 64) as u64;
+        for seq in 0..n { let (main_, reward, share) = (main_.clone(), d.reward.clone(), rate as f64 / n as f64); std::thread::spawn(move || builtin_miner(main_, reward, share, seq)); }
+        if o.get("mine-low-priority").map(|k| k != "0").unwrap_or(false) { MINE_LOW_PRIORITY.store(true, Ordering::Relaxed); }
+        if n > 0 { d.write_(&format!("built-in miner: {} threads, lowest priority{} (runs from RandomX height on)", n, if MINE_LOW_PRIORITY.load(Ordering::Relaxed) { ", quarter rate while the computer is in use" } else { "" })); }
+    }
+    ready.store(true, Ordering::SeqCst);
+    // main loop: events, timed jobs and mining
+    let mut candidate: Option<(Value, Option<i64>, String, usize, u64)> = None;      // (block, work, for which tip, with how many pending, next nonce)
+    let (mut last_tick, mut random, startup) = (Instant::now(), Rng::new_(), Instant::now());
+    let (mut last_bind, mut last_cleanup, mut last_mail) = (Instant::now(), Instant::now(), Instant::now());
+    let cleanup_interval = Duration::from_secs(if number("cleanup-interval", 0) != 0 { number("cleanup-interval", 0) as u64 } else { 300 });
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::Request { method, path_, body, who, response }) => { d.request_from = who; let y = d.request(&method, &path_, &body); d.request_from = None; let _ = response.send(y); }
+            Ok(Event::Block { block, sender, propagate, response }) => { let r = d.block_arrived(&block, sender.as_deref(), propagate); if let Some(c) = response { let _ = c.send(r); } }
+            Ok(Event::Sig { hash_, address, sig, sender }) => d.add_sig(&hash_, &address, &sig, sender.as_deref()),
+            Ok(Event::Query { what, response }) => { let _ = response.send(match what { Query::BlockKnown(h) => d.z.blocks.contains_key(&h), Query::StateKnown(h) => d.z.states.contains_key(&h) }); }
+            Ok(Event::FileEntry(inner)) => { d.put_file(&inner); }
+            Ok(Event::Bind { log, owner, sender, response }) => { let _ = response.send(d.bind_put(&log, &owner, sender.as_deref(), false)); }
+            Ok(Event::Unbind { name_, owner }) => {
+                if d.binds.get(&name_).map(|b| b.owner == owner).unwrap_or(false) { d.binds.remove(&name_); d.add("hizmet.jsonl", &json!({ "t": "bag-sil", "isim": name_ })); d.write_(&format!("name bind dropped (owner changed) {}", name_)); }
+            }
+            Ok(Event::MiningJob { reward, response }) => { let _ = response.send(d.mining_job(&reward)); }
+            Ok(Event::MiningResult { no, nonce, response }) => { let _ = response.send(d.mining_result(no, nonce)); }
+            Ok(Event::Clock(y)) => {
+                if (y - d.clock_diff).abs() > 2000 { if let Some(f) = &clock_file { let _ = std::fs::write(f, json!({ "fark": y }).to_string()); } }
+                d.clock_diff = y;
+                clock_ok = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+        finality_height.store(d.z.finalized_height, Ordering::Relaxed);
+        if last_bind.elapsed() > Duration::from_secs(5) { last_bind = Instant::now(); d.reward_bind(); }
+        if last_cleanup.elapsed() > cleanup_interval { last_cleanup = Instant::now(); d.clean_files(); d.check_site_stake(); }
+        if last_mail.elapsed() > Duration::from_secs(3600) {           // mail older than a month is dropped
+            last_mail = Instant::now();
+            let t = local_time();
+            d.mails.retain(|_, l| { l.retain(|x| t - x.time_ < MONTH); !l.is_empty() });
+            d.mail_bytes = d.mails.values().flat_map(|l| l.iter()).map(|x| x.envelope["icerik"].as_str().map(|s| s.len()).unwrap_or(0)).sum();
+        }
+        // a node whose clock has not been measured against peers does not timestamp blocks: a future-stamped block from a skewed node disturbs the difficulty (waits at most 10 s)
+        if !mine || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
+        // mining: in small slices; the candidate is renewed when the tip or the pending txs change
+        let passed = last_tick.elapsed().as_millis() as u64;
+        last_tick = Instant::now();
+        if d.z.rx_on(d.height() + 1) { candidate = None; continue; }          // at RandomX height the main loop does not mine: built-in miner threads and external miners do
+        let now_ = d.now_();
+        if candidate.as_ref().map(|(_, _, tip, queue, _)| *tip != d.z.tip || *queue != d.z.pending.len()).unwrap_or(true) {
+            let (b, work) = d.z.candidate(&d.reward, 200, now_);
+            candidate = Some((b, work, d.z.tip.clone(), d.z.pending.len(), random.next_() % 1_000_000_000));
+        }
+        let (b, work, _, _, nonce) = candidate.as_mut().unwrap();
+        if work.is_some() { b["zaman"] = d.z.next_time(&d.z.tip, now_).into(); }        // the block carries the time it was found
+        let probe = (rate * passed / 1000).clamp(1, rate);
+        let was_found = find_work(b, *work, d.difficulty, *nonce, probe);
+        *nonce += probe;
+        if was_found.is_some() {
+            let b = candidate.take().unwrap().0;
+            match d.block_arrived(&b, None, true) {
+                None => { d.mined += 1; d.write_(&format!("mined block {} {}", b["yukseklik"], &b["hash"].as_str().unwrap_or("")[..10])); }
+                Some(n) => d.write_(&format!("MINED BLOCK REJECTED: {} height {}", n, b["yukseklik"])),
+            }
+        }
+    }
+}

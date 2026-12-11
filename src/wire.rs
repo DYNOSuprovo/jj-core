@@ -1,0 +1,292 @@
+//! Fixed protocol names.
+//!
+//! JJ started with Turkish identifiers, and some of them are part of data that is already signed, hashed or stored
+//! on the running chain: transaction bodies (the signature covers the JSON text, field names included), the kinds of
+//! transactions, texts signed by external wallets, key-derivation labels, the RandomX seed of the first epoch, and the
+//! on-disk formats of the data directory and the keystore. Renaming any of them would invalidate existing data, so they
+//! stay as they are. This module lists every one of them with its English meaning; the rest of the code base is English.
+//! See PROTOCOL.md for the same tables in prose.
+
+use serde_json::{Map, Value};
+use std::path::Path;
+
+/// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, devir, bag, deneme) and
+/// service record kinds (`t` field in hizmet.jsonl: site, kutu, bag, bag-sil, mail).
+pub const TX_KINDS: &[(&str, &str)] = &[
+    ("para", "transfer"),
+    ("isim", "name registration"),
+    ("devir", "name transfer"),
+    ("bag", "bind a node identity to a reward address"),
+    ("bag-sil", "remove a bind"),
+    ("kutu", "mailbox announcement"),
+    ("site", "site announcement"),
+    ("deneme", "probe result (written by a prober)"),
+];
+
+/// Work kinds a prober reports in a probe transaction (`is` field of a `deneme` transaction).
+pub const PROBE_WORK_KINDS: &[(&str, &str)] = &[("site", "site"), ("mail", "mail"), ("mesaj", "message"), ("isim", "name lookup")];
+
+/// Texts and labels that are signed, hashed or used for key derivation. Changing one changes existing signatures,
+/// addresses or proof-of-work.
+pub const SIGNED_TEXTS: &[(&str, &str)] = &[
+    ("JJ site imzasi\nsite: {}\n{}", "site manifest signature text"),
+    ("JJ baglama\nisim: {}\nadres: {}\nzaman: {}", "name-bridge binding text, signed by an external wallet (Ethereum, Solana)"),
+    ("JJ ag {}", "root hash input of a named network"),
+    ("kilit|{}", "finality vote text, signed by a finality member"),
+    ("JJ RandomX tohum 0", "RandomX key of the first epoch"),
+    ("jj posta kutusu", "HMAC label that derives a mailbox key from the seed"),
+    ("jj-zarf", "HKDF label of the envelope key"),
+    ("jj-mail|{}", "mail tag input"),
+    ("jj-mesaj|{}|{}", "message tag input"),
+];
+
+/// Work-stamp inputs (anti-spam proof of work over these texts; nodes recompute them).
+pub const STAMP_TEXTS: &[(&str, &str)] = &[("kutu|{}", "mailbox announcement stamp"), ("mail|{}|{}", "mail stamp"), ("zarf|{}|{}", "envelope stamp")];
+
+/// Wallet-gateway job names. Sites already published on the network call `jj.istek({ is: <job> })` with these words.
+pub const GATEWAY_JOBS: &[(&str, &str)] = &[("kimlik", "identity"), ("mail-oku", "read mail"), ("mail-gonder", "send mail"), ("ode", "pay"), ("imzala", "sign")];
+
+/// JSON field names of the data formats: transaction and block bodies, the chain and service files in the data directory,
+/// the keystore, node-to-node messages and the HTTP API. They are kept as they are, so that existing data, existing
+/// peers and already published pages keep working. Meanings:
+pub const DATA_FIELDS: &[(&str, &str)] = &[
+    ("ad", "name"),
+    ("bos", "free"),
+    ("fiyat", "price"),
+    ("kazmaGucu", "mining power"),
+    ("kazanAdresSon1000", "miner addresses of the last 1000 blocks"),
+    ("adres", "address"),
+    ("adresKutu", "address's mailbox"),
+    ("adresler", "addresses"),
+    ("agSaati", "network clock"),
+    ("al", "to (recipient)"),
+    ("alici", "recipient"),
+    ("aliciJj", "recipient's JJ address"),
+    ("anahtar", "key"),
+    ("arz", "supply"),
+    ("askida", "suspended"),
+    ("bag", "bind (node identity to reward address)"),
+    ("bagSayisi", "bind count"),
+    ("bakiye", "balance"),
+    ("basari", "success"),
+    ("basilan", "minted"),
+    ("bekle", "wait (supervisor job)"),
+    ("bekleyen", "pending"),
+    ("bekleyenIslem", "pending tx count"),
+    ("bekliyor", "waiting"),
+    ("beyan", "manifest"),
+    ("bicim", "format"),
+    ("bilinenEs", "known peer count"),
+    ("birim", "unit"),
+    ("bitis", "expiry"),
+    ("blok", "block"),
+    ("blokAraligi", "block interval"),
+    ("boy", "size / height"),
+    ("bozuk", "broken"),
+    ("damga", "work stamp"),
+    ("deneme", "probe"),
+    ("denemeIslemi", "probe tx count"),
+    ("disIsim", "external name"),
+    ("dolgu", "padding"),
+    ("dosya", "file"),
+    ("dosyalar", "files"),
+    ("dugum", "node"),
+    ("duranMail", "stored mail count"),
+    ("duranMesaj", "stored message count"),
+    ("durum", "state / status"),
+    ("eksik", "missing"),
+    ("esSayisi", "peer count"),
+    ("etiket", "tag"),
+    ("fark", "difference"),
+    ("gecerli", "valid"),
+    ("gecici", "temporary"),
+    ("gelen", "incoming"),
+    ("gercekIslem", "real tx count"),
+    ("gerekenIs", "required work"),
+    ("giden", "outgoing"),
+    ("gizli", "secret"),
+    ("gon", "from (sender)"),
+    ("govde", "body"),
+    ("gun", "day"),
+    ("gunler", "days"),
+    ("hata", "error"),
+    ("hepsi", "all"),
+    ("hesap", "account"),
+    ("ic", "inner"),
+    ("icerik", "content"),
+    ("imza", "signature"),
+    ("imzalar", "signatures"),
+    ("imzalayan", "signer"),
+    ("imzaTamam", "signature valid"),
+    ("is", "work"),
+    ("isim", "name"),
+    ("isimler", "names"),
+    ("isimSayisi", "name count"),
+    ("islem", "tx"),
+    ("islemTurleri", "tx kinds"),
+    ("isler", "jobs"),
+    ("istek", "request"),
+    ("iv", "iv"),
+    ("jj", "JJ address"),
+    ("kabul", "accepted"),
+    ("kalan", "remaining"),
+    ("kapi", "gateway port"),
+    ("kasa", "keystore"),
+    ("kayit", "log / record"),
+    ("kaynak", "source"),
+    ("kazan", "miner"),
+    ("kazanAdres", "miner address"),
+    ("kazanAdresSon1000", "miner addresses of the last 1000 blocks"),
+    ("kazdigi", "mined count"),
+    ("kazmaGucu", "mining power"),
+    ("kdf", "key derivation"),
+    ("kelimeGecerli", "mnemonic valid"),
+    ("kelimeler", "mnemonic"),
+    ("kesin", "confirmed"),
+    ("kesinOdul", "confirmed reward"),
+    ("kilit", "finality"),
+    ("kilitEnAz", "finality minimum"),
+    ("kilitUyesi", "finality member"),
+    ("kilitYuksekligi", "finalized height"),
+    ("kimden", "from"),
+    ("kimdenAd", "sender name"),
+    ("kimdenJj", "sender JJ address"),
+    ("kime", "to"),
+    ("kimlik", "identity"),
+    ("komut", "command"),
+    ("konu", "subject"),
+    ("kopru", "bridge"),
+    ("kova", "bucket"),
+    ("kural", "rules"),
+    ("kutu", "mailbox"),
+    ("mailEtiketi", "mail tag"),
+    ("maili", "the mail"),
+    ("mailler", "mails"),
+    ("mailSayisi", "mail count"),
+    ("mesaj", "message"),
+    ("mesajEtiketi", "message tag"),
+    ("mesaji", "the message"),
+    ("metin", "text"),
+    ("miktar", "amount"),
+    ("nabiz", "heartbeat URL"),
+    ("neden", "reason"),
+    ("nonce", "nonce"),
+    ("odeme", "payouts"),
+    ("odul", "reward"),
+    ("odulAdres", "reward address"),
+    ("onceki", "previous block"),
+    ("ozet", "hash"),
+    ("ozetler", "hashes"),
+    ("para", "transfer"),
+    ("parola", "password"),
+    ("postaKutusu", "mailbox"),
+    ("puan", "score"),
+    ("red", "rejected"),
+    ("ret", "rejected"),
+    ("saat", "clock"),
+    ("saatFarki", "clock difference"),
+    ("sahip", "owner"),
+    ("sec", "selection"),
+    ("sifre", "ciphertext"),
+    ("sinir", "limit"),
+    ("sira", "sequence number"),
+    ("siteIstek", "site request"),
+    ("siteSayisi", "site count"),
+    ("sonBloklar", "last blocks"),
+    ("sonIsim", "last name"),
+    ("sonuc", "result"),
+    ("sonZaman", "last block time"),
+    ("surum", "version"),
+    ("t", "time"),
+    ("tamam", "ok"),
+    ("tepe", "tip"),
+    ("tohum", "seed"),
+    ("toplamIs", "total work"),
+    ("toplamUcret", "total fees"),
+    ("trafik", "traffic"),
+    ("tur", "kind"),
+    ("tuz", "salt"),
+    ("txler", "transactions"),
+    ("ucret", "fee"),
+    ("uret", "generate"),
+    ("ust", "parent"),
+    ("uye", "member"),
+    ("veri", "data"),
+    ("yakilan", "burned"),
+    ("yedek", "backup"),
+    ("yetki", "authorization"),
+    ("yok", "none"),
+    ("yol", "path"),
+    ("yukseklik", "height"),
+    ("zaman", "time"),
+    ("zarf", "envelope"),
+    ("zincir", "chain"),
+    ("zorluk", "difficulty"),
+];
+
+/// Wallet gateway seen by published pages: the helper script and endpoints on the site gateway, the page-side API
+/// (`window.jj.istek`, `window.jj.dogrula`), and the status and error values pages receive. Pages already published
+/// on the network depend on them.
+pub const GATEWAY_PATHS: &[(&str, &str)] = &[("/.jj/cuzdan", "wallet requests (POST) and results (GET /<no>)"), ("/.jj/cuzdan.js", "page-side helper script"), ("/.jj/imza", "verify a signature"), ("/.jj/ag", "network info")];
+pub const GATEWAY_API: &[(&str, &str)] = &[("istek", "ask the wallet for a job"), ("dogrula", "verify a signature")];
+pub const GATEWAY_VALUES: &[(&str, &str)] = &[
+    ("bekliyor", "waiting"), ("tamam", "done"), ("red", "rejected"), ("yok", "unknown request"), ("reddedildi", "rejected by the user"),
+    ("kaynak", "bad origin"), ("site-yok", "no site"), ("bozuk", "malformed"), ("is", "unknown job"), ("odeme", "bad payment"),
+    ("imza-metni", "bad text to sign"), ("cok-istek", "too many requests"), ("yol", "unknown path"), ("zaman-asimi", "timed out"), ("anahtar", "bad wallet key"),
+];
+
+/// File names inside an existing data directory (node, wallet and supervisor). Renaming them would orphan existing data.
+pub const DATA_FILES: &[(&str, &str)] = &[
+    ("zincir.jsonl", "chain"), ("kilit.json", "latest finality proof"), ("kimlik.json", "node identity key"), ("hizmet.jsonl", "sites, mailboxes, mail, binds"),
+    ("zarflar.jsonl", "message envelopes"), ("saat.json", "clock correction"), ("dosya", "site files (directory)"), ("kapi-anahtari.txt", "wallet gateway key"),
+    ("cuzdan.json", "keystore"), ("cuzdan-parola-unutuldu.json", "old keystore kept after a restore"), ("deneyici.json", "prober key"),
+    ("bekci.json", "supervisor config"), ("bekci.txt", "supervisor log"), ("kazici.txt", "mining node log"), ("zincir", "default data directory of the node"),
+];
+
+/// Supervisor config (`bekci.json`): keys and placeholders.
+pub const SUPERVISOR_CONFIG: &[(&str, &str)] = &[
+    ("kapi", "control port"), ("yedek", "daily backup on/off"), ("isler", "jobs"), ("ad", "job name"), ("komut", "program"), ("arg", "arguments"),
+    ("kayit", "log file"), ("bekle", "restart delay"), ("nabiz", "heartbeat URL"), ("@jjag", "placeholder: this program"), ("@veri", "placeholder: the data directory"),
+];
+
+/// Rule keys before the English rename. `rules.json` replaced `kural.json`; an old file is converted once at startup.
+pub const LEGACY_RULE_KEYS: &[(&str, &str)] = &[
+    ("zamanliBoy", "timedHeight"),
+    ("blokSuresi", "blockTime"),
+    ("pencere", "window"),
+    ("ilkIs", "initialWork"),
+    ("puanBoyu", "scoreHeight"),
+    ("ucretBoyu", "feeHeight"),
+    ("enAzUcret", "minFee"),
+    ("devirBoyu", "transferHeight"),
+    ("zamanBoyu", "timeHeight"),
+    ("ileriSinir", "futureLimit"),
+    ("randomxBoyu", "randomxHeight"),
+    ("randomxSurum", "randomxVersion"),
+    ("randomxDonem", "randomxEpoch"),
+    ("randomxGecikme", "randomxLag"),
+    ("randomxIlkIs", "randomxInitialWork"),
+    ("kilitUyeleri", "finalityMembers"),
+    ("kilitEnAz", "finalityMin"),
+    ("durumDerinligi", "stateDepth"),
+    ("agImzaBoyu", "networkSigHeight"),
+    ("deneyiciler", "probers"),
+    ("ag", "network"),
+];
+
+/// Name of the rules file before the rename.
+pub const LEGACY_RULES_FILE: &str = "kural.json";
+
+/// If `rules` does not exist but the legacy rules file does, writes `rules` with the keys renamed.
+/// The legacy file is left in place. Unknown keys are copied unchanged.
+pub fn migrate_legacy_rules(data_dir: &Path, rules: &Path) {
+    let old = data_dir.join(LEGACY_RULES_FILE);
+    if rules.exists() || !old.exists() { return; }
+    let v: Value = match std::fs::read_to_string(&old).ok().and_then(|s| serde_json::from_str(&s).ok()) { Some(v) => v, None => return };
+    if let Some(o) = v.as_object() {
+        let _ = std::fs::write(rules, Value::Object(rename_rule_keys(o)).to_string());
+    }
+}
+pub fn rename_rule_keys(o: &Map<String, Value>) -> Map<String, Value> {
+    o.iter().map(|(k, v)| (LEGACY_RULE_KEYS.iter().find(|(a, _)| a == k).map(|(_, b)| b.to_string()).unwrap_or_else(|| k.clone()), v.clone())).collect()
+}

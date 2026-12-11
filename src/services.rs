@@ -1,0 +1,235 @@
+//! Service rules: address encoding (jj1...), work stamps, site manifests, mailbox manifests, node identity.
+use crate::chain::{sig_valid, work_ok, sha};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+/// node-local limit (not a chain rule): work stamp difficulty for messages, mail and mailbox registration
+pub const MESSAGE_BITS: i64 = 18;
+pub const MAIL_BITS: i64 = 19;
+pub const MAILBOX_BITS: i64 = 18;
+pub const FILE_LIMIT: usize = 5 * 1024 * 1024;
+pub const SITE_LIMIT: usize = 30 * 1024 * 1024;
+pub const SITE_FILE_COUNT: usize = 500;
+const SPKI: &str = "302a300506032b6570032100";
+const PKCS8: &str = "302e020100300506032b657004220420";
+
+fn lower_hex(s: &str) -> bool {
+    s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+/// is this an 88-char on-chain address (ed25519 public key)
+pub fn is_address(s: &str) -> bool {
+    s.len() == 88 && s.starts_with(SPKI) && lower_hex(s)
+}
+fn full(v: Option<&Value>) -> Option<i64> {
+    let x = v?.as_f64()?;
+    if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0 { Some(x as i64) } else { None }
+}
+
+// ---------------------------------------------------------------- address encoding: jj1... (Bech32m, BIP-350)
+const ALPHABET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const M: u32 = 0x2bc830a3;
+const GENERATOR: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+fn polynomial(d: &[u8]) -> u32 {
+    let mut c: u32 = 1;
+    for &x in d {
+        let b = c >> 25;
+        c = ((c & 0x1ffffff) << 5) ^ x as u32;
+        for (i, u) in GENERATOR.iter().enumerate() { if (b >> i) & 1 == 1 { c ^= u; } }
+    }
+    c
+}
+fn prefix(h: &str) -> Vec<u8> {
+    h.bytes().map(|c| c >> 5).chain([0]).chain(h.bytes().map(|c| c & 31)).collect()
+}
+fn bits_to_target(data: &[u8], source: u32, target: u32, padding: bool) -> Option<Vec<u8>> {
+    let (mut acc, mut bit, mut s, max_) = (0u32, 0u32, Vec::new(), (1u32 << target) - 1);
+    for &v in data {
+        if (v as u32) >> source != 0 { return None; }
+        acc = (acc << source) | v as u32;
+        bit += source;
+        while bit >= target { bit -= target; s.push(((acc >> bit) & max_) as u8); }
+        acc &= (1 << bit) - 1;
+    }
+    if padding { if bit > 0 { s.push(((acc << (target - bit)) & max_) as u8); } } else if bit >= source || ((acc << (target - bit)) & max_) != 0 { return None; }
+    Some(s)
+}
+/// 88-char on-chain address -> jj1...
+pub fn write_address(inner: &str) -> Option<String> {
+    if !is_address(inner) { return None; }
+    let mut data = vec![0u8];
+    data.extend(bits_to_target(&hex::decode(&inner[24..]).ok()?, 8, 5, true)?);
+    let mut d = prefix("jj");
+    d.extend_from_slice(&data);
+    d.extend_from_slice(&[0; 6]);
+    let s = polynomial(&d) ^ M;
+    data.extend((0..6).map(|i| ((s >> (5 * (5 - i))) & 31) as u8));
+    Some(format!("jj1{}", data.iter().map(|&v| ALPHABET[v as usize] as char).collect::<String>()))
+}
+/// jj1... -> 88-char on-chain address; None if invalid (one wrong character breaks the checksum)
+pub fn read_address(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.len() > 90 || (text != text.to_lowercase() && text != text.to_uppercase()) { return None; }
+    let m = text.to_lowercase();
+    let i = m.rfind('1')?;
+    if i < 1 || i + 7 > m.len() { return None; }
+    let prefix_ = &m[..i];
+    if prefix_.bytes().any(|c| !(33..=126).contains(&c)) { return None; }
+    let data: Vec<u8> = m[i + 1..].bytes().map(|c| ALPHABET.iter().position(|&h| h == c).map(|p| p as u8)).collect::<Option<_>>()?;
+    let mut d = prefix(prefix_);
+    d.extend_from_slice(&data);
+    if polynomial(&d) != M || prefix_ != "jj" || data.first() != Some(&0) { return None; }
+    let b = bits_to_target(&data[1..data.len() - 6], 5, 8, false)?;
+    if b.len() != 32 { return None; }
+    Some(format!("{}{}", SPKI, hex::encode(b)))
+}
+
+// ---------------------------------------------------------------- work stamp
+/// does the hash of `what|stamp` start with `bit` zero bits (stamp: non-negative integer)
+pub fn stamp_ok(what: &str, stamp: Option<&Value>, bit: i64) -> bool {
+    match full(stamp) { Some(d) if d >= 0 => work_ok(&sha(&format!("{}|{}", what, d)), bit), _ => false }
+}
+
+// ---------------------------------------------------------------- site manifest
+pub struct SiteFile { pub path_: String, pub hash_: String, pub height: usize, pub kind: String }
+pub struct Site { pub owner: String, pub version: i64, pub files: Vec<SiteFile> }
+/// Site manifest: the file list signed by the owner ({ govde, imza }; govde = JSON { tur:'site', sahip, surum, dosyalar })
+pub fn verify_site(manifest: &Value) -> Result<Site, &'static str> {
+    let body = manifest["govde"].as_str().ok_or("broken")?;
+    let g: Value = serde_json::from_str(body).map_err(|_| "broken")?;
+    let (owner, version) = match (g["sahip"].as_str(), full(g.get("surum"))) { (Some(s), Some(n)) if g["tur"] == "site" && is_address(s) && n >= 1 => (s.to_string(), n), _ => return Err("broken") };
+    let single;       // the old single-file manifest is still valid
+    let files = match g["dosyalar"].as_object() {
+        Some(d) => d,
+        None if g["ozet"].as_str().map(|o| !o.is_empty()).unwrap_or(false) => { single = serde_json::json!({ "index.html": { "ozet": g["ozet"], "boy": g["boy"], "tur": "text/html; charset=utf-8" } }); single.as_object().unwrap() }
+        None => return Err("broken"),
+    };
+    if files.is_empty() || files.len() > SITE_FILE_COUNT || !files.contains_key("index.html") { return Err(if files.len() > SITE_FILE_COUNT { "too-many-files" } else { "no-index" }); }
+    let (mut list, mut total) = (Vec::new(), 0usize);
+    for (path_, x) in files {
+        if path_.encode_utf16().count() > 200 || path_.starts_with('/') || path_.contains('\\') || path_.split('/').any(|b| b.is_empty() || b == "." || b == "..") { return Err("yol"); }
+        let (hash_, height, kind) = match (x["ozet"].as_str(), full(x.get("boy")), x["tur"].as_str()) {
+            (Some(o), Some(b), Some(t)) if o.len() == 64 && lower_hex(o) && b >= 1 && b as usize <= FILE_LIMIT && t.encode_utf16().count() <= 80 => (o.to_string(), b as usize, t.to_string()),
+            _ => return Err("boy"),
+        };
+        total += height;
+        list.push(SiteFile { path_: path_.clone(), hash_, height, kind });
+    }
+    if total > SITE_LIMIT { return Err("boy"); }
+    if !sig_valid(&owner, manifest["imza"].as_str().unwrap_or(""), body.as_bytes()) { return Err("not-owner"); }
+    Ok(Site { owner, version, files: list })
+}
+/// "Does the node really hold the file": hash of the file with a random salt
+pub fn site_proof(content: &[u8], salt_hex: &str) -> Option<String> {
+    let mut h = Sha256::new();
+    h.update(hex::decode(salt_hex).ok()?);
+    h.update(content);
+    Some(hex::encode(h.finalize()))
+}
+pub fn file_hash(content: &[u8]) -> String {
+    hex::encode(Sha256::digest(content))
+}
+
+// ---------------------------------------------------------------- mailbox manifest
+/// -> (owner, version). Manifest: { govde, imza }; govde = JSON { tur:'kutu', sahip, kutu, surum }
+pub fn verify_mailbox_manifest(manifest: &Value) -> Result<(String, i64), &'static str> {
+    let body = manifest["govde"].as_str().ok_or("broken")?;
+    let g: Value = serde_json::from_str(body).map_err(|_| "broken")?;
+    let mailbox = g["kutu"].as_str().unwrap_or("");
+    let (owner, version) = match (g["sahip"].as_str(), full(g.get("surum"))) { (Some(s), Some(n)) if g["tur"] == "kutu" && is_address(s) && (80..=100).contains(&mailbox.len()) && lower_hex(mailbox) && n >= 1 => (s.to_string(), n), _ => return Err("broken") };
+    if sig_valid(&owner, manifest["imza"].as_str().unwrap_or(""), body.as_bytes()) { Ok((owner, version)) } else { Err("not-owner") }
+}
+
+// ---------------------------------------------------------------- helpers
+/// decodes base64 (lenient like Node's Buffer.from(x, 'base64'): skips unknown characters, stops at '=')
+pub fn base64_decode(s: &str) -> Vec<u8> {
+    let (mut o, mut acc, mut bit) = (Vec::with_capacity(s.len() * 3 / 4), 0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' | b'-' => 62, b'/' | b'_' => 63, b'=' => break, _ => continue };
+        acc = (acc << 6) | v as u32;
+        bit += 6;
+        if bit >= 8 { bit -= 8; o.push((acc >> bit) as u8); acc &= (1 << bit) - 1; }
+    }
+    o
+}
+/// encodes bytes as base64 (when sending files to a node)
+pub fn base64_encode(b: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
+    for p in b.chunks(3) {
+        let n = (p[0] as u32) << 16 | (*p.get(1).unwrap_or(&0) as u32) << 8 | *p.get(2).unwrap_or(&0) as u32;
+        o.push(A[(n >> 18) as usize & 63] as char);
+        o.push(A[(n >> 12) as usize & 63] as char);
+        o.push(if p.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        o.push(if p.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    o
+}
+/// content type to send to the browser, from the file name's extension
+pub fn content_type(path_: &str) -> &'static str {
+    const M: &str = "text/html; charset=utf-8";
+    match path_.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+        "html" | "htm" => M, "css" => "text/css; charset=utf-8", "js" | "mjs" => "text/javascript; charset=utf-8", "json" | "map" => "application/json; charset=utf-8",
+        "txt" | "md" => "text/plain; charset=utf-8", "xml" => "application/xml", "svg" => "image/svg+xml", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif",
+        "webp" => "image/webp", "avif" => "image/avif", "ico" => "image/x-icon", "woff" => "font/woff", "woff2" => "font/woff2", "ttf" => "font/ttf", "otf" => "font/otf",
+        "mp3" => "audio/mpeg", "ogg" => "audio/ogg", "wav" => "audio/wav", "mp4" => "video/mp4", "webm" => "video/webm", "wasm" => "application/wasm", "pdf" => "application/pdf",
+        "webmanifest" => "application/manifest+json", _ => "application/octet-stream",
+    }
+}
+/// decodes a URL path (such as %20); None if invalid
+pub fn parse_percent(s: &str) -> Option<String> {
+    let (b, mut o, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < b.len() {
+        if b[i] == b'%' { o.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?); i += 3; } else { o.push(b[i]); i += 1; }
+    }
+    String::from_utf8(o).ok()
+}
+
+// ---------------------------------------------------------------- node identity (hot key; holds no funds, unrelated to the wallet mnemonic)
+#[cfg(windows)]
+#[link(name = "advapi32")]
+extern "system" {
+    fn SystemFunction036(buffer: *mut u8, height: u32) -> u8;
+}
+/// 32 random bytes from the operating system
+pub fn random32() -> [u8; 32] {
+    let mut b = [0u8; 32];
+    #[cfg(windows)]
+    unsafe { assert!(SystemFunction036(b.as_mut_ptr(), 32) != 0, "could not get random bytes from the operating system"); }
+    #[cfg(not(windows))]
+    { use std::io::Read; std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("could not get random bytes"); }
+    b
+}
+pub struct Identity { key: SigningKey, pub address: String }
+impl Identity {
+    fn from_seed(seed: [u8; 32]) -> Identity {
+        let key = SigningKey::from_bytes(&seed);
+        let address = format!("{}{}", SPKI, hex::encode(key.verifying_key().to_bytes()));
+        Identity { key, address }
+    }
+    pub fn new_() -> Identity {
+        Identity::from_seed(random32())
+    }
+    /// Reads the file if it exists, otherwise generates and writes it (`kimlik.json` format: { gizli: PKCS8 hex }). Its content is never printed anywhere.
+    pub fn from_file(path_: &Path) -> Result<Identity, String> {
+        if path_.exists() {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path_).map_err(|e| e.to_string())?).map_err(|_| "identity file is broken".to_string())?;
+            let g = v["gizli"].as_str().ok_or("identity file is broken")?;
+            if g.len() != 96 || !g.starts_with(PKCS8) { return Err("identity file is not in the expected format".into()); }
+            let seed: [u8; 32] = hex::decode(&g[32..]).ok().and_then(|b| b.try_into().ok()).ok_or("identity file is broken")?;
+            return Ok(Identity::from_seed(seed));
+        }
+        let seed = random32();
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path_).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut f, serde_json::json!({ "gizli": format!("{}{}", PKCS8, hex::encode(seed)) }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+        Ok(Identity::from_seed(seed))
+    }
+    pub fn sign_(&self, message: &[u8]) -> String {
+        hex::encode(self.key.sign(message).to_bytes())
+    }
+    /// the key's 32-byte seed (to sign wallet txs with the same key: prober); never printed anywhere
+    pub fn seed(&self) -> [u8; 32] {
+        self.key.to_bytes()
+    }
+}

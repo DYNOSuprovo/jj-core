@@ -1,0 +1,191 @@
+//! JJ SUPERVISOR (built into the one program): keeps the network on this computer running. Starts its jobs,
+//! restarts any that exits, restarts the node if it stops answering, and backs up the chain once a day. Needs no password.
+//!   jjnet supervisor          runs the supervisor (exits if one is already running)
+//!   jjnet supervisor status   prints the status of the running supervisor
+//!   jjnet supervisor stop     stops the running supervisor and everything it started
+//!   jjnet supervisor backup   takes today's backup again now (e.g. after a rules change)
+//! Data and logs: %USERPROFILE%\JJ (or JJ_DATA). bekci.txt is its own log; each job's output is appended to its own log file.
+//! Jobs are read from `bekci.json` (if missing, one job: the node, `jjnet mine`):
+//!   { "kapi": 7899, "yedek": true, "isler": [ { "ad", "komut", "arg": [..], "kayit", "bekle": sec, "nabiz": "http://.../tip" } ] }
+//!   komut "@jjag": this program itself · "@veri" inside arg: the data dir (e.g. "@veri\\deneyici.json")
+use crate::client::request;
+use serde_json::Value;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+#[repr(C)]
+struct SystemTimeW { year: u16, month: u16, weekday: u16, day: u16, clock: u16, minutes: u16, seconds: u16, ms: u16 }
+#[cfg(windows)]
+extern "system" { fn GetLocalTime(z: *mut SystemTimeW); }
+/// local date and time: ("2026-11-16", "21:50:03")
+#[cfg(windows)]
+fn local() -> (String, String) {
+    let mut z = SystemTimeW { year: 0, month: 0, weekday: 0, day: 0, clock: 0, minutes: 0, seconds: 0, ms: 0 };
+    unsafe { GetLocalTime(&mut z) };
+    (format!("{:04}-{:02}-{:02}", z.year, z.month, z.day), format!("{:02}:{:02}:{:02}", z.clock, z.minutes, z.seconds))
+}
+#[cfg(not(windows))]
+fn local() -> (String, String) {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (g, k) = (s.div_euclid(86400) + 719468, s.rem_euclid(86400));
+    let (epoch_, gc) = (g.div_euclid(146097), g.rem_euclid(146097));
+    let yc = (gc - gc / 1460 + gc / 36524 - gc / 146096) / 365;
+    let gy = gc - (365 * yc + yc / 4 - yc / 100);
+    let ap = (5 * gy + 2) / 153;
+    let (day, month) = (gy - (153 * ap + 2) / 5 + 1, if ap < 10 { ap + 3 } else { ap - 9 });
+    (format!("{:04}-{:02}-{:02}", yc + epoch_ * 400 + if month <= 2 { 1 } else { 0 }, month, day), format!("{:02}:{:02}:{:02}", k / 3600, k / 60 % 60, k % 60))
+}
+
+struct Work { name: String, command: String, arg: Vec<String>, log: String, wait_: u64, heartbeat: Option<String>, pid: Option<u32>, started: Option<Instant>, number: u32 }
+struct Supervisor { jj: PathBuf, jobs: Mutex<Vec<Work>>, stopped: AtomicBool }
+impl Supervisor {
+    fn write_(&self, line_: &str) {
+        let (day, clock) = local();
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.jj.join("bekci.txt")) { let _ = writeln!(f, "{} {} {}", day, clock, line_); }
+    }
+    fn launch(&self, i: usize) -> std::io::Result<Child> {
+        let (command, arg, log) = { let l = self.jobs.lock().unwrap(); (l[i].command.clone(), l[i].arg.clone(), l[i].log.clone()) };
+        let output = fs::OpenOptions::new().create(true).append(true).open(self.jj.join(log))?;
+        let mut c = Command::new(&command);
+        c.args(&arg).stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output);
+        if let Some(place) = Path::new(&command).parent().filter(|p| p.is_dir()) { c.current_dir(place); }
+        #[cfg(windows)]
+        { use std::os::windows::process::CommandExt; c.creation_flags(0x0800_0000); }      // without opening a window
+        c.spawn()
+    }
+    /// runs a job; restarts it when it exits (backs off if it exits quickly, at most 120 s)
+    fn job_loop(self: Arc<Self>, i: usize) {
+        let (name, wait_) = { let l = self.jobs.lock().unwrap(); (l[i].name.clone(), l[i].wait_) };
+        let mut lag = wait_;
+        loop {
+            if self.stopped.load(Ordering::SeqCst) { return; }
+            let t = Instant::now();
+            match self.launch(i) {
+                Ok(mut c) => {
+                    { let mut l = self.jobs.lock().unwrap(); l[i].pid = Some(c.id()); l[i].started = Some(t); l[i].number += 1; }
+                    self.write_(&format!("{} started, process {}", name, c.id()));
+                    let code_ = c.wait().ok().and_then(|d| d.code());
+                    self.jobs.lock().unwrap()[i].pid = None;
+                    if self.stopped.load(Ordering::SeqCst) { return; }
+                    let lifetime = t.elapsed().as_secs();
+                    lag = if lifetime < 30 { (lag * 2).min(120) } else { wait_ };
+                    self.write_(&format!("{} exited (code {}, ran {} s); restarting in {} s", name, code_.map(|k| k.to_string()).unwrap_or_else(|| "?".into()), lifetime, lag));
+                }
+                Err(e) => { lag = (lag * 2).min(120); self.write_(&format!("{} could not start: {}; retrying in {} s", name, e, lag)); }
+            }
+            for _ in 0..lag { if self.stopped.load(Ordering::SeqCst) { return; } std::thread::sleep(Duration::from_secs(1)); }
+        }
+    }
+    /// once a day (or on request): copies the chain log and site files to another folder (against corruption; the last 7 days are kept)
+    fn backup(&self, force: bool) -> String {
+        let (day, _) = local();
+        let (source, target) = (self.jj.join("zincir"), self.jj.join("yedek").join(&day));
+        if !source.join("zincir.jsonl").exists() { return "no chain".into(); }
+        if target.exists() { if !force { return "today's backup already exists".into(); } let _ = fs::remove_dir_all(&target); }
+        let result = (|| -> std::io::Result<String> {
+            fs::create_dir_all(&target)?;
+            if source.join("dosya").is_dir() { copy_dir(&source.join("dosya"), &target.join("dosya"))?; }
+            for a in ["zincir.jsonl", "rules.json", "kilit.json", "kimlik.json", "hizmet.jsonl"] { if source.join(a).exists() { fs::copy(source.join(a), target.join(a))?; } }
+            let z = fs::read(target.join("zincir.jsonl"))?;                    // a half-written last line is dropped
+            if let Some(last_) = z.iter().rposition(|c| *c == b'\n') { if last_ < z.len() - 1 { fs::write(target.join("zincir.jsonl"), &z[..last_ + 1])?; } }
+            let mut olds: Vec<String> = fs::read_dir(self.jj.join("yedek"))?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|x| x.len() == 10 && x.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() })).collect();
+            olds.sort();
+            for e in olds.iter().take(olds.len().saturating_sub(7)) { let _ = fs::remove_dir_all(self.jj.join("yedek").join(e)); }
+            Ok(format!("backup taken: {} {} KB", target.display(), fs::metadata(target.join("zincir.jsonl"))?.len() / 1024))
+        })();
+        let hash_ = result.unwrap_or_else(|e| format!("backup failed: {}", e));
+        self.write_(&hash_);
+        hash_
+    }
+    fn state(&self) -> String {
+        self.jobs.lock().unwrap().iter().map(|work| format!("{}: {} · started {} times\n", work.name, match (work.pid, work.started) { (Some(p), Some(t)) => format!("running (process {}, {} min)", p, t.elapsed().as_secs() / 60), _ => "waiting".into() }, work.number)).collect()
+    }
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.write_("stopping");
+        let pids: Vec<u32> = self.jobs.lock().unwrap().iter().filter_map(|work| work.pid).collect();
+        for p in pids { close_tree(p); }
+    }
+}
+fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(target)?;
+    for e in fs::read_dir(source)?.flatten() {
+        let (k, h) = (e.path(), target.join(e.file_name()));
+        if k.is_dir() { copy_dir(&k, &h)?; } else { fs::copy(&k, &h)?; }
+    }
+    Ok(())
+}
+/// kills the process and everything it started
+fn close_tree(pid: u32) {
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).status(); }
+    #[cfg(not(windows))]
+    { let _ = Command::new("kill").args(["-9", &pid.to_string()]).status(); }
+}
+fn data_dir() -> PathBuf {
+    std::env::var("JJ_DATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())).join("JJ"))
+}
+
+pub fn run(a: Vec<String>) {
+    let jj = data_dir();
+    let config: Value = fs::read_to_string(jj.join("bekci.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let gateway = config["kapi"].as_u64().unwrap_or(7899);
+    if let Some(command) = a.first().filter(|k| ["status", "stop", "backup"].contains(&k.as_str())) {
+        match request("GET", &format!("http://127.0.0.1:{}/{}", gateway, command), None, 60000) { Some((_, g)) => { println!("{}", String::from_utf8_lossy(&g).trim_end()); } None => { println!("supervisor not running"); std::process::exit(1); } }
+        return;
+    }
+    let listener = match TcpListener::bind(("127.0.0.1", gateway as u16)) { Ok(d) => d, Err(_) => return };      // another supervisor is running
+    let _ = fs::create_dir_all(&jj);
+    let me = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "jjnet".into());
+    let swap_places = |s: &str| s.replace("@veri", &jj.to_string_lossy());
+    let mut jobs: Vec<Work> = config["isler"].as_array().map(|l| l.iter().filter_map(|i| Some(Work {
+        name: i["ad"].as_str()?.to_string(), command: match i["komut"].as_str()? { "@jjag" => me.clone(), k => k.to_string() },
+        arg: i["arg"].as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(swap_places)).collect()).unwrap_or_default(),
+        log: i["kayit"].as_str().map(|k| k.to_string()).unwrap_or_else(|| format!("{}.txt", i["ad"].as_str().unwrap_or("job"))),
+        wait_: i["bekle"].as_u64().unwrap_or(10).max(1), heartbeat: i["nabiz"].as_str().map(|n| n.to_string()), pid: None, started: None, number: 0 })).collect()).unwrap_or_default();
+    if jobs.is_empty() { jobs.push(Work { name: "node".into(), command: me.clone(), arg: vec!["mine".into()], log: "kazici.txt".into(), wait_: 5, heartbeat: Some("http://127.0.0.1:7801/tip".into()), pid: None, started: None, number: 0 }); }
+    let count_ = jobs.len();
+    let b = Arc::new(Supervisor { jj, jobs: Mutex::new(jobs), stopped: AtomicBool::new(false) });
+    b.write_(&format!("supervisor started, process {} ({} jobs; program {})", std::process::id(), count_, me));
+    for i in 0..count_ { let b2 = b.clone(); std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(4 * i as u64)); b2.job_loop(i); }); }      // jobs start one by one, 4 s apart
+    {   // heartbeat: restart a node that looks up but does not answer
+        let b2 = b.clone();
+        std::thread::spawn(move || {
+            let mut unanswered = vec![0u32; count_];
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+                if b2.stopped.load(Ordering::SeqCst) { return; }
+                for i in 0..count_ {
+                    let (name, heartbeat, pid, started) = { let l = b2.jobs.lock().unwrap(); (l[i].name.clone(), l[i].heartbeat.clone(), l[i].pid, l[i].started) };
+                    let (Some(heartbeat), Some(pid), Some(started)) = (heartbeat, pid, started) else { continue };
+                    if started.elapsed().as_secs() <= 60 { continue; }
+                    if request("GET", &heartbeat, None, 5000).map(|(k, _)| k == 200).unwrap_or(false) { unanswered[i] = 0; }
+                    else { unanswered[i] += 1; if unanswered[i] >= 3 { unanswered[i] = 0; b2.write_(&format!("{} did not answer 3 times, restarting", name)); close_tree(pid); } }
+                }
+            }
+        });
+    }
+    if config["yedek"].as_bool().unwrap_or(true) {
+        let b2 = b.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(90)); loop { if b2.stopped.load(Ordering::SeqCst) { return; } b2.backup(false); std::thread::sleep(Duration::from_secs(3600)); } });
+    }
+    for connection in listener.incoming().flatten() {
+        let mut connection = connection;
+        let _ = connection.set_read_timeout(Some(Duration::from_secs(4)));
+        let mut buffer = [0u8; 1024];
+        let n = connection.read(&mut buffer).unwrap_or(0);
+        let request_line = String::from_utf8_lossy(&buffer[..n]).to_string();
+        let path_ = request_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let body = match path_.as_str() { "/stop" => "supervisor stopping".to_string(), "/backup" => b.backup(true), _ => b.state() };
+        let _ = connection.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes());
+        drop(connection);
+        if path_ == "/stop" { b.stop(); std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); }
+    }
+}

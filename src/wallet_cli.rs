@@ -1,0 +1,545 @@
+//! JJ wallet (Rust). Uses the same keystore file, the same addresses and the same node endpoints as the original JavaScript wallet.
+//! Commands: create · restore [--file <path>] · mnemonic · address [no] [--internal 1] · balance · send <recipient> <JJ>
+//!           name-register <name> · names · name-transfer <name> <to> · mailbox-open · msg-send <recipient> "<message>" · msg-read
+//!           mail-send <recipient> "<subject>" "<text>" · mail-read · site-publish <folder or html> · page-write "<title>" "<text>" · mine
+//! Options: --keystore <file> (default %USERPROFILE%\JJ\cuzdan.json, or under JJ_DATA) · --node <address> · --port <port> · --account <no>
+//! Recipient: jj1... address, .jj name (alice or alice.jj) or another network's name bound to JJ (example.eth).
+//! SECRET RULE: the password and the words are never written on the command line; the password is asked (hidden in the terminal) or piped in.
+use crate::client::{get_json, request, send_to};
+use crate::wallet::*;
+use crate::services::{is_address, read_address, write_address, base64_encode, verify_mailbox_manifest, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
+use crate::chain::{name_price, sha, UNIT, MIN_FEE};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+type Outcome<T> = Result<T, String>;
+/// The node's network name (rules `network`): on a named network every tx carries this name. If the node cannot be reached, nothing is signed.
+fn network_name(node_: &str) -> Outcome<Option<String>> {
+    let k = get_json(&format!("{}/rules", node_)).ok_or_else(|| format!("cannot reach node: {}", node_))?;
+    Ok(k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from))
+}
+fn now_() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+fn today() -> i64 { now_() / 86_400_000 }
+/// JJ amount in Turkish notation: 1.234,50
+fn jj(unit: i64) -> String {
+    let (full, fraction) = (unit.abs() / UNIT, unit.abs() % UNIT);
+    let mut k = format!("{:08}", fraction);
+    while k.len() > 2 && k.ends_with('0') { k.pop(); }
+    let t = full.to_string();
+    let grouped: Vec<String> = t.as_bytes().rchunks(3).rev().map(|c| String::from_utf8_lossy(c).to_string()).collect();
+    format!("{}{},{}", if unit < 0 { "-" } else { "" }, grouped.join("."), k)
+}
+/// the computer's time zone: local time = UTC + this many minutes (None if unknown)
+fn local_diff() -> Option<i64> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Slice32 { diff: i32, name1: [u16; 32], date1: [u16; 8], diff1: i32, name2: [u16; 32], date2: [u16; 8], diff2: i32 }
+        extern "system" { fn GetTimeZoneInformation(d: *mut Slice32) -> u32; }
+        let mut d: Slice32 = unsafe { std::mem::zeroed() };
+        return match unsafe { GetTimeZoneInformation(&mut d) } { 0 => Some(-(d.diff as i64)), 1 => Some(-((d.diff + d.diff1) as i64)), 2 => Some(-((d.diff + d.diff2) as i64)), _ => None };
+    }
+    #[cfg(not(windows))]
+    None
+}
+/// time (ms) -> "15.11.2026 21:04" in local time; if the time zone is unknown, " UTC" is appended (calendar math: year, month, day from the day count)
+fn date_text(ms: i64) -> String {
+    let diff = local_diff();
+    let ms = ms + diff.unwrap_or(0) * 60_000;
+    let (day, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+    let z = day + 719_468;
+    let (epoch_, epoch_day) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let epoch_year = (epoch_day - epoch_day / 1460 + epoch_day / 36_524 - epoch_day / 146_096) / 365;
+    let year_day = epoch_day - (365 * epoch_year + epoch_year / 4 - epoch_year / 100);
+    let month_index = (5 * year_day + 2) / 153;
+    let (g, month) = (year_day - (153 * month_index + 2) / 5 + 1, if month_index < 10 { month_index + 3 } else { month_index - 9 });
+    let year = epoch_year + epoch_ * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{:02}.{:02}.{} {:02}:{:02}{}", g, month, year, secs / 3600, secs % 3600 / 60, if diff.is_some() { "" } else { " UTC" })
+}
+fn short(inner: &str) -> String {
+    match write_address(inner) { Some(a) => format!("{}…{}", &a[..10], &a[a.len() - 6..]), None => inner.to_string() }
+}
+fn is_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    let h = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    !b.is_empty() && b.len() <= 32 && h(b[0]) && h(b[b.len() - 1]) && b.iter().all(|&c| h(c) || c == b'-')
+}
+/// is it another network's name (.eth or Unstoppable Domains): same rule as on the node
+fn is_bridge_name(s: &str) -> bool { crate::bridge::is_bridge_name(s) }
+
+// ---------------------------------------------------------------- input: the password is asked without echo in the terminal; piped input is read line by line
+struct Input { lines_: Option<Vec<String>>, terminal: bool }
+#[cfg(windows)]
+extern "system" {
+    fn GetStdHandle(no: u32) -> *mut std::ffi::c_void;
+    fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+    fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
+}
+impl Input {
+    fn ask(&mut self, question: &str, secret: bool) -> String {
+        if !self.terminal {
+            println!("{}", question);
+            let l = self.lines_.get_or_insert_with(|| { let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s); s.lines().rev().map(String::from).collect() });
+            return l.pop().unwrap_or_default();
+        }
+        print!("{}", question);
+        let _ = std::io::stdout().flush();
+        #[cfg(windows)]
+        let old = unsafe { let t = GetStdHandle(0xFFFF_FFF6); let mut mode = 0u32; if secret && GetConsoleMode(t, &mut mode) != 0 { SetConsoleMode(t, mode & !0x0004); Some((t, mode)) } else { None } };
+        let mut s = String::new();
+        let _ = std::io::stdin().read_line(&mut s);
+        #[cfg(windows)]
+        if let Some((t, mode)) = old { unsafe { SetConsoleMode(t, mode); } println!(); }
+        let _ = secret;
+        s.trim_end_matches(['\r', '\n']).to_string()
+    }
+}
+
+// ---------------------------------------------------------------- queries to the node
+/// to: jj1... address, .jj name or another network's name bound to JJ -> on-chain address
+fn find_address(text: &str, node_: &str) -> Outcome<String> {
+    let m = text.trim().to_lowercase();
+    if m.starts_with("jj1") { return read_address(&m).ok_or_else(|| "invalid recipient address (a character is wrong or missing). Nothing was sent.".to_string()); }
+    if is_bridge_name(&m) {
+        let (code_, body) = request("GET", &format!("{}/bind/{}", node_, m), None, 5000).ok_or_else(|| format!("cannot reach node: {}", node_))?;
+        let b: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        return match b["adres"].as_str().filter(|a| code_ == 200 && is_address(a)) { Some(a) => Ok(a.to_string()), None => Err(format!("{} is not bound to JJ (its owner has not bound it to a JJ address, or the bridge is off on this node). Nothing was sent.", m)) };
+    }
+    let name_ = m.strip_suffix(".jj").unwrap_or(&m);
+    if !is_name(name_) { return Err("invalid recipient: give a name or an address starting with jj1. Nothing was sent.".into()); }
+    let k = get_json(&format!("{}/name/{}", node_, name_)).ok_or_else(|| format!("cannot reach node: {}", node_))?;
+    k["sahip"].as_str().map(String::from).ok_or_else(|| format!("no name {}.jj is registered. Nothing was sent.", name_))
+}
+/// sender's display name: the .jj name if any, else another network's name bound to JJ, else the short address
+fn sender_name(node_: &str, address: &str, memory: &mut HashMap<String, String>) -> String {
+    if !is_address(address) { return address.to_string(); }
+    if let Some(a) = memory.get(address) { return a.clone(); }
+    let first_ = |path_: &str| get_json(&format!("{}/{}/{}", node_, path_, address)).and_then(|v| v.as_array().and_then(|l| l.first().and_then(|x| x.as_str().map(String::from))));
+    let name = match first_("names") { Some(i) => format!("{}.jj ({})", i, short(address)), None => match first_("binds-by-address") { Some(d) => format!("{} ({})", d, short(address)), None => short(address) } };
+    memory.insert(address.to_string(), name.clone());
+    name
+}
+/// the recipient's encrypted mailbox (public key)
+fn recipient_mailbox(node_: &str, recipient: &str) -> Outcome<String> {
+    let b = get_json(&format!("{}/mailbox-of/{}", node_, recipient));
+    let mailbox = b.as_ref().filter(|b| verify_mailbox_manifest(b).map(|(owner, _)| owner == recipient).unwrap_or(false)).and_then(|b| serde_json::from_str::<Value>(b["govde"].as_str()?).ok()).and_then(|g| g["kutu"].as_str().map(String::from));
+    mailbox.ok_or_else(|| "the recipient has no mailbox yet (registering a name or reading mail / messages once is enough)".to_string())
+}
+
+/// shows the 24 words in four columns
+fn show_mnemonic(k24: &[&str]) {
+    println!("\n  Your 24 words (write them on paper; do not photograph them, do not save them to a file):\n");
+    for line_ in 0..6 { println!("  {}", (0..4).map(|column| { let n = column * 6 + line_; format!("{:>2}. {:<12}", n + 1, k24[n]) }).collect::<Vec<_>>().join("")); }
+}
+/// Finds the 24 words in a file: numbered ("1. word"), in written order, or in four columns as shown on screen.
+fn mnemonic_from_file(text: &str) -> Option<String> {
+    let (text, l) = (text.to_lowercase(), word_list());
+    let valid = |k: &str| to_bytes_(k).is_ok();
+    // 1) numbered: by number order
+    let b = text.as_bytes();
+    let mut numbered: HashMap<usize, String> = HashMap::new();
+    let mut i = 0;
+    while i < b.len() {
+        let mut advance = 1;
+        if b[i].is_ascii_digit() {
+            for height in [2usize, 1] {
+                if i + height > b.len() || !b[i..i + height].iter().all(|c| c.is_ascii_digit()) { continue; }
+                let mut j = i + height;
+                while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+                if j >= b.len() || !matches!(b[j], b'.' | b')' | b':' | b'-') { continue; }
+                j += 1;
+                while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+                let start = j;
+                while j < b.len() && b[j].is_ascii_lowercase() { j += 1; }
+                if j == start { continue; }
+                let (no, word) = (text[i..i + height].parse::<usize>().unwrap_or(0), &text[start..j]);
+                if l.contains(&word) && !numbered.contains_key(&no) { numbered.insert(no, word.to_string()); }
+                advance = j - i;
+                break;
+            }
+        }
+        i += advance;
+    }
+    let sorted: Vec<Option<&String>> = (1..=24).map(|n| numbered.get(&n)).collect();
+    if sorted.iter().all(|x| x.is_some()) { let k = sorted.iter().map(|x| x.unwrap().as_str()).collect::<Vec<_>>().join(" "); if valid(&k) { return Some(k); } }
+    // 2) unnumbered: 24 consecutive words in written order
+    let candidate: Vec<&str> = text.split(|c: char| !c.is_ascii_lowercase()).filter(|w| l.contains(w)).collect();
+    for p in candidate.windows(24) { let k = p.join(" "); if valid(&k) { return Some(k); } }
+    // 3) unnumbered but in four columns (read row by row: 1, 7, 13, 19, 2, 8, ...)
+    for p in candidate.windows(24) { let k = (0..24).map(|n| p[(n % 6) * 4 + n / 6]).collect::<Vec<_>>().join(" "); if valid(&k) { return Some(k); } }
+    None
+}
+/// files in a folder (path, content); names starting with a dot and node_modules are skipped
+fn read_dir_(root: &Path) -> Outcome<Vec<(String, Vec<u8>)>> {
+    fn walk(dir: &Path, prefix_: &str, o: &mut Vec<(String, Vec<u8>)>) -> std::io::Result<()> {
+        let mut inputs: Vec<_> = std::fs::read_dir(dir)?.filter_map(|g| g.ok()).collect();
+        inputs.sort_by_key(|g| g.file_name());
+        for g in inputs {
+            let name = g.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "node_modules" { continue; }
+            if g.file_type()?.is_dir() { walk(&g.path(), &format!("{}{}/", prefix_, name), o)?; } else { o.push((format!("{}{}", prefix_, name), std::fs::read(g.path())?)); }
+        }
+        Ok(())
+    }
+    let mut o = Vec::new();
+    walk(root, "", &mut o).map_err(|e| e.to_string())?;
+    Ok(o)
+}
+/// publishes a site: first the files one by one, then the list signed by the owner. -> (file count, total bytes)
+fn send_site(node_: &str, h: &Account, mut files: Vec<(String, Vec<u8>)>) -> Outcome<(usize, usize)> {
+    if !files.iter().any(|(y, _)| y == "index.html") { return Err("no index.html in the folder (the start page of a site must have this name)".into()); }
+    if files.len() > SITE_FILE_COUNT { return Err(format!("a site can have at most {} files (this folder has {})", SITE_FILE_COUNT, files.len())); }
+    if let Some((path_, _)) = files.iter().find(|(_, inner)| inner.len() > FILE_LIMIT) { return Err(format!("{}: a file can be at most {} MB", path_, FILE_LIMIT / 1_048_576)); }
+    files.retain(|(_, inner)| !inner.is_empty());
+    let total: usize = files.iter().map(|(_, inner)| inner.len()).sum();
+    if total > SITE_LIMIT { return Err(format!("a site can be at most {} MB (this one is {:.1} MB)", SITE_LIMIT / 1_048_576, total as f64 / 1_048_576.0)); }
+    let manifest = site_manifest(h, &files, now_());      // the signed list goes with every file: the node keeps the file in a separate (signed) pool, so a pool full of junk cannot block publishing
+    // when the signed pool is full the node may drop the oldest pending files: if the list gets "missing-file", the files are uploaded again (at most 3 rounds)
+    for kind in 0.. {
+        for (_, inner) in &files {
+            match send_to(&format!("{}/file", node_), &json!({ "icerik": base64_encode(inner), "beyan": manifest })) { Some(v) if v["ozet"].is_string() => {} Some(v) => return Err(format!("node rejected the file: {}", v["hata"])), None => return Err(format!("cannot reach node: {}", node_)) }
+        }
+        match send_to(&format!("{}/site", node_), &json!({ "beyan": manifest })) {
+            Some(v) if v["tamam"] == true => return Ok((files.len(), total)),
+            Some(v) if v["hata"] == "missing-file" && kind < 2 => continue,
+            Some(v) => return Err(format!("node rejected the site: {}", v["hata"])),
+            None => return Err(format!("cannot reach node: {}", node_)),
+        }
+    }
+    unreachable!()
+}
+/// the site's address: http://<name>.jj.localhost:<port>/  (the jj1 address if there is no name)
+fn site_address(node_: &str, address: &str) -> String {
+    let gateway = get_json(&format!("{}/status", node_)).and_then(|d| d["kapi"].as_i64()).unwrap_or(7811);
+    let name_ = get_json(&format!("{}/names/{}", node_, address)).and_then(|l| l.as_array().and_then(|l| l.first().and_then(|x| x.as_str().map(|i| format!("{}.jj", i)))));
+    format!("http://{}.localhost:{}/", name_.unwrap_or_else(|| write_address(address).unwrap_or_default()), gateway)
+}
+/// names of the keystore's accounts and their remaining days: (name, account, days)
+fn name_terms(k: &Value, node_: &str) -> Outcome<Vec<(String, usize, Option<i64>)>> {
+    let tip = get_json(&format!("{}/tip", node_)).ok_or_else(|| format!("cannot reach node: {}", node_))?;
+    let duration = get_json(&format!("{}/rules", node_)).and_then(|rules_r| rules_r["blockTime"].as_f64()).filter(|x| *x > 0.0).unwrap_or(60000.0);
+    let day_blocks = (86_400_000.0 / duration).round() as i64;
+    let mut o = Vec::new();
+    for (i, address) in k["adresler"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+        for name in get_json(&format!("{}/names/{}", node_, address.as_str().unwrap_or(""))).and_then(|l| l.as_array().cloned()).unwrap_or_default() {
+            let name = name.as_str().unwrap_or("").to_string();
+            let day = get_json(&format!("{}/name/{}", node_, name)).and_then(|x| x["bitis"].as_i64()).map(|b| ((b - tip["yukseklik"].as_i64().unwrap_or(0)) / day_blocks.max(1)).max(0));
+            o.push((name, i, day));
+        }
+    }
+    Ok(o)
+}
+fn html_escape(m: &str) -> String {
+    m.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Runs a wallet command. `a`: the command line (after the program name).
+pub fn run(a: Vec<String>) -> Outcome<()> {
+    // options: --name value; the rest in order. With JJ_INPUT=json everything (password included) is piped in as one record (the desktop app calls it this way)
+    let (mut pick, mut remaining): (HashMap<String, String>, Vec<String>) = (HashMap::new(), Vec::new());
+    let mut input = Input { lines_: None, terminal: std::io::stdin().is_terminal() && std::io::stdout().is_terminal() };
+    if std::env::var("JJ_INPUT").as_deref() == Ok("json") {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        let g: Value = serde_json::from_str(&s).map_err(|_| "input is not JSON".to_string())?;
+        let text_ = |v: &Value| v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+        remaining = g["kalan"].as_array().map(|l| l.iter().map(text_).collect()).unwrap_or_default();
+        if let Some(o) = g["sec"].as_object() { for (k, v) in o { pick.insert(k.clone(), text_(v)); } }
+        let password = g["parola"].as_str().unwrap_or("").to_string();
+        input = Input { lines_: Some(vec![password.clone(), password]), terminal: false };
+    } else {
+        let mut i = 0;
+        while i < a.len() { if let Some(name) = a[i].strip_prefix("--") { pick.insert(name.to_string(), a.get(i + 1).cloned().unwrap_or_default()); i += 1; } else { remaining.push(a[i].clone()); } i += 1; }
+    }
+    let command = remaining.first().cloned().unwrap_or_default();
+    let data = std::env::var("JJ_DATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())).join("JJ"));
+    let keystore_path = pick.get("keystore").map(PathBuf::from).unwrap_or_else(|| data.join("cuzdan.json"));
+    let node_ = pick.get("node").cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", pick.get("port").cloned().unwrap_or_else(|| "7801".into())));
+    let no: u32 = pick.get("account").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let read_keystore = || -> Outcome<Value> {
+        if !keystore_path.exists() { return Err(format!("no keystore: {}  (first run: create)", keystore_path.display())); }
+        serde_json::from_str(&std::fs::read_to_string(&keystore_path).map_err(|e| e.to_string())?).map_err(|_| "keystore file is broken".to_string())
+    };
+    let unreachable_ = || format!("cannot reach node: {}", node_);
+    // opens the keystore with the password: (seed, account). The derived address must match the one in the keystore.
+    let unlock = |input: &mut Input| -> Outcome<([u8; 64], Account)> {
+        let k = read_keystore()?;
+        let mnemonic = open_keystore(&k, &input.ask("Keystore password: ", true)).map_err(String::from)?;
+        let t = seed(&mnemonic, "");
+        let h = account(&t, no);
+        if k["adresler"][no as usize].as_str() != Some(h.address.as_str()) { return Err("the derived address does not match the keystore (no such account in the keystore, or the keystore is broken)".into()); }
+        Ok((t, h))
+    };
+    // announces our own encrypted mailbox on the network if it is not announced yet
+    let prepare_mailbox = |t: &[u8], h: &Account| -> (x25519_dalek::StaticSecret, String) {
+        let (secret, open_) = derive_mailbox(t, h.no);
+        let var = get_json(&format!("{}/mailbox-of/{}", node_, h.address)).and_then(|b| serde_json::from_str::<Value>(b["govde"].as_str()?).ok()).map(|g| g["kutu"].as_str() == Some(open_.as_str())).unwrap_or(false);
+        if !var { let manifest = mailbox_manifest(h, &open_, now_()); let stamp = prepare_stamp(&format!("kutu|{}", sha(&manifest.to_string())), MAILBOX_BITS); send_to(&format!("{}/mailbox-of", node_), &json!({ "beyan": manifest, "damga": stamp })); }
+        (secret, open_)
+    };
+
+    match command.as_str() {
+        "create" | "restore" => {
+            if keystore_path.exists() { return Err(format!("this computer already has a JJ keystore: {}  (it is never overwritten)", keystore_path.display())); }
+            let mut ready: Option<String> = None;
+            if command == "restore" {
+                let mnemonic = match pick.get("file") {
+                    // the words are read from a file: never written to the screen, the command line or a log
+                    Some(d) => mnemonic_from_file(&std::fs::read_to_string(d).map_err(|_| format!("file not found: {}", d))?).ok_or("no valid 24 words found in the file (the words must be complete and in order)")?,
+                    None => { let k = input.ask("Type your 24 words separated by spaces (hidden on screen): ", true).trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "); to_bytes_(&k).map_err(String::from)?; k }
+                };
+                // if an old keystore with a forgotten password was set aside: no new keystore is created unless the words give its address
+                let old = pick.get("compare").map(PathBuf::from).unwrap_or_else(|| keystore_path.parent().map(|p| p.join("cuzdan-parola-unutuldu.json")).unwrap_or_default());
+                if old.exists() {
+                    let e: Value = serde_json::from_str(&std::fs::read_to_string(&old).map_err(|e| e.to_string())?).map_err(|_| "old keystore file is broken".to_string())?;
+                    if e["adresler"][0].as_str() != Some(account(&seed(&mnemonic, ""), 0).address.as_str()) { return Err("these words do not give the address in the old keystore; no keystore was created".into()); }
+                    println!("The words give the address of the old keystore: same wallet.");
+                }
+                ready = Some(mnemonic);
+            }
+            let p1 = input.ask("Keystore password (at least 8 characters; hidden on screen): ", true);
+            if p1.chars().count() < 8 { return Err("the password must be at least 8 characters".into()); }
+            if input.ask("Type the password again: ", true) != p1 { return Err("the two passwords do not match".into()); }
+            let mnemonic = ready.unwrap_or_else(new_mnemonic);
+            let k = write_keystore(&mnemonic, &p1, 5).map_err(String::from)?;
+            if let Some(parent_) = keystore_path.parent() { std::fs::create_dir_all(parent_).map_err(|e| e.to_string())?; }
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&keystore_path).map_err(|e| e.to_string())?;       // NEVER overwrites an existing keystore
+            f.write_all(serde_json::to_string_pretty(&k).unwrap().as_bytes()).map_err(|e| e.to_string())?;
+            if command == "restore" {
+            } else if input.terminal {
+                let k24: Vec<&str> = mnemonic.split(' ').collect();
+                loop {
+                    show_mnemonic(&k24);
+                    input.ask("\n  When you have written them down, press Enter (the screen will be cleared): ", false);
+                    print!("\x1b[2J\x1b[3J\x1b[H");
+                    let r = crate::services::random32();
+                    let (i, j) = ((r[0] % 24) as usize, ((r[0] % 24) as usize + 1 + (r[1] % 23) as usize) % 24);
+                    if input.ask(&format!("  Check: word {}? ", i + 1), false).trim().to_lowercase() == k24[i] && input.ask(&format!("  word {}? ", j + 1), false).trim().to_lowercase() == k24[j] { break; }
+                    println!("  Wrong. Showing the words again.");
+                }
+            } else { println!("The words are not shown here (not a real terminal). To see them, run in a terminal: mnemonic"); }
+            println!("Keystore ready: {}\nYour JJ address (account 0): {}", keystore_path.display(), write_address(k["adresler"][0].as_str().unwrap_or("")).unwrap_or_default());
+        }
+        "address" => {
+            let k = read_keystore()?;
+            let n: usize = remaining.get(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let a = k["adresler"][n].as_str().ok_or("no such account in the keystore")?;
+            println!("{}", if pick.contains_key("internal") { a.to_string() } else { write_address(a).unwrap_or_default() });
+        }
+        "balance" => {
+            let k = read_keystore()?;
+            let d = get_json(&format!("{}/status", node_)).ok_or_else(unreachable_)?;
+            let final_r = get_json(&format!("{}/confirmed", node_));
+            let final_known = final_r.as_ref().map(|x| x["bakiye"].is_object()).unwrap_or(false);
+            for (i, name) in k["adresler"].as_array().cloned().unwrap_or_default().iter().enumerate() {
+                let name = name.as_str().unwrap_or("");
+                let t = d["bakiye"][name].as_i64().unwrap_or(0);
+                let extra = if final_known { let confirmed = t.min(final_r.as_ref().unwrap()["bakiye"][name].as_i64().unwrap_or(0)); format!("  (confirmed {} · pending {})", jj(confirmed), jj(t - confirmed)) } else { String::new() };
+                println!("account {}  {}  {} JJ{}", i, short(name), jj(t), extra);
+            }
+            let warnings_ = name_terms(&k, &node_).unwrap_or_default();
+            let finalized_height = final_r.as_ref().and_then(|x| x["yukseklik"].as_i64()).unwrap_or(0);
+            println!("chain height {}{}", d["yukseklik"], if final_known { format!(" · finalized block {}", finalized_height) } else if finalized_height > 0 { format!(" · finality is behind (finalized block {}): balances are not final yet", finalized_height) } else { " · no block finality on this network: no balance is final".into() });
+            for (name, account_no, day) in warnings_ { if let Some(g) = day.filter(|g| *g < 30) { println!("WARNING: the name {}.jj expires in {} days (account {}); register it again to extend it.", name, g, account_no); } }
+        }
+        "send" => {
+            let amount = remaining.get(2).and_then(|x| x.replace(',', ".").parse::<f64>().ok()).map(|x| (x * UNIT as f64).round() as i64).unwrap_or(0);
+            if remaining.get(1).is_none() || amount <= 0 { return Err("usage: send <name or jj1... address> <JJ amount> [--account 0]".into()); }
+            let recipient = find_address(&remaining[1], &node_)?;
+            let (_, h) = unlock(&mut input)?;
+            let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
+            let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
+            let at_least = if rules_r["feeHeight"].as_i64().unwrap_or(0) != 0 { rules_r["minFee"].as_i64().unwrap_or(MIN_FEE) } else { 0 };      // on a network with the fee rule every transfer pays a small fee (it goes to the block's miner)
+            // --fee <JJ>: pay more than the minimum (to get ahead when the network is busy). Cannot go below the minimum.
+            let fee = match pick.get("fee").and_then(|x| x.replace(',', ".").parse::<f64>().ok()) { Some(u) if u >= 0.0 => ((u * UNIT as f64).round() as i64).max(at_least), _ => at_least };
+            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": transfer_tx_(&h, &recipient, amount, fee, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
+            if !r["sonuc"].is_null() { return Err(format!("node rejected the transaction: {}", if r["sonuc"] == "balance" { format!("insufficient balance (amount + {} JJ fee needed)", jj(fee)) } else { r["sonuc"].to_string() })); }
+            println!("sent: {} JJ -> {}{}  (processed in the next block)", jj(amount), short(&recipient), if fee != 0 { format!("  (fee {} JJ)", jj(fee)) } else { String::new() });
+        }
+        "name-register" => {
+            let raw_ = remaining.get(1).map(|x| x.trim().to_lowercase()).unwrap_or_default();
+            let name_ = raw_.strip_suffix(".jj").unwrap_or(&raw_).to_string();
+            read_keystore()?;
+            if !is_name(&name_) { return Err("a name has lowercase letters, digits and hyphens; at most 32 characters (example: name-register alice)".into()); }
+            let k = get_json(&format!("{}/name/{}", node_, name_)).ok_or_else(unreachable_)?;
+            let (t, h) = unlock(&mut input)?;
+            if let Some(s) = k["sahip"].as_str() { if s != h.address { return Err(format!("{}.jj belongs to someone else: {}", name_, short(s))); } }
+            let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
+            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_tx(&h, &name_, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
+            if !r["sonuc"].is_null() { return Err(format!("node rejected it: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ needed)", jj(name_price(&name_))) } else { r["sonuc"].to_string() })); }
+            prepare_mailbox(&t, &h);                       // so the name owner can receive mail and messages right away
+            println!("{}.jj {} ({} JJ burned; processed in the next block). Your page: {}/s/{}", name_, if k["sahip"].is_string() { "extended by one year" } else { "is yours" }, jj(name_price(&name_)), node_, name_);
+        }
+        "mailbox-open" => { let (t, h) = unlock(&mut input)?; prepare_mailbox(&t, &h); println!("your mailbox is open. Your mail address: {}", write_address(&h.address).unwrap_or_default()); }
+        "msg-send" | "mail-send" => {
+            let mail = command == "mail-send";
+            let (subject, text) = if mail { (remaining.get(2).cloned().unwrap_or_default(), remaining.get(3..).map(|l| l.join(" ")).unwrap_or_default()) } else { (String::new(), remaining.get(2..).map(|l| l.join(" ")).unwrap_or_default()) };
+            if remaining.get(1).is_none() || text.is_empty() { return Err(if mail { "usage: mail-send <name or jj1... address> \"<subject>\" \"<text>\"".into() } else { "usage: msg-send <name or jj1... address> \"<message>\"".into() }); }
+            read_keystore()?;
+            let recipient = find_address(&remaining[1], &node_)?;
+            let mailbox = recipient_mailbox(&node_, &recipient)?;
+            let (_, h) = unlock(&mut input)?;
+            let envelope = write_mail(&h, &mailbox, &subject, &text, now_()).ok_or("the recipient's mailbox is broken")?;
+            let content = envelope["icerik"].as_str().unwrap_or("");
+            // work stamp: a short computation against spam
+            let r = if mail { let tag = mail_tag(&mailbox); send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("mail|{}|{}", tag, sha(content)), MAIL_BITS) })) }
+                    else { let tag = message_tag(&mailbox, today()); send_to(&format!("{}/envelope", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("zarf|{}|{}", tag, sha(content)), MESSAGE_BITS) })) };
+            match r { Some(v) if v["tamam"] == true => println!("{} -> {}", if mail { "mail delivered" } else { "message sent" }, short(&recipient)), Some(v) => return Err(format!("node rejected the {}: {}", if mail { "mail" } else { "message" }, v["hata"])), None => return Err(unreachable_()) }
+        }
+        "msg-read" | "mail-read" => {
+            let mail = command == "mail-read";
+            let (t, h) = unlock(&mut input)?;
+            let (secret, open_) = prepare_mailbox(&t, &h);
+            let mut opened: Vec<MailItem> = Vec::new();
+            if mail {
+                for x in get_json(&format!("{}/mail/{}", node_, mail_tag(&open_))).ok_or_else(unreachable_)?.as_array().cloned().unwrap_or_default() { if let Some(m) = open_mail(&x["zarf"], &secret) { opened.push(m); } }
+            } else {
+                for g in (today() - 7..=today()).rev() {            // the last week's messages
+                    for z in get_json(&format!("{}/envelope/{}", node_, message_tag(&open_, g))).ok_or_else(unreachable_)?.as_array().cloned().unwrap_or_default() { if let Some(m) = open_mail(&z, &secret) { opened.push(m); } }
+                }
+            }
+            opened.sort_by_key(|m| m.time_);
+            if opened.is_empty() { println!("{}", if mail { "no mail in the mailbox" } else { "no messages" }); }
+            let mut memory = HashMap::new();
+            for m in opened {
+                let clock = date_text(m.time_);
+                // Incoming text must not be able to fake a header line: sender and subject are folded into one line, every text line starts with two spaces.
+                // A header line ("time  from name") never starts with a space; the reader (the desktop app) splits records this way.
+                let single = |s: &str| s.replace('\r', "").replace('\n', " ");
+                let full = write_address(&m.sender).map(|a| format!("  address {}", a)).unwrap_or_default();      // the sender's full address: replies go to it (the name may have changed hands since)
+                println!("{}  from {}{}{}", clock, single(&sender_name(&node_, &m.sender, &mut memory)), full, if m.sig_ok { "" } else { "  (SIGNATURE INVALID)" });
+                if mail { println!("  subject: {}", single(&m.subject)); }
+                println!("  {}\n", m.text.replace('\r', "").replace('\n', "\n  "));
+            }
+        }
+        // SITE JOB: a job a site requests through the wallet gateway. The wallet window (desktop app) calls this after the user approves:
+        // remaining[1] = request (JSON text), password piped in as usual. Output: one line of JSON. The key never leaves this program.
+        "gateway-job" => {
+            let work: Value = serde_json::from_str(remaining.get(1).map(|s| s.as_str()).unwrap_or("")).map_err(|_| "request is not JSON".to_string())?;
+            let text_ = |name: &str| work[name].as_str().unwrap_or("").to_string();
+            let result = match work["is"].as_str().unwrap_or("") {
+                "kimlik" => {               // no password needed: the address is stored in clear in the keystore
+                    let k = read_keystore()?;
+                    let address = k["adresler"][no as usize].as_str().ok_or("no such account in the keystore")?.to_string();
+                    let name_ = get_json(&format!("{}/names/{}", node_, address)).and_then(|v| v.as_array().and_then(|l| l.first().and_then(|x| x.as_str().map(String::from))));
+                    json!({ "adres": address, "jj": write_address(&address), "isim": name_ })
+                }
+                "mail-oku" => {
+                    let (t, h) = unlock(&mut input)?;
+                    let (secret, open_) = prepare_mailbox(&t, &h);
+                    let mut opened: Vec<MailItem> = get_json(&format!("{}/mail/{}", node_, mail_tag(&open_))).ok_or_else(unreachable_)?.as_array().cloned().unwrap_or_default().iter().filter_map(|x| open_mail(&x["zarf"], &secret)).collect();
+                    opened.sort_by_key(|m| -m.time_);
+                    let mut memory = HashMap::new();
+                    let list: Vec<Value> = opened.iter().map(|m| json!({ "kimden": m.sender, "kimdenJj": write_address(&m.sender), "kimdenAd": sender_name(&node_, &m.sender, &mut memory), "konu": m.subject, "metin": m.text, "zaman": m.time_, "imzaTamam": m.sig_ok })).collect();
+                    json!({ "adres": h.address, "mailler": list })
+                }
+                "mail-gonder" => {
+                    let (to, subject, text) = (text_("kime"), text_("konu"), text_("metin"));
+                    if to.is_empty() || text.is_empty() { return Err("recipient and text required".into()); }
+                    read_keystore()?;
+                    let recipient = find_address(&to, &node_)?;
+                    let mailbox = recipient_mailbox(&node_, &recipient)?;
+                    let (_, h) = unlock(&mut input)?;
+                    let envelope = write_mail(&h, &mailbox, &subject, &text, now_()).ok_or("the recipient's mailbox is broken")?;
+                    let tag = mail_tag(&mailbox);
+                    let stamp = prepare_stamp(&format!("mail|{}|{}", tag, sha(envelope["icerik"].as_str().unwrap_or(""))), MAIL_BITS);
+                    match send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": stamp })) { Some(v) if v["tamam"] == true => json!({ "tamam": true, "alici": recipient }), Some(v) => return Err(format!("node rejected the mail: {}", v["hata"])), None => return Err(unreachable_()) }
+                }
+                "ode" => {                  // payment: the amount the site names, to the recipient the site names. The window shows both to the user.
+                    let to = text_("kime");
+                    let amount = work["miktar"].as_str().map(String::from).or_else(|| work["miktar"].as_f64().map(|x| x.to_string())).and_then(|x| x.replace(',', ".").parse::<f64>().ok()).map(|x| (x * UNIT as f64).round() as i64).unwrap_or(0);
+                    if to.is_empty() || amount <= 0 { return Err("recipient and amount required".into()); }
+                    read_keystore()?;
+                    let recipient = find_address(&to, &node_)?;
+                    let (_, h) = unlock(&mut input)?;
+                    if recipient == h.address { return Err("the recipient is your own account".into()); }
+                    let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
+                    let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
+                    let fee = if rules_r["feeHeight"].as_i64().unwrap_or(0) != 0 { rules_r["minFee"].as_i64().unwrap_or(MIN_FEE) } else { 0 };
+                    let r = send_to(&format!("{}/tx", node_), &json!({ "tx": transfer_tx_(&h, &recipient, amount, fee, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
+                    if !r["sonuc"].is_null() { return Err(if r["sonuc"] == "balance" { format!("insufficient balance (amount + {} JJ fee needed)", jj(fee)) } else { format!("node rejected the payment: {}", r["sonuc"]) }); }
+                    json!({ "tamam": true, "alici": recipient, "aliciJj": write_address(&recipient), "miktar": amount, "ucret": fee })
+                }
+                "imzala" => {               // signs the text the site gives with the account key (sign-in, signed text). Moves no money; the signature is bound to the site (remaining[2] = site).
+                    let (text, site) = (text_("metin"), remaining.get(2).cloned().unwrap_or_default());
+                    if text.is_empty() || site.is_empty() { return Err("text to sign and site required".into()); }
+                    let (_, h) = unlock(&mut input)?;
+                    json!({ "adres": h.address, "jj": write_address(&h.address), "site": site, "metin": text, "imza": h.sign_(crate::chain::site_sig_message(&site, &text).as_bytes()) })
+                }
+                _ => return Err("unknown job".into()),
+            };
+            println!("{}", result);
+        }
+        "mnemonic" => {
+            read_keystore()?;
+            if !input.terminal { return Err("the words are shown only in a real terminal".into()); }
+            let mnemonic = open_keystore(&read_keystore()?, &input.ask("Keystore password: ", true)).map_err(String::from)?;
+            show_mnemonic(&mnemonic.split(' ').collect::<Vec<_>>());
+            input.ask("\n  When done, press Enter (the screen will be cleared): ", false);
+            print!("\x1b[2J\x1b[3J\x1b[H");
+        }
+        "names" => {
+            let l = name_terms(&read_keystore()?, &node_)?;
+            for (name, account_no, day) in &l {
+                println!("{}.jj  (account {}){}{}", name, account_no, day.map(|g| format!("  {} days left", g)).unwrap_or_default(), if day.map(|g| g < 30).unwrap_or(false) { "  RENEW: about to expire; registering the name again extends it by one year" } else { "" });
+            }
+            if l.is_empty() { println!("You have no name yet. Type a name, enter your password, register it."); }
+        }
+        "name-transfer" => {             // transfer a name to someone else: the expiry stays, a small fee is paid; site, mail and message address move to the new owner
+            let raw_ = remaining.get(1).map(|x| x.trim().to_lowercase()).unwrap_or_default();
+            let name_ = raw_.strip_suffix(".jj").unwrap_or(&raw_).to_string();
+            read_keystore()?;
+            if !is_name(&name_) || remaining.get(2).is_none() { return Err("usage: name-transfer <name> <to: name or jj1... address> [--account 0]".into()); }
+            let k = get_json(&format!("{}/name/{}", node_, name_)).ok_or_else(unreachable_)?;
+            let owner = k["sahip"].as_str().ok_or_else(|| format!("{}.jj is not registered", name_))?.to_string();
+            let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
+            if rules_r["transferHeight"].as_i64().unwrap_or(0) == 0 { return Err("this network has no name-transfer rule".into()); }
+            let recipient = find_address(&remaining[2], &node_)?;
+            let (_, h) = unlock(&mut input)?;
+            if owner != h.address { return Err(format!("{}.jj does not belong to this account (account {}); owner: {}", name_, no, short(&owner))); }
+            if recipient == h.address { return Err("the name is already on this account".into()); }
+            let fee = rules_r["minFee"].as_i64().unwrap_or(MIN_FEE);
+            let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
+            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": transfer_tx(&h, &name_, &recipient, fee, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
+            if !r["sonuc"].is_null() { return Err(format!("node rejected it: {}", if r["sonuc"] == "kind" { format!("the name-transfer rule is not active yet (height {})", rules_r["transferHeight"]) } else { r["sonuc"].to_string() })); }
+            println!("{}.jj transferred -> {}  (fee {} JJ; processed in the next block)", name_, short(&recipient), jj(fee));
+        }
+        "site-publish" => {         // publishes a folder (index.html + images, styles, code) or a single html file, signed by the wallet
+            let path_ = remaining.get(1).map(PathBuf::from).filter(|y| y.exists()).ok_or("usage: site-publish <folder or html file>")?;
+            read_keystore()?;
+            let files = if path_.is_dir() { read_dir_(&path_)? } else { vec![("index.html".to_string(), std::fs::read(&path_).map_err(|e| e.to_string())?)] };
+            let (_, h) = unlock(&mut input)?;
+            let (number, total) = send_site(&node_, &h, files)?;
+            println!("Your site is live ({} files, {} KB). Address: {}", number, total.div_ceil(1024), site_address(&node_, &h.address));
+        }
+        "page-write" => {            // a page without knowing html: give a title and text, the wallet builds and publishes the page
+            let (header, text_) = (remaining.get(1).cloned().unwrap_or_default(), remaining.get(2..).map(|l| l.join(" ")).unwrap_or_default());
+            if header.is_empty() || text_.is_empty() { return Err("usage: page-write \"<title>\" \"<text>\"".into()); }
+            let k = read_keystore()?;
+            let address = k["adresler"][no as usize].as_str().unwrap_or("").to_string();
+            let name = get_json(&format!("{}/names/{}", node_, address)).and_then(|l| l.as_array().and_then(|l| l.first().and_then(|x| x.as_str().map(|i| format!("{}.jj", i))))).unwrap_or_else(|| short(&address));
+            let paragraphs = text_.lines().map(|x| x.trim()).filter(|x| !x.is_empty()).map(|x| format!("  <p>{}</p>", html_escape(x))).collect::<Vec<_>>().join("\n");
+            let html = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>{b}</title>\n<style>\n  html, body {{ margin: 0; min-height: 100%; background: #1A0D2E; color: #e9e4f5; font: 18px/1.7 system-ui, \"Segoe UI\", sans-serif; }}\n  main {{ max-width: 44rem; margin: 0 auto; padding: 14vh 1.5rem 4rem; }}\n  h1 {{ font-weight: 300; font-size: clamp(2rem, 5vw, 3.2rem); line-height: 1.15; margin: 0 0 1.4rem; }}\n  p {{ margin: 0 0 1.1rem; color: #d7d0e6; }}\n  .stripe {{ display: grid; grid-template-columns: repeat(4, 1fr); margin: 0 0 2.2rem; }}\n  .stripe i {{ height: 2px; }}\n  footer {{ margin-top: 3rem; color: #8d86a0; font-size: .85rem; }}\n</style>\n<main>\n  <div class=\"stripe\"><i style=\"background:#D97706\"></i><i style=\"background:#0D9488\"></i><i style=\"background:#16A34A\"></i><i style=\"background:#7C3AED\"></i></div>\n  <h1>{b}</h1>\n{p}\n  <footer>{a} · this page is not on a server; it lives on the nodes of the JJ network</footer>\n</main>\n</html>\n", b = html_escape(&header), p = paragraphs, a = html_escape(&name));
+            let (_, h) = unlock(&mut input)?;
+            send_site(&node_, &h, vec![("index.html".to_string(), html.into_bytes())])?;
+            println!("Your page is live. Address: {}", site_address(&node_, &h.address));
+        }
+        "mine" => {                  // miner: starts a node inside this program; mined JJ goes to the keystore's address. No password needed.
+            let k = read_keystore()?;
+            let reward = k["adresler"][no as usize].as_str().ok_or("no such account in the keystore")?.to_string();
+            let data_dir = pick.get("data").cloned().unwrap_or_else(|| keystore_path.parent().map(|p| p.join("zincir")).unwrap_or_default().to_string_lossy().to_string());
+            println!("Mining starts. Reward address (account {}): {}\nChain data: {}\nPress Ctrl+C to stop.\n", no, write_address(&reward).unwrap_or_default(), data_dir);
+            let mut o: HashMap<String, String> = pick.iter().filter(|(name, _)| !["keystore", "account", "node"].contains(&name.as_str())).map(|(a, d)| (a.clone(), d.clone())).collect();
+            for (name, value) in [("port", "7801"), ("name", "miner"), ("difficulty", "16"), ("block-time", "60"), ("fee-height", "1")] { o.entry(name.into()).or_insert_with(|| value.into()); }
+            o.insert("reward".into(), reward);
+            o.insert("data".into(), data_dir);
+            crate::node::run(o);
+        }
+        _ => return Err("commands: create · restore · mnemonic · address · balance · send · name-register · names · name-transfer · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
+    }
+    Ok(())
+}
+

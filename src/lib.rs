@@ -1,0 +1,13 @@
+//! JJ core: consensus rules, node, wallet and services.
+//! Check: the `verify-chain` program verifies the live chain from start to end.
+pub mod client;
+pub mod supervisor;
+pub mod wallet;
+pub mod wallet_cli;
+pub mod prober;
+pub mod node;
+pub mod services;
+pub mod wire;
+pub mod bridge;
+pub mod randomx;
+pub mod chain;

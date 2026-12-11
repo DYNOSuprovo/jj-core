@@ -1,0 +1,774 @@
+//! Chain rules: transactions, blocks, reward sharing, difficulty. The block format follows the original JavaScript prototype of JJ.
+//! Numbers are computed as in JavaScript (floating-point operations in the same order); otherwise payout lists and hashes would not match.
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use crate::randomx::{work_value, Light};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+
+pub const UNIT: i64 = 100_000_000;
+/// text of a signature a site requests through the wallet gateway. Tx and manifest signatures start with JSON, so they cannot collide with this text; the signature is bound to the site.
+pub fn site_sig_message(site: &str, text: &str) -> String { format!("JJ site imzasi\nsite: {}\n{}", site, text) }
+/// per ten thousand; the remaining half goes to the miner
+pub const SHARE: [(&str, f64); 4] = [("mesaj", 2000.0), ("site", 1500.0), ("mail", 1000.0), ("isim", 500.0)];
+pub const HALVING: i64 = 2_102_400;
+pub const QUEUE: f64 = 50_000_000.0;
+pub const THRESHOLD: f64 = 0.6;
+pub const NAME_YEAR: i64 = 525_600;
+pub const MIN_FEE: i64 = 100_000;
+pub const TX_SIZE: usize = 700;
+pub const BIND_BITS: u32 = 20;
+pub const BLOCK_TIME: f64 = 60_000.0;
+pub const WINDOW: usize = 20;
+pub const FUTURE_LIMIT: i64 = 2 * 3_600_000;
+pub const FUTURE_TIGHT: i64 = 180_000;
+/// RandomX rule (from config.randomx_height on). Key schedule as in Monero: the key changes every RX_EPOCH blocks,
+/// a new key takes effect RX_LAG blocks later (so nodes can prepare in advance).
+pub const RX_EPOCH: i64 = 2048;
+pub const RX_LAG: i64 = 64;
+pub const RX_INITIAL_WORK: f64 = 1000.0;
+/// Mined blob: the format xmrig expects (nonce at byte 39, 4 bytes, little-endian)
+pub const RX_BLOB_SIZE: usize = 76;
+pub const RX_NONCE_OFFSET: usize = 39;
+const SAFE: f64 = 9_007_199_254_740_991.0;
+const SPKI: &str = "302a300506032b6570032100";
+
+pub fn sha(s: &str) -> String {
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+pub fn reward(height_field: i64) -> f64 {
+    let y = height_field / HALVING;
+    if y >= 4 { QUEUE } else { (5 * UNIT) as f64 / 2f64.powi(y as i32) }
+}
+/// equivalent of Number.isSafeInteger
+fn full(v: Option<&Value>) -> Option<i64> {
+    let x = v?.as_f64()?;
+    if x.fract() == 0.0 && x.abs() <= SAFE { Some(x as i64) } else { None }
+}
+fn text(v: Option<&Value>) -> Option<&str> {
+    v.and_then(|x| x.as_str())
+}
+/// the string a value becomes as an object key in JavaScript (only for loose txs before the strict rule activates)
+fn js_key(v: Option<&Value>) -> String {
+    match v {
+        None => "undefined".into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) => "null".into(),
+        Some(x) => x.to_string(),
+    }
+}
+fn js_valid(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|x| x != 0.0 && !x.is_nan()).unwrap_or(false),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+fn is_address(s: &str) -> bool {
+    s.len() == 88 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+fn is_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    let letter = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    !b.is_empty() && b.len() <= 32 && letter(b[0]) && letter(b[b.len() - 1]) && b.iter().all(|&c| letter(c) || c == b'-')
+}
+pub fn name_price(name_: &str) -> i64 {
+    [500, 100, 20, 5, 1][name_.chars().map(|c| c.len_utf16()).sum::<usize>().min(5) - 1] * UNIT
+}
+/// does the hash start with at least `difficulty` zero bits
+pub fn work_ok(h: &str, difficulty: i64) -> bool {
+    let mut bit = 0i64;
+    for c in h.chars() {
+        let v = match c.to_digit(16) { Some(v) => v, None => return false };
+        if v == 0 { bit += 4; continue; }
+        bit += (v.leading_zeros() - 28) as i64;
+        break;
+    }
+    bit >= difficulty
+}
+/// hash * work < 2^256
+pub fn work_enough(h: &str, work: i64) -> bool {
+    if h.len() != 64 || work < 0 { return false; }
+    let mut in_hand: u128 = 0;
+    for i in (0..4).rev() {
+        let part = match u64::from_str_radix(&h[i * 16..i * 16 + 16], 16) { Ok(v) => v, Err(_) => return false };
+        in_hand = part as u128 * work as u128 + in_hand;
+        in_hand >>= 64;
+    }
+    in_hand == 0
+}
+
+pub fn work_ok_bytes(o: &[u8; 32], difficulty: i64) -> bool {
+    let mut bit = 0i64;
+    for &x in o { if x == 0 { bit += 8; } else { bit += x.leading_zeros() as i64; break; } }
+    bit >= difficulty
+}
+pub fn work_enough_bytes(o: &[u8; 32], work: i64) -> bool {
+    if work < 0 { return false; }
+    let mut in_hand: u128 = 0;
+    for i in (0..4).rev() {
+        let part = u64::from_be_bytes(o[i * 8..i * 8 + 8].try_into().unwrap());
+        in_hand = part as u128 * work as u128 + in_hand;
+        in_hand >>= 64;
+    }
+    in_hand == 0
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    pub difficulty: i64,
+    pub probers: Vec<String>,
+    pub timed_height: Option<i64>,
+    pub block_time: Option<f64>,
+    pub window: Option<usize>,
+    pub initial_work: Option<f64>,
+    pub score_height: Option<i64>,
+    pub fee_height: Option<i64>,
+    pub min_fee: Option<i64>,
+    pub transfer_height: Option<i64>,
+    pub time_height: Option<i64>,
+    pub future_limit: Option<i64>,
+    pub randomx_height: Option<i64>,
+    /// 1 or 2 (any other value counts as 1)
+    pub randomx_version: i64,
+    pub randomx_epoch: Option<i64>,
+    pub randomx_lag: Option<i64>,
+    /// work required in the first blocks after switching to RandomX (the old method's work is meaninglessly large for RandomX)
+    pub randomx_initial_work: Option<f64>,
+    /// addresses allowed to sign block finality votes
+    pub finality_members: Vec<String>,
+    /// how many blocks back from the tip states are kept (default 300)
+    pub state_depth: Option<i64>,
+    /// network name (rules file "network"); none means the first (unnamed) network. The chain root depends on it: blocks of another network cannot join this chain.
+    pub network: Option<String>,
+    /// on a named network every tx from this height on must carry the network name (field `ag`, covered by the signature); 1 on a new named network
+    pub network_sig_height: Option<i64>,
+}
+impl Config {
+    /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none".
+    pub fn from_rules(k: &Value, difficulty: i64) -> Config {
+        let height = |name: &str| k.get(name).and_then(|v| v.as_i64()).filter(|&v| v != 0);
+        Config {
+            difficulty,
+            probers: k.get("probers").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            timed_height: height("timedHeight"),
+            block_time: k.get("blockTime").and_then(|v| v.as_f64()),
+            window: k.get("window").and_then(|v| v.as_u64()).map(|v| v as usize),
+            initial_work: k.get("initialWork").and_then(|v| v.as_f64()),
+            score_height: height("scoreHeight"),
+            fee_height: height("feeHeight"),
+            min_fee: k.get("minFee").and_then(|v| v.as_i64()),
+            transfer_height: height("transferHeight"),
+            time_height: height("timeHeight"),
+            future_limit: k.get("futureLimit").and_then(|v| v.as_i64()),
+            randomx_height: height("randomxHeight"),
+            randomx_version: k.get("randomxVersion").and_then(|v| v.as_i64()).unwrap_or(1),
+            randomx_epoch: height("randomxEpoch"),
+            randomx_lag: k.get("randomxLag").and_then(|v| v.as_i64()),
+            randomx_initial_work: k.get("randomxInitialWork").and_then(|v| v.as_f64()),
+            finality_members: k.get("finalityMembers").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            state_depth: k.get("stateDepth").and_then(|v| v.as_f64()).map(|x| x as i64),
+            network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
+            network_sig_height: height("networkSigHeight"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Name {
+    pub owner: String,
+    pub expiry: i64,
+}
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub balance: BTreeMap<String, i64>,
+    pub seq: BTreeMap<String, i64>,
+    pub score: BTreeMap<String, BTreeMap<String, f64>>,
+    pub supply: i64,
+    pub reward_address: BTreeMap<String, String>,
+    pub names: BTreeMap<String, Name>,
+    pub height: i64,
+}
+impl State {
+    pub fn empty() -> State {
+        let mut d = State::default();
+        for (work, _) in SHARE { d.score.insert(work.to_string(), BTreeMap::new()); }
+        d
+    }
+}
+
+/// signed body of a tx: the `imza` field is removed, the remaining fields are written in the same order
+fn body(t: &Map<String, Value>) -> String {
+    let mut g = t.clone();
+    g.shift_remove("imza");
+    Value::Object(g).to_string()
+}
+fn lower_hex(s: &str) -> bool {
+    s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+/// The only accepted format: address = ed25519 public key (88 chars, lowercase hex), signature = 128 chars lowercase hex.
+/// Is the public key canonical: y (without the sign bit in the last byte) must be less than p = 2^255 - 19.
+fn canonical_key(b: &[u8; 32]) -> bool {
+    let mut y = *b; y[31] &= 0x7f;
+    let p: [u8; 32] = [0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
+    for i in (0..32).rev() { if y[i] != p[i] { return y[i] < p[i]; } }
+    false
+}
+pub fn sig_valid(address: &str, sig: &str, message: &[u8]) -> bool {
+    if address.len() != 88 || !address.starts_with(SPKI) || !lower_hex(address) || sig.len() != 128 || !lower_hex(sig) { return false; }
+    let (key, sig) = match (hex::decode(&address[24..]), hex::decode(sig)) { (Ok(a), Ok(i)) => (a, i), _ => return false };
+    let (key, sig): ([u8; 32], [u8; 64]) = match (key.try_into(), sig.try_into()) { (Ok(a), Ok(i)) => (a, i), _ => return false };
+    // verify_strict: rejects small-order (weak) keys and R; with plain verify, the identity-point address had a "valid signature" for every message (tests/signature_edge_cases.rs)
+    if !canonical_key(&key) { return false; }
+    match VerifyingKey::from_bytes(&key) { Ok(k) => k.verify_strict(message, &Signature::from_bytes(&sig)).is_ok(), Err(_) => false }
+}
+fn sig_ok(t: &Map<String, Value>, address: Option<&str>) -> bool {
+    match (address, text(t.get("imza"))) { (Some(a), Some(i)) => sig_valid(a, i, body(t).as_bytes()), _ => false }
+}
+pub fn fee_on(d: &State, config: &Config) -> bool {
+    config.fee_height.map(|b| d.height >= b).unwrap_or(false)
+}
+fn allowed_fields(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "para" => &["tur", "gon", "al", "miktar", "ucret", "sira", "imza"],
+        "deneme" => &["tur", "gon", "dugum", "is", "basari", "sira", "imza"],
+        "bag" => &["tur", "gon", "odul", "sira", "damga", "imza"],
+        "isim" => &["tur", "gon", "isim", "sira", "imza"],
+        "devir" => &["tur", "gon", "isim", "al", "ucret", "sira", "imza"],
+        _ => return None,
+    })
+}
+/// fee that goes to the block's miner
+/// Fee-free system tx: node probe (deneme) and reward address binding (bag)
+pub fn system_call(t: &Value) -> bool { matches!(text(t.get("tur")), Some("deneme") | Some("bag")) }
+/// At most this many system txs are moved to the front of a block: node probes must not starve when the network is busy, but must not fill the block either.
+pub const SYSTEM_DIR: usize = 20;
+/// Order in which the queue enters a block: higher fee first (the miner takes the fees; when the network is busy, paying more jumps the queue).
+/// Txs of the same sender keep their own order (so sequence numbers stay valid). The first SYSTEM_DIR system txs go to the very front.
+/// Block validity does not depend on this order: it is only the block builder's choice, not a rule change.
+pub fn fee_order(pending: &[Value]) -> Vec<&Value> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, VecDeque};
+    let mut person: BTreeMap<String, VecDeque<usize>> = BTreeMap::new();
+    for (i, t) in pending.iter().enumerate() { person.entry(js_key(t.get("gon"))).or_default().push_back(i); }
+    let priority = |i: usize| if system_call(&pending[i]) { i64::MAX } else { tx_fee(&pending[i]) };
+    let mut heap: BinaryHeap<(i64, Reverse<usize>, String)> = BinaryHeap::new();      // (priority, earliest first, sender)
+    for (g, l) in person.iter() { if let Some(&i) = l.front() { heap.push((priority(i), Reverse(i), g.clone())); } }
+    let (mut seq, mut system_left) = (Vec::with_capacity(pending.len()), SYSTEM_DIR);
+    while let Some((prior, Reverse(i), g)) = heap.pop() {
+        if prior == i64::MAX { if system_left == 0 { heap.push((tx_fee(&pending[i]), Reverse(i), g)); continue; } system_left -= 1; }
+        seq.push(&pending[i]);
+        let l = person.get_mut(&g).unwrap();
+        l.pop_front();
+        if let Some(&n) = l.front() { heap.push((priority(n), Reverse(n), g)); }
+    }
+    seq
+}
+pub fn tx_fee(t: &Value) -> i64 {
+    match text(t.get("tur")) { Some("para") | Some("devir") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
+}
+
+/// Applies a tx to the state. None if ok, otherwise the error name.
+pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static str> {
+    let t = match t.as_object() { Some(t) => t, None => return Some("sig") };
+    let strict = fee_on(d, config);
+    let kind = text(t.get("tur"));
+    if strict {
+        let permission = match kind.and_then(allowed_fields) { Some(i) => i, None => return Some("kind") };
+        if t.keys().any(|k| !permission.contains(&k.as_str()) && !(k == "ag" && config.network.is_some())) || Value::Object(t.clone()).to_string().encode_utf16().count() > TX_SIZE { return Some("format"); }
+    }
+    // Network name: on a named network a tx carries the network name (field `ag`; the signature covers the whole body, so it covers this too).
+    // A tx carrying another network's name never passes; a tx without a name does not pass after `networkSigHeight`. On the unnamed (first)
+    // network a tx carrying an `ag` field never passes (with the fee rule on it was already rejected as "format"; now "network" at every height).
+    // So a tx of one network cannot be replayed on another.
+    match (config.network.as_deref(), t.get("ag")) {
+        (Some(a), Some(v)) => if v.as_str() != Some(a) { return Some("network"); },
+        (Some(_), None) => if config.network_sig_height.map(|b| d.height >= b).unwrap_or(false) { return Some("network"); },
+        (None, Some(_)) => return Some("network"),          // on the unnamed network a tx carrying a network name (another network's tx) never passes
+        (None, None) => {}
+    }
+    let from_ = text(t.get("gon"));
+    if !sig_ok(t, from_) { return Some("sig"); }
+    let from_ = from_.unwrap().to_string();
+    let seq = *d.seq.get(&from_).unwrap_or(&0);
+    if t.get("sira").and_then(|v| v.as_f64()) != Some(seq as f64) { return Some("seq"); }
+    let at_least = config.min_fee.unwrap_or(MIN_FEE);
+    match kind {
+        Some("para") => {
+            let (amount, fee) = match (full(t.get("miktar")), full(t.get("ucret"))) { (Some(m), Some(u)) if m > 0 && u >= 0 => (m, u), _ => return Some("amount") };
+            if strict && !text(t.get("al")).map(is_address).unwrap_or(false) { return Some("recipient"); }
+            if strict && fee < at_least { return Some("fee"); }
+            if *d.balance.get(&from_).unwrap_or(&0) < amount + fee { return Some("balance"); }
+            *d.balance.entry(from_.clone()).or_insert(0) -= amount + fee;
+            *d.balance.entry(js_key(t.get("al"))).or_insert(0) += amount;
+        }
+        Some("deneme") => {
+            if !config.probers.contains(&from_) { return Some("unauthorized"); }
+            let work = match text(t.get("is")) { Some(i) if d.score.contains_key(i) => i.to_string(), _ => return Some("work") };
+            if strict && (!text(t.get("dugum")).map(is_address).unwrap_or(false) || !t.get("basari").map(|v| v.is_boolean()).unwrap_or(false)) { return Some("format"); }
+            let first_ = if config.score_height.map(|b| d.height >= b).unwrap_or(false) { 0.5 } else { 0.7 };
+            let success = if js_valid(t.get("basari")) { 0.1 } else { 0.0 };
+            let p = d.score.get_mut(&work).unwrap().entry(js_key(t.get("dugum"))).or_insert(first_);
+            *p = *p * 0.9 + success;
+        }
+        Some("bag") => {
+            let reward = match text(t.get("odul")) { Some(o) if is_address(o) => o.to_string(), _ => return Some("reward") };
+            if strict && !(full(t.get("damga")).map(|x| x >= 0).unwrap_or(false) && work_ok(&sha(&body(t)), BIND_BITS as i64)) { return Some("stamp"); }
+            d.reward_address.insert(from_.clone(), reward);
+        }
+        Some("isim") => {
+            let name_ = match text(t.get("isim")) { Some(i) if is_name(i) => i.to_string(), _ => return Some("name-format") };
+            let log = d.names.get(&name_).cloned();
+            let valid = log.as_ref().map(|k| k.expiry >= d.height).unwrap_or(false);
+            let price = name_price(&name_);
+            if valid && log.as_ref().unwrap().owner != from_ { return Some("name-taken"); }
+            if *d.balance.get(&from_).unwrap_or(&0) < price { return Some("balance"); }
+            *d.balance.entry(from_.clone()).or_insert(0) -= price;
+            d.supply -= price;
+            let floor_ = if valid { log.unwrap().expiry } else { d.height };
+            d.names.insert(name_, Name { owner: from_.clone(), expiry: floor_ + NAME_YEAR });
+        }
+        Some("devir") => {
+            if !config.transfer_height.map(|b| d.height >= b).unwrap_or(false) { return Some("kind"); }
+            let (name_, get_json) = match (text(t.get("isim")), text(t.get("al"))) { (Some(i), Some(a)) if is_name(i) && is_address(a) => (i.to_string(), a.to_string()), _ => return Some("format") };
+            let fee = match full(t.get("ucret")) { Some(u) if u >= at_least => u, _ => return Some("fee") };
+            let log = match d.names.get(&name_) { Some(k) if k.expiry >= d.height && k.owner == from_ => k.clone(), _ => return Some("name-owner") };
+            if *d.balance.get(&from_).unwrap_or(&0) < fee { return Some("balance"); }
+            *d.balance.entry(from_.clone()).or_insert(0) -= fee;
+            d.names.insert(name_, Name { owner: get_json, expiry: log.expiry });
+        }
+        _ => return Some("kind"),
+    }
+    d.seq.insert(from_, seq + 1);
+    None
+}
+
+/// The block's payout list, in the order the original JavaScript prototype writes it (work kinds in order, addresses in order within each kind, miner last).
+/// The block hash includes the list in written order; this order is used when building a block.
+pub fn payouts_sorted(d: &State, height_field: i64, miner: &str, fees: i64) -> Vec<(String, i64)> {
+    fn add(paid: &mut Vec<(String, i64)>, to: &str, m: i64) {
+        match paid.iter_mut().find(|(k, _)| k == to) { Some(x) => x.1 += m, None => paid.push((to.to_string(), m)) }
+    }
+    let total = reward(height_field);
+    let mut paid: Vec<(String, i64)> = Vec::new();
+    let mut given = 0f64;
+    for (work, per_ten_thousand) in SHARE {
+        let quota: Vec<(&String, f64)> = d.score.get(work).map(|m| m.iter().filter(|(_, &p)| p >= THRESHOLD).map(|(a, &p)| (a, p)).collect()).unwrap_or_default();
+        let p_sum = quota.iter().fold(0f64, |s, (_, p)| s + p);
+        let pool = (total * per_ten_thousand / 10000.0).floor();
+        if p_sum == 0.0 { continue; }
+        for (address, p) in quota {
+            let m = (pool * p / p_sum).floor();
+            if m != 0.0 {
+                let to = d.reward_address.get(address).filter(|s| !s.is_empty()).unwrap_or(address);
+                add(&mut paid, to, m as i64);
+                given += m;
+            }
+        }
+    }
+    add(&mut paid, miner, (total - given) as i64 + fees);
+    paid
+}
+/// The same list, sorted by address (for verification: order does not matter)
+pub fn compute_payouts(d: &State, height_field: i64, miner: &str, fees: i64) -> BTreeMap<String, i64> {
+    payouts_sorted(d, height_field, miner, fees).into_iter().collect()
+}
+
+/// The hashed text of a block: JSON.stringify({ y, o, k, n, z, t: signatures, d: payouts, s: time, i: work }); missing fields are not written.
+/// Without `with_nonce`, `n` is not written (in the RandomX blob the nonce sits separately).
+fn hash_preimage(b: &Value, with_nonce: bool) -> String {
+    let mut m = Map::new();
+    let mut put = |name: &str, source: &str| { if let Some(v) = b.get(source) { m.insert(name.to_string(), v.clone()); } };
+    put("y", "yukseklik"); put("o", "onceki"); put("k", "kazan");
+    if with_nonce { put("n", "nonce"); }
+    put("z", "zorluk");
+    let sigs: Vec<Value> = b.get("txler").and_then(|t| t.as_array()).map(|l| l.iter().map(|x| x.get("imza").cloned().unwrap_or(Value::Null)).collect()).unwrap_or_default();
+    m.insert("t".into(), Value::Array(sigs));
+    if let Some(v) = b.get("odeme") { m.insert("d".into(), v.clone()); }
+    if let Some(v) = b.get("zaman") { m.insert("s".into(), v.clone()); }
+    if let Some(v) = b.get("is") { m.insert("i".into(), v.clone()); }
+    Value::Object(m).to_string()
+}
+/// Block hash (the block's identity): sha256(hash preimage, nonce included)
+pub fn block_hash(b: &Value) -> String {
+    sha(&hash_preimage(b, true))
+}
+/// Blob mined with RandomX (76 bytes): "JJRX" · version (1 byte) · 2 zero bytes · sha256(hash preimage without nonce) (32 bytes) ·
+/// nonce (4 bytes, little-endian, at byte 39) · 33 zero bytes. xmrig mines this blob as is.
+pub fn rx_blob(b: &Value, v2: bool, nonce: u32) -> [u8; RX_BLOB_SIZE] {
+    let mut v = [0u8; RX_BLOB_SIZE];
+    v[..4].copy_from_slice(b"JJRX");
+    v[4] = if v2 { 2 } else { 1 };
+    v[7..39].copy_from_slice(&Sha256::digest(hash_preimage(b, false).as_bytes()));
+    v[RX_NONCE_OFFSET..RX_NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
+    v
+}
+/// RandomX proof of work: the value is read as a little-endian 256-bit number (as in Monero); value * work < 2^256
+pub fn rx_enough(value: &[u8; 32], work: i64) -> bool {
+    let mut reversed = *value;
+    reversed.reverse();
+    work_enough_bytes(&reversed, work)
+}
+
+/// Name of a tx error inside a block, with the "tx-" prefix
+fn tx_name(r: &'static str) -> &'static str {
+    match r {
+        "sig" => "tx-sig", "kind" => "tx-kind", "format" => "tx-format", "seq" => "tx-seq", "amount" => "tx-amount", "recipient" => "tx-recipient", "fee" => "tx-fee", "balance" => "tx-balance",
+        "unauthorized" => "tx-auth", "work" => "tx-work", "reward" => "tx-reward", "stamp" => "tx-stamp", "name-format" => "tx-name-format", "name-taken" => "tx-name-taken", "name-owner" => "tx-name-owner",
+        _ => "tx",
+    }
+}
+
+pub struct Block {
+    pub value: Value,
+    pub height_field: i64,
+    pub prev: String,
+    pub time_: Option<i64>,
+    pub work: Option<i64>,
+}
+pub struct Chain {
+    pub config: Config,
+    /// chain root: the `onceki` field of the first block. "0" on the unnamed network, `root_hash(name)` on a named one.
+    pub root: String,
+    pub blocks: HashMap<String, Block>,
+    pub states: HashMap<String, Rc<State>>,
+    pub height_: HashMap<String, i64>,
+    pub work: HashMap<String, f64>,
+    pub tip: String,
+    /// finalized blocks; the chain never reorganizes below the highest finalized block
+    pub finality_votes: HashSet<String>,
+    pub finalized_height: i64,
+    pub finality_tip: Option<String>,
+    /// insertion order of states (pruning follows this order)
+    pub state_order: VecDeque<(i64, String)>,
+    /// txs waiting to enter a block
+    pub pending: Vec<Value>,
+    /// queue state: (for which tip, with how many pending txs, the state with those txs applied)
+    queue: Option<(String, usize, State)>,
+    /// built RandomX machines (at most two keys: the current and the previous one); 256 MB each
+    rx: RefCell<Vec<([u8; 32], bool, Light)>>,
+}
+fn txs(b: &Value) -> &[Value] {
+    b.get("txler").and_then(|t| t.as_array()).map(|v| v.as_slice()).unwrap_or(&[])
+}
+fn signing_key_of(t: &Value) -> String {
+    t.get("imza").map(|v| v.to_string()).unwrap_or_else(|| "undefined".into())
+}
+/// Root of a network. "0" on the unnamed (first) network; the hash of the name on a named one. Since the first block's `onceki` field
+/// is part of the block hash, the chains of two networks never meet: a block of one is rejected on the other with "unknown-parent".
+pub fn root_hash(network: Option<&str>) -> String {
+    match network { Some(a) => sha(&format!("JJ ag {}", a)), None => "0".into() }
+}
+impl Chain {
+    pub fn new_(config: Config) -> Chain {
+        let root = root_hash(config.network.as_deref());
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()) };
+        z.states.insert(root.clone(), Rc::new(State::empty()));
+        z.height_.insert(root.clone(), 0);
+        z.work.insert(root, 0.0);
+        z
+    }
+    pub fn state(&self) -> &State {
+        &self.states[&self.tip]
+    }
+    pub fn timed(&self, height_field: i64) -> bool {
+        self.config.timed_height.map(|b| height_field >= b).unwrap_or(false)
+    }
+    /// work required for a block whose parent is `prev`: total work of the recent intervals, scaled by the time those intervals took
+    pub fn next_work(&self, prev: &str) -> f64 {
+        let rx_height = self.config.randomx_height.filter(|_| self.rx_on(self.height_.get(prev).copied().unwrap_or(0) + 1));
+        let first_ = if rx_height.is_some() { self.config.randomx_initial_work.unwrap_or(RX_INITIAL_WORK) } else { self.config.initial_work.unwrap_or_else(|| 2f64.powi(self.config.difficulty as i32)) };
+        let target = self.config.block_time.unwrap_or(BLOCK_TIME);
+        let window = self.config.window.unwrap_or(WINDOW);
+        let mut l: Vec<(i64, i64)> = Vec::new();
+        let mut x = prev.to_string();
+        while x != self.root && l.len() <= window {
+            let b = &self.blocks[&x];
+            if rx_height.map(|r| b.height_field < r).unwrap_or(false) { break; }       // work of blocks mined with the old method does not count toward RandomX
+            match (b.time_, b.work) { (Some(z), i) => l.push((z, i.unwrap_or(0))), _ => break }
+            x = b.prev.clone();
+        }
+        if l.len() < 4 { return first_; }
+        let n = l.len() - 1;
+        let duration = (n as f64 * target / 4.0).max((n as f64 * target * 4.0).min((l[0].0 - l[n].0) as f64));
+        let total: f64 = l[..n].iter().map(|x| x.1 as f64).sum();
+        16f64.max((total * target / duration + 0.5).floor())
+    }
+    /// Verifies and adds a block. `now_`: network clock (ms); i64::MAX when verifying a past chain.
+    pub fn add_block(&mut self, b: &Value, now_: i64) -> Result<(), &'static str> {
+        let hash = text(b.get("hash")).ok_or("hash")?.to_string();
+        if self.blocks.contains_key(&hash) { return Err("exists"); }
+        if block_hash(b) != hash { return Err("hash"); }
+        let height_field = full(b.get("yukseklik")).ok_or("height")?;
+        let timed = self.timed(height_field);
+        if !timed {
+            if b.get("zaman").is_some() || b.get("is").is_some() { return Err("rules"); }
+            let z = b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+            if !(z >= self.config.difficulty as f64) || !work_ok(&hash, z as i64) { return Err("bad-pow"); }
+        }
+        let prev = text(b.get("onceki")).ok_or("unknown-parent")?.to_string();
+        let before = self.states.get(&prev).ok_or("unknown-parent")?.clone();
+        if height_field != self.height_[&prev] + 1 { return Err("height"); }
+        let (mut time_, mut work) = (None, None);
+        if timed {
+            let (z, i) = match (full(b.get("zaman")), full(b.get("is"))) { (Some(z), Some(i)) => (z, i), _ => return Err("rules") };
+            if let Some(parent_) = self.blocks.get(&prev) { if let Some(parent_time) = parent_.time_ { if z <= parent_time { return Err("time-behind"); } } }
+            let ahead = if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT };
+            if z > now_.saturating_add(ahead) { return Err("time-ahead"); }
+            if i as f64 != self.next_work(&prev) { return Err("bad-pow"); }
+            if self.rx_on(height_field) {
+                let nonce = match full(b.get("nonce")) { Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32, _ => return Err("rules") };
+                let key = self.rx_key(&prev, height_field).ok_or("unknown-parent")?;
+                let v2 = self.config.randomx_version == 2;
+                if !rx_enough(&self.rx_value(&key, &rx_blob(b, v2, nonce), v2), i) { return Err("bad-pow"); }
+            } else if !work_enough(&hash, i) { return Err("bad-pow"); }
+            time_ = Some(z);
+            work = Some(i);
+        }
+        let mut d = (*before).clone();
+        d.height = height_field;
+        let mut fees = 0i64;
+        let empty = Vec::new();
+        for t in b.get("txler").and_then(|t| t.as_array()).unwrap_or(&empty) {
+            if let Some(r) = apply_tx(&mut d, t, &self.config) { return Err(tx_name(r)); }
+            fees += tx_fee(t);
+        }
+        let miner = js_key(b.get("kazan"));
+        let correct = compute_payouts(&before, height_field, &miner, fees);
+        let written: Option<BTreeMap<String, i64>> = b.get("odeme").and_then(|o| o.as_object()).map(|o| o.iter().filter_map(|(k, v)| full(Some(v)).map(|m| (k.clone(), m))).collect());
+        if written.as_ref() != Some(&correct) || b.get("odeme").and_then(|o| o.as_object()).map(|o| o.len()) != Some(correct.len()) { return Err("payouts"); }
+        let mut printing = 0i64;
+        for (a, m) in &correct { *d.balance.entry(a.clone()).or_insert(0) += m; printing += m; }
+        d.supply += printing - fees;
+        let total_work = self.work[&prev] + if timed { work.unwrap() as f64 } else { 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) };
+        self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
+        self.states.insert(hash.clone(), Rc::new(d));
+        self.height_.insert(hash.clone(), height_field);
+        self.work.insert(hash.clone(), total_work);
+        self.state_order.push_back((height_field, hash.clone()));
+        if total_work > self.work[&self.tip] && self.is_finalized(&hash) { self.switch_tip(&hash); }
+        self.prune_tree();
+        Ok(())
+    }
+
+    /// States behind old blocks are not kept: the chain cannot go back below the highest finalized block anyway;
+    /// without finality, states are kept back to state_depth (300) blocks from the tip. The blocks themselves are not deleted.
+    fn prune_tree(&mut self) {
+        let threshold = (self.height_[&self.tip] - self.config.state_depth.unwrap_or(300)).max(self.finalized_height);
+        while self.state_order.front().map(|(y, _)| *y < threshold).unwrap_or(false) {
+            let (_, h) = self.state_order.pop_front().unwrap();
+            self.states.remove(&h);
+        }
+        if threshold > 0 { self.states.remove(&self.root); }
+    }
+    /// block hashes from h back to the start (tip first)
+    pub fn path_(&self, h: &str) -> Vec<String> {
+        let mut o = Vec::new();
+        let mut x = h.to_string();
+        while x != self.root { let prev = self.blocks[&x].prev.clone(); o.push(x); x = prev; }
+        o
+    }
+    pub fn is_ancestor(&self, a: &str, descendant: &str) -> bool {
+        let or = match self.height_.get(a) { Some(y) => *y, None => return descendant == a };
+        let mut x = descendant.to_string();
+        while x != self.root && self.height_.get(&x).map(|y| *y > or).unwrap_or(false) { x = self.blocks[&x].prev.clone(); }
+        x == a
+    }
+    /// No fork that does not contain the finalized block is accepted
+    pub fn is_finalized(&self, h: &str) -> bool {
+        match &self.finality_tip { None => true, Some(k) => self.is_ancestor(k, h) }
+    }
+    fn switch_tip(&mut self, h: &str) {
+        let (prev, entered): (String, HashSet<String>) = { let block_ref = &self.blocks[h]; (block_ref.prev.clone(), txs(&block_ref.value).iter().map(signing_key_of).collect()) };
+        if prev == self.tip {                         // common case: the chain grew by one block
+            self.tip = h.to_string();
+            if !entered.is_empty() { self.pending.retain(|t| !entered.contains(&signing_key_of(t))); }
+            return;
+        }
+        let old = self.path_(&self.tip);
+        let new_: HashSet<String> = self.path_(h).into_iter().collect();
+        let mut list: Vec<Value> = old.iter().filter(|x| !new_.contains(*x)).flat_map(|x| txs(&self.blocks[x].value).to_vec()).collect();   // txs left on the abandoned fork go back to the queue
+        let input: HashSet<String> = new_.iter().flat_map(|x| txs(&self.blocks[x].value).iter().map(signing_key_of)).collect();
+        list.append(&mut self.pending);
+        list.retain(|t| !input.contains(&signing_key_of(t)));
+        self.tip = h.to_string();
+        self.pending = list;
+    }
+    /// Block finality: a block is finalized once more than two thirds of the members have signed. `sigs`: [{ adres, imza }]
+    pub fn finality(&mut self, h: &str, sigs: &Value) -> bool {
+        let my_hash = format!("kilit|{}", h);
+        let mut valid: HashSet<&str> = HashSet::new();
+        for x in sigs.as_array().map(|v| v.as_slice()).unwrap_or(&[]) {
+            let (address, sig) = match (text(x.get("adres")), text(x.get("imza"))) { (Some(a), Some(i)) => (a, i), _ => continue };
+            if !self.config.finality_members.iter().any(|u| u == address) { continue; }
+            if sig_valid(address, sig, my_hash.as_bytes()) { valid.insert(address); }
+        }
+        if valid.len() * 3 <= self.config.finality_members.len() * 2 || !self.blocks.contains_key(h) { return false; }
+        self.finality_votes.insert(h.to_string());
+        if self.height_[h] > self.finalized_height { self.finalized_height = self.height_[h]; self.finality_tip = Some(h.to_string()); }
+        if !self.is_ancestor(h, &self.tip) { self.switch_tip(h); }
+        true
+    }
+    /// Adds a tx to the queue. None if ok, otherwise the error name. The queue state is kept while the tip does not change.
+    pub fn add_tx(&mut self, t: &Value) -> Option<&'static str> {
+        let stale = match &self.queue { Some((tip, height, _)) => tip != &self.tip || *height != self.pending.len(), None => true };
+        if stale {
+            let mut d = self.state().clone();
+            d.height = self.height_[&self.tip] + 1;
+            let config = &self.config;
+            self.pending.retain(|x| apply_tx(&mut d, x, config).is_none());
+            self.queue = Some((self.tip.clone(), self.pending.len(), d));
+        }
+        let (_, height, d) = self.queue.as_mut().unwrap();
+        let r = apply_tx(d, t, &self.config);
+        if r.is_none() { self.pending.push(t.clone()); *height += 1; }
+        r
+    }
+    /// Makes room when the queue is full: removes and returns the tx with the lowest fee. Only a sender's LAST tx can be removed
+    /// (removing one from the middle would break the sequence numbers of the rest). Fee-free system txs (deneme, bag) are never removed.
+    pub fn remove_cheapest(&mut self) -> Option<Value> {
+        let mut last_: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, t) in self.pending.iter().enumerate() { last_.insert(js_key(t.get("gon")), i); }
+        let lowest = last_.values().filter(|&&i| !system_call(&self.pending[i])).map(|&i| (tx_fee(&self.pending[i]), std::cmp::Reverse(i))).min()?;      // lowest fee; on a tie, the latest arrival
+        self.queue = None;
+        Some(self.pending.remove(lowest.1 .0))
+    }
+    /// Lowest fee among removable queued txs (when the queue is full, a new tx must pay more than this)
+    pub fn cheapest_fee(&self) -> Option<i64> {
+        let mut last_: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, t) in self.pending.iter().enumerate() { last_.insert(js_key(t.get("gon")), i); }
+        last_.values().filter(|&&i| !system_call(&self.pending[i])).map(|&i| tx_fee(&self.pending[i])).min()
+    }
+    pub fn next_time(&self, prev: &str, now_: i64) -> i64 {
+        now_.max(self.blocks.get(prev).and_then(|b| b.time_).map(|z| z + 1).unwrap_or(0))
+    }
+    /// Builds the next block from queued txs (no proof of work searched, nonce 0, no hash)
+    pub fn candidate(&self, miner: &str, limit_tx: usize, now_: i64) -> (Value, Option<i64>) {
+        let height_field = self.height_[&self.tip] + 1;
+        let mut d = self.state().clone();
+        d.height = height_field;
+        let (mut picked, mut fees) = (Vec::new(), 0i64);
+        for t in fee_order(&self.pending) {
+            if picked.len() >= limit_tx { break; }
+            if apply_tx(&mut d, t, &self.config).is_none() { fees += tx_fee(t); picked.push(t.clone()); }
+        }
+        let payouts: Map<String, Value> = payouts_sorted(self.state(), height_field, miner, fees).into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+        let mut b = Map::new();
+        b.insert("yukseklik".into(), height_field.into());
+        b.insert("onceki".into(), self.tip.clone().into());
+        b.insert("kazan".into(), miner.into());
+        b.insert("zorluk".into(), self.config.difficulty.into());
+        b.insert("txler".into(), Value::Array(picked));
+        b.insert("odeme".into(), Value::Object(payouts));
+        b.insert("nonce".into(), 0.into());
+        let mut work = None;
+        if self.timed(height_field) {
+            let i = self.next_work(&self.tip) as i64;
+            b.insert("zaman".into(), self.next_time(&self.tip, now_).into());
+            b.insert("is".into(), i.into());
+            work = Some(i);
+        }
+        (Value::Object(b), work)
+    }
+    /// Builds the next block and finds its proof of work (whichever rule applies: old SHA-256 or RandomX)
+    pub fn decode_(&self, miner: &str, limit_tx: usize, now_: i64) -> Value {
+        let (mut b, work) = self.candidate(miner, limit_tx, now_);
+        if self.rx_on(full(b.get("yukseklik")).unwrap_or(0)) { self.rx_find(&mut b, work.unwrap_or(1), 0, 1 << 32); } else { find_work(&mut b, work, self.config.difficulty, 0, u64::MAX); }
+        b
+    }
+
+    // ---- RandomX
+    pub fn rx_on(&self, height_field: i64) -> bool {
+        self.config.randomx_height.map(|b| height_field >= b).unwrap_or(false) && self.timed(height_field)
+    }
+    /// Height of the block whose hash is the key for a block at this height (0: fixed initial key)
+    pub fn rx_seed_height(&self, height_field: i64) -> i64 {
+        let (epoch, lag) = (self.config.randomx_epoch.unwrap_or(RX_EPOCH).max(1), self.config.randomx_lag.unwrap_or(RX_LAG).max(0));
+        if height_field <= epoch + lag { 0 } else { (height_field - lag - 1) / epoch * epoch }
+    }
+    /// RandomX key of a block at `height_field` whose parent is `prev`: the hash of the seed block on its own chain (32 bytes)
+    pub fn rx_key(&self, prev: &str, height_field: i64) -> Option<[u8; 32]> {
+        let seed = self.rx_seed_height(height_field);
+        if seed == 0 { return Some(Sha256::digest(b"JJ RandomX tohum 0").into()); }
+        let mut x = prev.to_string();
+        while x != self.root {
+            let y = *self.height_.get(&x)?;
+            if y == seed { return hex::decode(&x).ok()?.try_into().ok(); }
+            if y < seed { return None; }
+            x = self.blocks.get(&x)?.prev.clone();
+        }
+        None
+    }
+    /// Proof-of-work value of a blob; the machine is built per key and cached (at most two keys)
+    pub fn rx_value(&self, key: &[u8; 32], data: &[u8], v2: bool) -> [u8; 32] {
+        let mut keystore = self.rx.borrow_mut();
+        match keystore.iter().position(|(a, s, _)| a == key && *s == v2) {
+            Some(i) => { let m = keystore.remove(i); keystore.push(m); }
+            None => {
+                if keystore.len() >= 2 { keystore.remove(0); }
+                keystore.push((*key, v2, Light::new_(key, v2).expect("could not build RandomX machine (needs 256 MB of memory)")));
+            }
+        }
+        let last_ = keystore.len() - 1;
+        work_value(&mut keystore[last_].2, data, v2)
+    }
+    /// Releases the built RandomX machines (memory is freed)
+    pub fn rx_release(&self) {
+        self.rx.borrow_mut().clear();
+    }
+    /// Searches for a RandomX proof of work: starts at `nonce`, tries at most `probe` times; on success writes the nonce and hash fields.
+    pub fn rx_find(&self, b: &mut Value, work: i64, nonce: u32, probe: u64) -> Option<u64> {
+        let (prev, height_field) = (text(b.get("onceki"))?.to_string(), full(b.get("yukseklik"))?);
+        let key = self.rx_key(&prev, height_field)?;
+        let v2 = self.config.randomx_version == 2;
+        let mut data = rx_blob(b, v2, 0);
+        let mut n = nonce;
+        for counter in 0..probe {
+            data[RX_NONCE_OFFSET..RX_NONCE_OFFSET + 4].copy_from_slice(&n.to_le_bytes());
+            if rx_enough(&self.rx_value(&key, &data, v2), work) {
+                b["nonce"] = n.into();
+                let h = block_hash(b);
+                b["hash"] = h.into();
+                return Some(counter + 1);
+            }
+            n = n.checked_add(1)?;
+        }
+        None
+    }
+}
+
+/// Text of the block hash preimage before and after the nonce: while mining only the number in between changes
+fn hash_template(b: &Value) -> (String, String) {
+    let sigs: Vec<Value> = txs(b).iter().map(|x| x.get("imza").cloned().unwrap_or(Value::Null)).collect();
+    let pre = format!("{{\"y\":{},\"o\":{},\"k\":{},\"n\":", b["yukseklik"], b["onceki"], b["kazan"]);
+    let mut last_ = format!(",\"z\":{},\"t\":{},\"d\":{}", b["zorluk"], Value::Array(sigs), b["odeme"]);
+    if let Some(v) = b.get("zaman") { last_.push_str(&format!(",\"s\":{}", v)); }
+    if let Some(v) = b.get("is") { last_.push_str(&format!(",\"i\":{}", v)); }
+    last_.push('}');
+    (pre, last_)
+}
+/// Starting at `nonce`, tries at most `probe` times; on success writes the block's nonce and hash fields and returns the number of tries.
+/// With `work`, the timed rule (hash * work < 2^256); otherwise the old rule (`difficulty` zero bits).
+pub fn find_work(b: &mut Value, work: Option<i64>, difficulty: i64, nonce: u64, probe: u64) -> Option<u64> {
+    let (pre, last_) = hash_template(b);
+    let mut n = nonce;
+    for counter in 0..probe {
+        let mut h = Sha256::new();
+        h.update(pre.as_bytes());
+        h.update(n.to_string().as_bytes());
+        h.update(last_.as_bytes());
+        let o: [u8; 32] = h.finalize().into();
+        if match work { Some(i) => work_enough_bytes(&o, i), None => work_ok_bytes(&o, difficulty) } {
+            b["nonce"] = n.into();
+            b["hash"] = hex::encode(o).into();
+            debug_assert_eq!(block_hash(b), hex::encode(o));
+            return Some(counter + 1);
+        }
+        n += 1;
+    }
+    None
+}

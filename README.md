@@ -1,0 +1,88 @@
+# JJ
+
+JJ is an experimental peer-to-peer network with its own coin, also called JJ. The nodes keep the chain. They also host
+small websites, mailboxes, mail and messages, and they resolve `.jj` names. This repository holds the core: the
+consensus rules, the node, the wallet and the end-to-end tests.
+
+## Status
+
+- **Experimental.** There is no main network and no public test network. Nothing here has value.
+- The code runs on Windows and Linux. It has been tested on private networks only.
+- The data formats are frozen. Some field names are Turkish, because the project started in Turkish and existing data
+  is signed over those names. Each one is listed with its meaning in [`src/wire.rs`](src/wire.rs) and
+  [`PROTOCOL.md`](PROTOCOL.md). Everything else is in English.
+
+## What is in here
+
+| Path | What it is |
+|---|---|
+| `src/chain.rs` | Consensus rules: transactions, blocks, rewards, difficulty, RandomX proof of work, finality. |
+| `src/node.rs` | The node: storage, sync, block and tx relay, finality votes, mining, sites, mail, names, HTTP API, site gateway. |
+| `src/wallet.rs`, `src/wallet_cli.rs` | Keystore (24 words, scrypt + AES-256-GCM), key derivation, encrypted envelopes, the wallet commands. |
+| `src/services.rs` | Sites, mailboxes, files, work stamps. |
+| `src/bridge.rs` | Reads names on other networks (ENS, Base, Kaia, Unstoppable Domains, Solana Name Service) that their owners bound to JJ. |
+| `src/prober.rs` | Probes nodes for the services they claim to provide and writes the results to the chain. |
+| `src/supervisor.rs` | Keeps a node and its helper jobs running. |
+| `src/wire.rs` | Every fixed protocol name, with its English meaning. |
+| `src/bin/` | `jjnet` (node and wallet in one program) and small tools. |
+| `tests/` | Rust tests and the end-to-end suites (`tests/e2e`, Node.js). |
+| `third_party/RandomX` | RandomX by tevador, BSD-3-Clause, built from source. |
+
+## Build
+
+You need:
+
+- Rust (stable; tested with 1.94).
+- A C/C++ compiler for RandomX: MSVC on Windows, gcc or clang on Linux.
+
+```
+cargo build --release
+```
+
+This builds `target/release/jjnet` (`jjnet.exe` on Windows).
+
+## Run a single node
+
+```
+jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
+```
+
+- `--network` names a new chain. A node refuses to start, or to talk to peers, if the network name does not match.
+- `--block-time` (in seconds) is only needed when the data directory is new. The node writes the chain's rules to
+  `rules.json` there.
+- The node mines by default; `--mine 0` turns mining off. `--reward <address>` sets where block rewards go.
+- More nodes join with `--peers http://127.0.0.1:7801` and the same `--network`.
+- The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
+- For the other options, see the header of [`src/node.rs`](src/node.rs).
+
+## Wallet
+
+```
+jjnet create        # new keystore: asks for a password and shows the 24 words once
+jjnet address       # prints your jj1... address
+jjnet balance
+jjnet send <to> <amount>
+jjnet help
+```
+
+The keystore is kept in `JJ/cuzdan.json` under the user's home folder, or under `JJ_DATA` if that is set. The password and
+the 24 words are never accepted on the command line.
+
+## Tests
+
+```
+cargo test --release
+cargo build --release
+node tests/e2e/node-test.mjs        # and the other suites in tests/e2e
+```
+
+- The end-to-end suites start local nodes on fixed `127.0.0.x` ports. Run them one at a time.
+- They need Node.js 21.7 or newer and no npm packages.
+- Some checks load a copy of an existing chain. Point `JJ_TEST_CHAIN` at a directory that holds `zincir.jsonl` and
+  `kural.json` or `rules.json`. Without it, those checks are reported as skipped.
+- The bridge suites can also query real networks with `--live`.
+
+## License
+
+Apache License 2.0, see [`LICENSE`](LICENSE). RandomX in `third_party/RandomX` is by tevador and others and keeps its own
+BSD-3-Clause license, see [`third_party/RandomX/LICENSE`](third_party/RandomX/LICENSE).
