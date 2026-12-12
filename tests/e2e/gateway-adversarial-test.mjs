@@ -74,7 +74,7 @@ try {
   for (const d of [data, data2, data3]) mkdirSync(d, { recursive: true });
   writeFileSync(join(data, 'rules.json'), JSON.stringify({ timedHeight: 1, blockTime: 1000, window: 20, initialWork: 256, scoreHeight: 1 }));
   // no --reward: node 1 mines to its own identity, then hands JJ to Alice with its test faucet (/pay)
-  processes.push(spawn(JJNET, ['node', '--port', String(P1), '--data', data, '--difficulty', '8', '--rate', '4000', '--gateway-wait', '15'], { stdio: 'ignore' }));
+  processes.push(spawn(JJNET, ['node', '--port', String(P1), '--data', data, '--difficulty', '8', '--rate', '4000', '--gateway-wait', '15', '--faucet', '1'], { stdio: 'ignore' }));
   processes.push(spawn(JJNET, ['node', '--port', String(P2), '--data', data2, '--mine', '0'], { stdio: 'ignore' }));
   processes.push(spawn(JJNET, ['node', '--port', String(P3), '--data', data3, '--mine', '0'], { stdio: 'ignore' }));
   await until(async () => !!(await get(D + '/tip')) && !!(await get(D2 + '/tip')) && !!(await get(D3 + '/tip')), 60000);
@@ -135,8 +135,7 @@ try {
   // a page can also post straight to the node's own port: a cross-site "simple" POST (text/plain, no preflight) is not blocked by the browser
   const thief = wallet(), csrf = await post(D + '/pay', JSON.stringify({ al: thief.address, miktar: 1e8 }), { 'content-type': 'text/plain;charset=UTF-8', origin: ORIGIN });
   await sleep(3500);
-  knownDefect('a site page cannot make the node pay: a cross-site text/plain POST to the node port\'s /pay moves no JJ', (await balance(thief.address)) === 0,
-    '/pay (test faucet) has no key and no origin check on the node port; any page in the browser can spend what the node mined to its own identity', JSON.stringify({ answer: csrf.body, got: await balance(thief.address) }));
+  check('a site page cannot make the node pay: a cross-site text/plain POST to the node port\'s /pay moves no JJ (#6)', (await balance(thief.address)) === 0, JSON.stringify({ answer: csrf.body, got: await balance(thief.address) }));
   console.log('         (waiting for the unapproved payment to time out, 13 s)');
   await sleep(13000);
   const timedOut = (await poll(unapproved.body?.no)).body;

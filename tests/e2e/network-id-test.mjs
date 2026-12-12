@@ -25,7 +25,7 @@ const folder = (port) => join(temp, 'v' + port);
 // starts a node; collects its output; `done` resolves to the exit code
 const start = (port, options) => {
   mkdirSync(folder(port), { recursive: true });
-  const p = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', folder(port), '--discovery-interval', '2', '--difficulty', '8', '--rate', '4000', ...options], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', folder(port), '--discovery-interval', '2', '--difficulty', '8', '--rate', '4000', '--faucet', '1', ...options], { stdio: ['ignore', 'pipe', 'pipe'] });
   outputs.set(port, '');
   p.stdout.on('data', (d) => outputs.set(port, outputs.get(port) + d));
   p.stderr.on('data', (d) => outputs.set(port, outputs.get(port) + d));

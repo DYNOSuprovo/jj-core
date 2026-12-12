@@ -24,7 +24,7 @@ const post = async (url, body) => { try { const r = await fetch(url, { method: '
 const u = (port) => 'http://127.0.0.1:' + port;
 const folder = (name) => { const k = join(temp, name); mkdirSync(k, { recursive: true }); return k; };
 function start(port, name, options) {
-  const p = spawn(NODE, ['--port', String(port), '--name', name, '--data', folder(name), ...options], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(NODE, ['--port', String(port), '--name', name, '--data', folder(name), '--faucet', '1', ...options], { stdio: ['ignore', 'pipe', 'pipe'] });
   p.log = ''; p.stdout.on('data', (d) => { p.log += d; }); p.stderr.on('data', (d) => { p.log += d; });
   procs.push(p); return p;
 }
