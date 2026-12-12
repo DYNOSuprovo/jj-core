@@ -176,6 +176,7 @@ impl Config {
         self.params.iter().rev().filter(|(h, _)| *h <= height).find_map(|(_, m)| m.get(name).and_then(|v| v.as_i64())).unwrap_or(default_)
     }
     /// refuses a schedule with unknown names, non-integer values or values outside [min, max]; checked when the rules are loaded
+    /// and refuses `proberSetHeight` without `scoreHeight` at or below it
     pub fn check_params(&self) -> Result<(), String> {
         for (h, m) in &self.params {
             for (name, v) in m {
@@ -183,6 +184,11 @@ impl Config {
                 let x = v.as_i64().ok_or_else(|| format!("parameter {} at height {} is not an integer", name, h))?;
                 if x < *min || x > *max { return Err(format!("parameter {} = {} at height {} is outside [{}, {}]", name, x, h, min, max)); }
             }
+        }
+        // per-prober columns need a start value below THRESHOLD: before `scoreHeight` it is 0.7, and the probers that have not
+        // reported a node would alone count it as a member (see `scores`)
+        if let Some(p) = self.prober_set_height {
+            if !self.score_height.map(|s| s <= p).unwrap_or(false) { return Err(format!("proberSetHeight {} needs scoreHeight at or below it", p)); }
         }
         Ok(())
     }
@@ -348,12 +354,18 @@ fn prober_set(config: &Config, height: i64) -> std::collections::BTreeSet<&str> 
 /// - From `proberSetHeight` on: for each node with a column of at least one prober allowed at the height, the median over the
 ///   columns of ALL allowed probers; a prober that has not reported the node counts with the start value. With an even count the
 ///   lower of the two middle values is taken. So fewer than half of the allowed probers can neither lift a node whose other
-///   columns are below THRESHOLD over it, nor pull a node whose other columns are at or above THRESHOLD under it. This needs a start value below THRESHOLD (`scoreHeight` at or below
-///   the height): with the old start value 0.7 the silent probers alone already count a node as a member.
+///   columns are below THRESHOLD over it, nor pull a node whose other columns are at or above THRESHOLD under it.
+///   This needs a start value below THRESHOLD: with the old start value 0.7 the silent probers alone would count a node as a
+///   member, so `check_params` refuses `proberSetHeight` below `scoreHeight`.
+///   A prober that joins through `proberSchedule` starts from the effective score, not the start value (`begin_block`).
 ///   With one prober the median of one value is that value itself: the result is bit for bit the old score.
 pub fn scores(d: &State, config: &Config, work: &str) -> BTreeMap<String, f64> {
     if !prober_columns(config, d.height) { return d.score.get(work).cloned().unwrap_or_default(); }
-    let (probers, start) = (prober_set(config, d.height), start_score(config, d.height));
+    median_scores(d, config, work, d.height)
+}
+/// the median rule of `scores`, with the prober set and start value of `height`
+fn median_scores(d: &State, config: &Config, work: &str, height: i64) -> BTreeMap<String, f64> {
+    let (probers, start) = (prober_set(config, height), start_score(config, height));
     d.prober_score.get(work).map(|m| m.iter().filter_map(|(node, columns)| {
         if !probers.iter().any(|q| columns.contains_key(*q)) { return None; }
         let mut v: Vec<f64> = probers.iter().map(|q| columns.get(*q).copied().unwrap_or(start)).collect();
@@ -365,24 +377,42 @@ pub fn scores(d: &State, config: &Config, work: &str) -> BTreeMap<String, f64> {
 pub fn all_scores(d: &State, config: &Config) -> BTreeMap<String, BTreeMap<String, f64>> {
     d.score.keys().map(|work| (work.clone(), scores(d, config, work))).collect()
 }
-/// Start of a block, after `d.height` is set and before its txs. At the first block from `proberSetHeight` on, the old single score
-/// of every node becomes the starting column of every prober allowed at that height, so the effective score does not jump at the
-/// switch (all columns equal -> the median is that value). Later this finds nothing to move (the old map only fills before the switch).
+/// Start of a block, after `d.height` is set and before its txs: probers that join at this height get a column.
+/// A joining prober's column, for every (work kind, node) that has a column, is the EFFECTIVE score of the previous height (all
+/// computed from the state before any joiner is added, so the order of joiners does not matter). Adding copies of the lower median
+/// to a list keeps its lower median, so at a join block no effective score and no membership changes; the new prober then moves
+/// only its own column through its own reports. (A prober that leaves is dropped from the count and pruned by `end_block`.)
+/// The first block from `proberSetHeight` on is the same rule with every allowed prober joining: the effective score of the
+/// previous height is the old single score, which then leaves `score` (only its work-kind keys stay).
 pub fn begin_block(d: &mut State, config: &Config) {
     if !prober_columns(config, d.height) { return; }
-    let probers = prober_set(config, d.height);
-    if probers.is_empty() { return; }
-    for (work, m) in d.score.iter_mut() {
-        for (node, p) in std::mem::take(m) {
-            let columns = d.prober_score.entry(work.clone()).or_default().entry(node).or_default();
-            for q in &probers { columns.insert(q.to_string(), p); }
+    let now = prober_set(config, d.height);
+    if !prober_columns(config, d.height - 1) {
+        if now.is_empty() { return; }
+        for (work, m) in d.score.iter_mut() {
+            for (node, p) in std::mem::take(m) {
+                let columns = d.prober_score.entry(work.clone()).or_default().entry(node).or_default();
+                for q in &now { columns.insert(q.to_string(), p); }
+            }
+        }
+        return;
+    }
+    let before = prober_set(config, d.height - 1);
+    let joined: Vec<&str> = now.difference(&before).copied().collect();
+    if joined.is_empty() { return; }
+    let works: Vec<String> = d.prober_score.keys().cloned().collect();
+    let seeds: Vec<(String, BTreeMap<String, f64>)> = works.into_iter().map(|w| { let e = median_scores(d, config, &w, d.height - 1); (w, e) }).collect();
+    for (work, effective) in seeds {
+        let m = d.prober_score.get_mut(&work).unwrap();
+        for (node, p) in effective {
+            let columns = m.get_mut(&node).unwrap();
+            for q in &joined { columns.insert(q.to_string(), p); }
         }
     }
 }
 /// End of a block (from `proberSetHeight` on): pruning. Columns of probers not allowed at this height are removed, and a node left
 /// without columns is removed. Both are invisible to `scores` at this height (it ignores such columns and such nodes); they keep the
-/// state from growing with every prober that ever existed, and make a prober that leaves and later rejoins start again from the
-/// start value. Nodes are not pruned otherwise: the chain has no notion of a node leaving, and before `proberSetHeight` every probed
+/// state from growing with every prober that ever existed (a prober that rejoins gets a fresh column from `begin_block`). Nodes are not pruned otherwise: the chain has no notion of a node leaving, and before `proberSetHeight` every probed
 /// node stays in the state too; growth is (nodes probed) x (work kinds) x (allowed probers), and only allowed probers add entries.
 /// Deterministic: it depends only on the state, the height and the rules; states are cloned per block, so a reorg replays it.
 pub fn end_block(d: &mut State, config: &Config) {

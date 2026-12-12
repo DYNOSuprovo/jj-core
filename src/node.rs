@@ -1324,10 +1324,10 @@ pub fn run(o: HashMap<String, String>) {
     let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); std::process::exit(3); } }
     let mut config = Config::from_rules(&rules, difficulty);
-    if let Err(e) = config.check_params() { println!("{} {} RULES INVALID: {}", clock_text(), name, e); std::process::exit(3); }
     if let Some(d) = o.get("prober") { config.probers.insert(0, d.clone()); }
     if rules.get("finalityMembers").is_some() { println!("{} {} WARNING: finalityMembers in rules.json has no effect (finality members come from probe scores)", clock_text(), name); }
     if number("score-height", 0) != 0 { config.score_height = Some(number("score-height", 0)); }
+    if let Err(e) = config.check_params() { println!("{} {} RULES INVALID: {}", clock_text(), name, e); std::process::exit(3); }
     let finality_min = if number("finality-min", 0) != 0 { number("finality-min", 0) } else { rules.get("finalityMin").and_then(|v| v.as_i64()).filter(|&x| x != 0).unwrap_or(3) } as usize;
 
     // wallet gateway key: renewed at each start and written to the data dir. Only the wallet window on this computer reads it; sites cannot.

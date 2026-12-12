@@ -1,7 +1,8 @@
 // Prober rules from `proberSetHeight` and `proberSchedule` (CONSENSUS-FIXES section 2). From `proberSetHeight` on every prober has
 // its own score column per (work kind, node); each probe tx updates only its prober's column with the old formula (0.9 old,
 // 0.1 new). The effective score is the lower median over the columns of the probers allowed at the height; a prober that has
-// not reported a node counts with the start value. The prober list can change at a height.
+// not reported a node counts with the start value. The prober list can change at a height; a prober that joins starts from the
+// effective score of the previous height.
 // Without the keys the behaviour is unchanged (each probe tx updates the single score).
 // Run: cargo test --release --test prober_rules
 use jj_core::chain::{all_scores, compute_payouts, find_work, payouts_sorted, probers_at, reward, scores, tx_fee, Chain, Config, THRESHOLD};
@@ -12,7 +13,8 @@ use std::collections::BTreeMap;
 const DIFF: i64 = 1;
 
 fn acct(n: u8) -> Account { account_from_seed([n; 32]) }
-fn chain(rules: Value) -> Chain { Chain::new_(Config::from_rules(&rules, DIFF)) }
+/// every chain here uses rules that pass the load-time check
+fn chain(rules: Value) -> Chain { let c = Config::from_rules(&rules, DIFF); c.check_params().expect("rules"); Chain::new_(c) }
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
     let height = z.height_[parent] + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
@@ -102,7 +104,7 @@ fn even_count_takes_the_lower_middle_and_silent_probers_count_at_the_start_value
 #[test]
 fn result_does_not_depend_on_tx_order() {
     let (p1, p2, p3, n, m) = (acct(1), acct(2), acct(3), acct(9), acct(8));
-    let rules = json!({ "probers": [p1.address, p2.address, p3.address], "proberSetHeight": 1 });
+    let rules = json!({ "probers": [p1.address, p2.address, p3.address], "proberSetHeight": 1, "scoreHeight": 1 });
     let txs = vec![probe(&p1, &n.address, "mesaj", true, 0), probe(&p2, &n.address, "mesaj", false, 0), probe(&p3, &n.address, "mesaj", true, 0)];
     let mut a = chain(rules.clone());
     mine(&mut a, &m.address, txs.clone()).unwrap();
@@ -166,7 +168,7 @@ fn two_malicious_of_three_decide_membership() {
 
 // ---------------------------------------------------------------- schedule changes
 #[test]
-fn schedule_change_moves_the_effective_score_and_a_new_prober_starts_at_the_start_value() {
+fn schedule_change_moves_the_effective_score_on_leave_and_keeps_it_on_join() {
     let (mut a, mut b, mut c, d, n, m) = (P::new(1), P::new(2), P::new(3), P::new(4), acct(9), acct(8));
     let rules = json!({ "probers": [a.addr(), b.addr(), c.addr()], "proberSetHeight": 1, "scoreHeight": 1,
                         "proberSchedule": [{ "height": 6, "probers": [a.addr(), b.addr()] }, { "height": 10, "probers": [a.addr(), b.addr(), d.addr()] }] });
@@ -181,12 +183,12 @@ fn schedule_change_moves_the_effective_score_and_a_new_prober_starts_at_the_star
     for _ in 7..=9 { mine(&mut z, &m.address, vec![]).unwrap(); }
     assert!(close(score(&z, "mesaj", &n.address).unwrap(), down));
     mine(&mut z, &m.address, vec![]).unwrap();                                                                      // height 10: d joins
-    assert_eq!(column(&z, "mesaj", &n.address, &d.addr()), None);
-    assert_eq!(score(&z, "mesaj", &n.address), Some(FIRST), "height 10: (down, start 0.5, up) -> the new prober's start value");
+    assert!(close(column(&z, "mesaj", &n.address, &d.addr()).unwrap(), down), "the joining prober starts from the effective score");
+    assert!(close(score(&z, "mesaj", &n.address).unwrap(), down), "height 10: (down, down, up) -> unchanged by the join");
 }
 
 #[test]
-fn pruning_removes_columns_of_probers_that_left_and_a_returning_prober_starts_again() {
+fn pruning_removes_columns_of_probers_that_left_and_a_returning_prober_gets_a_fresh_column() {
     let (mut a, mut b, n, m) = (P::new(1), P::new(2), acct(9), acct(8));
     let rules = json!({ "probers": [a.addr(), b.addr()], "proberSetHeight": 1, "scoreHeight": 1,
                         "proberSchedule": [{ "height": 3, "probers": [a.addr()] }, { "height": 4, "probers": [a.addr(), b.addr()] }] });
@@ -198,7 +200,8 @@ fn pruning_removes_columns_of_probers_that_left_and_a_returning_prober_starts_ag
     assert_eq!(column(&z, "mesaj", &n.address, &b.addr()), None);
     assert_eq!(score(&z, "mesaj", &n.address), Some(two));
     mine(&mut z, &m.address, vec![]).unwrap();                                                                      // height 4: b back
-    assert_eq!(score(&z, "mesaj", &n.address), Some(FIRST), "b starts again from the start value, not from its old column");
+    assert_eq!(column(&z, "mesaj", &n.address, &b.addr()), Some(two), "b's fresh column is the effective score");
+    assert_eq!(score(&z, "mesaj", &n.address), Some(two));
     // a node left with no columns at all is pruned as a whole
     let lone = acct(11).address;
     mine(&mut z, &m.address, vec![b.rep(&lone, "site", true)]).unwrap();                                            // height 5
@@ -219,7 +222,7 @@ fn one_prober_gives_the_same_chain_with_and_without_prober_set_height() {
     let base = json!({ "probers": [p.address], "scoreHeight": 4 });
     let mut old = chain(base.clone());
     let mut later = { let mut r = base.clone(); r["proberSetHeight"] = json!(7); chain(r) };      // switch in the middle
-    let mut early = { let mut r = base.clone(); r["proberSetHeight"] = json!(1); chain(r) };      // switch at the first block
+    let mut early = { let mut r = base.clone(); r["proberSetHeight"] = json!(4); chain(r) };      // switch at scoreHeight
     let mut seq = 0;
     for h in 1..=24i64 {
         let mut txs = Vec::new();
@@ -254,11 +257,11 @@ fn one_prober_gives_the_same_chain_with_and_without_prober_set_height() {
 #[test]
 fn switch_keeps_the_score_and_seeds_every_allowed_prober() {
     let (p1, p2, n, m) = (acct(1), acct(2), acct(9), acct(8));
-    let mut z = chain(json!({ "probers": [p1.address, p2.address], "proberSetHeight": 3 }));
+    let mut z = chain(json!({ "probers": [p1.address, p2.address], "proberSetHeight": 3, "scoreHeight": 1 }));
     // heights 1-2: old rule, one shared score
     mine(&mut z, &m.address, vec![probe(&p1, &n.address, "mesaj", true, 0), probe(&p2, &n.address, "mesaj", false, 0)]).unwrap();
     mine(&mut z, &m.address, vec![]).unwrap();
-    let v = (OLD_FIRST * 0.9 + 0.1) * 0.9;
+    let v = (FIRST * 0.9 + 0.1) * 0.9;
     assert_eq!(score(&z, "mesaj", &n.address), Some(v));
     // height 3: the shared score becomes both columns, the effective score does not move
     mine(&mut z, &m.address, vec![]).unwrap();
@@ -350,4 +353,109 @@ fn schedule_entries_are_sorted_and_the_last_one_at_or_below_wins() {
     assert_eq!(probers_at(&z.config, 10), &[b.address.clone()][..]);
     assert_eq!(probers_at(&z.config, 19), &[b.address.clone()][..]);
     assert_eq!(probers_at(&z.config, 25), &[c.address.clone()][..]);
+}
+
+// ---------------------------------------------------------------- joins and leaves through proberSchedule
+/// several nodes with different scores from prober `a` alone (heights 1-5), so some are members and some are not
+fn seed_nodes(z: &mut Chain, a: &mut P, m: &Account) -> Vec<String> {
+    let nodes: Vec<String> = (30..36).map(|i| acct(i).address).collect();
+    for h in 0..5 {
+        let txs = nodes.iter().enumerate().filter(|(i, _)| *i <= h + 1).map(|(i, node)| a.rep(node, "mesaj", i % 3 != 0)).collect();
+        mine(z, &m.address, txs).unwrap();
+    }
+    nodes
+}
+fn members(z: &Chain, hash: &str) -> Vec<String> {
+    scores(&z.states[hash], &z.config, "mesaj").into_iter().filter(|(_, p)| *p >= THRESHOLD).map(|(a, _)| a).collect()
+}
+/// the block at the tip changes nothing in the effective scores or the member set compared with its parent
+fn assert_unchanged_at_tip(z: &Chain, what: &str) {
+    let tip = z.tip.clone();
+    let parent = z.blocks[&tip].prev.clone();
+    assert_eq!(all_scores(&z.states[&tip], &z.config), all_scores(&z.states[&parent], &z.config), "{what}: effective scores");
+    assert_eq!(members(z, &tip), members(z, &parent), "{what}: member set");
+}
+
+#[test]
+fn joins_keep_every_effective_score_one_to_two_to_three() {
+    let (mut a, mut b, mut c, m) = (P::new(1), P::new(2), P::new(3), acct(8));
+    let rules = json!({ "probers": [a.addr()], "proberSetHeight": 1, "scoreHeight": 1,
+                        "proberSchedule": [{ "height": 6, "probers": [a.addr(), b.addr()] }, { "height": 9, "probers": [a.addr(), b.addr(), c.addr()] }] });
+    let mut z = chain(rules);
+    let nodes = seed_nodes(&mut z, &mut a, &m);
+    let before = scores(z.state(), &z.config, "mesaj");
+    assert!(before.values().any(|&p| p >= THRESHOLD) && before.values().any(|&p| p < THRESHOLD), "members and non-members");
+    mine(&mut z, &m.address, vec![]).unwrap();                                                                      // height 6: 1 -> 2
+    assert_unchanged_at_tip(&z, "1 -> 2");
+    for n in &nodes { assert_eq!(column(&z, "mesaj", n, &b.addr()), before.get(n).copied(), "b starts from the effective score"); }
+    // b's own reports move only b's column
+    let (n0, n1) = (nodes[0].clone(), nodes[1].clone());
+    let a_before = column(&z, "mesaj", &n1, &a.addr());
+    mine(&mut z, &m.address, vec![b.rep(&n1, "mesaj", false), b.rep(&n0, "mesaj", true)]).unwrap();               // height 7
+    assert_eq!(column(&z, "mesaj", &n1, &a.addr()), a_before);
+    assert_eq!(column(&z, "mesaj", &n1, &b.addr()), Some(before[&n1] * 0.9));
+    mine(&mut z, &m.address, vec![a.rep(&n1, "mesaj", true), b.rep(&n1, "mesaj", false)]).unwrap();               // height 8: columns differ
+    assert_ne!(column(&z, "mesaj", &n1, &a.addr()), column(&z, "mesaj", &n1, &b.addr()));
+    mine(&mut z, &m.address, vec![]).unwrap();                                                                      // height 9: 2 -> 3
+    assert_unchanged_at_tip(&z, "2 -> 3");
+    let parent = z.blocks[&z.tip].prev.clone();
+    for (n, p) in scores(&z.states[&parent], &z.config, "mesaj") { assert_eq!(column(&z, "mesaj", &n, &c.addr()), Some(p)); }
+    mine(&mut z, &m.address, vec![c.rep(&n1, "mesaj", true)]).unwrap();                                            // height 10
+    assert_eq!(column(&z, "mesaj", &n1, &a.addr()), z.states[&z.blocks[&z.tip].prev].prober_score["mesaj"][&n1].get(&a.addr()).copied());
+}
+
+#[test]
+fn join_and_switch_seeds_do_not_depend_on_the_order_of_joiners() {
+    let (mut a, b, c, m) = (P::new(1), P::new(2), P::new(3), acct(8));
+    // b and c join in the same block; the rules list them in both orders
+    let mk = |order: Vec<String>| { let mut l = vec![a.addr()]; l.extend(order); json!({ "probers": [a.addr()], "proberSetHeight": 1, "scoreHeight": 1, "proberSchedule": [{ "height": 6, "probers": l }] }) };
+    let (mut x, mut y) = (chain(mk(vec![b.addr(), c.addr()])), chain(mk(vec![c.addr(), b.addr()])));
+    let mut a2 = P::new(1);
+    seed_nodes(&mut x, &mut a, &m);
+    seed_nodes(&mut y, &mut a2, &m);
+    mine(&mut x, &m.address, vec![]).unwrap();
+    mine(&mut y, &m.address, vec![]).unwrap();
+    assert_unchanged_at_tip(&x, "1 -> 3");
+    assert_eq!(format!("{:?}", x.state()), format!("{:?}", y.state()));
+}
+
+#[test]
+fn leave_three_to_two_gives_the_lower_of_the_remaining_columns() {
+    let (mut a, mut b, mut c, m) = (P::new(1), P::new(2), P::new(3), acct(8));
+    let (agree_up, agree_down, split) = (acct(40).address, acct(41).address, acct(42).address);
+    let rules = json!({ "probers": [a.addr(), b.addr(), c.addr()], "proberSetHeight": 1, "scoreHeight": 1,
+                        "proberSchedule": [{ "height": 8, "probers": [a.addr(), b.addr()] }] });
+    let mut z = chain(rules);
+    for _ in 1..=7 {
+        mine(&mut z, &m.address, vec![
+            a.rep(&agree_up, "mesaj", true), b.rep(&agree_up, "mesaj", true), c.rep(&agree_up, "mesaj", false),
+            a.rep(&agree_down, "mesaj", false), b.rep(&agree_down, "mesaj", false), c.rep(&agree_down, "mesaj", true),
+            a.rep(&split, "mesaj", true), b.rep(&split, "mesaj", false), c.rep(&split, "mesaj", true),
+        ]).unwrap();
+    }
+    let (up, down) = (1.0 - 0.5 * 0.9f64.powi(7), 0.5 * 0.9f64.powi(7));
+    assert!(close(score(&z, "mesaj", &agree_up).unwrap(), up));
+    assert!(close(score(&z, "mesaj", &agree_down).unwrap(), down));
+    assert!(close(score(&z, "mesaj", &split).unwrap(), up), "split (up, down, up) -> up");
+    mine(&mut z, &m.address, vec![]).unwrap();                                                                      // height 8: c leaves
+    // the rule: the lower of a's and b's columns
+    assert!(close(score(&z, "mesaj", &agree_up).unwrap(), up), "a and b agree up: still a member");
+    assert!(close(score(&z, "mesaj", &agree_down).unwrap(), down), "a and b agree down: still not a member");
+    assert!(close(score(&z, "mesaj", &split).unwrap(), down), "a and b disagree: the lower one, membership is lost");
+    let tip = z.tip.clone();
+    let parent = z.blocks[&tip].prev.clone();
+    let (now, before) = (members(&z, &tip), members(&z, &parent));
+    assert!(now.contains(&agree_up) && before.contains(&agree_up));
+    assert!(!now.contains(&agree_down) && !before.contains(&agree_down));
+}
+
+#[test]
+fn rules_check_refuses_prober_set_height_below_score_height() {
+    let ok = |r: Value| Config::from_rules(&r, DIFF).check_params().is_ok();
+    assert!(ok(json!({ "proberSetHeight": 10, "scoreHeight": 10 })));
+    assert!(ok(json!({ "proberSetHeight": 10, "scoreHeight": 5 })));
+    assert!(ok(json!({ "scoreHeight": 5 })));
+    assert!(ok(json!({})));
+    assert!(!ok(json!({ "proberSetHeight": 10, "scoreHeight": 11 })), "start value 0.7 between the two heights");
+    assert!(!ok(json!({ "proberSetHeight": 10 })), "no scoreHeight: the start value is always 0.7");
 }
