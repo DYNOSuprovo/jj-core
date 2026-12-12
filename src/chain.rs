@@ -122,6 +122,11 @@ pub fn work_enough_bytes(o: &[u8; 32], work: i64) -> bool {
 pub struct Config {
     pub difficulty: i64,
     pub probers: Vec<String>,
+    /// prober list changes by height (`proberSchedule`: [{ height, probers }]); the last entry at or below a height wins,
+    /// before the first entry `probers` applies
+    pub prober_schedule: Vec<(i64, Vec<String>)>,
+    /// from this height on, probe results update scores once per block, with the median over probers (`proberSetHeight`)
+    pub prober_set_height: Option<i64>,
     pub timed_height: Option<i64>,
     pub block_time: Option<f64>,
     pub window: Option<usize>,
@@ -174,6 +179,16 @@ impl Config {
             state_depth: k.get("stateDepth").and_then(|v| v.as_f64()).map(|x| x as i64),
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
+            prober_schedule: {
+                let mut l: Vec<(i64, Vec<String>)> = k.get("proberSchedule").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|e| {
+                    let h = e.get("height").and_then(|v| v.as_i64())?;
+                    let p = e.get("probers").and_then(|v| v.as_array())?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                    Some((h, p))
+                }).collect()).unwrap_or_default();
+                l.sort_by_key(|(h, _)| *h);
+                l
+            },
+            prober_set_height: height("proberSetHeight"),
         }
     }
 }
@@ -192,6 +207,9 @@ pub struct State {
     pub reward_address: BTreeMap<String, String>,
     pub names: BTreeMap<String, Name>,
     pub height: i64,
+    /// from `proberSetHeight` on: probe results of the block being applied, (work kind, node) -> (prober -> success); folded into
+    /// `score` at the end of the block (median over probers) and then cleared
+    pub pending_probes: BTreeMap<(String, String), BTreeMap<String, bool>>,
 }
 impl State {
     pub fn empty() -> State {
@@ -273,6 +291,25 @@ pub fn tx_fee(t: &Value) -> i64 {
 }
 
 /// Applies a tx to the state. None if ok, otherwise the error name.
+/// the probers allowed at a height: the last `proberSchedule` entry at or below it, otherwise `probers`
+pub fn probers_at(config: &Config, height: i64) -> &[String] {
+    config.prober_schedule.iter().rev().find(|(h, _)| *h <= height).map(|(_, p)| p.as_slice()).unwrap_or(&config.probers)
+}
+fn median_probes(config: &Config, height: i64) -> bool { config.prober_set_height.map(|h| height >= h).unwrap_or(false) }
+/// end of a block (from `proberSetHeight` on): each (work kind, node) probed in the block gets one score update with the median
+/// result over the probers that reported it. Results are 0/1; with an even count the lower of the two middle values is taken,
+/// so a tie never raises a score. Iteration is over sorted maps: the result does not depend on tx order.
+pub fn finish_probes(d: &mut State, config: &Config) {
+    if !median_probes(config, d.height) { return; }
+    let first_ = if config.score_height.map(|b| d.height >= b).unwrap_or(false) { 0.5 } else { 0.7 };
+    for ((work, node), results) in std::mem::take(&mut d.pending_probes) {
+        let mut v: Vec<bool> = results.into_values().collect();
+        v.sort();
+        let median = v[(v.len() - 1) / 2];
+        let p = d.score.entry(work).or_default().entry(node).or_insert(first_);
+        *p = *p * 0.9 + if median { 0.1 } else { 0.0 };
+    }
+}
 pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static str> {
     let t = match t.as_object() { Some(t) => t, None => return Some("sig") };
     let strict = fee_on(d, config);
@@ -307,13 +344,18 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             *d.balance.entry(js_key(t.get("al"))).or_insert(0) += amount;
         }
         Some("deneme") => {
-            if !config.probers.contains(&from_) { return Some("unauthorized"); }
+            if !probers_at(config, d.height).contains(&from_) { return Some("unauthorized"); }
             let work = match text(t.get("is")) { Some(i) if d.score.contains_key(i) => i.to_string(), _ => return Some("work") };
             if strict && (!text(t.get("dugum")).map(is_address).unwrap_or(false) || !t.get("basari").map(|v| v.is_boolean()).unwrap_or(false)) { return Some("format"); }
-            let first_ = if config.score_height.map(|b| d.height >= b).unwrap_or(false) { 0.5 } else { 0.7 };
-            let success = if js_valid(t.get("basari")) { 0.1 } else { 0.0 };
-            let p = d.score.get_mut(&work).unwrap().entry(js_key(t.get("dugum"))).or_insert(first_);
-            *p = *p * 0.9 + success;
+            if median_probes(config, d.height) {
+                // recorded now, folded into the score once at the end of the block (finish_probes); one result per prober
+                d.pending_probes.entry((work, js_key(t.get("dugum")))).or_default().insert(from_.clone(), js_valid(t.get("basari")));
+            } else {
+                let first_ = if config.score_height.map(|b| d.height >= b).unwrap_or(false) { 0.5 } else { 0.7 };
+                let success = if js_valid(t.get("basari")) { 0.1 } else { 0.0 };
+                let p = d.score.get_mut(&work).unwrap().entry(js_key(t.get("dugum"))).or_insert(first_);
+                *p = *p * 0.9 + success;
+            }
         }
         Some("bag") => {
             let reward = match text(t.get("odul")) { Some(o) if is_address(o) => o.to_string(), _ => return Some("reward") };
@@ -537,6 +579,7 @@ impl Chain {
             if let Some(r) = apply_tx(&mut d, t, &self.config) { return Err(tx_name(r)); }
             fees += tx_fee(t);
         }
+        finish_probes(&mut d, &self.config);
         let miner = js_key(b.get("kazan"));
         let correct = compute_payouts(&before, height_field, &miner, fees);
         let written: Option<BTreeMap<String, i64>> = b.get("odeme").and_then(|o| o.as_object()).map(|o| o.iter().filter_map(|(k, v)| full(Some(v)).map(|m| (k.clone(), m))).collect());

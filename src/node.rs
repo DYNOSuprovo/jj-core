@@ -604,7 +604,7 @@ impl Node {
     // ---- site, mailbox, mail: content arrives signed by a wallet; the node stores it, spreads it to peers, serves it on request
     /// Ok(None): stored · Ok(Some(missing)): files missing, must be downloaded first · Err: reason
     fn site_quota(&self, owner: &str, height: usize) -> bool {
-        if self.z.config.probers.iter().any(|d| d == owner) { return true; }
+        if crate::chain::probers_at(&self.z.config, self.height()).iter().any(|d| d == owner) { return true; }
         let (d, height_) = (self.z.state(), self.height());
         let share = ((height + SITE_ALLOWANCE - 1) / SITE_ALLOWANCE).max(1) as i64;
         let named = d.names.values().any(|k| k.owner == owner && k.expiry >= height_);
@@ -1321,6 +1321,7 @@ pub fn run(o: HashMap<String, String>) {
     if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); std::process::exit(3); } }
     let mut config = Config::from_rules(&rules, difficulty);
     if let Some(d) = o.get("prober") { config.probers.insert(0, d.clone()); }
+    if rules.get("finalityMembers").is_some() { println!("{} {} WARNING: finalityMembers in rules.json has no effect (finality members come from probe scores)", clock_text(), name); }
     if number("score-height", 0) != 0 { config.score_height = Some(number("score-height", 0)); }
     let finality_min = if number("finality-min", 0) != 0 { number("finality-min", 0) } else { rules.get("finalityMin").and_then(|v| v.as_i64()).filter(|&x| x != 0).unwrap_or(3) } as usize;
 
