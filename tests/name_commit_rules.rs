@@ -578,6 +578,27 @@ fn commitment_while_taken_burns_after_grace() {
     invariant_fees(&d, 2 * MIN_FEE);
 }
 
+// ---------------------------------------------------------------- 16b. an ambush written while the name was owned burns even when the name changes hands
+#[test]
+fn commitment_while_taken_burns_when_someone_else_registers_later() {
+    let (a, x, y) = (acct(1), acct(2), acct(3));
+    let c = on();
+    let mut d = alice_registered(&a, &[&x, &y]);
+    d.height = E + G - 5;                                                          // alice is still in grace: X lies in wait
+    assert_eq!(apply_tx(&mut d, &commit(&x, "alice", S2, P, 0), &c), None);
+    d.height = E + G + 1;                                                          // grace over: Y commits fairly
+    assert_eq!(apply_tx(&mut d, &commit(&y, "alice", S3, P, 0), &c), None);
+    d.height = E + G + 4;
+    assert_eq!(apply_tx(&mut d, &reveal(&y, "alice", S3, 1), &c), None);          // Y registers: reg > X's commitment height
+    assert_eq!(owner_any(&d, "alice"), y.address.as_str());
+    assert!(d.names["alice"].prev_end >= E + G - 5, "the previous ownership covered X's commitment");
+    d.height = E + G + 5;
+    let supply = d.supply;
+    assert_eq!(apply_tx(&mut d, &reveal(&x, "alice", S2, 1), &c), None, "valid");
+    assert_eq!((d.supply, bal(&d, &x)), (supply - P, 10 * UNIT - MIN_FEE - P), "an ambush is not a lost race: burned");
+    assert_eq!(owner_any(&d, "alice"), y.address.as_str());
+}
+
 // ---------------------------------------------------------------- 17. refund only for an honestly lost race with a sufficient deposit
 #[test]
 fn refund_only_for_honest_lost_race() {

@@ -507,7 +507,8 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
 ///   than this block (at height c). Then, with price P and deposit D (the commitment is used in every valid case):
 ///   - taken by the sender: a renewal paid from the deposit (shortfall from the balance, excess refunded), from the old expiry;
 ///   - taken by someone else: valid, the name does not change. D is refunded only for an honestly lost race: the current ownership was
-///     registered after the commitment (reg > c) and D >= ceil(P * nameDepositBps / 10000); otherwise D is burned;
+///     registered after the commitment while the name was free at it (prev_end < c < reg) and D >= ceil(P * nameDepositBps / 10000);
+///     otherwise D is burned;
 ///   - free now, but not free at c (`name_free_at`): valid, nothing is registered, D is burned (no pre-committing to a name that is taken);
 ///   - free now and at c: D >= ceil(P * nameDepositBps / 10000) (else `deposit-low`, commitment stays unused); D counts toward P, P - D is paid
 ///     from the balance, excess refunded, P burned; reg = this height, prev_end = end of the previous ownership (-1 if none).
@@ -531,7 +532,11 @@ fn name_reveal(d: &mut State, t: &Map<String, Value>, config: &Config, from_: &s
     let (c, deposit) = match d.commits.get(&key) { Some(x) if !x.used && ages.contains(&(h - x.height)) => (x.height, x.deposit), _ => return Some("name-commit") };
     let least = min_name_deposit(price, config.param("nameDepositBps", h));
     if taken && !mine {
-        let lost_race = log.as_ref().unwrap().reg > c && deposit >= least;
+        // honestly lost: the name was free at the commitment (the previous ownership had ended, prev_end < c) and someone else
+        // registered it afterwards (c < reg). A commitment written while the name was owned is an ambush and burns, even when the
+        // name later changed hands.
+        let k = log.as_ref().unwrap();
+        let lost_race = k.prev_end < c && c < k.reg && deposit >= least;
         if lost_race { *d.balance.entry(from_.to_string()).or_insert(0) += deposit; } else { d.supply -= deposit; }
     } else if !taken && !name_free_at(log.as_ref(), config, c, h) {
         d.supply -= deposit;
