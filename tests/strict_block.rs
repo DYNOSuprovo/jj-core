@@ -14,7 +14,7 @@ fn block(z: &Chain, edit: impl Fn(&mut Value)) -> Value {
     let miner = account_from_seed([3; 32]).address;
     let parent = z.tip.clone();
     let height = z.height_[&parent] + 1;
-    let payouts: Map<String, Value> = payouts_sorted(&z.states[&parent], height, &miner, 0).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[&parent], &z.config, height, &miner, 0).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": [], "odeme": Value::Object(payouts), "nonce": 0 });
     edit(&mut b);
     find_work(&mut b, None, z.config.difficulty, 0, u64::MAX).expect("pow");

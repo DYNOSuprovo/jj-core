@@ -519,7 +519,7 @@ impl Node {
     // ---- block finality: working nodes (message score above the threshold) sign every new block; a block is finalized once more than two thirds have signed
     fn members(&self, h: &str) -> Vec<String> {
         let d = match self.z.blocks.get(h).and_then(|b| self.z.states.get(&b.prev)) { Some(d) => d, None => return Vec::new() };
-        let u: Vec<String> = d.score.get("mesaj").map(|m| m.iter().filter(|(_, p)| **p >= THRESHOLD).map(|(a, _)| a.clone()).collect()).unwrap_or_default();
+        let u: Vec<String> = crate::chain::scores(d, &self.z.config, "mesaj").into_iter().filter(|(_, p)| *p >= THRESHOLD).map(|(a, _)| a).collect();
         if u.len() >= self.finality_min { u } else { Vec::new() }
     }
     fn finality_check(&mut self, h: &String) {
@@ -646,7 +646,7 @@ impl Node {
     // ---- site, mailbox, mail: content arrives signed by a wallet; the node stores it, spreads it to peers, serves it on request
     /// Ok(None): stored · Ok(Some(missing)): files missing, must be downloaded first · Err: reason
     fn site_quota(&self, owner: &str, height: usize) -> bool {
-        if self.z.config.probers.iter().any(|d| d == owner) { return true; }
+        if crate::chain::probers_at(&self.z.config, self.height()).iter().any(|d| d == owner) { return true; }
         let (d, height_) = (self.z.state(), self.height());
         let share = ((height + SITE_ALLOWANCE - 1) / SITE_ALLOWANCE).max(1) as i64;
         let named = d.names.values().any(|k| k.owner == owner && name_taken(k, &self.z.config, height_));
@@ -946,7 +946,7 @@ impl Node {
             (_, "/confirmed") => j(200, json!({ "yukseklik": self.z.finalized_height, "bakiye": self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|d| balance_json(d)) })),
             (_, "/status") => {
                 let d = self.z.state();
-                let score: Map<String, Value> = d.score.iter().map(|(work, m)| (work.clone(), Value::Object(m.iter().map(|(a, p)| (a.clone(), json!(p))).collect()))).collect();
+                let score: Map<String, Value> = crate::chain::all_scores(d, &self.z.config).into_iter().map(|(work, m)| (work, Value::Object(m.into_iter().map(|(a, p)| (a, json!(p))).collect()))).collect();
                 let required = if self.z.timed(height_ + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
                 let final_reward = self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|k| k.balance.get(&self.reward).copied().unwrap_or(0));
                 j(200, json!({ "ad": self.name, "tur": "rust", "adres": self.identity.address, "tepe": self.z.tip, "yukseklik": height_, "kazdigi": self.mined, "arz": d.supply, "bakiye": balance_json(d), "puan": score,
@@ -1411,9 +1411,10 @@ pub fn run(o: HashMap<String, String>) {
     let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); std::process::exit(3); } }
     let mut config = Config::from_rules(&rules, difficulty);
-    if let Err(e) = config.check_params() { println!("{} {} RULES INVALID: {}", clock_text(), name, e); std::process::exit(3); }
     if let Some(d) = o.get("prober") { config.probers.insert(0, d.clone()); }
+    if rules.get("finalityMembers").is_some() { println!("{} {} WARNING: finalityMembers in rules.json has no effect (finality members come from probe scores)", clock_text(), name); }
     if number("score-height", 0) != 0 { config.score_height = Some(number("score-height", 0)); }
+    if let Err(e) = config.check_params() { println!("{} {} RULES INVALID: {}", clock_text(), name, e); std::process::exit(3); }
     let finality_min = if number("finality-min", 0) != 0 { number("finality-min", 0) } else { rules.get("finalityMin").and_then(|v| v.as_i64()).filter(|&x| x != 0).unwrap_or(3) } as usize;
 
     // wallet gateway key: renewed at each start and written to the data dir. Only the wallet window on this computer reads it; sites cannot.

@@ -26,7 +26,7 @@ fn main() {
     let d = z.state();
     let output = json!({
         "tepe": z.tip, "yukseklik": z.height_[&z.tip], "toplamIs": z.work[&z.tip], "kabul": accept, "ret": ret,
-        "arz": d.supply, "bakiye": d.balance, "sira": d.seq, "odulAdres": d.reward_address, "puan": d.score,
+        "arz": d.supply, "bakiye": d.balance, "sira": d.seq, "odulAdres": d.reward_address, "puan": jj_core::chain::all_scores(d, &z.config),
         "isimler": d.names.iter().map(|(k, v)| (k.clone(), json!({ "sahip": v.owner, "bitis": v.expiry }))).collect::<BTreeMap<_, _>>(),
     });
     std::fs::write(&a[3], serde_json::to_string(&output).unwrap()).expect("could not write output");

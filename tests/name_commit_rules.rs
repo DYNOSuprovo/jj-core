@@ -37,7 +37,7 @@ fn key(a: &Account, name: &str, salt: &str) -> (String, String) { (a.address.clo
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
     let height = z.height_[parent] + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
-    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
     b.insert("yukseklik".into(), json!(height));
     b.insert("onceki".into(), json!(parent));
@@ -576,6 +576,27 @@ fn commitment_while_taken_burns_after_grace() {
     assert_eq!((d.supply, bal(&d, &b)), (supply - 3 * UNIT, 10 * UNIT - MIN_FEE - 3 * UNIT), "deposit burned");
     assert!(d.commits[&key(&b, "alice", S2)].used);
     invariant_fees(&d, 2 * MIN_FEE);
+}
+
+// ---------------------------------------------------------------- 16b. an ambush written while the name was owned burns even when the name changes hands
+#[test]
+fn commitment_while_taken_burns_when_someone_else_registers_later() {
+    let (a, x, y) = (acct(1), acct(2), acct(3));
+    let c = on();
+    let mut d = alice_registered(&a, &[&x, &y]);
+    d.height = E + G - 5;                                                          // alice is still in grace: X lies in wait
+    assert_eq!(apply_tx(&mut d, &commit(&x, "alice", S2, P, 0), &c), None);
+    d.height = E + G + 1;                                                          // grace over: Y commits fairly
+    assert_eq!(apply_tx(&mut d, &commit(&y, "alice", S3, P, 0), &c), None);
+    d.height = E + G + 4;
+    assert_eq!(apply_tx(&mut d, &reveal(&y, "alice", S3, 1), &c), None);          // Y registers: reg > X's commitment height
+    assert_eq!(owner_any(&d, "alice"), y.address.as_str());
+    assert!(d.names["alice"].prev_end >= E + G - 5, "the previous ownership covered X's commitment");
+    d.height = E + G + 5;
+    let supply = d.supply;
+    assert_eq!(apply_tx(&mut d, &reveal(&x, "alice", S2, 1), &c), None, "valid");
+    assert_eq!((d.supply, bal(&d, &x)), (supply - P, 10 * UNIT - MIN_FEE - P), "an ambush is not a lost race: burned");
+    assert_eq!(owner_any(&d, "alice"), y.address.as_str());
 }
 
 // ---------------------------------------------------------------- 17. refund only for an honestly lost race with a sufficient deposit

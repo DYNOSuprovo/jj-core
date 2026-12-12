@@ -1,0 +1,95 @@
+# cargo-fuzz project for jj-core (TEST-PLAN.md 3e, FEATURES.md "PR 4" fuzz targets).
+# NOT part of the main build: this directory is its own workspace (see [workspace] below) and the root Cargo.toml does not list it,
+# so `cargo build` / `cargo test` in the repository root never compile it. The fast stand-in that runs in normal CI is tests/fuzz_smoke.rs.
+# Needs nightly Rust and cargo-fuzz (libFuzzer; Linux or WSL):
+#   cargo install cargo-fuzz
+#   cd fuzz && cargo +nightly fuzz list
+#   cargo +nightly fuzz run read_address -- -max_total_time=60          (short run, as in CI)
+#   cargo +nightly fuzz run add_block -- -max_total_time=3600 -rss_limit_mb=2048   (long run, by hand)
+# A crash input lands in fuzz/artifacts/<target>/; turn it into a fixed test under tests/ (rule of TEST-PLAN.md 3e).
+[package]
+name = "jj-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = { version = "1", features = ["preserve_order"] }
+hex = "0.4"
+
+[dependencies.jj-core]
+path = ".."
+
+# its own workspace root: never a member of the main build
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "apply_tx"
+path = "fuzz_targets/apply_tx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "add_block"
+path = "fuzz_targets/add_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verify_site"
+path = "fuzz_targets/verify_site.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bind_decode"
+path = "fuzz_targets/bind_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "read_address"
+path = "fuzz_targets/read_address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_percent"
+path = "fuzz_targets/parse_percent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "base64_decode"
+path = "fuzz_targets/base64_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_keystore"
+path = "fuzz_targets/open_keystore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_envelope"
+path = "fuzz_targets/open_envelope.rs"
+test = false
+doc = false
+bench = false

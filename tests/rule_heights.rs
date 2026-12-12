@@ -27,7 +27,7 @@ fn block_on(z: &Chain, parent: &str, miner: &str, timed: bool, time: i64) -> Val
     let height = z.height_[parent] + 1;
     let txs: Vec<Value> = vec![];
     let fees: i64 = txs.iter().map(tx_fee).sum();
-    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
     b.insert("yukseklik".into(), json!(height));
     b.insert("onceki".into(), json!(parent));
@@ -90,7 +90,7 @@ fn score_height_changes_first_probe_score() {
     for (h, first) in [(9, 0.7f64), (10, 0.5f64)] {
         let mut d = state_with(h, &[]);
         assert_eq!(apply_tx(&mut d, &probe, &cfg), None);
-        let score = d.score["site"][&node.address];
+        let score = jj_core::chain::scores(&d, &cfg, "site")[&node.address];
         assert!((score - (first * 0.9 + 0.1)).abs() < 1e-12, "height {h}: score {score}");
     }
     // consequence: before H one successful probe already crosses THRESHOLD (0.6): 0.73; from H it does not: 0.55

@@ -148,6 +148,12 @@ pub fn work_enough_bytes(o: &[u8; 32], work: i64) -> bool {
 pub struct Config {
     pub difficulty: i64,
     pub probers: Vec<String>,
+    /// prober list changes by height (`proberSchedule`: [{ height, probers }]); the last entry at or below a height wins,
+    /// before the first entry `probers` applies
+    pub prober_schedule: Vec<(i64, Vec<String>)>,
+    /// from this height on every prober has its own score column per (work kind, node) and the effective score is the median
+    /// over the columns of the probers allowed at the height (`proberSetHeight`; see `scores`)
+    pub prober_set_height: Option<i64>,
     pub timed_height: Option<i64>,
     pub block_time: Option<f64>,
     pub window: Option<usize>,
@@ -238,6 +244,16 @@ impl Config {
             state_depth: k.get("stateDepth").and_then(|v| v.as_f64()).map(|x| x as i64),
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
+            prober_schedule: {
+                let mut l: Vec<(i64, Vec<String>)> = k.get("proberSchedule").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|e| {
+                    let h = e.get("height").and_then(|v| v.as_i64())?;
+                    let p = e.get("probers").and_then(|v| v.as_array())?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                    Some((h, p))
+                }).collect()).unwrap_or_default();
+                l.sort_by_key(|(h, _)| *h);
+                l
+            },
+            prober_set_height: height("proberSetHeight"),
             name_commit_height: height("nameCommitHeight"),
             block_limit_height: height("blockLimitHeight"),
             strict_block_height: height("strictBlockHeight"),
@@ -270,6 +286,11 @@ impl Config {
         let all = |name: &'static str| -> Vec<i64> { std::iter::once(PARAMS.iter().find(|p| p.0 == name).unwrap().1).chain(self.params.iter().filter_map(|(_, m)| m.get(name).and_then(|v| v.as_i64()))).collect() };
         let (n_max, g_min) = (all("nameCommitMaxAge").into_iter().max().unwrap(), all("nameGraceBlocks").into_iter().min().unwrap());
         if n_max >= g_min { return Err(format!("params: every nameCommitMaxAge (largest {}) must be below every nameGraceBlocks (smallest {})", n_max, g_min)); }
+        // per-prober columns need a start value below THRESHOLD: before `scoreHeight` it is 0.7, and the probers that have not
+        // reported a node would alone count it as a member (see `scores`)
+        if let Some(p) = self.prober_set_height {
+            if !self.score_height.map(|s| s <= p).unwrap_or(false) { return Err(format!("proberSetHeight {} needs scoreHeight at or below it", p)); }
+        }
         Ok(())
     }
 }
@@ -324,6 +345,10 @@ pub struct State {
     pub reward_address: BTreeMap<String, String>,
     pub names: BTreeMap<String, Name>,
     pub height: i64,
+    /// from `proberSetHeight` on: one score column per prober, work kind -> node -> prober -> score. Each probe tx updates only the
+    /// column of its own prober. `score` then keeps only its work-kind keys (its values are moved here by `begin_block`).
+    /// Never read directly: the effective score comes from `scores`.
+    pub prober_score: BTreeMap<String, BTreeMap<String, BTreeMap<String, f64>>>,
     /// name commitments by (sender, hash); only filled from config.name_commit_height on. Supply = sum of balances + sum of locked deposits.
     /// Keyed by sender too: the hash covers the sender, so another sender's copy of a hash can never be revealed and must not block the owner's commitment.
     pub commits: BTreeMap<(String, String), Commit>,
@@ -423,6 +448,90 @@ pub fn tx_fee(t: &Value) -> i64 {
 }
 
 /// Applies a tx to the state. None if ok, otherwise the error name.
+/// the probers allowed at a height: the last `proberSchedule` entry at or below it, otherwise `probers`
+pub fn probers_at(config: &Config, height: i64) -> &[String] {
+    config.prober_schedule.iter().rev().find(|(h, _)| *h <= height).map(|(_, p)| p.as_slice()).unwrap_or(&config.probers)
+}
+fn prober_columns(config: &Config, height: i64) -> bool { config.prober_set_height.map(|h| height >= h).unwrap_or(false) }
+/// score of a node no prober has reported yet: 0.5 from `scoreHeight` on, 0.7 before
+fn start_score(config: &Config, height: i64) -> f64 { if config.score_height.map(|b| height >= b).unwrap_or(false) { 0.5 } else { 0.7 } }
+/// the probers allowed at a height, sorted, each once (a key listed twice in the rules still counts once)
+fn prober_set(config: &Config, height: i64) -> std::collections::BTreeSet<&str> { probers_at(config, height).iter().map(|s| s.as_str()).collect() }
+
+/// The effective score of every node for a work kind, at the state's own height. This is the ONLY reader of scores: membership
+/// (finality members, reward split) and every API that shows a score go through it.
+/// - Before `proberSetHeight`: the single score map, as before.
+/// - From `proberSetHeight` on: for each node with a column of at least one prober allowed at the height, the median over the
+///   columns of ALL allowed probers; a prober that has not reported the node counts with the start value. With an even count the
+///   lower of the two middle values is taken. So fewer than half of the allowed probers can neither lift a node whose other
+///   columns are below THRESHOLD over it, nor pull a node whose other columns are at or above THRESHOLD under it.
+///   This needs a start value below THRESHOLD: with the old start value 0.7 the silent probers alone would count a node as a
+///   member, so `check_params` refuses `proberSetHeight` below `scoreHeight`.
+///   A prober that joins through `proberSchedule` starts from the effective score, not the start value (`begin_block`).
+///   With one prober the median of one value is that value itself: the result is bit for bit the old score.
+pub fn scores(d: &State, config: &Config, work: &str) -> BTreeMap<String, f64> {
+    if !prober_columns(config, d.height) { return d.score.get(work).cloned().unwrap_or_default(); }
+    median_scores(d, config, work, d.height)
+}
+/// the median rule of `scores`, with the prober set and start value of `height`
+fn median_scores(d: &State, config: &Config, work: &str, height: i64) -> BTreeMap<String, f64> {
+    let (probers, start) = (prober_set(config, height), start_score(config, height));
+    d.prober_score.get(work).map(|m| m.iter().filter_map(|(node, columns)| {
+        if !probers.iter().any(|q| columns.contains_key(*q)) { return None; }
+        let mut v: Vec<f64> = probers.iter().map(|q| columns.get(*q).copied().unwrap_or(start)).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        Some((node.clone(), v[(v.len() - 1) / 2]))
+    }).collect()).unwrap_or_default()
+}
+/// `scores` for every work kind (for APIs and state dumps)
+pub fn all_scores(d: &State, config: &Config) -> BTreeMap<String, BTreeMap<String, f64>> {
+    d.score.keys().map(|work| (work.clone(), scores(d, config, work))).collect()
+}
+/// Start of a block, after `d.height` is set and before its txs: probers that join at this height get a column.
+/// A joining prober's column, for every (work kind, node) that has a column, is the EFFECTIVE score of the previous height (all
+/// computed from the state before any joiner is added, so the order of joiners does not matter). Adding copies of the lower median
+/// to a list keeps its lower median, so at a join block no effective score and no membership changes; the new prober then moves
+/// only its own column through its own reports. (A prober that leaves is dropped from the count and pruned by `end_block`.)
+/// The first block from `proberSetHeight` on is the same rule with every allowed prober joining: the effective score of the
+/// previous height is the old single score, which then leaves `score` (only its work-kind keys stay).
+pub fn begin_block(d: &mut State, config: &Config) {
+    if !prober_columns(config, d.height) { return; }
+    let now = prober_set(config, d.height);
+    if !prober_columns(config, d.height - 1) {
+        if now.is_empty() { return; }
+        for (work, m) in d.score.iter_mut() {
+            for (node, p) in std::mem::take(m) {
+                let columns = d.prober_score.entry(work.clone()).or_default().entry(node).or_default();
+                for q in &now { columns.insert(q.to_string(), p); }
+            }
+        }
+        return;
+    }
+    let before = prober_set(config, d.height - 1);
+    let joined: Vec<&str> = now.difference(&before).copied().collect();
+    if joined.is_empty() { return; }
+    let works: Vec<String> = d.prober_score.keys().cloned().collect();
+    let seeds: Vec<(String, BTreeMap<String, f64>)> = works.into_iter().map(|w| { let e = median_scores(d, config, &w, d.height - 1); (w, e) }).collect();
+    for (work, effective) in seeds {
+        let m = d.prober_score.get_mut(&work).unwrap();
+        for (node, p) in effective {
+            let columns = m.get_mut(&node).unwrap();
+            for q in &joined { columns.insert(q.to_string(), p); }
+        }
+    }
+}
+/// End of a block (from `proberSetHeight` on): pruning. Columns of probers not allowed at this height are removed, and a node left
+/// without columns is removed. Both are invisible to `scores` at this height (it ignores such columns and such nodes); they keep the
+/// state from growing with every prober that ever existed (a prober that rejoins gets a fresh column from `begin_block`). Nodes are not pruned otherwise: the chain has no notion of a node leaving, and before `proberSetHeight` every probed
+/// node stays in the state too; growth is (nodes probed) x (work kinds) x (allowed probers), and only allowed probers add entries.
+/// Deterministic: it depends only on the state, the height and the rules; states are cloned per block, so a reorg replays it.
+pub fn end_block(d: &mut State, config: &Config) {
+    if !prober_columns(config, d.height) { return; }
+    let probers = prober_set(config, d.height);
+    for m in d.prober_score.values_mut() {
+        m.retain(|_, columns| { columns.retain(|q, _| probers.contains(q.as_str())); !columns.is_empty() });
+    }
+}
 /// strict block form (from `strictBlockHeight`): only the fields the block hash covers, with exact types
 fn strict_block_ok(b: &Value, timed: bool) -> bool {
     const UNTIMED: [&str; 8] = ["hash", "yukseklik", "onceki", "kazan", "zorluk", "txler", "odeme", "nonce"];
@@ -470,12 +579,17 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             *d.balance.entry(js_key(t.get("al"))).or_insert(0) += amount;
         }
         Some("deneme") => {
-            if !config.probers.contains(&from_) { return Some("unauthorized"); }
+            if !probers_at(config, d.height).contains(&from_) { return Some("unauthorized"); }
             let work = match text(t.get("is")) { Some(i) if d.score.contains_key(i) => i.to_string(), _ => return Some("work") };
             if strict && (!text(t.get("dugum")).map(is_address).unwrap_or(false) || !t.get("basari").map(|v| v.is_boolean()).unwrap_or(false)) { return Some("format"); }
-            let first_ = if config.score_height.map(|b| d.height >= b).unwrap_or(false) { 0.5 } else { 0.7 };
+            let first_ = start_score(config, d.height);
             let success = if js_valid(t.get("basari")) { 0.1 } else { 0.0 };
-            let p = d.score.get_mut(&work).unwrap().entry(js_key(t.get("dugum"))).or_insert(first_);
+            // the same update in both cases (same operations in the same order); from `proberSetHeight` on it goes to the prober's own column
+            let p = if prober_columns(config, d.height) {
+                d.prober_score.entry(work).or_default().entry(js_key(t.get("dugum"))).or_default().entry(from_.clone()).or_insert(first_)
+            } else {
+                d.score.get_mut(&work).unwrap().entry(js_key(t.get("dugum"))).or_insert(first_)
+            };
             *p = *p * 0.9 + success;
         }
         Some("bag") => {
@@ -530,7 +644,8 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
 ///   than this block (at height c). Then, with price P and deposit D (the commitment is used in every valid case):
 ///   - taken by the sender: a renewal paid from the deposit (shortfall from the balance, excess refunded), from the old expiry;
 ///   - taken by someone else: valid, the name does not change. D is refunded only for an honestly lost race: the current ownership was
-///     registered after the commitment (reg > c) and D >= ceil(P * nameDepositBps / 10000); otherwise D is burned;
+///     registered after the commitment while the name was free at it (prev_end < c < reg) and D >= ceil(P * nameDepositBps / 10000);
+///     otherwise D is burned;
 ///   - free now, but not free at c (`name_free_at`): valid, nothing is registered, D is burned (no pre-committing to a name that is taken);
 ///   - free now and at c: D >= ceil(P * nameDepositBps / 10000) (else `deposit-low`, commitment stays unused); D counts toward P, P - D is paid
 ///     from the balance, excess refunded, P burned; reg = this height, prev_end = end of the previous ownership (-1 if none).
@@ -554,7 +669,11 @@ fn name_reveal(d: &mut State, t: &Map<String, Value>, config: &Config, from_: &s
     let (c, deposit) = match d.commits.get(&key) { Some(x) if !x.used && ages.contains(&(h - x.height)) => (x.height, x.deposit), _ => return Some("name-commit") };
     let least = min_name_deposit(price, config.param("nameDepositBps", h));
     if taken && !mine {
-        let lost_race = log.as_ref().unwrap().reg > c && deposit >= least;
+        // honestly lost: the name was free at the commitment (the previous ownership had ended, prev_end < c) and someone else
+        // registered it afterwards (c < reg). A commitment written while the name was owned is an ambush and burns, even when the
+        // name later changed hands.
+        let k = log.as_ref().unwrap();
+        let lost_race = k.prev_end < c && c < k.reg && deposit >= least;
         if lost_race { *d.balance.entry(from_.to_string()).or_insert(0) += deposit; } else { d.supply -= deposit; }
     } else if !taken && !name_free_at(log.as_ref(), config, c, h) {
         d.supply -= deposit;
@@ -589,7 +708,7 @@ fn name_commit_block_end(d: &mut State, max_age: i64) {
 
 /// The block's payout list, in the order the original JavaScript prototype writes it (work kinds in order, addresses in order within each kind, miner last).
 /// The block hash includes the list in written order; this order is used when building a block.
-pub fn payouts_sorted(d: &State, height_field: i64, miner: &str, fees: i64) -> Vec<(String, i64)> {
+pub fn payouts_sorted(d: &State, config: &Config, height_field: i64, miner: &str, fees: i64) -> Vec<(String, i64)> {
     fn add(paid: &mut Vec<(String, i64)>, to: &str, m: i64) {
         match paid.iter_mut().find(|(k, _)| k == to) { Some(x) => x.1 += m, None => paid.push((to.to_string(), m)) }
     }
@@ -597,14 +716,14 @@ pub fn payouts_sorted(d: &State, height_field: i64, miner: &str, fees: i64) -> V
     let mut paid: Vec<(String, i64)> = Vec::new();
     let mut given = 0f64;
     for (work, per_ten_thousand) in SHARE {
-        let quota: Vec<(&String, f64)> = d.score.get(work).map(|m| m.iter().filter(|(_, &p)| p >= THRESHOLD).map(|(a, &p)| (a, p)).collect()).unwrap_or_default();
+        let quota: Vec<(String, f64)> = scores(d, config, work).into_iter().filter(|(_, p)| *p >= THRESHOLD).collect();
         let p_sum = quota.iter().fold(0f64, |s, (_, p)| s + p);
         let pool = (total * per_ten_thousand / 10000.0).floor();
         if p_sum == 0.0 { continue; }
         for (address, p) in quota {
             let m = (pool * p / p_sum).floor();
             if m != 0.0 {
-                let to = d.reward_address.get(address).filter(|s| !s.is_empty()).unwrap_or(address);
+                let to = d.reward_address.get(&address).filter(|s| !s.is_empty()).unwrap_or(&address);
                 add(&mut paid, to, m as i64);
                 given += m;
             }
@@ -614,8 +733,8 @@ pub fn payouts_sorted(d: &State, height_field: i64, miner: &str, fees: i64) -> V
     paid
 }
 /// The same list, sorted by address (for verification: order does not matter)
-pub fn compute_payouts(d: &State, height_field: i64, miner: &str, fees: i64) -> BTreeMap<String, i64> {
-    payouts_sorted(d, height_field, miner, fees).into_iter().collect()
+pub fn compute_payouts(d: &State, config: &Config, height_field: i64, miner: &str, fees: i64) -> BTreeMap<String, i64> {
+    payouts_sorted(d, config, height_field, miner, fees).into_iter().collect()
 }
 
 /// The hashed text of a block: JSON.stringify({ y, o, k, n, z, t: signatures, d: payouts, s: time, i: work }); missing fields are not written.
@@ -775,14 +894,16 @@ impl Chain {
         }
         let mut d = (*before).clone();
         d.height = height_field;
+        begin_block(&mut d, &self.config);
         let mut fees = 0i64;
         let empty = Vec::new();
         for t in b.get("txler").and_then(|t| t.as_array()).unwrap_or(&empty) {
             if let Some(r) = apply_tx(&mut d, t, &self.config) { return Err(tx_name(r)); }
             fees += tx_fee(t);
         }
+        end_block(&mut d, &self.config);
         let miner = js_key(b.get("kazan"));
-        let correct = compute_payouts(&before, height_field, &miner, fees);
+        let correct = compute_payouts(&before, &self.config, height_field, &miner, fees);
         let written: Option<BTreeMap<String, i64>> = b.get("odeme").and_then(|o| o.as_object()).map(|o| o.iter().filter_map(|(k, v)| full(Some(v)).map(|m| (k.clone(), m))).collect());
         if written.as_ref() != Some(&correct) || b.get("odeme").and_then(|o| o.as_object()).map(|o| o.len()) != Some(correct.len()) { return Err("payouts"); }
         let mut printing = 0i64;
@@ -864,7 +985,8 @@ impl Chain {
         if stale {
             let mut d = self.state().clone();
             d.height = self.height_[&self.tip] + 1;
-                let config = &self.config;
+            let config = &self.config;
+            begin_block(&mut d, config);
             self.pending.retain(|x| apply_tx(&mut d, x, config).is_none());
             self.queue = Some((self.tip.clone(), self.pending.len(), d));
         }
@@ -945,12 +1067,13 @@ impl Chain {
         let height_field = self.height_[&self.tip] + 1;
         let mut d = self.state().clone();
         d.height = height_field;
+        begin_block(&mut d, &self.config);
         let (mut picked, mut fees) = (Vec::new(), 0i64);
         for t in fee_order(&self.pending) {
             if picked.len() >= limit_tx { break; }
             if apply_tx(&mut d, t, &self.config).is_none() { fees += tx_fee(t); picked.push(t.clone()); }
         }
-        let payouts: Map<String, Value> = payouts_sorted(self.state(), height_field, miner, fees).into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+        let payouts: Map<String, Value> = payouts_sorted(self.state(), &self.config, height_field, miner, fees).into_iter().map(|(k, v)| (k, Value::from(v))).collect();
         let mut b = Map::new();
         b.insert("yukseklik".into(), height_field.into());
         b.insert("onceki".into(), self.tip.clone().into());

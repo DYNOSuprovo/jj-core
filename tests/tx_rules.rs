@@ -20,7 +20,7 @@ fn para(a: &Account, to: &str, amount: Value, fee: Value, seq: i64) -> Value {
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
     let height = z.height_[parent] + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
-    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
     b.insert("yukseklik".into(), json!(height));
     b.insert("onceki".into(), json!(parent));
@@ -241,7 +241,7 @@ fn block_reward_and_halving_formula() {
     // the payout list of a block at a halving boundary (computed, not mined): reward + fees, all to the miner when no member qualifies
     let miner = acct(9).address;
     let mut want = BTreeMap::new(); want.insert(miner.clone(), 250_000_000 + 7);
-    assert_eq!(compute_payouts(&State::empty(), HALVING, &miner, 7), want);
+    assert_eq!(compute_payouts(&State::empty(), &Config::default(), HALVING, &miner, 7), want);
 
     // a real block must claim exactly the reward: one unit more, an extra payee or an empty list are rejected
     let (a, b) = (acct(1), acct(2));
