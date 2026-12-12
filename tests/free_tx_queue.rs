@@ -23,7 +23,7 @@ fn chain(rules: Value) -> Chain { Chain::new_(Config::from_rules(&rules, DIFF)) 
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
     let height = z.height_[parent] + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
-    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
     b.insert("yukseklik".into(), json!(height));
     b.insert("onceki".into(), json!(parent));
