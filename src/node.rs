@@ -9,7 +9,7 @@ use crate::services::{content_type_ok, read_address, write_address, base64_decod
 use crate::services::is_address;
 use crate::bridge::{bind_decode, is_bridge_name, is_owner, BridgeConfig};
 use crate::randomx::{work_value, Light};
-use crate::chain::{tx_fee, block_hash, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
+use crate::chain::{block_hash, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -916,19 +916,11 @@ impl Node {
             (true, "/finality") => { self.add_sig(b["ozet"].as_str().unwrap_or(""), b["adres"].as_str().unwrap_or(""), b["imza"].as_str().unwrap_or(""), sender); ok_() }
             (true, "/tx") => {
                 if self.strict() {
-                    // queue full: a new tx gets in only if it pays MORE than the cheapest in the queue (then the cheapest leaves). Validity is checked first: an invalid tx cannot push anyone out.
-                    if self.z.pending.len() >= QUEUE_LIMIT.load(Ordering::Relaxed) {
-                        if self.z.pending.iter().filter(|t| t["gon"] == b["tx"]["gon"]).count() >= QUEUE_PER_SENDER { return j(200, json!({ "sonuc": "queue-per-sender" })); }
-                        if self.z.cheapest_fee().map(|u| tx_fee(&b["tx"]) <= u).unwrap_or(true) { return j(200, json!({ "sonuc": "queue-full" })); }
-                        let r = self.z.add_tx(&b["tx"]);
-                        if r.is_none() {
-                            let leaving = self.z.remove_cheapest();
-                            if leaving.as_ref().map(|c| c["imza"] == b["tx"]["imza"]).unwrap_or(false) { return j(200, json!({ "sonuc": "queue-full" })); }
-                            self.broadcast("/tx", json!({ "tx": b["tx"] }), sender);
-                        }
-                        return j(200, json!({ "sonuc": r }));
-                    }
-                    if self.z.pending.iter().filter(|t| t["gon"] == b["tx"]["gon"]).count() >= QUEUE_PER_SENDER { return j(200, json!({ "sonuc": "queue-per-sender" })); }
+                    // queue policy (Chain::admit_tx): per-sender limit, free-record (bag) limits, and who leaves when the queue is full.
+                    // A paying tx first replaces the oldest free record; otherwise it must pay more than the cheapest queued tx.
+                    let r = self.z.admit_tx(&b["tx"], QUEUE_LIMIT.load(Ordering::Relaxed), QUEUE_PER_SENDER);
+                    if r.is_none() { self.broadcast("/tx", json!({ "tx": b["tx"] }), sender); }
+                    return j(200, json!({ "sonuc": r }));
                 }
                 let r = self.z.add_tx(&b["tx"]);
                 if r.is_none() { self.broadcast("/tx", json!({ "tx": b["tx"] }), sender); }
