@@ -337,3 +337,18 @@ at startup and leaves the old file in place:
 | `agImzaBoyu` | networkSigHeight |
 | `deneyiciler` | probers |
 | `ag` | network |
+
+## Block size
+
+From `blockLimitHeight` on, a block may hold at most 1000 transactions, and its size is at most 1,000,000 bytes. The size
+is the length in bytes of the block object as compact JSON:
+- no spaces;
+- object keys in the order the block carries them;
+- strings escaped as JSON requires, non-ASCII characters written as UTF-8 bytes (not `\u` escapes);
+- integers written in plain decimal.
+
+This is what `serde_json::Value::to_string` produces, and another implementation must produce the same bytes.
+
+From `strictBlockHeight` on, a block contains only the fields the block hash covers (plus, inside `txler`, transaction
+bodies, which their signatures cover). The measured bytes are therefore all hashed or signed content: a copy inflated with
+extra fields is rejected by the strict form before its size matters.

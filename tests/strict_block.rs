@@ -94,3 +94,22 @@ fn strict_form_starts_exactly_at_its_height() {
     b["ek"] = json!(1);
     assert_eq!(z.add_block(&b, i64::MAX), Err("format"), "from strictBlockHeight on it is not");
 }
+
+#[test]
+fn an_inflated_copy_arriving_first_does_not_block_the_original() {
+    // strict form: a copy with an extra field is rejected and leaves no trace under the block hash
+    let mut z = chain(json!({ "strictBlockHeight": 1 }));
+    let original = plain(&z);
+    let mut inflated = original.clone();
+    inflated["ek"] = json!("x".repeat(10_000));
+    assert_eq!(z.add_block(&inflated, i64::MAX), Err("format"));
+    assert!(!z.blocks.contains_key(original["hash"].as_str().unwrap()), "the rejected copy is not stored under the hash");
+    assert_eq!(z.add_block(&original, i64::MAX), Ok(()), "the honest copy is accepted afterwards");
+    // size limit only (before the strict form): an over-1 MB copy is rejected the same way
+    let mut z = chain(json!({ "blockLimitHeight": 1 }));
+    let original = plain(&z);
+    let mut inflated = original.clone();
+    inflated["ek"] = json!("x".repeat(1_100_000));
+    assert_eq!(z.add_block(&inflated, i64::MAX), Err("too-large"));
+    assert_eq!(z.add_block(&original, i64::MAX), Ok(()), "the honest copy is accepted afterwards");
+}
