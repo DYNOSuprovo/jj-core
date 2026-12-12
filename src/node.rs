@@ -7,7 +7,7 @@
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
 use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
-use crate::bridge::{bind_decode, is_bridge_name, is_owner, BridgeConfig};
+use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, BindState, BridgeConfig, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
 use crate::randomx::{work_value, Light};
 use crate::chain::{tx_fee, block_hash, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
@@ -250,7 +250,8 @@ fn wait_page(header: &str, description: &str) -> Reply {
     let body = format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"8\"><title>{b}</title><body style=\"margin:0;background:#1A0D2E;color:#e9e4f5;font:18px/1.7 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh\"><div style=\"max-width:32em;padding:2em;border-left:2px solid #7C3AED\"><h1 style=\"font-weight:300;margin:0 0 .5em\">{b}</h1><p style=\"color:#cfc8de\">{a}</p><p style=\"color:#8d86a0\">This page refreshes itself.</p></div></body>", b = header, a = description);
     Reply { code_: 404, kind: "text/html; charset=utf-8".into(), body: body.into_bytes(), extra: vec![("cache-control", "no-store".into())] }
 }
-enum Query { BlockKnown(String), StateKnown(String) }
+/// BindFresh(name, time): whether a binding record of that time could be taken (newer than the binding held and the last removal, not too old)
+enum Query { BlockKnown(String), StateKnown(String), BindFresh(String, i64) }
 enum Event {
     Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, response: mpsc::Sender<Reply> },
     Block { block: Value, sender: Option<String>, propagate: bool, response: Option<mpsc::Sender<Option<String>>> },
@@ -260,8 +261,10 @@ enum Event {
     Clock(i64),
     /// name bridge: verified bind record (signature and name owner checked in the calling thread)
     Bind { log: Value, owner: String, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
-    /// name bridge: the name's owner changed, the bind is dropped
+    /// name bridge: the name's owner changed (or it expired, or it is gone), the bind is dropped
     Unbind { name_: String, owner: String },
+    /// name bridge: result of a periodic re-check that did not drop the bind. ok: the owner was read and matched · !ok: the network could not be read
+    BindChecked { name_: String, owner: String, ok: bool },
     /// miner endpoint: current job for this reward address (None if the RandomX rule is not active)
     MiningJob { reward: String, response: mpsc::Sender<Option<Value>> },
     /// miner endpoint: the result found by the miner
@@ -294,7 +297,10 @@ fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, bod
 /// (a network request, so it runs in the requesting thread, not in the chain thread); the record is valid if the two match.
 fn apply_bind(main_: &mpsc::Sender<Event>, bridge: &BridgeConfig, log: &Value, sender: Option<String>) -> Reply {
     let binding = match bind_decode(log) { Ok(b) => b, Err(n) => return error(n) };
-    match is_owner(bridge, &binding.name_, &binding.signer) { Err("unreadable") => return j(503, json!({ "hata": "unreadable" })), Err(n) => return error(n), Ok(None) => return error("no-name"), Ok(Some(false)) => return error("not-owner"), Ok(Some(true)) => {} }
+    match check_owner(bridge, &binding.name_, &binding.signer) {
+        Err("unreadable") => return j(503, json!({ "hata": "unreadable" })), Err(n) => return error(n),
+        Ok(Verdict::NoName) => return error("no-name"), Ok(Verdict::Expired) => return error("expired"), Ok(Verdict::NotOwner) => return error("not-owner"), Ok(Verdict::Owner) => {}
+    }
     let owner = binding.signer.clone();
     let (g, a) = mpsc::channel();
     if main_.send(Event::Bind { log: log.clone(), owner, sender, response: g }).is_err() { return error("closed"); }
@@ -333,8 +339,9 @@ fn serve_block(main_: &mpsc::Sender<Event>, block: Value, sender: Option<String>
 // ---------------------------------------------------------------- node
 struct SiteRecord { manifest: Value, version: i64, files: Vec<SiteFile>, height: usize }
 struct MailboxRecord { manifest: Value, version: i64, stamp: Option<Value> }
-/// a name on another network bound to a JJ address (name bridge)
-struct BindRecord { log: Value, address: String, time_: i64, owner: String }
+/// a name on another network bound to a JJ address (name bridge). checked: time of the last successful verification (None: not verified since this start,
+/// e.g. reloaded from disk) · failures: consecutive re-checks that could not read the network (at bind_fail_limit the binding is suspended)
+struct BindRecord { log: Value, address: String, time_: i64, owner: String, checked: Option<i64>, failures: u32 }
 /// who: reconciliation id (short_id); nodes find each other's missing records by this number
 struct EnvelopeRecord { envelope: Value, time_: i64, stamp: Option<Value>, who: u64 }
 struct MailRecord { envelope: Value, time_: i64, stamp: Option<Value>, who: u64 }
@@ -366,6 +373,8 @@ struct Node {
     mailboxes: BTreeMap<String, MailboxRecord>, mails: HashMap<String, Vec<MailRecord>>, mail_seen: HashSet<String>, mail_bytes: usize,
     sites: BTreeMap<String, SiteRecord>, memory_files: HashMap<String, Vec<u8>>, pending_files: HashMap<String, (usize, i64, Option<String>)>, site_request: u64, file_hold: i64,
     binds: BTreeMap<String, BindRecord>, bridge_on: bool,
+    /// name bridge: per name, the time of its last removal (tombstone; a new record must be newer) · failed re-checks before suspension · max age of a new record (ms)
+    bind_tombs: BTreeMap<String, i64>, bind_fail_limit: u32, bind_max_age: i64,
     gateway_requests: Vec<GatewayRequest>, gateway_key: String, gateway_wait: i64,
     /// miner endpoint: issued jobs (no -> candidate block, for which tip, job sent to the miner) and the last job of each reward address
     mining_jobs: HashMap<u64, (Value, String, Value)>, mining_last: HashMap<String, (u64, usize, Instant)>, mining_counter: u64,
@@ -684,11 +693,21 @@ impl Node {
     /// Name bridge: stores and spreads a verified bind. A newer record for the same name replaces the old one.
     fn bind_put(&mut self, log: &Value, owner: &str, sender: Option<&str>, from_disk: bool) -> Result<(), &'static str> {
         let b = bind_decode(log)?;
-        if !from_disk && b.time_ > self.now_() + 600_000 { return Err("time"); }             // a future-dated record must not lock out later changes
-        if self.binds.get(&b.name_).map(|o| o.time_ >= b.time_).unwrap_or(false) { return Err("old-version"); }
+        // newer than the binding held and than the name's last removal (tombstone: an older public record cannot be replayed after an unbind);
+        // for records arriving now also: not dated in the future, not older than bind_max_age
+        bind_fresh(b.time_, self.binds.get(&b.name_).map(|o| o.time_), self.bind_tombs.get(&b.name_).copied(), if from_disk { None } else { Some((self.now_(), self.bind_max_age)) })?;
         if !from_disk { self.add("hizmet.jsonl", &json!({ "t": "bag", "kayit": log, "sahip": owner })); self.broadcast("/bind", json!({ "bag": log }), sender); self.write_(&format!("name bound {}", b.name_)); }
-        self.binds.insert(b.name_, BindRecord { log: log.clone(), address: b.address, time_: b.time_, owner: owner.to_string() });
+        let checked = if from_disk { None } else { Some(self.now_()) };           // a record arriving now was verified just before (apply_bind)
+        self.binds.insert(b.name_, BindRecord { log: log.clone(), address: b.address, time_: b.time_, owner: owner.to_string(), checked, failures: 0 });
         Ok(())
+    }
+    /// state of a held binding: Verified, Unverified (re-check failing, or not checked since this start) or Suspended
+    fn bind_state_of(&self, b: &BindRecord) -> BindState {
+        if b.failures == 0 && b.checked.is_none() { BindState::Unverified } else { bind_state(b.failures, self.bind_fail_limit) }
+    }
+    /// a binding that may be used (resolved, shown as a sender name): held and not suspended
+    fn bind_active(&self, name_: &str) -> Option<&BindRecord> {
+        self.binds.get(name_).filter(|b| self.bind_state_of(b) != BindState::Suspended)
     }
     fn envelope_count(&self) -> usize { self.envelopes.values().map(|l| l.len()).sum() }
     fn mail_count(&self) -> usize { self.mails.values().map(|l| l.len()).sum() }
@@ -713,7 +732,7 @@ impl Node {
     fn site_owner(&self, name: &str) -> Option<String> {
         if name.len() == 62 && name.starts_with("jj1") && name.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()) { return read_address(name); }
         if lower_hex(name, 88) { return Some(name.to_string()); }
-        if is_bridge_name(name) { return self.binds.get(name).map(|b| b.address.clone()); }           // a name on another network: the JJ address it is bound to
+        if is_bridge_name(name) { return self.bind_active(name).map(|b| b.address.clone()); }           // a name on another network: the JJ address it is bound to (not if suspended)
         self.z.state().names.get(name.strip_suffix(".jj").unwrap_or(name)).filter(|k| k.expiry >= self.height()).map(|k| k.owner.clone())
     }
     /// serves a site file to the browser. An empty path means index.html; an unknown path without an extension also goes to index.html (single-page sites)
@@ -1041,9 +1060,19 @@ impl Node {
                 let part = |pre: &str, height: usize| path_.strip_prefix(pre).filter(|x| lower_hex(x, height));
                 if let Some(h) = part("/block/", 64) { return match self.z.blocks.get(h) { Some(b) => j(200, b.value.clone()), None => none() }; }
                 if let Some(name_) = path_.strip_prefix("/bind/").filter(|i| is_bridge_name(i)) {
-                    return match self.binds.get(name_) { Some(b) => j(200, json!({ "isim": name_, "adres": b.address, "jj": write_address(&b.address), "zaman": b.time_, "sahip": b.owner })), None => none() };
+                    // durum: dogrulandi / dogrulanamiyor (re-check failing; still resolved) / askida (suspended: answered 503 without the address, sends are refused)
+                    // dogrulama: time of the last successful verification (ms; null if not verified since the node started). Between two re-checks
+                    // (--bind-renew, default 600 s) a transfer on the other network is not yet seen: an accepted window, see the re-check thread.
+                    return match self.binds.get(name_) {
+                        Some(b) => {
+                            let state = self.bind_state_of(b);
+                            let mut v = json!({ "isim": name_, "zaman": b.time_, "sahip": b.owner, "durum": state.code(), "dogrulama": b.checked, "basarisiz": b.failures });
+                            if state == BindState::Suspended { v["hata"] = json!("suspended"); j(503, v) } else { v["adres"] = json!(b.address); v["jj"] = json!(write_address(&b.address)); j(200, v) }
+                        }
+                        None => none(),
+                    };
                 }
-                if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
+                if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a && self.bind_state_of(b) != BindState::Suspended).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
                 if let Some(a) = part("/seq/", 88) { return j(200, json!({ "sira": self.seq(a) })); }
                 if let Some(own_hash) = part("/file/", 64) { return match self.read_file(own_hash) { Some(inner) => Reply { code_: 200, kind: "application/octet-stream".into(), body: inner, extra: vec![("access-control-allow-origin", "*".into())] }, None => none() }; }
                 if let Some(s) = part("/site/", 88) { return match self.sites.get(s) { Some(x) => j(200, json!({ "beyan": x.manifest })), None => none() }; }
@@ -1243,10 +1272,14 @@ pub fn run(o: HashMap<String, String>) {
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("cannot open port");
     let gateway_listener = TcpListener::bind(("127.0.0.1", port + 10)).ok();
     let ready = Arc::new(AtomicBool::new(false));
-    // name bridge: address for reading Ethereum (--eth-rpc). Without it the bridge is off; the node asks nowhere.
-    // --eth-rpc: Ethereum read address for .eth names
-    // --polygon-rpc: Polygon read address for Unstoppable Domains names (.polygon, .crypto, .x ...)
-    let read_url = |name: &str| o.get(name).filter(|u| u.starts_with("http://") || u.starts_with("https://")).cloned();
+    // name bridge: read endpoints of the other networks. Without any the bridge is off; the node asks nowhere.
+    // --eth-rpc: Ethereum (.eth names, UD names on Ethereum) · --polygon-rpc: Polygon (Unstoppable Domains names: .polygon, .crypto, .x ...)
+    // --base-rpc: Base (.base.eth) · --kaia-rpc: Kaia (.kaia) · --sol-rpc: Solana (.sol)
+    // Each takes several endpoints, comma-separated (--eth-rpc https://a,https://b,https://c): every read goes to all of them and a result counts only
+    // when more than half agree. With a single endpoint the node warns at startup (that endpoint alone decides).
+    // --bind-fail-limit N (default 6): consecutive failed re-checks after which a binding is suspended · --bind-max-age D (days, default 30; 0: off):
+    // largest age of a new binding record · --bind-renew S (default 600): re-check interval in seconds
+    let read_url = |name: &str| o.get(name).map(|u| endpoints(u)).unwrap_or_default();
     let bridge = Arc::new(BridgeConfig { eth_rpc: read_url("eth-rpc"), polygon_rpc: read_url("polygon-rpc"), base_rpc: read_url("base-rpc"), kaia_rpc: read_url("kaia-rpc"), sol_rpc: read_url("sol-rpc") });
     { let (main_, ready, rpc) = (main_.clone(), ready.clone(), bridge.clone()); std::thread::spawn(move || { for b in listener.incoming().flatten() { let (a, h, r) = (main_.clone(), ready.clone(), rpc.clone()); std::thread::spawn(move || connection(b, a, false, false, clock_offset, h, r)); } }); }
     if let Some(k) = gateway_listener { let (main_, ready) = (main_.clone(), ready.clone()); std::thread::spawn(move || { for b in k.incoming().flatten() { let (a, h) = (main_.clone(), ready.clone()); std::thread::spawn(move || connection(b, a, true, false, clock_offset, h, Arc::new(BridgeConfig::default()))); } }); }
@@ -1334,8 +1367,9 @@ pub fn run(o: HashMap<String, String>) {
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data, finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock_diff, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
-        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new() };
+        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 30).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new() };
 
+    for w in bridge.warnings() { d.write_(&w); }
     // chain, finality, envelopes and service records are reloaded from disk
     let t0 = Instant::now();
     // The finality file is read BEFORE the chain and verified the moment the finalized block is loaded: finding the members needs the state before that block,
@@ -1381,7 +1415,11 @@ pub fn run(o: HashMap<String, String>) {
                 Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); d.put_file(&inner); } let _ = d.put_site(&k["beyan"], None, true); }
                 Some("kutu") => { let _ = d.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); }
                 Some("bag") => { let _ = d.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); }
-                Some("bag-sil") => { d.binds.remove(k["isim"].as_str().unwrap_or("")); }
+                Some("bag-sil") => {           // tombstone: the removal time (older files have none: the removed record's time is used)
+                    let name_ = k["isim"].as_str().unwrap_or("").to_string();
+                    let removed = d.binds.remove(&name_).map(|b| b.time_);
+                    if let Some(t) = k["zaman"].as_i64().into_iter().chain(removed).max() { let e = d.bind_tombs.entry(name_).or_insert(t); *e = (*e).max(t); }
+                }
                 Some("mail") if now_ - k["zaman"].as_i64().unwrap_or(0) < MONTH => { let _ = d.put_mail(k["e"].as_str().unwrap_or(""), &k["zarf"], k["zaman"].as_i64().unwrap_or(0), None, true, k.get("d").cloned()); }
                 _ => {}
             }
@@ -1510,7 +1548,9 @@ pub fn run(o: HashMap<String, String>) {
                 if rpc4.open_() {            // name binds: those we lack or that are newer are taken after verifying them ourselves
                     let ours: HashMap<String, i64> = make_request(&main4, "GET", "/binds", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|x| (x["isim"].as_str().unwrap_or("").to_string(), x["zaman"].as_i64().unwrap_or(0))).collect();
                     for x in get_json(&format!("{}/binds", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
-                        if ours.get(x["isim"].as_str().unwrap_or("")).copied().unwrap_or(0) < x["zaman"].as_i64().unwrap_or(0) { apply_bind(&main4, &rpc4, &x, Some(peer.clone())); }
+                        let (name_, time_) = (x["isim"].as_str().unwrap_or("").to_string(), x["zaman"].as_i64().unwrap_or(0));
+                        // cheap check first (tombstone, age): a record the node would refuse anyway costs no read of the other network
+                        if ours.get(&name_).copied().unwrap_or(0) < time_ && ask(&main4, Query::BindFresh(name_, time_)) { apply_bind(&main4, &rpc4, &x, Some(peer.clone())); }
                     }
                 }
             }
@@ -1549,18 +1589,27 @@ pub fn run(o: HashMap<String, String>) {
         });
     }
 
-    // name bridge: owners of bound names are re-read periodically; if a name changed hands (or its address was removed), the bind is dropped.
-    // If Ethereum could not be read (network error), the bind is NOT dropped.
+    // name bridge: owners of bound names are re-read periodically (--bind-renew, default 600 s; the first round runs a few seconds after startup).
+    //  - a definite answer that the signer no longer holds the name (other owner, address record changed, expired, gone): the bind is dropped (tombstone kept)
+    //  - the network could not be read, or the reply was malformed, or the endpoints disagree: the bind is kept but counted as a failure;
+    //    after --bind-fail-limit (6) failures in a row it is suspended (not resolved, sends refused, record kept) until a read succeeds again
+    // ACCEPTED WINDOW: between two rounds a transfer on the other network is not yet seen; messages, mail and payments sent to the name in that time
+    // (at most one interval, 600 s by default) still go to the previous holder's JJ address. /bind/<name> shows the last successful verification time.
     if bridge.open_() {
         let rpc = bridge.clone();
         let (main6, interval6) = (main_.clone(), number("bind-renew", 600).max(1) as u64);
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(interval6));
+        std::thread::spawn(move || { let mut wait = interval6.min(5); loop {
+            std::thread::sleep(Duration::from_secs(wait));
+            wait = interval6;
             for x in make_request(&main6, "GET", "/binds?full=1", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                 let (name_, owner) = (x["bag"]["isim"].as_str().unwrap_or("").to_string(), x["sahip"].as_str().unwrap_or("").to_string());
-                match is_owner(&rpc, &name_, &owner) { Ok(Some(true)) => {} Ok(_) => { let _ = main6.send(Event::Unbind { name_, owner }); } Err(_) => {} }
+                let _ = match check_owner(&rpc, &name_, &owner) {
+                    Ok(Verdict::Owner) => main6.send(Event::BindChecked { name_, owner, ok: true }),
+                    Ok(_) => main6.send(Event::Unbind { name_, owner }),
+                    Err(_) => main6.send(Event::BindChecked { name_, owner, ok: false }),
+                };
             }
-        });
+        } });
     }
     // miner endpoint: --stratum 1 (port + 20) or --stratum <port>. Accepts connections only from this computer.
     if let Some(k) = o.get("stratum") {
@@ -1589,11 +1638,30 @@ pub fn run(o: HashMap<String, String>) {
             Ok(Event::Request { method, path_, body, who, response }) => { d.request_from = who; let y = d.request(&method, &path_, &body); d.request_from = None; let _ = response.send(y); }
             Ok(Event::Block { block, sender, propagate, response }) => { let r = d.block_arrived(&block, sender.as_deref(), propagate); if let Some(c) = response { let _ = c.send(r); } }
             Ok(Event::Sig { hash_, address, sig, sender }) => d.add_sig(&hash_, &address, &sig, sender.as_deref()),
-            Ok(Event::Query { what, response }) => { let _ = response.send(match what { Query::BlockKnown(h) => d.z.blocks.contains_key(&h), Query::StateKnown(h) => d.z.states.contains_key(&h) }); }
+            Ok(Event::Query { what, response }) => { let _ = response.send(match what {
+                Query::BlockKnown(h) => d.z.blocks.contains_key(&h), Query::StateKnown(h) => d.z.states.contains_key(&h),
+                Query::BindFresh(name_, time_) => bind_fresh(time_, d.binds.get(&name_).map(|b| b.time_), d.bind_tombs.get(&name_).copied(), Some((d.now_(), d.bind_max_age))).is_ok(),
+            }); }
             Ok(Event::FileEntry(inner)) => { d.put_file(&inner); }
             Ok(Event::Bind { log, owner, sender, response }) => { let _ = response.send(d.bind_put(&log, &owner, sender.as_deref(), false)); }
             Ok(Event::Unbind { name_, owner }) => {
-                if d.binds.get(&name_).map(|b| b.owner == owner).unwrap_or(false) { d.binds.remove(&name_); d.add("hizmet.jsonl", &json!({ "t": "bag-sil", "isim": name_ })); d.write_(&format!("name bind dropped (owner changed) {}", name_)); }
+                if d.binds.get(&name_).map(|b| b.owner == owner).unwrap_or(false) {
+                    // tombstone: the removal time (or the record's own time if that is later); a record not newer than it is refused from now on
+                    let removed = d.binds.remove(&name_).map(|b| b.time_).unwrap_or(0);
+                    let tomb = d.now_().max(removed);
+                    d.bind_tombs.insert(name_.clone(), tomb);
+                    d.add("hizmet.jsonl", &json!({ "t": "bag-sil", "isim": name_, "zaman": tomb }));
+                    d.write_(&format!("name bind dropped (owner changed, expired or gone) {}", name_));
+                }
+            }
+            Ok(Event::BindChecked { name_, owner, ok }) => {
+                let (now_, limit) = (d.now_(), d.bind_fail_limit);
+                let note = match d.binds.get_mut(&name_).filter(|b| b.owner == owner) {
+                    Some(b) if ok => { let was = b.failures >= limit; b.failures = 0; b.checked = Some(now_); if was { Some("verified again, no longer suspended") } else { None } }
+                    Some(b) => { b.failures = b.failures.saturating_add(1); if b.failures == limit { Some("suspended (its network could not be read)") } else if b.failures == 1 { Some("could not be verified (its network could not be read); kept") } else { None } }
+                    None => None,
+                };
+                if let Some(n) = note { d.write_(&format!("name bind {} {}", name_, n)); }
             }
             Ok(Event::MiningJob { reward, response }) => { let _ = response.send(d.mining_job(&reward)); }
             Ok(Event::MiningResult { no, nonce, response }) => { let _ = response.send(d.mining_result(no, nonce)); }
