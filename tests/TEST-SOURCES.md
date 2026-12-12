@@ -86,3 +86,76 @@ order n from SEC 2.
   minutes in the future and records not newer than the one it holds for that name. When the owner changes, the node deletes the
   entry entirely (`bag-sil`, no tombstone with the last time), so if the name later comes back to the same owner, anybody holding an
   older record of that owner can submit it again and re-point the name to the old JJ address without the owner signing anything new.
+
+## Blocks, payouts, invariants, finality, bridge paths
+
+### Blocks, difficulty, reorgs, payouts, invariants
+
+| JJ test file | Sources (read for ideas only; no test code copied) | What it covers in JJ | Not applicable to JJ (and why) |
+|---|---|---|---|
+| `block_rules.rs` | monero-project/monero `tests/core_tests` (ideas: block validation chaingen cases — wrong height, bad proof of work, duplicate block, timestamps in the past / too far ahead, alt-chain switching to the heavier chain, double spend across alt chains, txs returning to the pool after a reorg); monero `tests/unit_tests` (difficulty computation on fixed timestamp / work series); bitcoin/bitcoin `src/test/pow_tests.cpp` (ideas: retarget clamps at x4 and /4, minimum difficulty, known series) and the timewarp discussion (BIP 94 / "great consensus cleanup": timestamps pushed forward to lower difficulty) | F023 wrong `yukseklik` ("height", untimed and timed); F026 untimed bad proof of work ("bad-pow": no zero bits, fewer bits than claimed, claimed difficulty below the chain's, missing or non-numeric `zorluk`); F031 wrong `is` (higher, lower, zero, negative) and a hash that does not reach `is`; non-integer / missing `is` or `zaman` ("rules"); F032 same block twice and a different body with a known hash ("exists"); F030b time-behind boundary (parent - 1, parent, parent + 1) and no lower bound after an untimed parent; F063 custom `futureLimit` (60 s and 0, both edges) and the 2 h limit before `timeHeight`; F043 `next_work` on known series (fewer than 4 blocks, steady, x4 and /4 clamps at and beyond the edge, minimum 16, oldest block's work excluded, floor(x + 0.5) rounding, default 2^difficulty); F056 window 5 vs 20 and `blockTime`; untimed blocks end the window; F275 SHA-256 blocks excluded after `randomxHeight` (H, H+3, H+4, H+5); timewarp bound (simulated miner, timestamps always within the 3-minute rule: honest, max-forward, 110 lag/jump cycles); heavier-but-shorter fork wins, equal work keeps the first seen (both orders); double spend across forks with balances and queue following each switch back and forth; F046/F071 reorg beyond `stateDepth` (5 and the default 300) is "unknown-parent", reorg of exactly `stateDepth` works; malformed blocks (hash, parent, payout list shapes and amounts, non-object txs); payout order is not a rule; odd accepted forms (non-array `txler`, missing `kazan`) | RandomX hashing (256 MB machine, slow; the RandomX schedule is in `rule_heights.rs`, RandomX blocks in `rx-chain-test` / `mining-test.mjs`); Monero block weight and median-based penalty (JJ has no block size rule: TEST-PLAN #3, already an ignored test in `tx_rules.rs`); ring signatures, key images, RingCT (JJ is an account chain with open amounts; double spend is the sequence number); median-of-60 timestamp rule (JJ compares with the parent only; tested as such) |
+| `payout_rules.rs` | monero `tests/unit_tests` (ideas: reward / emission checked against independently computed numbers); bitcoin/bitcoin mempool tests (`mempool_tests.cpp`, `test/functional/mempool_limit.py`: ideas: eviction of the lowest fee, ordering by fee, a sender's chain kept in order) | F257 share table (half to nodes, table order), 0.6 threshold inclusive, proportional shares with floor rounding, remainder to the miner, sum = reward + fees, written order, reward addresses (redirect, empty, merge, miner as member), halving and tail emission, 500 random score tables (sum, bounds, payee set); payouts use the parent's scores, failed probes drop a node below 0.6; F017/F018/F019 probe rules (non-prober, forged sender, unknown kind, strict `dugum` / `basari` format, loose JavaScript truthiness, check order); F082 `fee_order` (first 20 system txs, then fee, per-sender order, ties); F080 `remove_cheapest` / `cheapest_fee` (probes never evicted, only a sender's last tx, ties: latest leaves); F084 `next_time` | Bitcoin package / CPFP relay (JJ has none: a high fee behind its own low fee waits, documented); replace-by-fee (one tx per `sira`, no replacement) |
+| `invariants.rs` | Property-based testing practice (QuickCheck / proptest style, written by hand with a seeded xorshift64* PRNG, no new dependency); bitcoin `test/functional/feature_block.py` and monero core_tests reorg ideas for random forks | ~200 blocks of random transfers, name registrations, name transfers and probes, built by the honest builder (queue -> `candidate`), with random forks of depth 1-3 that win or tie, fork blocks reusing sequence numbers; after every block and finally for every stored state: supply = sum of balances, supply + burned = minted, no negative balance, per-sender `sira` 0,1,2,... and state `seq` = count, payouts = subsidy + fees per block, balances and name owners = an independent replay; no mined tx stays queued | Long-range expiry of names (one year = 525,600 blocks; expiry is in `name_rules.rs`) |
+
+All numbers asserted for payouts and difficulty were computed independently (same f64 operations in the same order) before writing the
+tests; the timewarp bounds come from the same simulation model the test runs (measured: max-forward lowest work 0.853 of the equilibrium,
+lag/jump lowest 0.349, highest long-run block rate 1.0014 of the target).
+
+
+- `block_rules.rs` `fractional_difficulty_should_not_inflate_chain_work` (NEW, consensus: fork choice, untimed rule only): `zorluk` may be
+  fractional; the proof is checked with `zorluk as i64` zero bits but the block is credited `2^zorluk` work. A block claiming 1.99 with a
+  1-bit proof weighs 3.97 instead of 2 and displaces the first seen block at the same height. Up to ~2x weight per block for the same
+  proof. Not reachable on a chain well past `timedHeight` (+ `stateDepth`); reachable on any network still under the untimed rule.
+- `block_rules.rs` `fields_outside_the_hash_should_not_be_accepted` (NEW, malleability, no state effect): top-level fields outside the
+  hash preimage and a non-array `txler` are accepted and stored under the original block id; the node re-broadcasts the block as received.
+- `payout_rules.rs` `unpaid_bind_txs_from_anyone_should_be_evictable` (NEW, queue availability, not consensus): `bag` txs are fee-free
+  system txs that are never evicted; anyone can make them (zero balance, 20-bit stamp). A queue full of them answers every paying tx
+  "queue-full".
+
+
+- Reorgs deeper than `stateDepth` (default 300) are impossible ("unknown-parent"), even onto a heavier chain: without finality, two nodes
+  separated for longer than that never converge without a resync.
+- The time rule compares with the parent only (no median); the first timed block after an untimed parent has no lower bound.
+- Payout order in `odeme` is not a rule: the same block content has several valid encodings (different ids, each needs its own PoW).
+- A block without `kazan` pays the literal account "undefined"; a non-array `txler` counts as no txs (possible divergence from the
+  JavaScript prototype, not verified).
+- `fee_order`: a sender's high-fee tx waits behind its own low-fee tx (no child-pays-for-parent).
+
+### Finality
+
+| JJ test file | Sources (read for ideas only; no test code copied) | What it covers in JJ | Not applicable to JJ (and why) |
+|---|---|---|---|
+| `finality_rules.rs` | CometBFT `consensus` tests (ideas: +2/3 quorum edges, votes from non-validators and invalid signatures ignored, duplicate votes counted once, conflicting votes / equivocation evidence, the locking rule "do not switch away from a locked block"); CometBFT `evidence` package (ideas: duplicate-vote evidence = two signed votes by one validator for different blocks at one height); Ethereum consensus-specs tests (ideas: Casper FFG finality, "finalized checkpoint never reverts", fork choice must descend from the finalized checkpoint; slashing conditions: double vote and surround vote) | 2/3 threshold edges (`valid * 3 > members * 2`, exactly 2/3 not enough) for 1 to 9 members; empty member list; non-member votes; bad, malformed and misattributed signatures; duplicate votes; unknown block; a heavier fork without the finalized block is not switched to; finalized height never decreases; a lock on a side block that extends finality moves the tip; double vote at one height (equivocation) accepted (known defect); conflicting lock at the same height moves the tip off the finalized branch (known defect); conflicting lock at a greater height reverts the finalized block (known defect); `finalityMembers` read by `Config` (Chain side of F069) | Validator sets with weights / stake (JJ members are equal, chosen by probe score); rounds, prevote/precommit, timeouts and proposer rotation (JJ has one vote per block, PoW chooses the block); slashing penalties (JJ has no stake); node-level rules (`members()` from probe scores, `finality_check` overwriting `finalityMembers`, `add_sig` cache, `finality_sign` one vote per height, `kilit.json`) are private to the node and belong to e2e |
+
+
+- `double_vote_same_height_conflicting_lock_refused`: no equivocation detection; with 4 members, 2 members voting for both A2 and B2
+  give two locks at height 2. No evidence is kept.
+- `conflicting_lock_same_height_does_not_move_tip`: a lock on a block at the same or lower height that does not contain
+  `finality_tip` leaves `finality_tip` unchanged but moves the tip to that block (`Chain::finality`, `switch_tip`).
+- `conflicting_lock_greater_height_refused`: a lock on a higher block that does not descend from `finality_tip` replaces
+  `finality_tip`; the earlier finalized block is reverted. Needs no same-height double vote.
+
+### Bridge paths, per network
+
+| JJ test file | Sources (read for ideas only; no test code copied) | What it covers in JJ | Not applicable to JJ (and why) |
+|---|---|---|---|
+| `e2e/bridge-paths-test.mjs` | ENS docs (ENSIP-1 / EIP-137 registry -> resolver -> addr; ENSIP-15 name normalisation: upper case folds to lower case; the .eth registrar expiry and grace period, during which registry records stay); Basenames and Kaia Name Service (same registry layout as ENS); Unstoppable Domains "resolve domains" docs (ERC-721 `ownerOf`, Polygon first, then Ethereum); Solana Name Service docs (name account header: parent, owner, class; names do not expire); Unicode TR #39 (confusable / homograph characters); general oracle-trust and RPC-failure test practice (lying source, no answer, malformed answer, outage) | For each of six paths (ENS .eth, Basenames .base.eth, Kaia .kaia, UD on Polygon .polygon, UD on Ethereum .x, SNS .sol): bind with a key the mock says owns the name, the binding spreads, then `jjnet msg-send`, `mail-send` and `send` to the NAME from another node arrive in the bound JJ wallet (exact balance). Per network: unbound name refused (no tx made), older record replay, signature moved to another name, wrong network signature type, upper case (cannot be bound; wallet lowercases), Cyrillic homograph (cannot be bound or sent to), attacker wallet receives nothing, owner change -> drop -> sends refused -> new owner's wallet receives. ENS-style registry-owner transfer with unchanged address record and expiry (known defects). Replay after unbind on all six (known defect). Lying RPC on one node: that node accepts (known defect), honest nodes refuse it and keep delivering to the real owner. RPC hang: `/bind` ends "unreadable" after the node's timeout, node stays responsive, verified binding kept. Malformed replies (not JSON, no result, HTTP 500, too-short result). Outage while the name changes hands (known defect). Re-check period (`--bind-renew`): lookups do not hit the RPC, one re-read per period, drop within one period. A node joining later pulls bindings by polling (F161). `/bridge` page lists the networks and builds the same text the node verifies. Optional `--live`: forged bindings for real vitalik.eth / bonfida.sol are refused as not-owner. | Real ENS UTS-46 normalisation of non-ASCII names (JJ accepts only lowercase ASCII names, so it is checked as "refused", not normalised); tokenized .sol names (owner is the token program; the node does not follow the NFT, so it cannot be bound: already in bridge-sol-test); wallet-extension signing in a browser on `/bridge` (needs a browser wallet; the page is checked as text only); on-chain effects (the bridge writes nothing to any chain) |
+
+All RPCs in the default run are mock servers inside the test (ports 7720-7739, one set of five per node, sharing one "chain" state);
+nodes use ports 7700-7704 (gateways 7710-7714); `--live` adds node 7705.
+
+
+- **ENS-style transfer is not seen.** For .eth / .base.eth / .kaia the node reads only `registry.resolver(node)` and `resolver.addr(node)`
+  (bridge.rs:162-167) and never the registry owner. If the name is transferred and the address record is left as it was, the binding stays
+  and messages, mail and payments keep going to the old owner's JJ address until the new owner changes the address record.
+- **Expiry is not read.** No expiry call is made for ENS-style names; an expired name whose records are still on chain binds and keeps its
+  binding. (UD and SNS names do not expire: not applicable.)
+- **No tombstone after unbind.** The unbind (node.rs:1586-1588) deletes the entry; when the name comes back to the same owner, anyone can
+  replay that owner's older, superseded record (public via `GET /binds`) and re-point the name to the old JJ address. All six networks.
+- **One RPC is trusted.** A node whose single endpoint lies accepts the attacker's binding; sends through that node go to the attacker.
+  Honest nodes re-verify and refuse it (checked as ok).
+- **Stale binding during an outage.** The re-check keeps a binding while the RPC cannot be read (node.rs:1552, `Err(_) => {}`), with no
+  maximum age; if the name changed hands meanwhile, sends keep going to the previous owner until the RPC is readable again.
+- **A malformed reply counts as "no such name".** A well-formed JSON reply with a too-short result (or a .sol record under 96 bytes) is read
+  as `Ok(None)`: a new binding gets "no-name" instead of "unreadable", and an existing verified binding is dropped (`bag-sil` on disk); it
+  comes back only if a peer still holds it.
