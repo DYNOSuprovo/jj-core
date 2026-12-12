@@ -32,13 +32,18 @@ pub const RX_INITIAL_WORK: f64 = 1000.0;
 /// Mined blob: the format xmrig expects (nonce at byte 39, 4 bytes, little-endian)
 pub const RX_BLOB_SIZE: usize = 76;
 pub const RX_NONCE_OFFSET: usize = 39;
-/// Name commit-reveal (from config.name_commit_height on): a reveal needs a commitment mined at least NAME_COMMIT_MIN_AGE and at most
-/// NAME_COMMIT_MAX_AGE blocks before the reveal's block; a sender has at most NAME_COMMIT_LIMIT open commitments; a new registration
-/// stays provisional (can be taken by a reveal with an older commitment) through NAME_CONTEST_WINDOW blocks after its block.
-pub const NAME_COMMIT_MIN_AGE: i64 = 3;
-pub const NAME_COMMIT_MAX_AGE: i64 = 1440;
-pub const NAME_COMMIT_LIMIT: usize = 20;
-pub const NAME_CONTEST_WINDOW: i64 = 6;
+/// Economic parameters, scheduled by height in the rules (`params`): (name, default, min, max). The default applies while no schedule entry sets it.
+/// Name commit-reveal (from config.name_commit_height on): a reveal needs a commitment mined nameCommitMinAge..=nameCommitMaxAge blocks before
+/// the reveal's block; a commitment locks a deposit, and registering a free name needs a deposit of at least nameDepositBps / 10000 of the price
+/// (rounded up); a deposit not used within nameCommitMaxAge blocks is burned; a sender has at most nameCommitsPerSender open commitments.
+/// A name that expires at or after nameCommitHeight stays taken for nameGraceBlocks more blocks (grace: it still resolves, only its owner can renew).
+pub const PARAMS: &[(&str, i64, i64, i64)] = &[
+    ("nameCommitMinAge", 3, 1, 10_000),
+    ("nameCommitMaxAge", 1440, 2, 1_000_000),
+    ("nameDepositBps", 1000, 0, 10_000),
+    ("nameCommitsPerSender", 20, 1, 1000),
+    ("nameGraceBlocks", 10_080, 0, 1_000_000),
+];
 const SAFE: f64 = 9_007_199_254_740_991.0;
 const SPKI: &str = "302a300506032b6570032100";
 
@@ -161,6 +166,8 @@ pub struct Config {
     pub network_sig_height: Option<i64>,
     /// from this height on, a new name registration needs a prior commitment (`isim-niyet`, commit-reveal); unset: the old one-step registration
     pub name_commit_height: Option<i64>,
+    /// parameter schedule (rules `params`: [{ height, values: { name: value } }]), sorted by height; see PARAMS
+    pub params: Vec<(i64, Map<String, Value>)>,
 }
 impl Config {
     /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none".
@@ -189,7 +196,42 @@ impl Config {
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
             name_commit_height: height("nameCommitHeight"),
+            params: {
+                // a malformed entry is kept so that check_params can reject it: height -1, or a value map holding the unknown name ""
+                let mut l: Vec<(i64, Map<String, Value>)> = k.get("params").and_then(|v| v.as_array()).map(|l| l.iter().map(|e| (
+                    e.get("height").and_then(|v| v.as_i64()).unwrap_or(-1),
+                    e.get("values").and_then(|v| v.as_object()).cloned().unwrap_or_else(|| { let mut m = Map::new(); m.insert(String::new(), Value::Null); m }),
+                )).collect()).unwrap_or_default();
+                l.sort_by_key(|(h, _)| *h);
+                l
+            },
         }
+    }
+    /// Value of a parameter for a block at `height`: from the last schedule entry at or below the height that sets it, otherwise the default.
+    pub fn param(&self, name: &str, height: i64) -> i64 {
+        self.params.iter().rev().filter(|(h, _)| *h <= height).find_map(|(_, m)| m.get(name).and_then(|v| v.as_i64()))
+            .or_else(|| PARAMS.iter().find(|p| p.0 == name).map(|p| p.1))
+            .unwrap_or_else(|| panic!("unknown parameter {}", name))
+    }
+    /// Rejects a schedule with an unknown name, a bad height, a value that is not an integer in [min, max], nameCommitMinAge >= nameCommitMaxAge
+    /// or nameGraceBlocks <= nameCommitMaxAge at any height, or a largest nameCommitMaxAge (default and every entry) not below the smallest
+    /// nameGraceBlocks (default and every entry). The last rule is what keeps `name_free_at` complete (see there) across schedule changes.
+    pub fn check_params(&self) -> Result<(), String> {
+        for (h, m) in &self.params {
+            if *h < 0 { return Err("params: every entry needs a non-negative integer height".into()); }
+            for (name, v) in m {
+                let (_, _, lo, hi) = PARAMS.iter().find(|p| p.0 == name).ok_or_else(|| format!("params: unknown parameter '{}' at height {}", name, h))?;
+                match v.as_i64() { Some(x) if (*lo..=*hi).contains(&x) => {} _ => return Err(format!("params: {} at height {} must be an integer in [{}, {}]", name, h, lo, hi)) }
+            }
+        }
+        for h in std::iter::once(0).chain(self.params.iter().map(|(h, _)| *h)) {
+            if self.param("nameCommitMinAge", h) >= self.param("nameCommitMaxAge", h) { return Err(format!("params: nameCommitMinAge must be below nameCommitMaxAge (height {})", h)); }
+            if self.param("nameGraceBlocks", h) <= self.param("nameCommitMaxAge", h) { return Err(format!("params: nameGraceBlocks must be above nameCommitMaxAge (height {})", h)); }
+        }
+        let all = |name: &'static str| -> Vec<i64> { std::iter::once(PARAMS.iter().find(|p| p.0 == name).unwrap().1).chain(self.params.iter().filter_map(|(_, m)| m.get(name).and_then(|v| v.as_i64()))).collect() };
+        let (n_max, g_min) = (all("nameCommitMaxAge").into_iter().max().unwrap(), all("nameGraceBlocks").into_iter().min().unwrap());
+        if n_max >= g_min { return Err(format!("params: every nameCommitMaxAge (largest {}) must be below every nameGraceBlocks (smallest {})", n_max, g_min)); }
+        Ok(())
     }
 }
 
@@ -197,25 +239,42 @@ impl Config {
 pub struct Name {
     pub owner: String,
     pub expiry: i64,
+    /// height of the registration that started the current ownership (transfer and renewal keep it); -1 for records from before nameCommitHeight
+    pub reg: i64,
+    /// last height covered by the previous ownership (its expiry, plus its grace if it had one, as computed at `reg`); -1 if none or before nameCommitHeight
+    pub prev_end: i64,
 }
-/// An open name commitment (`isim-niyet`), keyed by (sender, hash) in State::commits
+/// A name record gets grace (nameGraceBlocks after its expiry) if it expires at or after nameCommitHeight; earlier expiries get none.
+fn has_grace(k: &Name, config: &Config) -> bool {
+    config.name_commit_height.map(|b| k.expiry >= b).unwrap_or(false)
+}
+/// Last height the record's current ownership covers, read at height `h`: the expiry, plus the grace if it has one.
+pub fn name_end(k: &Name, config: &Config, h: i64) -> i64 {
+    if has_grace(k, config) { k.expiry + config.param("nameGraceBlocks", h) } else { k.expiry }
+}
+/// Is the name taken at height `h` (live, or in grace): the one test of whether a name resolves and who holds it. Without nameCommitHeight: expiry >= h.
+pub fn name_taken(k: &Name, config: &Config, h: i64) -> bool {
+    h <= name_end(k, config, h)
+}
+/// Was the name free at commitment height `c`, judged at reveal height `h` (h - N_max <= c < h) from the current record `k` alone?
+/// Free if c lies in the gap before the current ownership (prev_end < c < reg) or after its end (c > name_end). Strict: a commitment mined in the
+/// same block as the registration (c == reg) counts as not free.
+/// Why the current record is enough: every ownership started at r covers at least r + NAME_YEAR + G_min (expiry is at least a year after the
+/// registration, and a registration after nameCommitHeight gets grace). A second registration can only start after the previous ownership has
+/// ended, so two registrations after c would need h - c > NAME_YEAR + G_min, while h - c <= N_max < G_min (check_params). So at most the current
+/// registration starts after c; if c < reg, the only ownership that could cover c is the previous one, which ends at prev_end.
+/// Transfers and renewals do not start an ownership, so they do not change reg.
+pub fn name_free_at(k: Option<&Name>, config: &Config, c: i64, h: i64) -> bool {
+    match k { None => true, Some(k) => (k.prev_end < c && c < k.reg) || c > name_end(k, config, h) }
+}
+/// A name commitment (`isim-niyet`), keyed by (sender, hash) in State::commits
 #[derive(Clone, Debug, PartialEq)]
 pub struct Commit {
-    /// position of the commitment tx: block height and index in the block
+    /// height of the block holding the commitment
     pub height: i64,
-    pub index: i64,
+    /// locked deposit: taken from the balance, still part of the supply; 0 once used
+    pub deposit: i64,
     pub used: bool,
-}
-/// A name registered under commit-reveal that can still be taken by a reveal with an older commitment
-#[derive(Clone, Debug, PartialEq)]
-pub struct Provisional {
-    /// last block height in which the registration can be contested
-    pub until: i64,
-    /// position of the owner's commitment
-    pub commit_height: i64,
-    pub commit_index: i64,
-    /// price the owner paid (refunded if the name is taken)
-    pub paid: i64,
 }
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -226,12 +285,9 @@ pub struct State {
     pub reward_address: BTreeMap<String, String>,
     pub names: BTreeMap<String, Name>,
     pub height: i64,
-    /// name commit-reveal (only filled from config.name_commit_height on): open commitments by (sender, hash), provisional registrations by name.
+    /// name commitments by (sender, hash); only filled from config.name_commit_height on. Supply = sum of balances + sum of locked deposits.
     /// Keyed by sender too: the hash covers the sender, so another sender's copy of a hash can never be revealed and must not block the owner's commitment.
     pub commits: BTreeMap<(String, String), Commit>,
-    pub provisional: BTreeMap<String, Provisional>,
-    /// index of the next tx in the block being applied (reset to 0 before a block's txs are applied)
-    pub tx_index: i64,
 }
 impl State {
     pub fn empty() -> State {
@@ -279,7 +335,7 @@ pub fn name_commit_on(d: &State, config: &Config) -> bool {
 fn allowed_fields(kind: &str, commit_on: bool) -> Option<&'static [&'static str]> {
     Some(match kind {
         "isim" if commit_on => &["tur", "gon", "isim", "sira", "tuz", "imza"],
-        "isim-niyet" if commit_on => &["tur", "gon", "ozet", "sira", "ucret", "imza"],
+        "isim-niyet" if commit_on => &["tur", "gon", "ozet", "depozito", "sira", "ucret", "imza"],
         "para" => &["tur", "gon", "al", "miktar", "ucret", "sira", "imza"],
         "deneme" => &["tur", "gon", "dugum", "is", "basari", "sira", "imza"],
         "bag" => &["tur", "gon", "odul", "sira", "damga", "imza"],
@@ -371,91 +427,105 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
         Some("isim") => {
             let name_ = match text(t.get("isim")) { Some(i) if is_name(i) => i.to_string(), _ => return Some("name-format") };
             let log = d.names.get(&name_).cloned();
-            let valid = log.as_ref().map(|k| k.expiry >= d.height).unwrap_or(false);
             let price = name_price(&name_);
-            if commit_on { return name_reveal(d, t, &from_, seq, name_, log, valid, price); }
+            if commit_on { return name_reveal(d, t, config, &from_, seq, name_, log, price); }
+            let valid = log.as_ref().map(|k| k.expiry >= d.height).unwrap_or(false);
             if valid && log.as_ref().unwrap().owner != from_ { return Some("name-taken"); }
             if *d.balance.get(&from_).unwrap_or(&0) < price { return Some("balance"); }
             *d.balance.entry(from_.clone()).or_insert(0) -= price;
             d.supply -= price;
             let floor_ = if valid { log.unwrap().expiry } else { d.height };
-            d.names.insert(name_, Name { owner: from_.clone(), expiry: floor_ + NAME_YEAR });
+            d.names.insert(name_, Name { owner: from_.clone(), expiry: floor_ + NAME_YEAR, reg: -1, prev_end: -1 });
         }
         Some("devir") => {
             if !config.transfer_height.map(|b| d.height >= b).unwrap_or(false) { return Some("kind"); }
             let (name_, get_json) = match (text(t.get("isim")), text(t.get("al"))) { (Some(i), Some(a)) if is_name(i) && is_address(a) => (i.to_string(), a.to_string()), _ => return Some("format") };
             let fee = match full(t.get("ucret")) { Some(u) if u >= at_least => u, _ => return Some("fee") };
             let log = match d.names.get(&name_) { Some(k) if k.expiry >= d.height && k.owner == from_ => k.clone(), _ => return Some("name-owner") };
-            if commit_on && d.provisional.get(&name_).map(|p| d.height <= p.until).unwrap_or(false) { return Some("name-provisional"); }
             if *d.balance.get(&from_).unwrap_or(&0) < fee { return Some("balance"); }
             *d.balance.entry(from_.clone()).or_insert(0) -= fee;
-            d.names.insert(name_, Name { owner: get_json, expiry: log.expiry });
+            d.names.insert(name_, Name { owner: get_json, ..log });
         }
         Some("isim-niyet") if commit_on => {
             let hash = match text(t.get("ozet")) { Some(o) if o.len() == 64 && lower_hex(o) => o.to_string(), _ => return Some("format") };
+            let deposit = match full(t.get("depozito")) { Some(m) if m >= 0 => m, _ => return Some("amount") };
             let fee = match full(t.get("ucret")) { Some(u) if u >= at_least => u, _ => return Some("fee") };
             let key = (from_.clone(), hash);
             if d.commits.contains_key(&key) { return Some("commit-exists"); }
-            let oldest_usable = d.height - NAME_COMMIT_MAX_AGE;
+            let oldest_usable = d.height - config.param("nameCommitMaxAge", d.height);
             let open = d.commits.range((from_.clone(), String::new())..).take_while(|((g, _), _)| *g == from_).filter(|(_, c)| !c.used && c.height >= oldest_usable).count();
-            if open >= NAME_COMMIT_LIMIT { return Some("too-many-commits"); }
-            if *d.balance.get(&from_).unwrap_or(&0) < fee { return Some("balance"); }
-            *d.balance.entry(from_.clone()).or_insert(0) -= fee;
-            d.commits.insert(key, Commit { height: d.height, index: d.tx_index, used: false });
+            if open as i64 >= config.param("nameCommitsPerSender", d.height) { return Some("too-many-commits"); }
+            if *d.balance.get(&from_).unwrap_or(&0) < fee + deposit { return Some("balance"); }
+            *d.balance.entry(from_.clone()).or_insert(0) -= fee + deposit;
+            d.commits.insert(key, Commit { height: d.height, deposit, used: false });
         }
         _ => return Some("kind"),
     }
     d.seq.insert(from_, seq + 1);
-    d.tx_index += 1;
     None
 }
 
-/// `isim` under the commit-reveal rule. Renewal (the name is live and the sender's): no commitment and no `tuz`, and not while provisional.
-/// A new registration carries `tuz`; the matching unused commitment of the same sender must be NAME_COMMIT_MIN_AGE..=NAME_COMMIT_MAX_AGE
-/// blocks older than this block. A name still provisional goes to a reveal whose commitment is older (height, then index in block);
-/// the previous provisional owner's price is refunded.
+/// `isim` under the commit-reveal rule. "Taken" means live or in grace (`name_taken`).
+/// - Plain renewal (taken and the sender's, no `tuz`): as before, no commitment; the year is added to the old expiry (also in grace).
+/// - Otherwise `tuz` is required, with a matching unused commitment of the same sender nameCommitMinAge..=nameCommitMaxAge blocks older
+///   than this block (at height c). Then, with price P and deposit D (the commitment is used in every valid case):
+///   - taken by the sender: a renewal paid from the deposit (shortfall from the balance, excess refunded), from the old expiry;
+///   - taken by someone else: valid, the name does not change. D is refunded only for an honestly lost race: the current ownership was
+///     registered after the commitment (reg > c) and D >= ceil(P * nameDepositBps / 10000); otherwise D is burned;
+///   - free now, but not free at c (`name_free_at`): valid, nothing is registered, D is burned (no pre-committing to a name that is taken);
+///   - free now and at c: D >= ceil(P * nameDepositBps / 10000) (else `deposit-low`, commitment stays unused); D counts toward P, P - D is paid
+///     from the balance, excess refunded, P burned; reg = this height, prev_end = end of the previous ownership (-1 if none).
 #[allow(clippy::too_many_arguments)]
-fn name_reveal(d: &mut State, t: &Map<String, Value>, from_: &str, seq: i64, name_: String, log: Option<Name>, valid: bool, price: i64) -> Option<&'static str> {
-    let provisional = d.provisional.get(&name_).filter(|p| d.height <= p.until).cloned();
-    if valid && log.as_ref().unwrap().owner == from_ {
-        if t.contains_key("tuz") { return Some("format"); }
-        if provisional.is_some() { return Some("name-provisional"); }
+fn name_reveal(d: &mut State, t: &Map<String, Value>, config: &Config, from_: &str, seq: i64, name_: String, log: Option<Name>, price: i64) -> Option<&'static str> {
+    let h = d.height;
+    let taken = log.as_ref().map(|k| name_taken(k, config, h)).unwrap_or(false);
+    let mine = taken && log.as_ref().unwrap().owner == from_;
+    if mine && !t.contains_key("tuz") {
         if *d.balance.get(from_).unwrap_or(&0) < price { return Some("balance"); }
         *d.balance.entry(from_.to_string()).or_insert(0) -= price;
         d.supply -= price;
-        d.names.insert(name_, Name { owner: from_.to_string(), expiry: log.unwrap().expiry + NAME_YEAR });
+        let k = log.unwrap();
+        d.names.insert(name_, Name { expiry: k.expiry + NAME_YEAR, ..k });
         d.seq.insert(from_.to_string(), seq + 1);
-        d.tx_index += 1;
         return None;
     }
     let salt = match t.get("tuz") { None => return Some("name-commit"), Some(v) => match v.as_str() { Some(s) if is_salt(s) => s, _ => return Some("format") } };
     let key = (from_.to_string(), name_commit_hash(&name_, salt, from_));
-    let c = match d.commits.get(&key) { Some(c) if !c.used => c.clone(), _ => return Some("name-commit") };
-    let age = d.height - c.height;
-    if !(NAME_COMMIT_MIN_AGE..=NAME_COMMIT_MAX_AGE).contains(&age) { return Some("name-commit"); }
-    // live and someone else's: only a provisional registration with a younger commitment can be taken
-    let previous = if valid {
-        match &provisional { Some(p) if (c.height, c.index) < (p.commit_height, p.commit_index) => Some((log.as_ref().unwrap().owner.clone(), p.paid)), _ => return Some("name-taken") }
-    } else { None };
-    if *d.balance.get(from_).unwrap_or(&0) < price { return Some("balance"); }
-    if let Some((owner, paid)) = previous {
-        *d.balance.entry(owner).or_insert(0) += paid;
-        d.supply += paid;
+    let ages = config.param("nameCommitMinAge", h)..=config.param("nameCommitMaxAge", h);
+    let (c, deposit) = match d.commits.get(&key) { Some(x) if !x.used && ages.contains(&(h - x.height)) => (x.height, x.deposit), _ => return Some("name-commit") };
+    let least = min_name_deposit(price, config.param("nameDepositBps", h));
+    if taken && !mine {
+        let lost_race = log.as_ref().unwrap().reg > c && deposit >= least;
+        if lost_race { *d.balance.entry(from_.to_string()).or_insert(0) += deposit; } else { d.supply -= deposit; }
+    } else if !taken && !name_free_at(log.as_ref(), config, c, h) {
+        d.supply -= deposit;
+    } else {
+        if !taken && deposit < least { return Some("deposit-low"); }
+        if *d.balance.get(from_).unwrap_or(&0) + deposit < price { return Some("balance"); }
+        *d.balance.entry(from_.to_string()).or_insert(0) += deposit - price;
+        d.supply -= price;
+        let record = match log {
+            Some(k) if taken => Name { expiry: k.expiry + NAME_YEAR, ..k },
+            previous => Name { owner: from_.to_string(), expiry: h + NAME_YEAR, reg: h, prev_end: previous.map(|k| name_end(&k, config, h)).unwrap_or(-1) },
+        };
+        d.names.insert(name_, record);
     }
-    *d.balance.entry(from_.to_string()).or_insert(0) -= price;
-    d.supply -= price;
-    d.names.insert(name_.clone(), Name { owner: from_.to_string(), expiry: d.height + NAME_YEAR });
-    d.provisional.insert(name_, Provisional { until: d.height + NAME_CONTEST_WINDOW, commit_height: c.height, commit_index: c.index, paid: price });
-    d.commits.get_mut(&key).unwrap().used = true;
+    let x = d.commits.get_mut(&key).unwrap();
+    x.used = true;
+    x.deposit = 0;
     d.seq.insert(from_.to_string(), seq + 1);
-    d.tx_index += 1;
     None
 }
-/// End of a block under the commit-reveal rule: commitments too old for the next block and registrations past their contest window are dropped.
-fn name_commit_block_end(d: &mut State) {
+/// Smallest deposit that registers a free name of price `price`: ceil(price * bps / 10000)
+pub fn min_name_deposit(price: i64, bps: i64) -> i64 {
+    (price * bps + 9999) / 10000
+}
+/// End of a block under the commit-reveal rule: commitments older than `max_age` (no longer usable) are dropped; an unused one's deposit is burned.
+fn name_commit_block_end(d: &mut State, max_age: i64) {
     let h = d.height;
-    d.commits.retain(|_, c| c.height + NAME_COMMIT_MAX_AGE > h);
-    d.provisional.retain(|_, p| p.until > h);
+    let mut burned = 0i64;
+    d.commits.retain(|_, c| { let keep = h - c.height <= max_age; if !keep { burned += c.deposit; } keep });
+    d.supply -= burned;
 }
 
 /// The block's payout list, in the order the original JavaScript prototype writes it (work kinds in order, addresses in order within each kind, miner last).
@@ -530,7 +600,7 @@ fn tx_name(r: &'static str) -> &'static str {
     match r {
         "sig" => "tx-sig", "kind" => "tx-kind", "format" => "tx-format", "seq" => "tx-seq", "amount" => "tx-amount", "recipient" => "tx-recipient", "fee" => "tx-fee", "balance" => "tx-balance",
         "unauthorized" => "tx-auth", "work" => "tx-work", "reward" => "tx-reward", "stamp" => "tx-stamp", "name-format" => "tx-name-format", "name-taken" => "tx-name-taken", "name-owner" => "tx-name-owner",
-        "name-commit" => "tx-name-commit", "commit-exists" => "tx-commit-exists", "too-many-commits" => "tx-too-many-commits", "name-provisional" => "tx-name-provisional",
+        "name-commit" => "tx-name-commit", "commit-exists" => "tx-commit-exists", "too-many-commits" => "tx-too-many-commits", "deposit-low" => "tx-deposit-low",
         _ => "tx",
     }
 }
@@ -643,7 +713,6 @@ impl Chain {
         }
         let mut d = (*before).clone();
         d.height = height_field;
-        d.tx_index = 0;
         let mut fees = 0i64;
         let empty = Vec::new();
         for t in b.get("txler").and_then(|t| t.as_array()).unwrap_or(&empty) {
@@ -657,7 +726,7 @@ impl Chain {
         let mut printing = 0i64;
         for (a, m) in &correct { *d.balance.entry(a.clone()).or_insert(0) += m; printing += m; }
         d.supply += printing - fees;
-        if name_commit_on(&d, &self.config) { name_commit_block_end(&mut d); }
+        if name_commit_on(&d, &self.config) { name_commit_block_end(&mut d, self.config.param("nameCommitMaxAge", height_field)); }
         let total_work = self.work[&prev] + if timed { work.unwrap() as f64 } else { 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) };
         self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
         self.states.insert(hash.clone(), Rc::new(d));
@@ -733,8 +802,7 @@ impl Chain {
         if stale {
             let mut d = self.state().clone();
             d.height = self.height_[&self.tip] + 1;
-            d.tx_index = 0;
-            let config = &self.config;
+                let config = &self.config;
             self.pending.retain(|x| apply_tx(&mut d, x, config).is_none());
             self.queue = Some((self.tip.clone(), self.pending.len(), d));
         }
@@ -766,7 +834,6 @@ impl Chain {
         let height_field = self.height_[&self.tip] + 1;
         let mut d = self.state().clone();
         d.height = height_field;
-        d.tx_index = 0;
         let (mut picked, mut fees) = (Vec::new(), 0i64);
         for t in fee_order(&self.pending) {
             if picked.len() >= limit_tx { break; }

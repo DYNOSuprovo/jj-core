@@ -110,10 +110,11 @@ export const probeTx = (w, node, work, success, seq) => sign({ tur: 'deneme', go
 export const namePrice = (name) => [500, 100, 20, 5, 1][Math.min(name.length, 5) - 1] * UNIT;     // 1 char 500 JJ ... 5+ chars 1 JJ
 export const nameTx = (w, name, seq) => sign({ tur: 'isim', gon: w.address, isim: name, sira: seq }, w);
 export const nameTransferTx = (w, name, to, fee, seq) => sign({ tur: 'devir', gon: w.address, isim: name, al: to, ucret: fee, sira: seq }, w);
-// name commit-reveal (rules nameCommitHeight): the commitment carries sha256("JJ isim|" + name + "|" + salt + "|" + sender), salt = 32 lowercase hex chars;
-// the reveal is a name registration carrying the salt. The ReferenceChain below does not implement this rule (it follows the chain without nameCommitHeight).
+// name commit-reveal (rules nameCommitHeight): the commitment carries sha256("JJ isim|" + name + "|" + salt + "|" + sender), salt = 32 lowercase hex chars,
+// and locks a deposit (counted toward the price at the reveal, excess refunded; burned if not revealed within 1440 blocks).
+// The reveal is a name registration carrying the salt. The ReferenceChain below does not implement this rule (it follows the chain without nameCommitHeight).
 export const nameCommitHash = (name, salt, sender) => sha('JJ isim|' + name + '|' + salt + '|' + sender);
-export const nameCommitTx = (w, name, salt, fee, seq) => sign({ tur: 'isim-niyet', gon: w.address, ozet: nameCommitHash(name, salt, w.address), sira: seq, ucret: fee }, w);
+export const nameCommitTx = (w, name, salt, deposit, fee, seq) => sign({ tur: 'isim-niyet', gon: w.address, ozet: nameCommitHash(name, salt, w.address), depozito: deposit, sira: seq, ucret: fee }, w);
 export const nameRevealTx = (w, name, salt, seq) => sign({ tur: 'isim', gon: w.address, isim: name, sira: seq, tuz: salt }, w);
 export const txFee = (t) => (t.tur === 'para' || t.tur === 'devir' ? t.ucret : 0);      // fee paid to the block miner
 // reward binding: a node identity names the wallet that receives its service share. `stamped` adds a work stamp (`damga`).

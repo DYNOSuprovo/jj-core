@@ -75,7 +75,7 @@ fn transfer_height_enables_name_transfer() {
     let t = transfer_tx(&a, "alice", &b.address, MIN_FEE, 0, None);
     for (h, want) in [(9, Some("kind")), (10, None)] {
         let mut d = state_with(h, &[(&a, 10 * UNIT)]);
-        d.names.insert("alice".into(), Name { owner: a.address.clone(), expiry: 1000 });
+        d.names.insert("alice".into(), Name { owner: a.address.clone(), expiry: 1000, reg: -1, prev_end: -1 });
         assert_eq!(apply_tx(&mut d, &t, &cfg), want, "devir at height {h}");
         assert_eq!(&d.names["alice"].owner, if want.is_none() { &b.address } else { &a.address });
     }

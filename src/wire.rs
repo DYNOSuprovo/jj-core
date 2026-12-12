@@ -15,7 +15,7 @@ use std::path::Path;
 pub const TX_KINDS: &[(&str, &str)] = &[
     ("para", "transfer"),
     ("isim", "name registration"),
-    ("isim-niyet", "name commitment (commit-reveal: hash of name, salt and sender)"),
+    ("isim-niyet", "name commitment (commit-reveal: hash of name, salt and sender, with a locked deposit)"),
     ("devir", "name transfer"),
     ("bag", "bind a node identity to a reward address"),
     ("bag-sil", "remove a bind"),
@@ -87,6 +87,8 @@ pub const DATA_FIELDS: &[(&str, &str)] = &[
     ("damga", "work stamp"),
     ("deneme", "probe"),
     ("denemeIslemi", "probe tx count"),
+    ("depozito", "deposit (locked by a name commitment)"),
+    ("ekSureSonu", "last height of a name's grace period"),
     ("disIsim", "external name"),
     ("dolgu", "padding"),
     ("dosya", "file"),
