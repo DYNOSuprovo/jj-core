@@ -179,8 +179,10 @@ fn file_entry_fields() {
         json!({ "ozet": HASH, "boy": 1, "tur": "x".repeat(81) }),
         json!({ "ozet": HASH, "boy": 1, "tur": "ü".repeat(81) }),
     ] { assert_eq!(err(&one(e.clone())), Some("boy"), "entry {} must be rejected", e); }
-    assert!(verify_site(&one(json!({ "ozet": HASH, "boy": 1, "tur": "x".repeat(80) }))).is_ok());
-    assert!(verify_site(&one(json!({ "ozet": HASH, "boy": 1, "tur": "" }))).is_ok());
+    // the length limit is 80 UTF-16 units; since #8 the type must also be a plain `type/subtype`
+    assert!(verify_site(&one(json!({ "ozet": HASH, "boy": 1, "tur": format!("text/{}", "x".repeat(75)) }))).is_ok());
+    assert_eq!(err(&one(json!({ "ozet": HASH, "boy": 1, "tur": "x".repeat(80) }))), Some("content-type"));
+    assert_eq!(err(&one(json!({ "ozet": HASH, "boy": 1, "tur": "" }))), Some("content-type"));
 }
 
 #[test]
