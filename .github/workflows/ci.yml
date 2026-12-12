@@ -49,7 +49,7 @@ jobs:
           for t in format-test fee-test node-test public-port-test metrics-test network-test network-id-test \
                    mining-test wallet-test mail-test gateway-test supervisor-test rx-finality-test \
                    attack-public attack-sync bridge-test bridge-sol-test bridge-ud-test bridge-base-kaia-test supervisor-control-test faucet-test bridge-paths-test \
-                   mail-privacy-test site-serving-test gateway-adversarial-test; do
+                   mail-privacy-test site-serving-test gateway-adversarial-test p2p-robustness-test; do
             [ -f "tests/e2e/$t.mjs" ] || continue
             echo "::group::$t"
             start=$(date +%s)
