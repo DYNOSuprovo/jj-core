@@ -310,6 +310,14 @@ fn allowed_fields(kind: &str) -> Option<&'static [&'static str]> {
 /// fee that goes to the block's miner
 /// Fee-free system tx: node probe (deneme) and reward address binding (bag)
 pub fn system_call(t: &Value) -> bool { matches!(text(t.get("tur")), Some("deneme") | Some("bag")) }
+/// Free record: a fee-free system tx other than a node probe (today: `bag`, the reward address binding). Anyone can send these for nothing,
+/// so the pending queue (relay policy only, not a consensus rule) caps them: FREE_PER_SENDER per sender, FREE_TOTAL in all, oldest evicted first.
+/// Probes (`deneme`) come only from configured probers and keep their old treatment (never evicted, not counted).
+pub fn free_record(t: &Value) -> bool { system_call(t) && text(t.get("tur")) != Some("deneme") }
+/// Queue policy: at most this many free records per sender in the pending queue
+pub const FREE_PER_SENDER: usize = 2;
+/// Queue policy: at most this many free records in the whole pending queue (when full, the oldest one leaves for a new one)
+pub const FREE_TOTAL: usize = 500;
 /// At most this many system txs are moved to the front of a block: node probes must not starve when the network is busy, but must not fill the block either.
 pub const SYSTEM_DIR: usize = 20;
 /// Order in which the queue enters a block: higher fee first (the miner takes the fees; when the network is busy, paying more jumps the queue).
@@ -788,13 +796,62 @@ impl Chain {
         r
     }
     /// Makes room when the queue is full: removes and returns the tx with the lowest fee. Only a sender's LAST tx can be removed
-    /// (removing one from the middle would break the sequence numbers of the rest). Fee-free system txs (deneme, bag) are never removed.
+    /// (removing one from the middle would break the sequence numbers of the rest). Fee-free system txs (deneme, bag) are never removed here
+    /// (free `bag` records leave only through `admit_tx`'s free-record policy).
     pub fn remove_cheapest(&mut self) -> Option<Value> {
         let mut last_: BTreeMap<String, usize> = BTreeMap::new();
         for (i, t) in self.pending.iter().enumerate() { last_.insert(js_key(t.get("gon")), i); }
         let lowest = last_.values().filter(|&&i| !system_call(&self.pending[i])).map(|&i| (tx_fee(&self.pending[i]), std::cmp::Reverse(i))).min()?;      // lowest fee; on a tie, the latest arrival
         self.queue = None;
         Some(self.pending.remove(lowest.1 .0))
+    }
+    /// Index of the oldest free record (see `free_record`) that can leave the queue without breaking anyone's sequence numbers,
+    /// i.e. one that is its sender's LAST pending tx. `skip`: an index that must not be chosen (the tx just added).
+    fn oldest_evictable_free(&self, skip: Option<usize>) -> Option<usize> {
+        let mut last_: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, t) in self.pending.iter().enumerate() { last_.insert(js_key(t.get("gon")), i); }
+        last_.values().copied().filter(|&i| Some(i) != skip && free_record(&self.pending[i])).min()
+    }
+    /// Queue admission policy for a node (relay policy; consensus is untouched: every admitted tx still passes `add_tx` / `apply_tx`).
+    /// `limit`: whole queue size (QUEUE_LIMIT), `per_sender`: txs per sender (QUEUE_PER_SENDER). None if admitted, otherwise the code:
+    /// - "queue-per-sender": the sender already has `per_sender` txs queued
+    /// - "free-limit": a free record (bag) from a sender who already has FREE_PER_SENDER free records queued
+    /// - "free-full": FREE_TOTAL free records are queued and none of them can leave (each is followed by a later tx of its sender)
+    /// - "queue-full": the queue is full and the tx cannot take anyone's place (a free record never pushes out a queued tx;
+    ///   a paying tx first replaces the oldest free record, and only if there is none must it pay more than the cheapest paying tx)
+    /// - any `apply_tx` error (validity is checked before anyone is pushed out)
+    /// Probes (`deneme`) are neither counted nor evicted.
+    pub fn admit_tx(&mut self, t: &Value, limit: usize, per_sender: usize) -> Option<&'static str> {
+        let from_ = t.get("gon");
+        if self.pending.iter().filter(|x| x.get("gon") == from_).count() >= per_sender { return Some("queue-per-sender"); }
+        let free = free_record(t);
+        if free && self.pending.iter().filter(|x| free_record(x) && x.get("gon") == from_).count() >= FREE_PER_SENDER { return Some("free-limit"); }
+        if self.pending.len() >= limit {
+            if free { return Some("queue-full"); }
+            // a free record of the same sender stops being removable once this tx follows it, so it does not count here
+            let mut last_: BTreeMap<String, usize> = BTreeMap::new();
+            for (i, x) in self.pending.iter().enumerate() { last_.insert(js_key(x.get("gon")), i); }
+            let sender = js_key(from_);
+            let free_room = last_.iter().any(|(g, &i)| g != &sender && free_record(&self.pending[i]));
+            if !free_room && self.cheapest_fee().map(|u| tx_fee(t) <= u).unwrap_or(true) { return Some("queue-full"); }
+        }
+        if let Some(r) = self.add_tx(t) { return Some(r); }
+        let new_ = self.pending.len() - 1;                       // add_tx appends
+        let over_free = free && self.pending.iter().filter(|x| free_record(x)).count() > FREE_TOTAL;
+        if !over_free && self.pending.len() <= limit { return None; }
+        if let Some(i) = self.oldest_evictable_free(Some(new_)) {
+            self.pending.remove(i);
+            self.queue = None;
+            return None;
+        }
+        if over_free {                                           // no free record can leave: the new one does not stay
+            self.pending.pop();
+            self.queue = None;
+            return Some("free-full");
+        }
+        let leaving = self.remove_cheapest();                    // paying tx into a full queue without free records: the old rule
+        if leaving.as_ref().map(|c| c.get("imza") == t.get("imza")).unwrap_or(false) { return Some("queue-full"); }
+        None
     }
     /// Lowest fee among removable queued txs (when the queue is full, a new tx must pay more than this)
     pub fn cheapest_fee(&self) -> Option<i64> {
