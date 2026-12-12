@@ -25,23 +25,31 @@ const start = (port, options) => { const d = join(tmp, 'v' + port); mkdirSync(d,
 const until = async (cond, timeout) => { const t = Date.now(); while (Date.now() - t < timeout) { if (await cond()) return Date.now() - t; await sleep(300); } return -1; };
 const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
 
-// ---- mock read endpoints (ENS layout): the registry answers "who is this name's resolver", the resolver answers "what is its address".
-// Table: "network|name hash" -> address. If the registry address is wrong the answer is empty: if the node does not ask the right registry, the test fails.
+// ---- mock read endpoints (ENS layout): the registry answers "who owns this name" (owner) and "who is its resolver" (resolver), the resolver answers
+// "what is its address", the base registrar answers "when does the registration expire" (nameExpires(labelhash)).
+// Table: "network|name hash" -> address (address record and, unless overridden in `registrant`, registry owner). If the registry or registrar address
+// is wrong the answer is empty (expiry 0 = expired): if the node does not ask the right contract, the test fails.
 const REGISTRY = { base: '0xb94704422c2a1e396835a571837aa5ae53285a95', kaia: '0x0892ed3424851d2bab4ac1091fa93c9851eb5d7d' }, RESOLVER = '0x' + 'c0'.repeat(20);
+const REGISTRAR = { base: '0x03c4738ee98ae44591e1a4a4f3cab6641d95dd9a', kaia: '0x0345b51bd06b0993a6b56890308f5830f04f9498' }, SEL_OWNER = '02571be3', FUTURE = Math.floor(Date.now() / 1000) + 365 * 86400;
 const pad = (address) => '0x' + address.replace(/^0x/, '').toLowerCase().padStart(64, '0');
-const table = new Map(), online = { base: true, kaia: true }, reads = { base: 0, kaia: 0 };
+const table = new Map(), registrant = new Map(), expired = new Set(), online = { base: true, kaia: true }, reads = { base: 0, kaia: 0 };
 const server = (net, port) => http.createServer((req, res) => {
   let g = ''; req.on('data', (d) => { g += d; }); req.on('end', () => {
     if (!online[net]) { req.socket.destroy(); return; }
     reads[net]++;
-    const [{ to, data }] = JSON.parse(g).params, target = to.toLowerCase(), id = data.slice(10);
-    const result = target === REGISTRY[net] ? (table.has(net + '|' + id) ? RESOLVER : '0x0') : target === RESOLVER ? (table.get(net + '|' + id) || '0x0') : '0x0';
+    const [{ to, data }] = JSON.parse(g).params, target = to.toLowerCase(), sel = data.slice(2, 10), id = data.slice(10), k = net + '|' + id;
+    const result = target === REGISTRY[net] ? (sel === SEL_OWNER ? (registrant.get(k) || table.get(k) || '0x0') : (table.has(k) ? RESOLVER : '0x0'))
+      : target === RESOLVER ? (table.get(k) || '0x0')
+      : target === REGISTRAR[net] ? (expired.has(k) ? '0x1' : '0x' + FUTURE.toString(16))
+      : '0x0';
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: pad(result) }));
   });
 }).listen(port, '127.0.0.1');
 const mocks = [server('base', 7937), server('kaia', 7938)];
 // on-chain spelling: .base.eth as is; a .kaia name lives under the .klay root on chain
-const setAddress = (net, chainName, address) => { const k = net + '|' + tool('node', chainName); address ? table.set(k, address) : table.delete(k); };
+const setAddress = (net, chainName, address) => { const k = net + '|' + tool('node', chainName); address ? table.set(k, address) : table.delete(k); registrant.delete(k); };
+const setRegistrant = (net, chainName, address) => registrant.set(net + '|' + tool('node', chainName), address);
+const expire = (net, label) => expired.add(net + '|' + tool('label', label));      // the registered label (the one right before the root)
 const [A, B, C] = [7921, 7922, 7923], BRPC = 'http://127.0.0.1:7937', KRPC = 'http://127.0.0.1:7938';
 
 try {
@@ -77,6 +85,18 @@ try {
   check('a node without a Kaia read endpoint does not bind a .kaia name (bridge-off) but knows the .base.eth name', (await post(u(C) + '/bind', { bag: signed(s1, 'example.kaia', j1, t0 + 3) }))?.hata === 'bridge-off' && (await until(async () => (await get(u(C) + '/bind/example.base.eth'))?.sahip === a1, 15000)) >= 0);
   const page = async (port, name) => fetch(u(port) + '/s/' + name + '/').then((r) => r.text()).catch(() => '');
   check('the site address resolves to the owner for both names ("not on the chain yet" page for an unbound name)', /has no page yet/.test(await page(A, 'example.base.eth')) && /has no page yet/.test(await page(A, 'example.kaia')) && /not on the chain yet/.test(await page(A, 'unbound.kaia')), (await page(A, 'example.kaia')).slice(-160));
+
+  console.log('registry owner and expiry');
+  setAddress('base', 'expired.base.eth', a1); expire('base', 'expired');
+  setAddress('kaia', 'expired.klay', a1); expire('kaia', 'expired');
+  check('an expired .base.eth and an expired .kaia name (records still on chain) are not bound (expired); the registrar was asked on each network', (await post(u(A) + '/bind', { bag: signed(s1, 'expired.base.eth', j1, Date.now()) }))?.hata === 'expired' && (await post(u(A) + '/bind', { bag: signed(s1, 'expired.kaia', j1, Date.now()) }))?.hata === 'expired');
+  setAddress('base', 'moved.base.eth', a1);
+  const mb = await post(u(A) + '/bind', { bag: signed(s1, 'moved.base.eth', j1, Date.now()) });
+  setRegistrant('base', 'moved.base.eth', a2);                                        // the registry owner changed; the address record still says a1
+  const md = await until(async () => (await get(u(A) + '/bind/moved.base.eth')) === null, 15000);
+  check(`the .base.eth registry owner changed while the address record was unchanged: the binding dropped (${(md / 1000).toFixed(1)} s)`, mb?.tamam === true && md >= 0, JSON.stringify(mb));
+  setAddress('kaia', 'held.klay', a1); setRegistrant('kaia', 'held.klay', a2);
+  check('a .kaia name whose registry owner is someone else is not bound by the address record holder (not-owner)', (await post(u(A) + '/bind', { bag: signed(s1, 'held.kaia', j1, Date.now()) }))?.hata === 'not-owner');
 
   console.log('owner change and outage');
   online.kaia = false;
