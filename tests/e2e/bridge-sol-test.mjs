@@ -49,8 +49,8 @@ try {
   const signed = (secret, name, jj, time, ...extra) => JSON.parse(tool('sign-sol', secret, name, jj, String(time), ...extra));
   const t0 = Date.now();
   setOwner('example.sol', a1);
-  setOwner('other-program.sol', a1, { program: OTHER });      // an account of another program at the same address: not a name
-  setOwner('other-root.sol', a1, { parent: OTHER });          // a record whose parent is not the .sol root: not a name
+  setOwner('other-program.sol', a1, { program: OTHER });      // an account of another program at the name's address: unexpected (cannot happen on the real network)
+  setOwner('other-root.sol', a1, { parent: OTHER });          // a record whose parent is not the .sol root: unexpected (the root is part of the address)
 
   start(A, ['--sol-rpc', SRPC, '--bind-renew', '2']); await ready(A);
   start(B, ['--peers', u(A), '--sol-rpc', SRPC, '--bind-renew', '2']); start(C, ['--peers', u(A)]); await ready(B); await ready(C);
@@ -68,7 +68,7 @@ try {
   const missing = signed(s1, 'example.sol', j1, t0 + 2); delete missing.imzalayan;
   check('a .sol record without a signer address was rejected', (await post(u(A) + '/bind', { bag: missing }))?.hata === 'sig');
   check('a name that does not exist on Solana was rejected (no-name)', (await post(u(A) + '/bind', { bag: signed(s1, 'no-such-name.sol', j1, t0) }))?.hata === 'no-name');
-  check('an account not owned by the name program, or not under the .sol root, does not count as a name', (await post(u(A) + '/bind', { bag: signed(s1, 'other-program.sol', j1, t0) }))?.hata === 'no-name' && (await post(u(A) + '/bind', { bag: signed(s1, 'other-root.sol', j1, t0) }))?.hata === 'no-name');
+  check('an account not owned by the name program, or not under the .sol root, is an unexpected reply: not bound (unreadable, never "no such name")', (await post(u(A) + '/bind', { bag: signed(s1, 'other-program.sol', j1, t0) }))?.hata === 'unreadable' && (await post(u(A) + '/bind', { bag: signed(s1, 'other-root.sol', j1, t0) }))?.hata === 'unreadable');
   check('a subname (a.b.sol) and upper case were rejected (name)', (await post(u(A) + '/bind', { bag: signed(s1, 'sub.example.sol', j1, t0) }))?.hata === 'name' && (await post(u(A) + '/bind', { bag: signed(s1, 'Example.sol', j1, t0) }))?.hata === 'name');
   check('a node without a Solana read endpoint does not bind a .sol name (bridge-off)', (await post(u(C) + '/bind', { bag: signed(s1, 'example.sol', j1, t0 + 3) }))?.hata === 'bridge-off');
   const page = async (port, name) => fetch(u(port) + '/s/' + name + '/').then((r) => r.text()).catch(() => '');

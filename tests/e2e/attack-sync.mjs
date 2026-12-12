@@ -36,7 +36,15 @@ const start = (port, extra) => { const d = join(tmp, 'v' + port); mkdirSync(d, {
 const w = wallet();
 const fakeBlock = (prev, h, extra = {}) => { const b = { yukseklik: h, onceki: prev, kazan: w.address, nonce: randomBytes(3).readUIntBE(0, 3), txler: [], odeme: { [w.address]: 1 }, zaman: Date.now(), is: 40, ...extra }; b.hash = blockHash(b); return b; };
 // is S keeping up with M: over a period, while M advances, does S advance too
-async function keepsUp(ms) { const [m0, s0] = [await height(M), await height(S)]; await sleep(ms); const [m1, s1] = [await height(M), await height(S)]; return { m0, s0, m1, s1, ok: m1 > m0 && s1 > s0 && s1 >= m1 - 5 }; }      // S catches up by polling (every 2.5 s): being a few blocks behind is normal
+// "S kept syncing": both chains grew, and S then reaches M's measured tip within 5 s. A single snapshot of the gap is not
+// used: M mines about one block per second on CI and S polls every 2.5 s, so the gap at one instant is noise, not a fault.
+async function keepsUp(ms) {
+  const [m0, s0] = [await height(M), await height(S)]; await sleep(ms);
+  const [m1, s1] = [await height(M), await height(S)];
+  const t = Date.now(); let caught = false;
+  while (Date.now() - t < 5000) { if ((await height(S)) >= m1) { caught = true; break; } await sleep(250); }
+  return { m0, s0, m1, s1, caughtUpMs: caught ? Date.now() - t : null, ok: m1 > m0 && s1 > s0 && caught };
+}
 
 try {
   start(M, ['--reward', w.address, '--public-port', '7987', '--public-ip', '127.0.0.1']);      // attack 4 comes through M's public port (as in reality)

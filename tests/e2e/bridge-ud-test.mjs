@@ -26,7 +26,7 @@ const until = async (cond, timeout) => { const t = Date.now(); while (Date.now()
 const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
 
 // ---- mock read endpoints. Table: "registry address|token id" -> owner. With no record the contract reverts (as on the real network).
-const UD_POLYGON = '0xa9a6a3626993d487d2dbda3173cf58ca1a9d9e9f', UD_ETHEREUM = '0x049aba7510f45ba5b64ea9e658e342f904db358d', UD_LEGACY = '0xd1e5b0ff1287aa9f9a268759062e4ab08b9dacbe', ENS = '0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e', RESOLVER = '0x00000000000000000000000000000000000000c0';
+const UD_POLYGON = '0xa9a6a3626993d487d2dbda3173cf58ca1a9d9e9f', UD_ETHEREUM = '0x049aba7510f45ba5b64ea9e658e342f904db358d', UD_LEGACY = '0xd1e5b0ff1287aa9f9a268759062e4ab08b9dacbe', ENS = '0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e', ENS_REGISTRAR = '0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85', RESOLVER = '0x00000000000000000000000000000000000000c0';
 const pad = (address) => '0x' + address.replace(/^0x/, '').toLowerCase().padStart(64, '0');
 const table = new Map(), online = { polygon: true, ethereum: true }, reads = { polygon: 0, ethereum: 0 };
 const server = (net, port) => http.createServer((req, res) => {
@@ -35,7 +35,8 @@ const server = (net, port) => http.createServer((req, res) => {
     reads[net]++;
     const [{ to, data }] = JSON.parse(g).params, target = to.toLowerCase(), id = data.slice(10);
     let answer;
-    if (net === 'ethereum' && target === ENS) answer = { result: pad(table.has('ens|' + id) ? RESOLVER : '0x0') };
+    if (net === 'ethereum' && target === ENS) answer = { result: pad(data.slice(2, 10) === '02571be3' ? (table.get('ens|' + id) || '0x0') : table.has('ens|' + id) ? RESOLVER : '0x0') };     // owner(node) · resolver(node)
+    else if (net === 'ethereum' && target === ENS_REGISTRAR) answer = { result: pad((Math.floor(Date.now() / 1000) + 365 * 86400).toString(16)) };       // nameExpires: not expired
     else if (net === 'ethereum' && target === RESOLVER) answer = { result: pad(table.get('ens|' + id) || '0x0') };
     else { const owner = table.get(net + '|' + target + '|' + id); answer = owner ? { result: pad(owner) } : { error: { code: 3, message: 'execution reverted: ERC721: invalid token ID' } }; }
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, ...answer }));

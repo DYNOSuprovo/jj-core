@@ -106,6 +106,12 @@ fn find_address(text: &str, node_: &str) -> Outcome<String> {
     if is_bridge_name(&m) {
         let (code_, body) = request("GET", &format!("{}/bind/{}", node_, m), None, 5000).ok_or_else(|| format!("cannot reach node: {}", node_))?;
         let b: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        // suspended: the node kept the binding but could not verify the name's owner on its network for several checks in a row; nothing is sent
+        if b["durum"] == "askida" { return Err(format!("{} is bound to JJ but the binding is suspended: this node could not verify the name's owner on its own network {} times in a row. Nothing was sent; try again later.", m, b["basarisiz"].as_u64().unwrap_or(0))); }
+        if code_ == 200 && b["durum"] == "dogrulanamiyor" {
+            let last = b["dogrulama"].as_i64().map(|t| format!("last verified {} min ago", (now_() - t).max(0) / 60_000)).unwrap_or_else(|| "not verified since the node started".into());
+            println!("note: {} could not be re-verified on its network just now ({}); sending to the JJ address it is bound to.", m, last);
+        }
         return match b["adres"].as_str().filter(|a| code_ == 200 && is_address(a)) { Some(a) => Ok(a.to_string()), None => Err(format!("{} is not bound to JJ (its owner has not bound it to a JJ address, or the bridge is off on this node). Nothing was sent.", m)) };
     }
     let name_ = m.strip_suffix(".jj").unwrap_or(&m);
