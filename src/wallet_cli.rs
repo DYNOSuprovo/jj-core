@@ -1,6 +1,6 @@
 //! JJ wallet (Rust). Uses the same keystore file, the same addresses and the same node endpoints as the original JavaScript wallet.
 //! Commands: create · restore [--file <path>] · mnemonic · address [no] [--internal 1] · balance · send <recipient> <JJ>
-//!           name-register <name> · names · name-transfer <name> <to> · mailbox-open · msg-send <recipient> "<message>" · msg-read
+//!           name-register <name> [--deposit <JJ>] · names · name-transfer <name> <to> · mailbox-open · msg-send <recipient> "<message>" · msg-read
 //!           mail-send <recipient> "<subject>" "<text>" · mail-read · site-publish <folder or html> · page-write "<title>" "<text>" · mine
 //! Options: --keystore <file> (default %USERPROFILE%\JJ\cuzdan.json, or under JJ_DATA) · --node <address> · --port <port> · --account <no>
 //! Recipient: jj1... address, .jj name (alice or alice.jj) or another network's name bound to JJ (example.eth).
@@ -8,7 +8,7 @@
 use crate::client::{get_json, request, send_to};
 use crate::wallet::*;
 use crate::services::{is_address, read_address, write_address, base64_encode, verify_mailbox_manifest, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
-use crate::chain::{name_price, sha, UNIT, MIN_FEE};
+use crate::chain::{name_price, min_name_deposit, sha, Config, UNIT, MIN_FEE};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
@@ -238,6 +238,49 @@ fn name_terms(k: &Value, node_: &str) -> Outcome<Vec<(String, usize, Option<i64>
     }
     Ok(o)
 }
+// ---------------------------------------------------------------- name commit-reveal (rules `nameCommitHeight`)
+/// Commitments waiting for their reveal are kept next to the keystore (name, salt, commitment signature), so a crash between the two steps loses nothing.
+fn commits_path(keystore: &Path) -> PathBuf {
+    keystore.parent().map(|p| p.join("name-commits.json")).unwrap_or_else(|| PathBuf::from("name-commits.json"))
+}
+fn read_commits(p: &Path) -> Value {
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object()).unwrap_or_else(|| json!({}))
+}
+fn write_commits(p: &Path, v: &Value) -> Outcome<()> {
+    std::fs::write(p, v.to_string()).map_err(|e| format!("cannot write {}: {}", p.display(), e))
+}
+fn tip_height(node_: &str) -> Outcome<i64> {
+    get_json(&format!("{}/tip", node_)).and_then(|t| t["yukseklik"].as_i64()).ok_or_else(|| format!("cannot reach node: {}", node_))
+}
+fn in_pending(node_: &str, sig: &str) -> bool {
+    get_json(&format!("{}/pending", node_)).and_then(|l| l.as_array().map(|l| l.iter().any(|t| t["imza"] == sig))).unwrap_or(false)
+}
+/// height of the block holding the tx with this signature, searching back from the tip at most `depth` blocks
+fn mined_height(node_: &str, sig: &str, depth: usize) -> Option<i64> {
+    let mut h = get_json(&format!("{}/tip", node_))?["tepe"].as_str()?.to_string();
+    for _ in 0..depth {
+        let b = get_json(&format!("{}/block/{}", node_, h))?;
+        if b["txler"].as_array().map(|l| l.iter().any(|t| t["imza"] == sig)).unwrap_or(false) { return b["yukseklik"].as_i64(); }
+        h = b["onceki"].as_str()?.to_string();
+    }
+    None
+}
+/// Waits until the commitment with this signature is mined and deep enough for a reveal in the next block. Error if it is lost.
+/// `rules`: the node's rule set (the minimum commitment age is read at the height of the next block).
+fn wait_for_commit(node_: &str, sig: &str, rules: &Config) -> Outcome<()> {
+    let mut last = None;
+    loop {
+        let tip = tip_height(node_)?;
+        let min_age = rules.param("nameCommitMinAge", tip + 1);
+        match mined_height(node_, sig, 64) {
+            Some(y) if tip + 1 - y >= min_age => { println!("commitment is {} blocks deep (block {})", tip + 1 - y, y); return Ok(()); }
+            Some(y) => if last != Some(tip) { println!("commitment mined in block {}; waiting for {} more block(s)...", y, min_age - (tip + 1 - y)); last = Some(tip); },
+            None if in_pending(node_, sig) => if last != Some(tip) { println!("waiting for the commitment to be mined (chain height {})...", tip); last = Some(tip); },
+            None => return Err("the commitment is neither pending nor in a recent block (dropped, or lost in a reorg)".into()),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
 fn html_escape(m: &str) -> String {
     m.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -372,10 +415,86 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             if !is_name(&name_) { return Err("a name has lowercase letters, digits and hyphens; at most 32 characters (example: name-register alice)".into()); }
             let k = get_json(&format!("{}/name/{}", node_, name_)).ok_or_else(unreachable_)?;
             let (t, h) = unlock(&mut input)?;
-            if let Some(s) = k["sahip"].as_str() { if s != h.address { return Err(format!("{}.jj belongs to someone else: {}", name_, short(s))); } }
-            let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
-            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_tx(&h, &name_, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
-            if !r["sonuc"].is_null() { return Err(format!("node rejected it: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ needed)", jj(name_price(&name_))) } else { r["sonuc"].to_string() })); }
+            // a name someone else holds (live or in grace) gets no commitment: its deposit would be burned, not refunded
+            let action = name_register_action(&k, &h.address);
+            if let NameAction::Taken { owner, expiry, free_from } = &action {
+                return Err(if free_from - 1 > *expiry {
+                    format!("{}.jj belongs to {}: it expires at block {}, stays in grace (only its owner can renew it) until block {}, and is free from block {}", name_, short(owner), expiry, free_from - 1, free_from)
+                } else {
+                    format!("{}.jj belongs to {} until block {}; it is free from block {}", name_, short(owner), expiry, free_from)
+                });
+            }
+            let network = network_name(&node_)?;
+            let seq_of = |h: &Account| get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_);
+            let rejected = |r: &Value| format!("node rejected it: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ needed)", jj(name_price(&name_))) } else { r["sonuc"].to_string() });
+            let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
+            let commit_height = rules_r["nameCommitHeight"].as_i64().unwrap_or(0);
+            let renewal = action == NameAction::Renew;
+            if commit_height != 0 && !renewal && tip_height(&node_)? + 1 >= commit_height {
+                // commit-reveal: 1) a commitment carrying only a hash of name + salt; 2) once it is nameCommitMinAge blocks deep, the name with the salt
+                let path = commits_path(&keystore_path);
+                let key = format!("{}|{}", h.address, name_);
+                let mut all = read_commits(&path);
+                let mut resumed = all.get(&key).cloned();
+                if let Some(e) = resumed.clone() {        // an earlier run stopped between the steps
+                    let sig = e["imza"].as_str().unwrap_or("");
+                    if !(in_pending(&node_, sig) || mined_height(&node_, sig, 64).is_some()) {
+                        // mined longer ago than the search reaches (or lost): try the reveal right away
+                        let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_reveal_tx(&h, &name_, e["tuz"].as_str().unwrap_or(""), seq_of(&h)?, network.as_deref()) })).ok_or_else(unreachable_)?;
+                        if !r["sonuc"].is_null() && r["sonuc"] != "name-commit" { return Err(format!("{} (the commitment is kept in {})", rejected(&r), path.display())); }
+                        all.as_object_mut().unwrap().remove(&key);
+                        write_commits(&path, &all)?;
+                        if r["sonuc"].is_null() {
+                            prepare_mailbox(&t, &h);
+                            println!("earlier commitment revealed for {}.jj (processed in the next block). If nobody registered it first it is yours ({} JJ burned); if someone registered it after your commitment, the deposit comes back.", name_, jj(name_price(&name_)));
+                            return Ok(());
+                        }
+                        println!("the earlier commitment is no longer usable; starting again");
+                        resumed = None;
+                    }
+                }
+                let (salt, sig) = match resumed {
+                    Some(e) => { println!("resuming the earlier commitment for {}.jj", name_); (e["tuz"].as_str().unwrap_or("").to_string(), e["imza"].as_str().unwrap_or("").to_string()) }
+                    None => {
+                        // Deposit: locked with the commitment, counted toward the price at the reveal, any excess refunded; burned if never revealed.
+                        // Default: the full price (at least 1 JJ). The deposit is public, so it hints at the price class (name length);
+                        // --deposit <JJ> can pay more to hide it (the excess comes back). It must be at least nameDepositBps / 10000 of the price (10% by default).
+                        let price = name_price(&name_);
+                        let rules_c = Config::from_rules(&rules_r, 0);
+                        let next = tip_height(&node_)? + 1;
+                        let least = min_name_deposit(price, rules_c.param("nameDepositBps", next));
+                        let deposit = match pick.get("deposit").and_then(|x| x.replace(',', ".").parse::<f64>().ok()) { Some(m) if m >= 0.0 => (m * UNIT as f64).round() as i64, Some(_) => return Err("--deposit must be a JJ amount".into()), None => price.max(UNIT) };
+                        if deposit < least { return Err(format!("the deposit must be at least {} JJ for the {} JJ price", jj(least), jj(price))); }
+                        let salt = new_name_salt();
+                        let fee = rules_r["minFee"].as_i64().unwrap_or(MIN_FEE);
+                        let tx = name_commit_tx(&h, &name_, &salt, deposit, fee, seq_of(&h)?, network.as_deref());
+                        let sig = tx["imza"].as_str().unwrap_or("").to_string();
+                        all[key.as_str()] = json!({ "isim": name_, "tuz": salt, "depozito": deposit, "imza": sig });
+                        write_commits(&path, &all)?;             // written before sending: the salt is never lost
+                        let r = send_to(&format!("{}/tx", node_), &json!({ "tx": tx })).ok_or_else(unreachable_)?;
+                        if !r["sonuc"].is_null() {
+                            all.as_object_mut().unwrap().remove(&key);
+                            write_commits(&path, &all)?;
+                            return Err(format!("node rejected the commitment: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ deposit + {} JJ fee needed)", jj(deposit), jj(fee)) } else { r["sonuc"].to_string() }));
+                        }
+                        println!("step 1/2: commitment for {}.jj sent (fee {} JJ, deposit {} JJ locked); the name stays hidden until it is {} blocks deep", name_, jj(fee), jj(deposit), rules_c.param("nameCommitMinAge", next));
+                        (salt, sig)
+                    }
+                };
+                wait_for_commit(&node_, &sig, &Config::from_rules(&rules_r, 0)).map_err(|e| format!("{}; run name-register {} again", e, name_))?;
+                // someone registered it after our commitment: the reveal is still sent; an honestly lost race returns the deposit (only the commitment fee is lost)
+                let taken = get_json(&format!("{}/name/{}", node_, name_)).and_then(|x| x["sahip"].as_str().map(String::from)).filter(|s| *s != h.address);
+                let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_reveal_tx(&h, &name_, &salt, seq_of(&h)?, network.as_deref()) })).ok_or_else(unreachable_)?;
+                if !r["sonuc"].is_null() { return Err(format!("{} (the commitment is kept in {}; run name-register {} again)", rejected(&r), path.display(), name_)); }
+                all.as_object_mut().unwrap().remove(&key);
+                write_commits(&path, &all)?;
+                if let Some(o) = taken { return Err(format!("{}.jj was registered first by {}; your deposit is refunded in the next block, since it was registered after your commitment (only the commitment fee is lost)", name_, short(&o))); }
+                prepare_mailbox(&t, &h);
+                println!("step 2/2: {}.jj revealed ({} JJ burned, processed in the next block; if another reveal for it enters a block first, your deposit comes back instead, as long as that registration came after your commitment). Your page: {}/s/{}", name_, jj(name_price(&name_)), node_, name_);
+                return Ok(());
+            }
+            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_tx(&h, &name_, seq_of(&h)?, network.as_deref()) })).ok_or_else(unreachable_)?;
+            if !r["sonuc"].is_null() { return Err(rejected(&r)); }
             prepare_mailbox(&t, &h);                       // so the name owner can receive mail and messages right away
             println!("{}.jj {} ({} JJ burned; processed in the next block). Your page: {}/s/{}", name_, if k["sahip"].is_string() { "extended by one year" } else { "is yours" }, jj(name_price(&name_)), node_, name_);
         }
