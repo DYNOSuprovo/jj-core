@@ -1,0 +1,585 @@
+// Envelope (mail and message) security tests: Signal-style sealed envelope and mailbox manifest.
+// Run: cargo test --release --test envelope_security
+//
+// Ideas only, no code copied: signalapp/libsignal `rust/protocol/tests` (AGPL-3.0) test kinds such as
+// tampering / bad MAC, wrong recipient, fresh ephemeral keys, identity keys, and its double-ratchet tests,
+// which guard against exactly what JJ does not have (forward secrecy on the recipient side).
+// See core-notlar/TEST-PLAN.md section 0 (#5, #6, #7) and section 2 (Signal, Mail).
+//
+// What is tested (all through the public API of jj_core):
+//   wallet::seal_envelope / open_envelope   X25519 (ephemeral) + HKDF-SHA256 "jj-zarf" + AES-256-GCM: { gecici, iv, etiket, icerik }
+//   wallet::write_mail / open_mail          sender-signed inner record { ic: "{kimden, konu, metin, zaman}", imza } sealed in an envelope
+//   wallet::derive_mailbox / mail_tag / message_tag
+//   services::verify_mailbox_manifest       signed { govde, imza } mailbox announcement
+//   services::read_address                  jj1... (Bech32m) one-character errors
+// Low-order X25519 keys are covered in crypto_vectors.rs (envelope_refuses_low_order_keys) and are not repeated here.
+//
+// Tests whose name starts with `known_limit_` PASS today on purpose: they document a property of today's design that is a
+// known weakness (TEST-PLAN section 0). They are not hidden; when the design changes, the test must be changed with it.
+// Tests marked #[ignore = "known defect: ..."] FAIL today; they hold the assertion that should be true after a fix.
+use jj_core::chain::sha;
+use jj_core::services::{is_address, read_address, verify_mailbox_manifest, verify_site, write_address};
+use jj_core::wallet::{self, Account};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha512};
+use std::collections::HashSet;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+/// RFC 8410 X25519 SubjectPublicKeyInfo prefix (same as `SPKI_X` in src/wallet.rs).
+const SPKI_X: &str = "302a300506032b656e032100";
+/// Same alphabet as services.rs (Bech32).
+const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+// ------------------------------------------------------------------ helpers
+struct Person { seed: [u8; 64], account: Account, secret: StaticSecret, mailbox: String }
+
+/// deterministic test person: 24 words from fixed entropy (test keys only)
+fn person(n: u8) -> Person {
+    let words = wallet::from_mnemonic(&[n; 32]).expect("words");
+    let seed = wallet::seed(&words, "");
+    let account = wallet::account(&seed, 0);
+    let (secret, mailbox) = wallet::derive_mailbox(&seed, 0);
+    Person { seed, account, secret, mailbox }
+}
+fn field<'a>(z: &'a Value, name: &str) -> &'a str { z[name].as_str().expect("envelope field") }
+fn with(z: &Value, name: &str, value: Value) -> Value {
+    let mut o = z.clone();
+    o[name] = value;
+    o
+}
+fn without(z: &Value, name: &str) -> Value {
+    let mut o = z.clone();
+    o.as_object_mut().unwrap().remove(name);
+    o
+}
+/// flips bit `mask` of byte `i` of a hex field
+fn flip(hex_text: &str, i: usize, mask: u8) -> String {
+    let mut b = hex::decode(hex_text).expect("hex");
+    b[i] ^= mask;
+    hex::encode(b)
+}
+fn random_secret(i: u32) -> StaticSecret {
+    let mut b = [0u8; 32];
+    b[..4].copy_from_slice(&i.to_le_bytes());
+    b[31] = 0x40;
+    StaticSecret::from(b)
+}
+/// seals an arbitrary inner record the way write_mail does: { ic: inner, imza: sig }
+fn seal_inner(inner: &str, sig: Option<&str>, mailbox: &str) -> Value {
+    let outer = match sig { Some(s) => json!({ "ic": inner, "imza": s }), None => json!({ "ic": inner }) };
+    wallet::seal_envelope(&outer.to_string(), mailbox).expect("seal")
+}
+fn inner_of(sender: &str, subject: &str, text: &str, time_: i64) -> String {
+    json!({ "kimden": sender, "konu": subject, "metin": text, "zaman": time_ }).to_string()
+}
+/// the X25519 form of an Ed25519 key (as libsodium crypto_sign_ed25519_sk_to_curve25519 does: SHA-512 of the seed, first half; clamping is done by x25519)
+fn ed_to_x(ed_seed: &[u8; 32]) -> StaticSecret {
+    let h = Sha512::digest(ed_seed);
+    let mut x = [0u8; 32];
+    x.copy_from_slice(&h[..32]);
+    StaticSecret::from(x)
+}
+
+// ------------------------------------------------------------------ 0. baseline (so every "does not open" below means something)
+#[test]
+fn baseline_envelope_and_mail_open_for_the_recipient() {
+    let (a, b) = (person(1), person(2));
+    let z = wallet::seal_envelope("baseline text", &b.mailbox).expect("seal");
+    assert_eq!(wallet::open_envelope(&z, &b.secret).as_deref(), Some("baseline text"));
+    let m = wallet::write_mail(&a.account, &b.mailbox, "subject", "body", 1_794_000_000_000).expect("write");
+    let r = wallet::open_mail(&m, &b.secret).expect("open");
+    assert!(r.sig_ok && r.sender == a.account.address && r.subject == "subject" && r.text == "body" && r.time_ == 1_794_000_000_000);
+    // the public mailbox key is exactly the X25519 public key of the secret
+    assert_eq!(b.mailbox, format!("{}{}", SPKI_X, hex::encode(PublicKey::from(&b.secret).as_bytes())));
+}
+
+// ------------------------------------------------------------------ 1. wrong key
+#[test]
+fn wrong_mailbox_key_cannot_open() {
+    let (a, b, c) = (person(1), person(2), person(3));
+    let z = wallet::seal_envelope("for b only", &b.mailbox).unwrap();
+    assert_eq!(wallet::open_envelope(&z, &a.secret), None, "the sender's mailbox key opened it");
+    assert_eq!(wallet::open_envelope(&z, &c.secret), None, "a third mailbox key opened it");
+    // b's other accounts (same 24 words, other index) do not open it either
+    for no in 1..6 { assert_eq!(wallet::open_envelope(&z, &wallet::derive_mailbox(&b.seed, no).0), None, "account {no} of the same words opened it"); }
+    for i in 0..64 { assert_eq!(wallet::open_envelope(&z, &random_secret(i)), None, "random key {i} opened it"); }
+    let m = wallet::write_mail(&a.account, &b.mailbox, "s", "t", 1).unwrap();
+    assert!(wallet::open_mail(&m, &c.secret).is_none());
+    assert!(wallet::open_mail(&m, &a.secret).is_none());
+}
+
+// ------------------------------------------------------------------ 2. tampering with each envelope field
+#[test]
+fn tampered_ephemeral_key_is_rejected() {
+    let b = person(2);
+    let z = wallet::seal_envelope("tamper gecici", &b.mailbox).unwrap();
+    let g = field(&z, "gecici").to_string();
+    assert_eq!(hex::decode(&g).unwrap().len(), 44);
+    for i in 0..44 {
+        for mask in [0x01u8, 0x10] {
+            let t = with(&z, "gecici", json!(flip(&g, i, mask)));
+            assert_eq!(wallet::open_envelope(&t, &b.secret), None, "gecici byte {i} mask {mask:#x} changed and it still opened");
+        }
+    }
+    let other = wallet::seal_envelope("x", &b.mailbox).unwrap();
+    for bad in [json!(field(&other, "gecici")), json!(b.mailbox), json!(person(1).mailbox), json!(""), json!("zz"), json!(g[24..].to_string()), json!(g[..86].to_string()), json!(format!("{}00", g)), json!(5), Value::Null] {
+        assert_eq!(wallet::open_envelope(&with(&z, "gecici", bad.clone()), &b.secret), None, "gecici = {bad} opened");
+    }
+    assert_eq!(wallet::open_envelope(&without(&z, "gecici"), &b.secret), None);
+    // an Ed25519 SPKI prefix in front of the same key bytes is not an X25519 key
+    assert_eq!(wallet::open_envelope(&with(&z, "gecici", json!(format!("302a300506032b6570032100{}", &g[24..]))), &b.secret), None);
+}
+
+#[test]
+fn tampered_iv_is_rejected() {
+    let b = person(2);
+    let z = wallet::seal_envelope("tamper iv", &b.mailbox).unwrap();
+    let iv = field(&z, "iv").to_string();
+    assert_eq!(iv.len(), 24);
+    for i in 0..12 { for mask in [0x01u8, 0x80] { assert_eq!(wallet::open_envelope(&with(&z, "iv", json!(flip(&iv, i, mask))), &b.secret), None, "iv byte {i} changed and it still opened"); } }
+    for bad in [json!(""), json!(&iv[..22]), json!(format!("{}00", iv)), json!(format!("{}0", iv)), json!("zz".repeat(12)), json!(12), Value::Null] {
+        assert_eq!(wallet::open_envelope(&with(&z, "iv", bad.clone()), &b.secret), None, "iv = {bad} opened");
+    }
+    assert_eq!(wallet::open_envelope(&without(&z, "iv"), &b.secret), None);
+}
+
+#[test]
+fn tampered_tag_is_rejected() {
+    let b = person(2);
+    let z = wallet::seal_envelope("tamper etiket", &b.mailbox).unwrap();
+    let tag = field(&z, "etiket").to_string();
+    assert_eq!(tag.len(), 32);
+    for i in 0..16 { for mask in [0x01u8, 0x80] { assert_eq!(wallet::open_envelope(&with(&z, "etiket", json!(flip(&tag, i, mask))), &b.secret), None, "etiket byte {i} changed and it still opened"); } }
+    for bad in [json!(""), json!(&tag[..30]), json!(format!("{}00", tag)), json!("00".repeat(16)), json!(16), Value::Null] {
+        assert_eq!(wallet::open_envelope(&with(&z, "etiket", bad.clone()), &b.secret), None, "etiket = {bad} opened");
+    }
+    assert_eq!(wallet::open_envelope(&without(&z, "etiket"), &b.secret), None);
+}
+
+#[test]
+fn tampered_ciphertext_is_rejected() {
+    let b = person(2);
+    let text = "tamper icerik: every single byte of this ciphertext is checked";
+    let z = wallet::seal_envelope(text, &b.mailbox).unwrap();
+    let c = field(&z, "icerik").to_string();
+    assert_eq!(c.len(), text.len() * 2);
+    for i in 0..text.len() { for mask in [0x01u8, 0x80] { assert_eq!(wallet::open_envelope(&with(&z, "icerik", json!(flip(&c, i, mask))), &b.secret), None, "icerik byte {i} changed and it still opened"); } }
+    for bad in [json!(""), json!(&c[..c.len() - 2]), json!(format!("{}00", c)), json!(format!("00{}", c)), json!(format!("{}0", c)), json!(1), Value::Null] {
+        assert_eq!(wallet::open_envelope(&with(&z, "icerik", bad.clone()), &b.secret), None, "icerik = {bad} opened");
+    }
+    assert_eq!(wallet::open_envelope(&without(&z, "icerik"), &b.secret), None);
+    // a tampered mail envelope does not open as mail either
+    let m = wallet::write_mail(&person(1).account, &b.mailbox, "s", "t", 1).unwrap();
+    assert!(wallet::open_mail(&with(&m, "icerik", json!(flip(field(&m, "icerik"), 0, 1))), &b.secret).is_none());
+}
+
+#[test]
+fn fields_from_two_envelopes_cannot_be_mixed() {
+    let b = person(2);
+    let (z1, z2) = (wallet::seal_envelope("first", &b.mailbox).unwrap(), wallet::seal_envelope("other", &b.mailbox).unwrap());
+    for name in ["gecici", "iv", "etiket", "icerik"] {
+        assert_eq!(wallet::open_envelope(&with(&z1, name, z2[name].clone()), &b.secret), None, "{name} taken from another envelope and it still opened");
+    }
+}
+
+/// open_envelope joins icerik and etiket and lets AES-GCM split off the last 16 bytes, so the boundary between the two
+/// fields is not checked: moving one byte from the tag into the ciphertext gives a DIFFERENT envelope that opens to the
+/// same text. Impact is low (malleable encoding; it can defeat byte-based duplicate detection of short envelopes).
+#[test]
+#[ignore = "known defect: open_envelope does not require etiket to be exactly 16 bytes; the icerik/etiket boundary can be shifted and the envelope still opens"]
+fn tag_must_be_exactly_16_bytes() {
+    let b = person(2);
+    let z = wallet::seal_envelope("boundary", &b.mailbox).unwrap();
+    let (c, t) = (field(&z, "icerik").to_string(), field(&z, "etiket").to_string());
+    let shifted = with(&with(&z, "icerik", json!(format!("{}{}", c, &t[..2]))), "etiket", json!(t[2..].to_string()));
+    assert_eq!(wallet::open_envelope(&shifted, &b.secret), None, "a 15-byte etiket was accepted (boundary shifted into icerik)");
+    let shifted_back = with(&with(&z, "icerik", json!(c[..c.len() - 2].to_string())), "etiket", json!(format!("{}{}", &c[c.len() - 2..], t)));
+    assert_eq!(wallet::open_envelope(&shifted_back, &b.secret), None, "a 17-byte etiket was accepted (boundary shifted into etiket)");
+}
+
+/// hex::decode accepts upper-case hex, so the same envelope has many spellings that all open. The node identifies a mail by
+/// the raw text of its `iv` while the work stamp covers only tag and content, so a re-cased `iv` lets the SAME mail be stored
+/// again without new work (see tests/e2e/mail-privacy-test.mjs, replay checks).
+#[test]
+#[ignore = "known defect: open_envelope accepts upper-case hex, so one envelope has many encodings (re-cased iv replays a stamped mail as new on the node)"]
+fn envelope_fields_must_be_canonical_lower_case_hex() {
+    let b = person(2);
+    let z = wallet::seal_envelope("canonical", &b.mailbox).unwrap();
+    for name in ["iv", "etiket", "icerik"] {
+        let upper = with(&z, name, json!(field(&z, name).to_uppercase()));
+        assert_eq!(wallet::open_envelope(&upper, &b.secret), None, "upper-case {name} still opened");
+    }
+    let g = field(&z, "gecici");
+    let upper_key = with(&z, "gecici", json!(format!("{}{}", &g[..24], g[24..].to_uppercase())));
+    assert_eq!(wallet::open_envelope(&upper_key, &b.secret), None, "upper-case gecici key still opened");
+}
+
+// ------------------------------------------------------------------ 3. tampering inside: sender, subject, text, time, signature
+#[test]
+fn tampered_inner_fields_show_signature_invalid() {
+    let (a, b, c) = (person(1), person(2), person(3));
+    let inner = inner_of(&a.account.address, "subject", "text", 1_794_000_000_000);
+    let sig = a.account.sign_(inner.as_bytes());
+    // control: the genuine inner record re-sealed by anyone still verifies (the signature, not the envelope, proves the sender)
+    let ok = wallet::open_mail(&seal_inner(&inner, Some(&sig), &b.mailbox), &b.secret).unwrap();
+    assert!(ok.sig_ok && ok.sender == a.account.address);
+    let cases: Vec<(&str, String)> = vec![
+        ("kimden -> c", inner_of(&c.account.address, "subject", "text", 1_794_000_000_000)),
+        ("konu", inner_of(&a.account.address, "subject!", "text", 1_794_000_000_000)),
+        ("metin", inner_of(&a.account.address, "subject", "text.", 1_794_000_000_000)),
+        ("zaman", inner_of(&a.account.address, "subject", "text", 1_794_000_000_001)),
+        ("re-formatted JSON", inner.replace(",", ", ")),
+        ("extra field", json!({ "kimden": a.account.address, "konu": "subject", "metin": "text", "zaman": 1_794_000_000_000i64, "x": 1 }).to_string()),
+    ];
+    for (name, t) in &cases {
+        let r = wallet::open_mail(&seal_inner(t, Some(&sig), &b.mailbox), &b.secret).expect("opens (the envelope itself is fine)");
+        assert!(!r.sig_ok, "{name} changed but the signature still holds");
+    }
+    // kimden changed: the mail shows the claimed sender, but marked invalid
+    let r = wallet::open_mail(&seal_inner(&cases[0].1, Some(&sig), &b.mailbox), &b.secret).unwrap();
+    assert_eq!(r.sender, c.account.address);
+    assert!(!r.sig_ok);
+    // the signature itself
+    let sigs: Vec<(&str, Option<String>)> = vec![
+        ("flipped first byte", Some(flip(&sig, 0, 1))),
+        ("flipped last byte", Some(flip(&sig, 63, 0x80))),
+        ("upper-case", Some(sig.to_uppercase())),
+        ("another account's signature over the same text", Some(c.account.sign_(inner.as_bytes()))),
+        ("the sender's signature over other text", Some(a.account.sign_(b"other"))),
+        ("truncated", Some(sig[..126].to_string())),
+        ("empty", Some(String::new())),
+        ("missing", None),
+    ];
+    for (name, s) in &sigs {
+        let r = wallet::open_mail(&seal_inner(&inner, s.as_deref(), &b.mailbox), &b.secret).expect("opens");
+        assert!(!r.sig_ok, "signature {name} accepted");
+        assert_eq!(r.sender, a.account.address);
+    }
+    // a sender that is not an 88-hex address (jj1 form, garbage) is never shown as signed
+    for sender in [write_address(&a.account.address).unwrap(), "someone".to_string(), a.account.address.to_uppercase()] {
+        let t = inner_of(&sender, "s", "t", 1);
+        let r = wallet::open_mail(&seal_inner(&t, Some(&a.account.sign_(t.as_bytes())), &b.mailbox), &b.secret).unwrap();
+        assert!(!r.sig_ok, "sender {sender} shown as signed");
+    }
+    // a forger who signs with his own key is shown as himself, never as a
+    let forged = inner_of(&c.account.address, "from a, honestly", "t", 1);
+    let r = wallet::open_mail(&seal_inner(&forged, Some(&c.account.sign_(forged.as_bytes())), &b.mailbox), &b.secret).unwrap();
+    assert!(r.sig_ok && r.sender == c.account.address);
+    // broken inner records do not open as mail at all
+    for outer in [json!({ "ic": "not json", "imza": sig }), json!({ "imza": sig }), json!({ "ic": 5 }), json!("text")] {
+        let z = wallet::seal_envelope(&outer.to_string(), &b.mailbox).unwrap();
+        assert!(wallet::open_mail(&z, &b.secret).is_none(), "{outer} opened as mail");
+    }
+}
+
+// ------------------------------------------------------------------ 4. recipient mix-up and re-addressing
+#[test]
+fn envelope_for_a_is_not_openable_by_b_and_cannot_be_readdressed() {
+    let (a, b, c) = (person(1), person(2), person(3));
+    let to_a = wallet::write_mail(&c.account, &a.mailbox, "for a", "secret for a", 1).unwrap();
+    let to_b = wallet::write_mail(&c.account, &b.mailbox, "for b", "secret for b", 1).unwrap();
+    assert!(wallet::open_mail(&to_a, &a.secret).is_some() && wallet::open_mail(&to_b, &b.secret).is_some());
+    assert!(wallet::open_mail(&to_a, &b.secret).is_none() && wallet::open_mail(&to_b, &a.secret).is_none());
+    // without a's key nobody can turn a's envelope into one for b: any mix of the two envelopes opens for neither
+    for name in ["gecici", "iv", "etiket", "icerik"] {
+        let mixed = with(&to_a, name, to_b[name].clone());
+        assert!(wallet::open_mail(&mixed, &a.secret).is_none() && wallet::open_mail(&mixed, &b.secret).is_none(), "mixed {name} opened");
+        let mixed = with(&to_b, name, to_a[name].clone());
+        assert!(wallet::open_mail(&mixed, &a.secret).is_none() && wallet::open_mail(&mixed, &b.secret).is_none(), "mixed {name} opened");
+    }
+    // the shared secret depends on both keys: b's DH with a's ephemeral key is not a's DH
+    let g = hex::decode(&field(&to_a, "gecici")[24..]).unwrap();
+    let eph = PublicKey::from(<[u8; 32]>::try_from(g.as_slice()).unwrap());
+    assert_ne!(a.secret.diffie_hellman(&eph).as_bytes(), b.secret.diffie_hellman(&eph).as_bytes());
+}
+
+/// Sign-then-encrypt without naming the recipient inside the signed part ("surreptitious forwarding", D. Davis 2001):
+/// b receives a signed mail from a, opens it and re-seals the same { ic, imza } to c. c sees a valid signature from a,
+/// as if a had written to c. A fix would put the recipient mailbox (or address) into the signed inner record and have
+/// open_mail compare it with the opener's own mailbox.
+#[test]
+#[ignore = "known defect: the signed inner record does not name the recipient, so a recipient can re-seal a signed mail to anyone and it still shows a valid sender signature"]
+fn signed_mail_forwarded_to_a_third_party_is_not_shown_as_addressed_to_them() {
+    let (a, b, c) = (person(1), person(2), person(3));
+    let to_b = wallet::write_mail(&a.account, &b.mailbox, "for b only", "b, the meeting is at 10", 1_794_000_000_000).unwrap();
+    let opened = wallet::open_envelope(&to_b, &b.secret).unwrap();      // b opens it ...
+    let forwarded = wallet::seal_envelope(&opened, &c.mailbox).unwrap();         // ... and re-seals the same signed record to c
+    let r = wallet::open_mail(&forwarded, &c.secret).expect("c opens it");
+    assert!(!r.sig_ok, "c sees a valid signature from a on a mail a addressed to b");
+}
+
+// ------------------------------------------------------------------ 5. fresh ephemeral key and IV on every envelope
+#[test]
+fn every_envelope_uses_a_fresh_ephemeral_key_and_iv() {
+    let b = person(2);
+    let (mut keys, mut ivs, mut tags, mut contents) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+    const N: usize = 2000;
+    for _ in 0..N {
+        let z = wallet::seal_envelope("the same plaintext every time", &b.mailbox).unwrap();
+        let (g, iv) = (field(&z, "gecici"), field(&z, "iv"));
+        assert!(g.len() == 88 && g.starts_with(SPKI_X) && iv.len() == 24, "envelope format: {z}");
+        assert_ne!(g, b.mailbox, "the ephemeral key equals the recipient's mailbox key");
+        keys.insert(g.to_string());
+        ivs.insert(iv.to_string());
+        tags.insert(field(&z, "etiket").to_string());
+        contents.insert(field(&z, "icerik").to_string());
+    }
+    assert_eq!(keys.len(), N, "an ephemeral key repeated");
+    assert_eq!(ivs.len(), N, "an iv repeated");
+    assert_eq!(tags.len(), N, "a GCM tag repeated");
+    assert_eq!(contents.len(), N, "a ciphertext repeated for the same plaintext");
+}
+
+#[test]
+fn same_plaintext_sealed_twice_gives_different_output() {
+    let (a, b) = (person(1), person(2));
+    let (z1, z2) = (wallet::seal_envelope("same", &b.mailbox).unwrap(), wallet::seal_envelope("same", &b.mailbox).unwrap());
+    for name in ["gecici", "iv", "etiket", "icerik"] { assert_ne!(z1[name], z2[name], "{name} is the same for the same plaintext"); }
+    assert_eq!(wallet::open_envelope(&z1, &b.secret), wallet::open_envelope(&z2, &b.secret));
+    // mail with the same subject, text and time as well
+    let (m1, m2) = (wallet::write_mail(&a.account, &b.mailbox, "s", "t", 7).unwrap(), wallet::write_mail(&a.account, &b.mailbox, "s", "t", 7).unwrap());
+    for name in ["gecici", "iv", "etiket", "icerik"] { assert_ne!(m1[name], m2[name], "mail {name} is the same"); }
+}
+
+// ------------------------------------------------------------------ 6. the sender's long-term keys do not open what it sent
+#[test]
+fn senders_long_term_keys_cannot_open_what_they_sent() {
+    let (a, b) = (person(1), person(2));
+    let m = wallet::write_mail(&a.account, &b.mailbox, "sent by a", "only b reads this", 1).unwrap();
+    // a's own mailbox keys (all accounts of a's 24 words)
+    for no in 0..6 { assert!(wallet::open_mail(&m, &wallet::derive_mailbox(&a.seed, no).0).is_none(), "a's mailbox {no} opened it"); }
+    // a's account (signing) key, used raw as an X25519 scalar and converted the libsodium way
+    let ed = wallet::derive_(&a.seed, &wallet::path_(0)).unwrap();
+    assert!(wallet::open_mail(&m, &StaticSecret::from(ed)).is_none(), "a's signing key opened it");
+    assert!(wallet::open_mail(&m, &ed_to_x(&ed)).is_none(), "a's signing key (as X25519) opened it");
+    // only b's mailbox key does
+    assert!(wallet::open_mail(&m, &b.secret).unwrap().sig_ok);
+}
+
+// ------------------------------------------------------------------ 7. KNOWN LIMIT (TEST-PLAN 0 #5): no forward secrecy on the recipient side
+/// KNOWN LIMIT, documented on purpose (TEST-PLAN section 0, #5). This test PASSES today and that is the weakness:
+/// the mailbox key is fixed and derived from the 24 words (derive_mailbox), there is no rotation and no ratchet,
+/// so whoever learns the mailbox key (stolen words or device) opens EVERY old envelope ever sent to that mailbox.
+/// The sender side is fine (fresh ephemeral key per envelope, see above). When periodic mailbox keys or a ratchet
+/// are added, this test must be turned around (old envelopes must stay closed) and renamed.
+#[test]
+fn known_limit_no_recipient_forward_secrecy_leaked_mailbox_key_opens_all_old_envelopes() {
+    let b = person(2);
+    let senders = [person(1), person(3), person(4)];
+    let day = 86_400_000i64;
+    let start = 1_767_225_600_000i64;          // 2026-01-01
+    // a year of mail and messages to b's mailbox
+    let mut sent = Vec::new();
+    for i in 0..36i64 {
+        let s = &senders[(i % 3) as usize];
+        let text = format!("old secret number {i}");
+        sent.push((text.clone(), wallet::write_mail(&s.account, &b.mailbox, "old", &text, start + i * 10 * day).unwrap()));
+    }
+    // the mailbox key never changes: the same words always give the same key, whenever it is derived
+    let (leaked, public_again) = wallet::derive_mailbox(&b.seed, 0);
+    assert_eq!(public_again, b.mailbox);
+    assert_eq!(leaked.to_bytes(), b.secret.to_bytes());
+    // the leak: only the 32 bytes of the mailbox key are needed
+    let thief = StaticSecret::from(leaked.to_bytes());
+    let opened = sent.iter().filter(|(text, z)| wallet::open_mail(z, &thief).map(|m| &m.text == text && m.sig_ok).unwrap_or(false)).count();
+    assert_eq!(opened, sent.len(), "known limit changed: a leaked mailbox key no longer opens every old envelope; update this test");
+}
+
+// ------------------------------------------------------------------ 8. KNOWN LIMIT (TEST-PLAN 0 #6): mail tag is constant per mailbox
+/// KNOWN LIMIT, documented on purpose (TEST-PLAN section 0, #6). PASSES today.
+/// The mail tag is sha("jj-mail|" + mailbox)[..24]: one value per mailbox, forever, so anyone watching a node sees how much
+/// mail a mailbox gets and when. The message tag rotates every day (sha("jj-mesaj|" + mailbox + "|" + day)).
+/// Both are computed from the PUBLIC mailbox key, and mailbox manifests are public (/mailboxes), so an observer can map
+/// every tag back to its owner's address (mail always, messages for any day it computes).
+#[test]
+fn known_limit_mail_tag_is_constant_per_mailbox_while_message_tag_changes_daily() {
+    let (a, b, c) = (person(1), person(2), person(3));
+    let is_tag = |t: &str| t.len() == 24 && t.bytes().all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x));
+    // mail tag: constant, no time input at all
+    let t = wallet::mail_tag(&b.mailbox);
+    assert!(is_tag(&t));
+    assert_eq!(t, sha(&format!("jj-mail|{}", b.mailbox))[..24]);
+    for _ in 0..3 { assert_eq!(wallet::mail_tag(&b.mailbox), t, "known limit changed: the mail tag is no longer constant; update this test"); }
+    assert_ne!(wallet::mail_tag(&a.mailbox), t);
+    // message tag: a new value every day (two years of days, all different), never equal to the mail tag
+    let day0 = 20_400i64;
+    let mut days = HashSet::new();
+    for d in day0..day0 + 730 {
+        let m = wallet::message_tag(&b.mailbox, d);
+        assert!(is_tag(&m));
+        assert_eq!(m, sha(&format!("jj-mesaj|{}|{}", b.mailbox, d))[..24]);
+        assert_ne!(m, t);
+        assert_ne!(m, wallet::message_tag(&a.mailbox, d));
+        days.insert(m);
+    }
+    assert_eq!(days.len(), 730, "a message tag repeated across days");
+    // linkability: from the public manifests alone an observer maps tags to owners
+    let manifests: Vec<Value> = [&a, &b, &c].iter().map(|p| wallet::mailbox_manifest(&p.account, &p.mailbox, 1)).collect();
+    let mut owner_of_tag = std::collections::HashMap::new();
+    for m in &manifests {
+        let (owner, _) = verify_mailbox_manifest(m).unwrap();
+        let body: Value = serde_json::from_str(m["govde"].as_str().unwrap()).unwrap();
+        let mailbox = body["kutu"].as_str().unwrap().to_string();
+        owner_of_tag.insert(wallet::mail_tag(&mailbox), owner.clone());
+        owner_of_tag.insert(wallet::message_tag(&mailbox, day0), owner);
+    }
+    assert_eq!(owner_of_tag.get(&t), Some(&b.account.address), "known limit changed: the mail tag no longer reveals the owner; update this test");
+    assert_eq!(owner_of_tag.get(&wallet::message_tag(&b.mailbox, day0)), Some(&b.account.address));
+}
+
+// ------------------------------------------------------------------ 9. KNOWN LIMIT (TEST-PLAN 0 #7): no padding
+/// KNOWN LIMIT, documented on purpose (TEST-PLAN section 0, #7; low importance). PASSES today.
+/// seal_envelope encrypts the text as it is: the ciphertext is exactly as long as the plaintext (AES-GCM is a stream mode),
+/// so the length of every mail and message is visible to every node. When padding to fixed buckets is added, change this test.
+#[test]
+fn known_limit_no_padding_ciphertext_length_equals_plaintext_length() {
+    let (a, b) = (person(1), person(2));
+    for n in (0..=1024usize).chain([4095, 4096, 4097, 20_000]) {
+        let text = "x".repeat(n);
+        let z = wallet::seal_envelope(&text, &b.mailbox).unwrap();
+        assert_eq!(field(&z, "icerik").len(), 2 * n, "known limit changed: ciphertext of {n} bytes is padded; update this test");
+        assert_eq!(field(&z, "etiket").len(), 32);
+        assert_eq!(field(&z, "iv").len(), 24);
+        assert_eq!(field(&z, "gecici").len(), 88);
+        if n % 97 == 0 { assert_eq!(wallet::open_envelope(&z, &b.secret).as_deref(), Some(text.as_str())); }
+    }
+    // UTF-8 bytes, not characters: "é" is two bytes
+    assert_eq!(field(&wallet::seal_envelope("éé", &b.mailbox).unwrap(), "icerik").len(), 8);
+    // mail: k more ASCII letters in the text give exactly k more ciphertext bytes
+    let base = field(&wallet::write_mail(&a.account, &b.mailbox, "same subject", "short", 1).unwrap(), "icerik").len();
+    for k in [1usize, 2, 15, 16, 17, 100, 1000] {
+        let longer = wallet::write_mail(&a.account, &b.mailbox, "same subject", &format!("short{}", "y".repeat(k)), 1).unwrap();
+        assert_eq!(field(&longer, "icerik").len(), base + 2 * k, "mail length is padded for k = {k}");
+    }
+}
+
+// ------------------------------------------------------------------ 10. mailbox manifest (identity of the mailbox; MITM protection)
+fn manifest_signed_by(signer: &Account, body: &Value) -> Value {
+    let b = body.to_string();
+    json!({ "govde": b, "imza": signer.sign_(b.as_bytes()) })
+}
+fn body(owner: &str, mailbox: &str, version: Value) -> Value { json!({ "tur": "kutu", "sahip": owner, "kutu": mailbox, "surum": version }) }
+
+#[test]
+fn mailbox_manifest_valid_versions() {
+    let a = person(1);
+    for v in [1i64, 2, 1_000_000, 1_794_000_000_000, 9_007_199_254_740_991] {
+        assert_eq!(verify_mailbox_manifest(&wallet::mailbox_manifest(&a.account, &a.mailbox, v)), Ok((a.account.address.clone(), v)), "version {v}");
+    }
+}
+
+#[test]
+fn mailbox_manifest_bad_version_is_broken() {
+    let a = person(1);
+    for v in [json!(0), json!(-1), json!(1.5), json!("1"), json!(9_007_199_254_740_992u64), json!(1e300), Value::Null, json!([1]), json!(true)] {
+        let m = manifest_signed_by(&a.account, &body(&a.account.address, &a.mailbox, v.clone()));
+        assert_eq!(verify_mailbox_manifest(&m), Err("broken"), "version {v} accepted");
+    }
+    let mut no_version = body(&a.account.address, &a.mailbox, json!(1));
+    no_version.as_object_mut().unwrap().remove("surum");
+    assert_eq!(verify_mailbox_manifest(&manifest_signed_by(&a.account, &no_version)), Err("broken"));
+}
+
+#[test]
+fn mailbox_manifest_signed_by_someone_else_is_rejected() {
+    let (a, c) = (person(1), person(3));
+    // c announces "a's mailbox is c's key" and signs it with c's key: rejected, a's mailbox cannot be replaced
+    let fake = manifest_signed_by(&c.account, &body(&a.account.address, &c.mailbox, json!(99)));
+    assert_eq!(verify_mailbox_manifest(&fake), Err("not-owner"));
+    // c's own manifest is valid, but it is c's (the owner returned is always the signer)
+    assert_eq!(verify_mailbox_manifest(&wallet::mailbox_manifest(&c.account, &c.mailbox, 99)).map(|x| x.0), Ok(c.account.address.clone()));
+    // a's genuine manifest edited after signing: mailbox key swapped, version raised, owner changed
+    let genuine = wallet::mailbox_manifest(&a.account, &a.mailbox, 5);
+    let g: Value = serde_json::from_str(genuine["govde"].as_str().unwrap()).unwrap();
+    for (name, edited) in [("kutu", with(&g, "kutu", json!(c.mailbox))), ("surum", with(&g, "surum", json!(6))), ("sahip", with(&g, "sahip", json!(c.account.address)))] {
+        let m = with(&genuine, "govde", json!(edited.to_string()));
+        assert_eq!(verify_mailbox_manifest(&m), Err("not-owner"), "{name} edited after signing was accepted");
+    }
+    // the signature covers the exact text: re-formatted govde fails
+    let spaced = with(&genuine, "govde", json!(genuine["govde"].as_str().unwrap().replace(",", ", ")));
+    assert_eq!(verify_mailbox_manifest(&spaced), Err("not-owner"));
+    // broken or missing signatures
+    let sig = genuine["imza"].as_str().unwrap().to_string();
+    for s in [json!(flip(&sig, 0, 1)), json!(sig.to_uppercase()), json!(""), json!(&sig[..126]), json!(5), Value::Null] {
+        assert_eq!(verify_mailbox_manifest(&with(&genuine, "imza", s.clone())), Err("not-owner"), "signature {s} accepted");
+    }
+    assert_eq!(verify_mailbox_manifest(&without(&genuine, "imza")), Err("not-owner"));
+}
+
+#[test]
+fn mailbox_manifest_malformed_is_broken() {
+    let a = person(1);
+    let addr = a.account.address.clone();
+    let cases: Vec<(&str, Value)> = vec![
+        ("tur site", json!({ "tur": "site", "sahip": addr, "kutu": a.mailbox, "surum": 1 })),
+        ("tur missing", json!({ "sahip": addr, "kutu": a.mailbox, "surum": 1 })),
+        ("sahip jj1 form", body(&write_address(&addr).unwrap(), &a.mailbox, json!(1))),
+        ("sahip upper-case", body(&addr.to_uppercase(), &a.mailbox, json!(1))),
+        ("sahip short", body(&addr[..86], &a.mailbox, json!(1))),
+        ("kutu 79 hex", body(&addr, &"a".repeat(79), json!(1))),
+        ("kutu 101 hex", body(&addr, &"a".repeat(101), json!(1))),
+        ("kutu upper-case", body(&addr, &a.mailbox.to_uppercase(), json!(1))),
+        ("kutu not hex", body(&addr, &"g".repeat(88), json!(1))),
+        ("kutu empty", body(&addr, "", json!(1))),
+    ];
+    for (name, b) in &cases {
+        assert_eq!(verify_mailbox_manifest(&manifest_signed_by(&a.account, b)), Err("broken"), "{name} accepted");
+    }
+    for m in [json!({}), json!({ "govde": "not json", "imza": "00" }), json!({ "govde": body(&addr, &a.mailbox, json!(1)), "imza": "00" }), json!({ "govde": 5 }), json!("x")] {
+        assert_eq!(verify_mailbox_manifest(&m), Err("broken"), "{m} accepted");
+    }
+}
+
+#[test]
+fn site_and_mailbox_manifests_cannot_stand_in_for_each_other() {
+    let a = person(1);
+    let site = wallet::site_manifest(&a.account, &[("index.html".to_string(), b"<p>hi</p>".to_vec())], 1);
+    assert!(verify_site(&site).is_ok(), "control: the site manifest is valid as a site");
+    assert_eq!(verify_mailbox_manifest(&site), Err("broken"), "a signed site manifest was accepted as a mailbox manifest");
+    let mailbox = wallet::mailbox_manifest(&a.account, &a.mailbox, 1);
+    assert!(verify_site(&mailbox).is_err(), "a signed mailbox manifest was accepted as a site");
+}
+
+// ------------------------------------------------------------------ 11. jj1 addresses: one wrong character is caught (F363)
+#[test]
+fn read_address_catches_every_single_character_error() {
+    for n in [1u8, 2, 3, 200] {
+        let inner = person(n).account.address;
+        let text = write_address(&inner).unwrap();
+        assert!(text.starts_with("jj1") && is_address(&inner));
+        assert_eq!(read_address(&text), Some(inner.clone()), "round trip");
+        assert_eq!(read_address(&text.to_uppercase()), Some(inner.clone()), "all upper-case is valid Bech32m");
+        assert_eq!(read_address(&format!("  {}\n", text)), Some(inner.clone()), "surrounding white space is trimmed");
+        let chars: Vec<char> = text.chars().collect();
+        // every substitution at every position (prefix and separator included)
+        for i in 0..chars.len() {
+            for c in BECH32.chars().chain(['j', '1', 'b', 'o', 'i']) {
+                if c == chars[i] { continue; }
+                let mut t = chars.clone();
+                t[i] = c;
+                let t: String = t.into_iter().collect();
+                assert_eq!(read_address(&t), None, "one character changed at {i} ({} -> {c}) and it still reads: {t}", chars[i]);
+            }
+        }
+        // adjacent swaps, one character deleted, one character inserted, one character in the other case
+        for i in 3..chars.len() {
+            if i + 1 < chars.len() && chars[i] != chars[i + 1] {
+                let mut t = chars.clone();
+                t.swap(i, i + 1);
+                assert_eq!(read_address(&t.into_iter().collect::<String>()), None, "swap at {i} still reads");
+            }
+            let mut d = chars.clone();
+            d.remove(i);
+            assert_eq!(read_address(&d.into_iter().collect::<String>()), None, "deleting {i} still reads");
+            let mut ins = chars.clone();
+            ins.insert(i, 'q');
+            assert_eq!(read_address(&ins.into_iter().collect::<String>()), None, "inserting at {i} still reads");
+            let mut mixed = chars.clone();
+            if mixed[i].is_ascii_alphabetic() {
+                mixed[i] = mixed[i].to_ascii_uppercase();
+                assert_eq!(read_address(&mixed.into_iter().collect::<String>()), None, "mixed case at {i} still reads");
+            }
+        }
+    }
+    for bad in ["", "jj1", "jj1qqqqqq", "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"] { assert_eq!(read_address(bad), None, "{bad:?} read as an address"); }
+}

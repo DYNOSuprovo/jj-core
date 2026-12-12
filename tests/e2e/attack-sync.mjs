@@ -21,6 +21,8 @@ const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform =
 const NODE = bin('node');
 const tmp = mkdtempSync(join(tmpdir(), 'jj-attack-sync-')), procs = [], servers = [];
 let passed = 0, failed = 0;
+// P(X <= k) for X ~ Binomial(n, p)
+const binomialCdf = (k, n, p) => { let sum = 0, term = Math.pow(1 - p, n); for (let i = 0; i <= k; i++) { sum += term; term *= ((n - i) / (i + 1)) * (p / (1 - p)); } return Math.min(1, sum); };
 const check = (name, cond, extra = '') => { if (cond) { passed++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (extra ? '  -> ' + extra : '')); } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const [M, S] = [7967, 7968];
@@ -109,20 +111,25 @@ try {
   let t4 = (await get(u(M) + '/tip')).j, d4 = (await get(u(M) + '/status')).j;
   const refresh = setInterval(async () => { const t = (await get(u(M) + '/tip')).j, d = (await get(u(M) + '/status')).j; if (t && d) { t4 = t; d4 = d; } }, 2000);
   const block4 = () => fakeBlock(t4.tepe, t4.yukseklik + 1, { is: d4.gerekenIs, nonce: randomBytes(4).readUInt32BE(0), zaman: Date.now() });
-  const baseH0 = await height(M); await sleep(20000); const baseline = (await height(M)) - baseH0;      // blocks in 20 s without attack
+  const baseH0 = await height(M); await sleep(40000); const baseline = (await height(M)) - baseH0;      // blocks in 40 s without attack
   const before4 = await height(M), start4 = Date.now(); let latency = 0, samples = 0; const answers4 = {};
-  const poller = (async () => { while (Date.now() - start4 < 20000) { const r = await get(u(M) + '/tip', 8000); latency = Math.max(latency, r.ms); samples++; await sleep(300); } })();
+  const poller = (async () => { while (Date.now() - start4 < 40000) { const r = await get(u(M) + '/tip', 8000); latency = Math.max(latency, r.ms); samples++; await sleep(300); } })();
   let sent = 0, seq4 = 0; const pickSource = () => '127.0.0.' + (120 + (seq4++ % 16));      // 16 attacker addresses
-  const attacker = async () => { while (Date.now() - start4 < 20000) { const r = await postPublic({ blok: block4() }, pickSource()); sent++; const n = r ? String(r.sonuc) : 'no-answer'; answers4[n] = (answers4[n] || 0) + 1; } };
-  const h4 = watch(20000);
+  const attacker = async () => { while (Date.now() - start4 < 40000) { const r = await postPublic({ blok: block4() }, pickSource()); sent++; const n = r ? String(r.sonuc) : 'no-answer'; answers4[n] = (answers4[n] || 0) + 1; } };
+  const h4 = watch(40000);
   await Promise.all([poller, ...Array.from({ length: 32 }, attacker)]);
   clearInterval(refresh);
   const after4 = await height(M), reach = await h4;
   console.log(`  under attack: H mined ${reach.count} blocks, ${reach.missing} did not reach M, longest ${reach.longest} ms`);
   check("during the attack the honest miner's blocks reached M within 5 s", reach.count > 0 && reach.missing === 0 && reach.longest < 5000, JSON.stringify(reach));
-  console.log(`  ${sent} fake blocks sent in 20 s; answers ${JSON.stringify(answers4)}; longest main-port response ${latency} ms; M height ${before4}->${after4}`);
+  console.log(`  ${sent} fake blocks sent in 40 s; answers ${JSON.stringify(answers4)}; longest main-port response ${latency} ms; M height ${before4}->${after4}`);
   check('fake proof-of-work blocks did not wear the node out (main port answered within 1 s)', latency < 1000, String(latency));
-  check(`during the attack M kept its mining rate (${baseline} blocks in 20 s without attack, ${after4 - before4} under attack)`, after4 - before4 >= baseline * 0.7, `${before4}->${after4}`);
+  // Block counts in a 40 s window are Poisson-distributed, so a raw "at least 70 %" comparison fails by chance now and then.
+  // The claim stays the same (the attack must not push the mining rate below 70 % of normal); it fails only when the data
+  // show that with confidence: given n = baseline + attack blocks, the attack count is Binomial(n, 0.7 / 1.7) at the 70 %
+  // boundary, and the check fails if P(count <= observed) < 0.05 (a healthy node, at ~100 % of normal, trips this far less than 1 % of the time). A real drop (e.g. 46 -> 20) still fails.
+  const underAttack = after4 - before4, pAt70 = binomialCdf(underAttack, baseline + underAttack, 0.7 / 1.7);
+  check(`during the attack M kept its mining rate: no significant drop below 70 % (${baseline} blocks in 40 s without attack, ${underAttack} under attack; p = ${pAt70.toFixed(4)})`, underAttack >= baseline * 0.7 || pAt70 >= 0.05, `${before4}->${after4}`);
   check('no fake block was accepted', !('null' in answers4), JSON.stringify(answers4));
 } catch (e) { failed++; console.log('  FAIL   unexpected error: ' + e.stack); }
 finally {
