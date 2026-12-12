@@ -19,9 +19,17 @@ pub const THRESHOLD: f64 = 0.6;
 pub const NAME_YEAR: i64 = 525_600;
 pub const MIN_FEE: i64 = 100_000;
 pub const TX_SIZE: usize = 700;
-/// from `blockLimitHeight` on: at most this many txs per block, and at most BLOCK_BYTES of encoded block JSON
+/// Defaults of the block limits (parameters `blockMaxTxs`, `blockMaxBytes`), applied from `blockLimitHeight` on
 pub const BLOCK_TXS: usize = 1000;
 pub const BLOCK_BYTES: usize = 1_000_000;
+/// Tunable consensus values: (name, default, min, max). A rules file can change them from a height on with
+/// `"params": [{ "height": H, "values": { "<name>": <integer>, ... } }]`. A value applies to blocks at heights >= H;
+/// earlier blocks keep the value of their own height. Without a schedule the defaults apply (the same values the
+/// code used as constants before). `Config::check_params` refuses unknown names and values outside [min, max].
+pub const PARAMS: &[(&str, i64, i64, i64)] = &[
+    ("blockMaxTxs", BLOCK_TXS as i64, 1, 100_000),
+    ("blockMaxBytes", BLOCK_BYTES as i64, 10_000, 100_000_000),
+];
 pub const BIND_BITS: u32 = 20;
 pub const BLOCK_TIME: f64 = 60_000.0;
 pub const WINDOW: usize = 20;
@@ -152,8 +160,26 @@ pub struct Config {
     pub network_sig_height: Option<i64>,
     /// from this height on a block may hold at most BLOCK_TXS txs and BLOCK_BYTES bytes of encoded JSON (whole block)
     pub block_limit_height: Option<i64>,
+    /// parameter schedule (`params` in the rules file), sorted by height
+    pub params: Vec<(i64, Map<String, Value>)>,
 }
 impl Config {
+    /// value of a tunable parameter at a height: the last schedule entry at or below the height that sets it, else the default
+    pub fn param(&self, name: &str, height: i64) -> i64 {
+        let default_ = PARAMS.iter().find(|(n, ..)| *n == name).map(|p| p.1).expect("unknown parameter");
+        self.params.iter().rev().filter(|(h, _)| *h <= height).find_map(|(_, m)| m.get(name).and_then(|v| v.as_i64())).unwrap_or(default_)
+    }
+    /// refuses a schedule with unknown names, non-integer values or values outside [min, max]; checked when the rules are loaded
+    pub fn check_params(&self) -> Result<(), String> {
+        for (h, m) in &self.params {
+            for (name, v) in m {
+                let (_, _, min, max) = PARAMS.iter().find(|(n, ..)| n == name).ok_or_else(|| format!("unknown parameter {} at height {}", name, h))?;
+                let x = v.as_i64().ok_or_else(|| format!("parameter {} at height {} is not an integer", name, h))?;
+                if x < *min || x > *max { return Err(format!("parameter {} = {} at height {} is outside [{}, {}]", name, x, h, min, max)); }
+            }
+        }
+        Ok(())
+    }
     /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none".
     pub fn from_rules(k: &Value, difficulty: i64) -> Config {
         let height = |name: &str| k.get(name).and_then(|v| v.as_i64()).filter(|&v| v != 0);
@@ -180,6 +206,13 @@ impl Config {
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
             block_limit_height: height("blockLimitHeight"),
+            params: {
+                let mut l: Vec<(i64, Map<String, Value>)> = k.get("params").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|e| {
+                    Some((e.get("height").and_then(|v| v.as_i64())?, e.get("values").and_then(|v| v.as_object())?.clone()))
+                }).collect()).unwrap_or_default();
+                l.sort_by_key(|(h, _)| *h);
+                l
+            },
         }
     }
 }
@@ -511,7 +544,7 @@ impl Chain {
         if block_hash(b) != hash { return Err("hash"); }
         let height_field = full(b.get("yukseklik")).ok_or("height")?;
         if self.config.block_limit_height.map(|h| height_field >= h).unwrap_or(false)
-            && (txs(b).len() > BLOCK_TXS || b.to_string().len() > BLOCK_BYTES) { return Err("too-large"); }
+            && (txs(b).len() as i64 > self.config.param("blockMaxTxs", height_field) || b.to_string().len() as i64 > self.config.param("blockMaxBytes", height_field)) { return Err("too-large"); }
         let timed = self.timed(height_field);
         if !timed {
             if b.get("zaman").is_some() || b.get("is").is_some() { return Err("rules"); }
