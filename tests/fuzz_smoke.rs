@@ -344,7 +344,7 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
     base.height = 10;
     for x in &a { base.balance.insert(x.address.clone(), 1000 * UNIT); }
     base.supply = 4000 * UNIT;
-    base.names.insert("beta".into(), Name { owner: a[1].address.clone(), expiry: 1_000_000 });
+    base.names.insert("beta".into(), Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
     let plain = Config { difficulty: 1, probers: vec![prober.address.clone()], transfer_height: Some(1), ..Default::default() };
     let strict = Config { fee_height: Some(1), ..plain.clone() };
     let named = Config { network: Some("fuzznet".into()), network_sig_height: Some(1), ..plain.clone() };
@@ -384,7 +384,7 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
     let height = z.height_[parent] + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
-    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
     find_work(&mut b, None, z.config.difficulty, 0, u64::MAX).expect("pow");
     b
