@@ -19,6 +19,13 @@ pub const THRESHOLD: f64 = 0.6;
 pub const NAME_YEAR: i64 = 525_600;
 pub const MIN_FEE: i64 = 100_000;
 pub const TX_SIZE: usize = 700;
+/// Defaults of the block limits (parameters `blockMaxTxs`, `blockMaxBytes`), applied from `blockLimitHeight` on
+pub const BLOCK_TXS: usize = 1000;
+pub const BLOCK_BYTES: usize = 1_000_000;
+/// Tunable consensus values: (name, default, min, max). A rules file can change them from a height on with
+/// `"params": [{ "height": H, "values": { "<name>": <integer>, ... } }]`. A value applies to blocks at heights >= H;
+/// earlier blocks keep the value of their own height. Without a schedule the defaults apply (the same values the
+/// code used as constants before). `Config::check_params` refuses unknown names and values outside [min, max]. The table is below.
 pub const BIND_BITS: u32 = 20;
 pub const BLOCK_TIME: f64 = 60_000.0;
 pub const WINDOW: usize = 20;
@@ -38,6 +45,8 @@ pub const RX_NONCE_OFFSET: usize = 39;
 /// (rounded up); a deposit not used within nameCommitMaxAge blocks is burned; a sender has at most nameCommitsPerSender open commitments.
 /// A name that expires at or after nameCommitHeight stays taken for nameGraceBlocks more blocks (grace: it still resolves, only its owner can renew).
 pub const PARAMS: &[(&str, i64, i64, i64)] = &[
+    ("blockMaxTxs", BLOCK_TXS as i64, 1, 100_000),
+    ("blockMaxBytes", BLOCK_BYTES as i64, 10_000, 100_000_000),
     ("nameCommitMinAge", 3, 1, 10_000),
     ("nameCommitMaxAge", 1440, 2, 1_000_000),
     ("nameDepositBps", 1000, 0, 10_000),
@@ -166,6 +175,8 @@ pub struct Config {
     pub network_sig_height: Option<i64>,
     /// from this height on, a new name registration needs a prior commitment (`isim-niyet`, commit-reveal); unset: the old one-step registration
     pub name_commit_height: Option<i64>,
+    /// from this height on a block may hold at most blockMaxTxs txs and blockMaxBytes bytes of encoded JSON (whole block)
+    pub block_limit_height: Option<i64>,
     /// parameter schedule (rules `params`: [{ height, values: { name: value } }]), sorted by height; see PARAMS
     pub params: Vec<(i64, Map<String, Value>)>,
 }
@@ -196,6 +207,7 @@ impl Config {
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
             name_commit_height: height("nameCommitHeight"),
+            block_limit_height: height("blockLimitHeight"),
             params: {
                 // a malformed entry is kept so that check_params can reject it: height -1, or a value map holding the unknown name ""
                 let mut l: Vec<(i64, Map<String, Value>)> = k.get("params").and_then(|v| v.as_array()).map(|l| l.iter().map(|e| (
@@ -686,6 +698,8 @@ impl Chain {
         if self.blocks.contains_key(&hash) { return Err("exists"); }
         if block_hash(b) != hash { return Err("hash"); }
         let height_field = full(b.get("yukseklik")).ok_or("height")?;
+        if self.config.block_limit_height.map(|h| height_field >= h).unwrap_or(false)
+            && (txs(b).len() as i64 > self.config.param("blockMaxTxs", height_field) || b.to_string().len() as i64 > self.config.param("blockMaxBytes", height_field)) { return Err("too-large"); }
         let timed = self.timed(height_field);
         if !timed {
             if b.get("zaman").is_some() || b.get("is").is_some() { return Err("rules"); }

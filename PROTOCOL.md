@@ -341,10 +341,23 @@ at startup and leaves the old file in place:
 | `deneyiciler` | probers |
 | `ag` | network |
 
-## Parameters (name rules; rows for the Parameters table on main)
+## Parameters
+
+Tunable consensus values come from the rules file. Each value has a default, which is what applies when the file sets nothing. A schedule changes values from a height on:
+
+```json
+"params": [{ "height": 120000, "values": { "blockMaxTxs": 2000 } }]
+```
+
+- A value applies to blocks at heights at or above its entry. Earlier blocks are always checked with the value of their own height.
+- An entry that does not name a parameter keeps the earlier value.
+- A rules file with an unknown name, a non-integer, or a value outside the allowed range is refused at start (`rules invalid`). The node does not run with it.
+- Values are always integers. Ratios are in basis points (1/100 of a percent).
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|
+| `blockMaxTxs` | 1000 | txs per block | 1 to 100000 | `blockLimitHeight` | 5x the largest block seen on the running chain (200 txs), small enough that a block verifies in well under a second. |
+| `blockMaxBytes` | 1000000 | bytes of compact block JSON | 10000 to 100000000 | `blockLimitHeight` | 12x the largest block seen (78603 bytes), and the size a slow link still relays within one block interval. |
 | `nameCommitMinAge` | 3 | blocks | 1 to 10000 | `nameCommitHeight` | A reveal needs its commitment this deep, so a name seen in the queue cannot be answered with a fresh commitment in the next blocks. |
 | `nameCommitMaxAge` | 1440 | blocks | 2 to 1000000 | `nameCommitHeight` | About one day: an unrevealed commitment's deposit burns after this, so keeping a standing ambush costs a deposit per day. |
 | `nameDepositBps` | 1000 | basis points of the name price | 0 to 10000 | `nameCommitHeight` | 10%: a day of ambush costs a tenth of the price (about 36 times the price per year); more would reveal the price class, less would make ambushes cheap. |
@@ -353,3 +366,6 @@ at startup and leaves the old file in place:
 
 The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, raising `nameCommitMaxAge` to 1,000,000 from some height X while an older ownership ended with the old grace of 10,081 blocks would allow that: a registration lasts at least 525,600 + grace blocks, which is less than a 1,000,000-block window, so the answer could be wrong. Such a schedule is refused at start.
 
+Rules added later (finality) add their parameters to this table.
+
+Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.
