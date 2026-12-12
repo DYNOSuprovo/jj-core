@@ -7,7 +7,8 @@
 // a node joining later, and the /bridge page.
 // All reads go to MOCK RPC servers inside this test; the test decides who owns which name. No outside network in the default run.
 // Ports: nodes 7700-7704 (gateways 7710-7714), mock RPCs 7720-7739. Optional live part (--live): node 7705 (gateway 7715) reads real networks.
-// Lines marked KNOWN DEFECT are real findings; they are printed and not counted as failures.
+// Lines marked KNOWN DEFECT are real findings; they are printed and not counted as failures. (None at the moment: the six found here were fixed by
+// PR #31 and are now ordinary checks of the fixed behaviour: registry owner, expiry, tombstones, majority of endpoints, suspension, malformed replies.)
 // Usage: node tests/e2e/bridge-paths-test.mjs [--live]
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
@@ -30,13 +31,15 @@ const knownDefect = (name, cond, why, extra = '') => { if (cond) { passed++; con
 const note = (text) => console.log('         ' + text);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const get = async (url) => { try { const r = await fetch(url, { signal: AbortSignal.timeout(5000) }); return r.ok ? await r.json() : null; } catch { return null; } };
+// status and body even when the answer is not 2xx (a suspended binding is answered 503 with its record but without the address)
+const raw = async (url) => { try { const r = await fetch(url, { signal: AbortSignal.timeout(5000) }); return { code: r.status, body: await r.json().catch(() => null) }; } catch { return { code: 0, body: null }; } };
 const post = async (url, body, ms = 15000) => { try { const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(ms) }); return await r.json(); } catch { return null; } };
 const u = (port) => 'http://127.0.0.1:' + port;
 const tool = (...a) => spawnSync(TOOL, a, { encoding: 'utf8' }).stdout.trim();
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const until = async (cond, timeout) => { const t = Date.now(); while (Date.now() - t < timeout) { if (await cond()) return Date.now() - t; await sleep(300); } return -1; };
 const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
-const start = (port, options) => { const d = join(tmp, 'v' + port); mkdirSync(d, { recursive: true }); const s = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', d, '--discovery-interval', '2', '--peer-interval', '2', '--difficulty', '8', ...options], { stdio: 'ignore' }); procs.set(port, s); return s; };
+const start = (port, options, dir = 'v' + port) => { const d = join(tmp, dir); mkdirSync(d, { recursive: true }); const s = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', d, '--discovery-interval', '2', '--peer-interval', '2', '--difficulty', '8', ...options], { stdio: 'ignore' }); procs.set(port, s); return s; };
 // wallet commands through the one program (jjnet). Asynchronous on purpose: the mock RPCs live in this process and must keep answering meanwhile.
 const PASSWORD = 'test-password\n';
 const cli = (keystore, node, ...a) => new Promise((resolve) => {
@@ -53,16 +56,23 @@ const readUntil = async (keystore, node, command, re, ms = 25000) => { const t =
 const ENS_REG = '0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e', BASE_REG = '0xb94704422c2a1e396835a571837aa5ae53285a95', KAIA_REG = '0x0892ed3424851d2bab4ac1091fa93c9851eb5d7d';
 const UD_POLYGON = '0xa9a6a3626993d487d2dbda3173cf58ca1a9d9e9f', UD_ETHEREUM = '0x049aba7510f45ba5b64ea9e658e342f904db358d', UD_LEGACY = '0xd1e5b0ff1287aa9f9a268759062e4ab08b9dacbe';
 const RESOLVER = '0x' + 'c0'.repeat(20), SEL_OWNER = '02571be3';          // owner(bytes32) on an ENS-style registry; every other registry call is answered as resolver(bytes32)
+// base registrars (nameExpires(uint256 labelhash), any selector is answered as that) and the ENS NameWrapper (ownerOf(uint256 node)); same addresses as bridge.rs
+const REGISTRAR_OF = { eth: '0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85', base: '0x03c4738ee98ae44591e1a4a4f3cab6641d95dd9a', kaia: '0x0345b51bd06b0993a6b56890308f5830f04f9498' };
+const WRAPPER = '0xd4416b13d2b3a9abae7acd5d6c2bbdbe25686401', FUTURE = Math.floor(Date.now() / 1000) + 365 * 86400;
+const ROOT_LABELS = { eth: 1, base: 2, kaia: 1 };          // labels in the root: .eth, .base.eth, .klay
 const NAME_PROGRAM = 'namesLPneVptA9Z5rqUDD9tMTWEJwofgaYwp8cawRkX', ROOT_SOL = '58PwtjSDuFHuUkYjH9BYnnQKHfwo9reZhC2zMJv9JPkx';
 const ENS_REGISTRY_OF = { eth: ENS_REG, base: BASE_REG, kaia: KAIA_REG };
-const LABEL = { [ENS_REG]: 'ENS registry', [BASE_REG]: 'Basenames registry', [KAIA_REG]: 'KNS registry', [RESOLVER]: 'resolver', [UD_POLYGON]: 'UD Polygon', [UD_ETHEREUM]: 'UD Ethereum', [UD_LEGACY]: 'UD legacy' };
+const LABEL = { [REGISTRAR_OF.eth]: 'ENS registrar', [REGISTRAR_OF.base]: 'Basenames registrar', [REGISTRAR_OF.kaia]: 'KNS registrar', [WRAPPER]: 'NameWrapper', [ENS_REG]: 'ENS registry', [BASE_REG]: 'Basenames registry', [KAIA_REG]: 'KNS registry', [RESOLVER]: 'resolver', [UD_POLYGON]: 'UD Polygon', [UD_ETHEREUM]: 'UD Ethereum', [UD_LEGACY]: 'UD legacy' };
 const pad = (address) => '0x' + address.replace(/^0x/, '').toLowerCase().padStart(64, '0');
 const hashCache = new Map(), nh = (name) => { if (!hashCache.has(name)) hashCache.set(name, tool('node', name)); return hashCache.get(name); };
+const labelCache = new Map(), lh = (label) => { if (!labelCache.has(label)) labelCache.set(label, tool('label', label)); return labelCache.get(label); };
 const accountCache = new Map(), solAccount = (name) => { if (!accountCache.has(name)) accountCache.set(name, tool('sol-account', name)); return accountCache.get(name); };
 const b58Cache = new Map(), b58 = (address) => { if (!b58Cache.has(address)) b58Cache.set(address, Buffer.from(tool('b58-hex', address), 'hex')); return b58Cache.get(address); };
-// ENS-style chains: name hash -> { addr (address record), owner (registry owner / registrant), expired }. The real registry keeps the records of an
-// expired name until it is registered again, so an expired name still answers resolver -> addr here; only an expiry query would tell.
-const ens = { eth: new Map(), base: new Map(), kaia: new Map() };
+// ENS-style chains: name hash -> { addr (address record), owner (registry owner / registrant), wrapped (registry owner is the NameWrapper) }.
+// expiry: label hash (the registered label, right before the root) -> expired? A label not in it was never registered (nameExpires 0 = expired).
+// The real registry keeps the records of an expired name until it is registered again, so an expired name still answers resolver -> addr here;
+// only the registrar's expiry tells.
+const ens = { eth: new Map(), base: new Map(), kaia: new Map() }, expiry = { eth: new Map(), base: new Map(), kaia: new Map() };
 const ud = new Map();        // "chain|registry|token id" -> owner (ERC-721 ownerOf); no record = the contract reverts
 const sol = new Map();       // name account -> owner (Solana address)
 
@@ -72,8 +82,10 @@ function evmAnswer(m, rq) {
   if (m.mode === 'short') return { result: '0x1234' };
   const reg = ENS_REGISTRY_OF[m.chain];
   if (m.mode === 'lie') return { result: pad(reg && target === reg && sel !== SEL_OWNER ? RESOLVER : m.liar) };
-  if (reg && target === reg) { const r = ens[m.chain].get(arg); return { result: pad(sel === SEL_OWNER ? (r?.owner || '0x0') : (r ? RESOLVER : '0x0')) }; }
+  if (reg && target === reg) { const r = ens[m.chain].get(arg); return { result: pad(sel === SEL_OWNER ? (r ? (r.wrapped ? WRAPPER : r.owner) : '0x0') : (r ? RESOLVER : '0x0')) }; }
   if (reg && target === RESOLVER) { const r = ens[m.chain].get(arg); return { result: pad(r?.addr || '0x0') }; }
+  if (reg && target === REGISTRAR_OF[m.chain]) { const e = expiry[m.chain].get(arg); return { result: pad((e === undefined ? 0 : e ? 1 : FUTURE).toString(16)) }; }
+  if (m.chain === 'eth' && target === WRAPPER) { const r = ens.eth.get(arg); return { result: pad(r?.wrapped ? r.owner : '0x0') }; }
   const o = ud.get(m.chain + '|' + target + '|' + arg);
   if (o) return { result: pad(o) };
   if (m.chain === 'eth' || m.chain === 'polygon') return { error: { code: 3, message: 'execution reverted: ERC721: invalid token ID' } };
@@ -126,7 +138,11 @@ const NET = Object.fromEntries(NETS.map((n) => [n.key, n]));
 const nameOf = (net, label) => label + '.' + net.suffix;
 const chainName = (net, name) => (net.chain === 'kaia' ? name.replace(/\.kaia$/i, '.klay') : name);       // a .kaia name lives under the .klay root on chain
 const own = (net, name, addr, extra = {}) => {
-  if (net.kind === 'ens') { const h = nh(chainName(net, name)); addr ? ens[net.chain].set(h, { addr, owner: extra.registrant || addr, expired: !!extra.expired }) : ens[net.chain].delete(h); }
+  if (net.kind === 'ens') {
+    const cn = chainName(net, name), h = nh(cn), parts = cn.split('.'), label = parts[parts.length - 1 - ROOT_LABELS[net.chain]];
+    if (addr) { ens[net.chain].set(h, { addr, owner: extra.registrant || addr, wrapped: !!extra.wrapped }); expiry[net.chain].set(lh(label), !!extra.expired); }      // (re)registered: not expired unless said
+    else ens[net.chain].delete(h);
+  }
   else if (net.kind === 'ud') { const k = net.chain + '|' + net.registry + '|' + nh(name); addr ? ud.set(k, addr) : ud.delete(k); }
   else { const a = solAccount(name); addr ? sol.set(a, addr) : sol.delete(a); }
 };
@@ -234,25 +250,43 @@ try {
     const bs = await until(async () => (await bindOn(B, name))?.adres === r.hex, 20000);
     check(`${name}: bound by the holder of its address record`, b?.tamam === true && bs >= 0, JSON.stringify(b));
     own(net, name, o1, { registrant: o2 });                 // the name (registry owner) moved to o2; its address record still says o1
-    await sleep(7000);                                       // three re-check rounds (--bind-renew 2)
-    const still = (await bindOn(B, name))?.adres === r.hex;
-    knownDefect(`${name}: transferred to a new registry owner with the address record unchanged; after the re-check sends must not reach the old owner`, b?.tamam === true && !still,
-      'the node reads only registry.resolver -> resolver.addr(bytes32) (bridge.rs ens_like_address) and never the registry owner, so the binding stays and messages, mail and payments to the name keep going to the old owner\'s JJ address until the new owner changes the address record', `(binding still on the old JJ address: ${still})`);
+    const xd = await until(async () => (await bindOn(A, name)) === null && (await bindOn(B, name)) === null, 20000);
+    const xs = await cli(bob.ks, u(B), 'msg-send', name, 'must not arrive (registrant changed)');
+    check(`${name}: transferred to a new registry owner with the address record unchanged; at the re-check both nodes dropped the binding and a send is refused (${(xd / 1000).toFixed(1)} s)`, b?.tamam === true && xd >= 0 && xs.code !== 0 && /not bound to JJ/.test(xs.out), xs.out.slice(-120));
+    check(`${name}: the holder of the address record alone cannot bind it again (not-owner)`, (await post(u(A) + '/bind', { bag: sign(net, s1, name, r.jj, Date.now()) }))?.hata === 'not-owner');
     const ename = nameOf(net, 'expired-' + net.key);
     own(net, ename, o1, { expired: true });
     const e = await post(u(A) + '/bind', { bag: sign(net, s1, ename, r.jj, Date.now()) });
-    knownDefect(`${ename}: a name past its expiry (records still on chain, as the registry keeps them) is not bound`, e?.tamam !== true,
-      'the node never reads an expiry date (no registrar nameExpires / expiry call; it asks only resolver and addr), so an expired but not yet re-registered name binds and keeps receiving', JSON.stringify(e));
+    check(`${ename}: a name past its expiry (records still on chain, as the registry keeps them) is not bound (expired)`, e?.hata === 'expired' && (await bindOn(A, ename)) === null, JSON.stringify(e));
+    const lname = nameOf(net, 'lapse-' + net.key);
+    own(net, lname, o1);
+    const lb = await post(u(A) + '/bind', { bag: sign(net, s1, lname, r.jj, Date.now()) });
+    own(net, lname, o1, { expired: true });                  // the registration runs out while bound
+    const ld = await until(async () => (await bindOn(A, lname)) === null && (await bindOn(B, lname)) === null, 20000);
+    check(`${lname}: a bound name whose registration expires is dropped at the next re-check on both nodes (${(ld / 1000).toFixed(1)} s)`, lb?.tamam === true && ld >= 0, JSON.stringify(lb));
+  }
+  {
+    // ENS NameWrapper: a wrapped name's registry owner is the NameWrapper; the holder is the wrapper's ownerOf(node)
+    const { s1, o1, o2 } = keys.eth, r = rcp(NET.eth), wname = nameOf(NET.eth, 'wrapped-eth'), wother = nameOf(NET.eth, 'wrapped-other-eth');
+    own(NET.eth, wname, o1, { wrapped: true });
+    const wb = await post(u(A) + '/bind', { bag: sign(NET.eth, s1, wname, r.jj, Date.now()) });
+    check(`${wname}: a wrapped .eth name (registry owner = NameWrapper) is bound by the NameWrapper's owner`, wb?.tamam === true && (await bindOn(A, wname))?.adres === r.hex, JSON.stringify(wb));
+    own(NET.eth, wother, o2, { wrapped: true }); ens.eth.get(nh(wother)).addr = o1;          // address record o1, wrapped and held by o2
+    const wo = await post(u(A) + '/bind', { bag: sign(NET.eth, s1, wother, r.jj, Date.now()) });
+    check(`${wother}: a wrapped name held by someone else is not bound by the address record holder (not-owner)`, wo?.hata === 'not-owner', JSON.stringify(wo));
   }
   note('calls node A made to the mock Ethereum: ' + [...MA.eth.calls].sort().join(', '));
   note('expiry is not applicable to Unstoppable Domains (no renewal) and to .sol names (SNS names do not expire)');
+  check('node A asked the registry owner, the registrar expiry and the NameWrapper on Ethereum', ['ENS registry:' + SEL_OWNER, 'ENS registrar:d6e4fa86', 'NameWrapper:6352211e'].every((c) => MA.eth.calls.has(c)), [...MA.eth.calls].join(', '));
 
   // ---------------------------------------------------------------- replay after an unbind (no tombstone)
   console.log('replay of an older record after the binding was dropped');
+  const replayOld = {};
   for (const net of NETS) {
     const { s1, o1, o2 } = keys[net.key], r = rcp(net), name = nameOf(net, 'replay-' + net.key);
     own(net, name, o1);
     const t = Date.now(), older = sign(net, s1, name, r.jj, t);
+    replayOld[net.key] = older;
     await post(u(A) + '/bind', { bag: older });
     await post(u(A) + '/bind', { bag: sign(net, s1, name, carol.jj, t + 1000) });       // the owner's latest choice: carol
     await until(async () => (await bindOn(B, name))?.adres === carol.hex, 20000);
@@ -263,9 +297,22 @@ try {
     own(net, name, o1);                                      // the name comes back to the first owner (bought back, or the address record pointed back)
     const r1 = await post(u(A) + '/bind', { bag: older });
     const now = await bindOn(A, name);
-    knownDefect(`${name}: after the unbind, replaying the owner's OLDER record (superseded by a newer one) must not re-point the name`, !(r1?.tamam === true && now?.adres === r.hex),
-      'no tombstone: the unbind removes the entry (node.rs Event::Unbind, "bag-sil") without remembering the last record time, so anyone holding the older public record (GET /binds) re-points the name to the old JJ address without a new signature', `(now bound to ${now?.adres === r.hex ? 'the OLD address' : now?.adres === carol.hex ? 'the latest address' : 'nothing'})`);
+    // A saw the drop, so it keeps a (local) tombstone: the replay is refused with "tombstone" and the name stays unbound
+    check(`${name}: after the unbind, replaying the owner's OLDER record (superseded by a newer one) on a node that saw the removal is refused (tombstone)`, r1?.hata === 'tombstone' && now === null && (await bindOn(B, name)) === null,
+      `${JSON.stringify(r1)} (now bound to ${now?.adres === r.hex ? 'the OLD address' : now?.adres === carol.hex ? 'the latest address' : 'nothing'})`);
   }
+  // a SIGNED tombstone (by the name's current owner) is shared: the removal spreads, and a node joining later receives it (checked on node N below)
+  const tombName = nameOf(NET.eth, 'tomb-eth'), tombOld = sign(NET.eth, keys.eth.s1, tombName, carol.jj, Date.now());
+  own(NET.eth, tombName, keys.eth.o1);
+  await post(u(A) + '/bind', { bag: tombOld });
+  await until(async () => (await bindOn(B, tombName))?.adres === carol.hex, 20000);
+  const tombRec = JSON.parse(tool('unsign', keys.eth.s1, tombName, String(Date.now() + 1000)));
+  const ut = await post(u(A) + '/unbind', { bag_sil: tombRec });
+  const tg = await until(async () => (await bindOn(A, tombName)) === null && (await bindOn(B, tombName)) === null && ((await get(u(B) + '/bind-tombs')) || []).some((x) => x.isim === tombName), 20000);
+  const tr = await post(u(B) + '/bind', { bag: tombOld });
+  check(`${tombName}: the current owner signed a tombstone; both nodes removed the binding, the tombstone spread, and the old record replayed is refused (tombstone) (${(tg / 1000).toFixed(1)} s)`, ut?.tamam === true && tg >= 0 && tr?.hata === 'tombstone', JSON.stringify(ut) + ' ' + JSON.stringify(tr));
+  const ft = await post(u(A) + '/unbind', { bag_sil: JSON.parse(tool('unsign', keys.eth.sx, nameOf(NET.eth, 'pay-eth'), String(Date.now()))) });
+  check('a forged tombstone (signed by a key that does not hold the name) is refused (not-owner) and the binding stays', ft?.hata === 'not-owner' && (await bindOn(A, nameOf(NET.eth, 'pay-eth')))?.adres === carol.hex, JSON.stringify(ft));
 
   // ---------------------------------------------------------------- RPC lies (node L trusts a lying endpoint)
   console.log('an RPC that lies about the owner');
@@ -277,13 +324,24 @@ try {
     for (const net of [NET.eth, NET.sol]) {
       const name = nameOf(net, 'pay-' + net.key);
       const x = await post(u(L) + '/bind', { bag: sign(net, net.kind === 'sol' ? xs : xe, name, mallory.jj, Date.now()) });
-      knownDefect(`${name}: a node whose only RPC lies does not hand the name to the attacker`, x?.tamam !== true,
-        'the node trusts its single configured read endpoint (no second source, no quorum): on that node the name now resolves to the attacker\'s JJ address and sends made through it go there', JSON.stringify(x));
+      // ACCEPTED TRUST (not a defect): with a single endpoint per network the node trusts it alone and says so at startup (WARNING ... single endpoint).
+      // Several endpoints are the remedy (majority, checked below); the other nodes re-verify themselves, so the lie stays on this node.
+      check(`${name}: a node whose ONLY endpoint lies trusts it (documented single-endpoint trust; the node warns at startup)`, x?.tamam === true, JSON.stringify(x));
       await sleep(6000);                                     // broadcast and two polling rounds
       check(`${name}: the lying node's binding does not spread: nodes with an honest RPC re-verify it and keep the real one (carol)`, (await bindOn(A, name))?.adres === carol.hex && (await bindOn(B, name))?.adres === carol.hex, JSON.stringify(await bindOn(A, name)));
       const m = await cli(bob.ks, u(B), 'msg-send', name, `after the lie ${name}`);
       const rc = await readUntil(carol.ks, u(A), 'msg-read', new RegExp('after the lie ' + esc(name)));
       check(`${name}: a message sent through an honest node still reaches the real owner's wallet`, m.code === 0 && rc.ok, (m.out + rc.out).slice(-200));
+    }
+    procs.get(L).kill(); await sleep(1500);
+    // the same lying endpoint as one of three (the other two honest): the majority decides, the attacker's record is refused
+    const triple = (c) => [ML[c].port, MA[c].port, MB[c].port].map(u).join(',');
+    start(L, ['--peers', u(A), '--eth-rpc', triple('eth'), '--polygon-rpc', triple('polygon'), '--base-rpc', triple('base'), '--kaia-rpc', triple('kaia'), '--sol-rpc', triple('sol'), '--bind-renew', '2', '--mine', '0'], 'v' + L + '-majority'); await ready(L);
+    for (const net of [NET.eth, NET.sol]) {
+      const name = nameOf(net, 'pay-' + net.key);
+      const x = await post(u(L) + '/bind', { bag: sign(net, net.kind === 'sol' ? xs : xe, name, mallory.jj, Date.now()) });
+      const got = await until(async () => (await bindOn(L, name))?.adres === carol.hex, 20000);
+      check(`${name}: with three endpoints (one lying, two honest) the attacker's record is refused (not-owner) and the node takes the real binding from its peer (${(got / 1000).toFixed(1)} s)`, x?.hata === 'not-owner' && got >= 0, JSON.stringify(x));
     }
     procs.get(L).kill();
   }
@@ -305,6 +363,7 @@ try {
     MA[net.chain].mode = 'ok';
   }
   await sleep(10000);                                        // let the re-check thread finish the reads that were still waiting on the hung endpoint
+  await until(async () => (await Promise.all([NET.eth, NET.udp, NET.sol].map((net) => get(u(A) + '/bind/' + nameOf(net, 'pay-' + net.key))))).every((x) => x?.durum === 'dogrulandi'), 30000);
 
   // ---------------------------------------------------------------- malformed RPC replies
   console.log('malformed RPC replies');
@@ -318,21 +377,16 @@ try {
       const x = await post(u(A) + '/bind', { bag: sign(net, s1, name, carol.jj, Date.now()) });
       errors.push((x?.hata || JSON.stringify(x)) + ((await bindOn(A, name)) === null ? '' : ' (BOUND)'));
     }
-    check(`RPC replies "${mode}": new bindings are refused on all three networks (${errors.join(', ')})`, errors.every((e) => e === 'unreadable' || e === 'no-name'));
-    if (mode === 'short') knownDefect('RPC replies "short" (well-formed JSON, result too short): a new binding is refused as "unreadable", not as "the name does not exist"', errors.every((e) => e === 'unreadable'),
-      'a malformed eth_call result / Solana record is read as "no such name" (bridge.rs address_get filter -> Ok(None); sol_owner data.len() < 96 -> Ok(None)), so the user is told the name does not exist');
-    await sleep(5000);                                       // re-check rounds with the malformed endpoint
-    const after = await Promise.all(watched.map(async (net) => (await bindOn(A, nameOf(net, 'pay-' + net.key)))?.adres));
-    check(`RPC replies "${mode}": existing bindings either stay on the verified owner or are dropped, never point anywhere else`, after.every((a) => a === carol.hex || a === undefined));
-    const droppedNow = after.filter((a) => a === undefined).length;
-    if (mode === 'short') knownDefect('RPC replies "short": an existing verified binding is not dropped because of one malformed reply', droppedNow === 0,
-      'the re-check treats a malformed reply as "the name is gone" (Ok(None)) and writes "bag-sil" to disk; the owner must sign again unless a peer still holds it', `(${droppedNow} of 3 dropped)`);
-    else check(`RPC replies "${mode}": treated as unreadable, the re-check kept all three bindings`, droppedNow === 0, `${droppedNow} dropped`);
+    // stricter than before (#31): every malformed reply is "unreadable", never "no such name" (was: unreadable or no-name; "short" gave no-name)
+    check(`RPC replies "${mode}": new bindings are refused as unreadable on all three networks, never as "no such name" (${errors.join(', ')})`, errors.every((e) => e === 'unreadable'));
+    await sleep(5000);                                       // re-check rounds with the malformed endpoint (fewer than --bind-fail-limit 6)
+    const after = await Promise.all(watched.map((net) => raw(u(A) + '/bind/' + nameOf(net, 'pay-' + net.key))));
+    check(`RPC replies "${mode}": existing bindings are kept (the record is never deleted) and never point anywhere else`, after.every((x) => x.body?.isim && (x.body.adres === carol.hex || x.body.adres === undefined)), JSON.stringify(after.map((x) => x.body?.durum)));
+    check(`RPC replies "${mode}": treated as unreadable, the re-check kept all three bindings resolving (shown as unverified)`, after.every((x) => x.code === 200 && x.body?.adres === carol.hex && x.body?.durum === 'dogrulanamiyor'), JSON.stringify(after.map((x) => [x.code, x.body?.durum])));
     for (const c of ['eth', 'polygon', 'sol']) MA[c].mode = 'ok';
-    if (droppedNow) {                                        // F161: a node takes bindings back from its peer by polling /binds (verifying each itself)
-      const back = await until(async () => (await Promise.all(watched.map(async (net) => (await bindOn(A, nameOf(net, 'pay-' + net.key)))?.adres))).every((a) => a === carol.hex), 25000);
-      check(`after the RPC recovered, node A took the dropped bindings back from its peer by polling (re-verified) (${(back / 1000).toFixed(1)} s)`, back >= 0);
-    }
+    // a successful read resets the failure count; wait for it so the next mode starts from zero (failures in a row would add up across modes)
+    const back = await until(async () => (await Promise.all(watched.map((net) => get(u(A) + '/bind/' + nameOf(net, 'pay-' + net.key))))).every((x) => x?.durum === 'dogrulandi'), 20000);
+    check(`RPC replies "${mode}": once the endpoint answered properly again the three bindings were verified again (${(back / 1000).toFixed(1)} s)`, back >= 0);
   }
 
   // ---------------------------------------------------------------- outage while the name changes hands
@@ -344,13 +398,17 @@ try {
     await until(async () => (await bindOn(B, name))?.adres === r.hex, 20000);
     MA.eth.mode = 'down'; MB.eth.mode = 'down';
     own(net, name, o2);
-    await sleep(8000);
+    // the outage lasts until --bind-fail-limit (6) re-checks in a row have failed (--bind-renew 2: about 12 s); then the binding is suspended
+    const sp = await until(async () => (await raw(u(A) + '/bind/' + name)).body?.durum === 'askida' && (await raw(u(B) + '/bind/' + name)).body?.durum === 'askida', 40000);
+    const sr = await raw(u(B) + '/bind/' + name);
     const m = await cli(bob.ks, u(B), 'msg-send', name, 'sent during the outage');
-    knownDefect(`${name}: changed hands during an RPC outage; a message sent meanwhile must not go to the old owner`, !(m.code === 0 && (await bindOn(B, name))?.adres === r.hex),
-      'by design the re-check keeps a binding while the network cannot be read (node.rs re-check thread: Err(_) => {}), with no maximum age: for the whole outage messages, mail and payments to the name go to the previous owner', m.out.trim().slice(-100));
+    check(`${name}: changed hands during an RPC outage; after 6 failed re-checks the binding is suspended on both nodes (503 without the address, record kept) and a message sent meanwhile is refused (${(sp / 1000).toFixed(1)} s)`, sp >= 0 && sr.code === 503 && sr.body?.adres === undefined && m.code !== 0 && /suspended/.test(m.out) && !/message sent/.test(m.out), m.out.trim().slice(-140));
+    note('until the suspension (6 re-check intervals; about an hour with the default 600 s) the name still resolves to the previous holder: the accepted window');
     MA.eth.mode = 'ok'; MB.eth.mode = 'ok';
     const ds = await until(async () => (await bindOn(A, name)) === null && (await bindOn(B, name)) === null, 25000);
     check(`${name}: once the RPC is readable again, the next re-check drops it on both nodes (${(ds / 1000).toFixed(1)} s)`, ds >= 0);
+    const rv = await until(async () => (await Promise.all([A, B].map((p) => get(u(p) + '/bind/' + nameOf(NET.eth, 'pay-eth'))))).every((x) => x?.durum === 'dogrulandi'), 20000);
+    check(`the other Ethereum bindings, suspended during the outage, were verified again and resolve on both nodes (${(rv / 1000).toFixed(1)} s)`, rv >= 0);
   }
 
   // ---------------------------------------------------------------- re-check ("cache") period
@@ -381,6 +439,15 @@ try {
     const names = NETS.map((net) => nameOf(net, 'pay-' + net.key));
     const got = await until(async () => (await Promise.all(names.map((n) => bindOn(N, n)))).every((x) => x?.adres === carol.hex), 30000);
     check(`a node started later took all six bindings from its peer by polling /binds and verified each itself (${(got / 1000).toFixed(1)} s)`, got >= 0);
+    // shared tombstone: N got it from its peer, so the deleted binding's old signature is refused there too
+    const nt = await until(async () => ((await get(u(N) + '/bind-tombs')) || []).some((x) => x.isim === tombName), 20000);
+    const nr = await post(u(N) + '/bind', { bag: tombOld });
+    check(`${tombName}: the node joining later received the signed tombstone from its peer and refuses the old record (tombstone)`, nt >= 0 && nr?.hata === 'tombstone' && (await bindOn(N, tombName)) === null, JSON.stringify(nr));
+    // a LOCAL drop (re-check found another owner) is not shared: N has no tombstone for replay-eth.eth, the record is genuine and its signer holds the
+    // name again, so N accepts it after verifying it on the network. This is the designed behaviour (PR #31: automatic drops stay local, every node
+    // verifies itself); only a tombstone signed by the owner (above) stops such a replay network-wide. The nodes that saw the drop still refuse it.
+    const rn = nameOf(NET.eth, 'replay-eth'), na = await post(u(N) + '/bind', { bag: replayOld.eth });
+    check(`${rn}: on the late node (no tombstone) the older but genuine record of the current owner is accepted after verification; node A (which saw the drop) still refuses it`, na?.tamam === true && (await bindOn(N, rn))?.adres === rcp(NET.eth).hex && (await post(u(A) + '/bind', { bag: replayOld.eth }))?.hata === 'tombstone', JSON.stringify(na));
     const m = await cli(bob.ks, u(N), 'msg-send', names[5], 'via the late node');
     const rc = await readUntil(carol.ks, u(A), 'msg-read', /via the late node/);
     check('a message to a .sol name sent through the late node reached the bound wallet', m.code === 0 && rc.ok, (m.out + rc.out).slice(-200));
