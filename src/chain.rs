@@ -128,7 +128,8 @@ pub struct Config {
     /// prober list changes by height (`proberSchedule`: [{ height, probers }]); the last entry at or below a height wins,
     /// before the first entry `probers` applies
     pub prober_schedule: Vec<(i64, Vec<String>)>,
-    /// from this height on, probe results update scores once per block, with the median over probers (`proberSetHeight`)
+    /// from this height on every prober has its own score column per (work kind, node) and the effective score is the median
+    /// over the columns of the probers allowed at the height (`proberSetHeight`; see `scores`)
     pub prober_set_height: Option<i64>,
     pub timed_height: Option<i64>,
     pub block_time: Option<f64>,
@@ -213,9 +214,10 @@ pub struct State {
     pub reward_address: BTreeMap<String, String>,
     pub names: BTreeMap<String, Name>,
     pub height: i64,
-    /// from `proberSetHeight` on: probe results of the block being applied, (work kind, node) -> (prober -> success); folded into
-    /// `score` at the end of the block (median over probers) and then cleared
-    pub pending_probes: BTreeMap<(String, String), BTreeMap<String, bool>>,
+    /// from `proberSetHeight` on: one score column per prober, work kind -> node -> prober -> score. Each probe tx updates only the
+    /// column of its own prober. `score` then keeps only its work-kind keys (its values are moved here by `begin_block`).
+    /// Never read directly: the effective score comes from `scores`.
+    pub prober_score: BTreeMap<String, BTreeMap<String, BTreeMap<String, f64>>>,
 }
 impl State {
     pub fn empty() -> State {
@@ -301,19 +303,60 @@ pub fn tx_fee(t: &Value) -> i64 {
 pub fn probers_at(config: &Config, height: i64) -> &[String] {
     config.prober_schedule.iter().rev().find(|(h, _)| *h <= height).map(|(_, p)| p.as_slice()).unwrap_or(&config.probers)
 }
-fn median_probes(config: &Config, height: i64) -> bool { config.prober_set_height.map(|h| height >= h).unwrap_or(false) }
-/// end of a block (from `proberSetHeight` on): each (work kind, node) probed in the block gets one score update with the median
-/// result over the probers that reported it. Results are 0/1; with an even count the lower of the two middle values is taken,
-/// so a tie never raises a score. Iteration is over sorted maps: the result does not depend on tx order.
-pub fn finish_probes(d: &mut State, config: &Config) {
-    if !median_probes(config, d.height) { return; }
-    let first_ = if config.score_height.map(|b| d.height >= b).unwrap_or(false) { 0.5 } else { 0.7 };
-    for ((work, node), results) in std::mem::take(&mut d.pending_probes) {
-        let mut v: Vec<bool> = results.into_values().collect();
-        v.sort();
-        let median = v[(v.len() - 1) / 2];
-        let p = d.score.entry(work).or_default().entry(node).or_insert(first_);
-        *p = *p * 0.9 + if median { 0.1 } else { 0.0 };
+fn prober_columns(config: &Config, height: i64) -> bool { config.prober_set_height.map(|h| height >= h).unwrap_or(false) }
+/// score of a node no prober has reported yet: 0.5 from `scoreHeight` on, 0.7 before
+fn start_score(config: &Config, height: i64) -> f64 { if config.score_height.map(|b| height >= b).unwrap_or(false) { 0.5 } else { 0.7 } }
+/// the probers allowed at a height, sorted, each once (a key listed twice in the rules still counts once)
+fn prober_set(config: &Config, height: i64) -> std::collections::BTreeSet<&str> { probers_at(config, height).iter().map(|s| s.as_str()).collect() }
+
+/// The effective score of every node for a work kind, at the state's own height. This is the ONLY reader of scores: membership
+/// (finality members, reward split) and every API that shows a score go through it.
+/// - Before `proberSetHeight`: the single score map, as before.
+/// - From `proberSetHeight` on: for each node with a column of at least one prober allowed at the height, the median over the
+///   columns of ALL allowed probers; a prober that has not reported the node counts with the start value. With an even count the
+///   lower of the two middle values is taken. So fewer than half of the allowed probers can neither lift a node whose other
+///   columns are below THRESHOLD over it, nor pull a node whose other columns are at or above THRESHOLD under it. This needs a start value below THRESHOLD (`scoreHeight` at or below
+///   the height): with the old start value 0.7 the silent probers alone already count a node as a member.
+///   With one prober the median of one value is that value itself: the result is bit for bit the old score.
+pub fn scores(d: &State, config: &Config, work: &str) -> BTreeMap<String, f64> {
+    if !prober_columns(config, d.height) { return d.score.get(work).cloned().unwrap_or_default(); }
+    let (probers, start) = (prober_set(config, d.height), start_score(config, d.height));
+    d.prober_score.get(work).map(|m| m.iter().filter_map(|(node, columns)| {
+        if !probers.iter().any(|q| columns.contains_key(*q)) { return None; }
+        let mut v: Vec<f64> = probers.iter().map(|q| columns.get(*q).copied().unwrap_or(start)).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        Some((node.clone(), v[(v.len() - 1) / 2]))
+    }).collect()).unwrap_or_default()
+}
+/// `scores` for every work kind (for APIs and state dumps)
+pub fn all_scores(d: &State, config: &Config) -> BTreeMap<String, BTreeMap<String, f64>> {
+    d.score.keys().map(|work| (work.clone(), scores(d, config, work))).collect()
+}
+/// Start of a block, after `d.height` is set and before its txs. At the first block from `proberSetHeight` on, the old single score
+/// of every node becomes the starting column of every prober allowed at that height, so the effective score does not jump at the
+/// switch (all columns equal -> the median is that value). Later this finds nothing to move (the old map only fills before the switch).
+pub fn begin_block(d: &mut State, config: &Config) {
+    if !prober_columns(config, d.height) { return; }
+    let probers = prober_set(config, d.height);
+    if probers.is_empty() { return; }
+    for (work, m) in d.score.iter_mut() {
+        for (node, p) in std::mem::take(m) {
+            let columns = d.prober_score.entry(work.clone()).or_default().entry(node).or_default();
+            for q in &probers { columns.insert(q.to_string(), p); }
+        }
+    }
+}
+/// End of a block (from `proberSetHeight` on): pruning. Columns of probers not allowed at this height are removed, and a node left
+/// without columns is removed. Both are invisible to `scores` at this height (it ignores such columns and such nodes); they keep the
+/// state from growing with every prober that ever existed, and make a prober that leaves and later rejoins start again from the
+/// start value. Nodes are not pruned otherwise: the chain has no notion of a node leaving, and before `proberSetHeight` every probed
+/// node stays in the state too; growth is (nodes probed) x (work kinds) x (allowed probers), and only allowed probers add entries.
+/// Deterministic: it depends only on the state, the height and the rules; states are cloned per block, so a reorg replays it.
+pub fn end_block(d: &mut State, config: &Config) {
+    if !prober_columns(config, d.height) { return; }
+    let probers = prober_set(config, d.height);
+    for m in d.prober_score.values_mut() {
+        m.retain(|_, columns| { columns.retain(|q, _| probers.contains(q.as_str())); !columns.is_empty() });
     }
 }
 pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static str> {
@@ -353,15 +396,15 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             if !probers_at(config, d.height).contains(&from_) { return Some("unauthorized"); }
             let work = match text(t.get("is")) { Some(i) if d.score.contains_key(i) => i.to_string(), _ => return Some("work") };
             if strict && (!text(t.get("dugum")).map(is_address).unwrap_or(false) || !t.get("basari").map(|v| v.is_boolean()).unwrap_or(false)) { return Some("format"); }
-            if median_probes(config, d.height) {
-                // recorded now, folded into the score once at the end of the block (finish_probes); one result per prober
-                d.pending_probes.entry((work, js_key(t.get("dugum")))).or_default().insert(from_.clone(), js_valid(t.get("basari")));
+            let first_ = start_score(config, d.height);
+            let success = if js_valid(t.get("basari")) { 0.1 } else { 0.0 };
+            // the same update in both cases (same operations in the same order); from `proberSetHeight` on it goes to the prober's own column
+            let p = if prober_columns(config, d.height) {
+                d.prober_score.entry(work).or_default().entry(js_key(t.get("dugum"))).or_default().entry(from_.clone()).or_insert(first_)
             } else {
-                let first_ = if config.score_height.map(|b| d.height >= b).unwrap_or(false) { 0.5 } else { 0.7 };
-                let success = if js_valid(t.get("basari")) { 0.1 } else { 0.0 };
-                let p = d.score.get_mut(&work).unwrap().entry(js_key(t.get("dugum"))).or_insert(first_);
-                *p = *p * 0.9 + success;
-            }
+                d.score.get_mut(&work).unwrap().entry(js_key(t.get("dugum"))).or_insert(first_)
+            };
+            *p = *p * 0.9 + success;
         }
         Some("bag") => {
             let reward = match text(t.get("odul")) { Some(o) if is_address(o) => o.to_string(), _ => return Some("reward") };
@@ -397,7 +440,7 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
 
 /// The block's payout list, in the order the original JavaScript prototype writes it (work kinds in order, addresses in order within each kind, miner last).
 /// The block hash includes the list in written order; this order is used when building a block.
-pub fn payouts_sorted(d: &State, height_field: i64, miner: &str, fees: i64) -> Vec<(String, i64)> {
+pub fn payouts_sorted(d: &State, config: &Config, height_field: i64, miner: &str, fees: i64) -> Vec<(String, i64)> {
     fn add(paid: &mut Vec<(String, i64)>, to: &str, m: i64) {
         match paid.iter_mut().find(|(k, _)| k == to) { Some(x) => x.1 += m, None => paid.push((to.to_string(), m)) }
     }
@@ -405,14 +448,14 @@ pub fn payouts_sorted(d: &State, height_field: i64, miner: &str, fees: i64) -> V
     let mut paid: Vec<(String, i64)> = Vec::new();
     let mut given = 0f64;
     for (work, per_ten_thousand) in SHARE {
-        let quota: Vec<(&String, f64)> = d.score.get(work).map(|m| m.iter().filter(|(_, &p)| p >= THRESHOLD).map(|(a, &p)| (a, p)).collect()).unwrap_or_default();
+        let quota: Vec<(String, f64)> = scores(d, config, work).into_iter().filter(|(_, p)| *p >= THRESHOLD).collect();
         let p_sum = quota.iter().fold(0f64, |s, (_, p)| s + p);
         let pool = (total * per_ten_thousand / 10000.0).floor();
         if p_sum == 0.0 { continue; }
         for (address, p) in quota {
             let m = (pool * p / p_sum).floor();
             if m != 0.0 {
-                let to = d.reward_address.get(address).filter(|s| !s.is_empty()).unwrap_or(address);
+                let to = d.reward_address.get(&address).filter(|s| !s.is_empty()).unwrap_or(&address);
                 add(&mut paid, to, m as i64);
                 given += m;
             }
@@ -422,8 +465,8 @@ pub fn payouts_sorted(d: &State, height_field: i64, miner: &str, fees: i64) -> V
     paid
 }
 /// The same list, sorted by address (for verification: order does not matter)
-pub fn compute_payouts(d: &State, height_field: i64, miner: &str, fees: i64) -> BTreeMap<String, i64> {
-    payouts_sorted(d, height_field, miner, fees).into_iter().collect()
+pub fn compute_payouts(d: &State, config: &Config, height_field: i64, miner: &str, fees: i64) -> BTreeMap<String, i64> {
+    payouts_sorted(d, config, height_field, miner, fees).into_iter().collect()
 }
 
 /// The hashed text of a block: JSON.stringify({ y, o, k, n, z, t: signatures, d: payouts, s: time, i: work }); missing fields are not written.
@@ -581,15 +624,16 @@ impl Chain {
         }
         let mut d = (*before).clone();
         d.height = height_field;
+        begin_block(&mut d, &self.config);
         let mut fees = 0i64;
         let empty = Vec::new();
         for t in b.get("txler").and_then(|t| t.as_array()).unwrap_or(&empty) {
             if let Some(r) = apply_tx(&mut d, t, &self.config) { return Err(tx_name(r)); }
             fees += tx_fee(t);
         }
-        finish_probes(&mut d, &self.config);
+        end_block(&mut d, &self.config);
         let miner = js_key(b.get("kazan"));
-        let correct = compute_payouts(&before, height_field, &miner, fees);
+        let correct = compute_payouts(&before, &self.config, height_field, &miner, fees);
         let written: Option<BTreeMap<String, i64>> = b.get("odeme").and_then(|o| o.as_object()).map(|o| o.iter().filter_map(|(k, v)| full(Some(v)).map(|m| (k.clone(), m))).collect());
         if written.as_ref() != Some(&correct) || b.get("odeme").and_then(|o| o.as_object()).map(|o| o.len()) != Some(correct.len()) { return Err("payouts"); }
         let mut printing = 0i64;
@@ -671,6 +715,7 @@ impl Chain {
             let mut d = self.state().clone();
             d.height = self.height_[&self.tip] + 1;
             let config = &self.config;
+            begin_block(&mut d, config);
             self.pending.retain(|x| apply_tx(&mut d, x, config).is_none());
             self.queue = Some((self.tip.clone(), self.pending.len(), d));
         }
@@ -702,12 +747,13 @@ impl Chain {
         let height_field = self.height_[&self.tip] + 1;
         let mut d = self.state().clone();
         d.height = height_field;
+        begin_block(&mut d, &self.config);
         let (mut picked, mut fees) = (Vec::new(), 0i64);
         for t in fee_order(&self.pending) {
             if picked.len() >= limit_tx { break; }
             if apply_tx(&mut d, t, &self.config).is_none() { fees += tx_fee(t); picked.push(t.clone()); }
         }
-        let payouts: Map<String, Value> = payouts_sorted(self.state(), height_field, miner, fees).into_iter().map(|(k, v)| (k, Value::from(v))).collect();
+        let payouts: Map<String, Value> = payouts_sorted(self.state(), &self.config, height_field, miner, fees).into_iter().map(|(k, v)| (k, Value::from(v))).collect();
         let mut b = Map::new();
         b.insert("yukseklik".into(), height_field.into());
         b.insert("onceki".into(), self.tip.clone().into());

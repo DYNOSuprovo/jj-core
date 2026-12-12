@@ -477,7 +477,7 @@ impl Node {
     // ---- block finality: working nodes (message score above the threshold) sign every new block; a block is finalized once more than two thirds have signed
     fn members(&self, h: &str) -> Vec<String> {
         let d = match self.z.blocks.get(h).and_then(|b| self.z.states.get(&b.prev)) { Some(d) => d, None => return Vec::new() };
-        let u: Vec<String> = d.score.get("mesaj").map(|m| m.iter().filter(|(_, p)| **p >= THRESHOLD).map(|(a, _)| a.clone()).collect()).unwrap_or_default();
+        let u: Vec<String> = crate::chain::scores(d, &self.z.config, "mesaj").into_iter().filter(|(_, p)| *p >= THRESHOLD).map(|(a, _)| a).collect();
         if u.len() >= self.finality_min { u } else { Vec::new() }
     }
     fn finality_check(&mut self, h: &String) {
@@ -876,7 +876,7 @@ impl Node {
             (_, "/confirmed") => j(200, json!({ "yukseklik": self.z.finalized_height, "bakiye": self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|d| balance_json(d)) })),
             (_, "/status") => {
                 let d = self.z.state();
-                let score: Map<String, Value> = d.score.iter().map(|(work, m)| (work.clone(), Value::Object(m.iter().map(|(a, p)| (a.clone(), json!(p))).collect()))).collect();
+                let score: Map<String, Value> = crate::chain::all_scores(d, &self.z.config).into_iter().map(|(work, m)| (work, Value::Object(m.into_iter().map(|(a, p)| (a, json!(p))).collect()))).collect();
                 let required = if self.z.timed(height_ + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
                 let final_reward = self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|k| k.balance.get(&self.reward).copied().unwrap_or(0));
                 j(200, json!({ "ad": self.name, "tur": "rust", "adres": self.identity.address, "tepe": self.z.tip, "yukseklik": height_, "kazdigi": self.mined, "arz": d.supply, "bakiye": balance_json(d), "puan": score,
