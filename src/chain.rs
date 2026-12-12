@@ -162,7 +162,36 @@ pub struct Config {
     pub block_limit_height: Option<i64>,
     /// parameter schedule (`params` in the rules file), sorted by height
     pub params: Vec<(i64, Map<String, Value>)>,
+    /// first problem found in the shape of `params` while loading (reported by `check_params`; such rules are refused)
+    pub params_error: Option<String>,
 }
+/// Reads the `params` schedule. Every entry must be an object with an integer `height` >= 0 and a non-empty object
+/// `values`; two entries may not share a height (which one wins would depend on file order). Anything else is reported as
+/// an error instead of being skipped, so a typo can never silently leave an old value in force.
+fn params_of(k: &Value) -> (Vec<(i64, Map<String, Value>)>, Option<String>) {
+    let list = match k.get("params") {
+        None | Some(Value::Null) => return (Vec::new(), None),
+        Some(Value::Array(l)) => l,
+        Some(_) => return (Vec::new(), Some("params must be a list".into())),
+    };
+    let mut out: Vec<(i64, Map<String, Value>)> = Vec::new();
+    let mut error = None;
+    for (i, e) in list.iter().enumerate() {
+        let height = e.get("height").and_then(|v| v.as_i64()).filter(|h| *h >= 0);
+        let values = e.get("values").and_then(|v| v.as_object()).filter(|m| !m.is_empty());
+        let extra = e.as_object().map(|o| o.keys().any(|key| key != "height" && key != "values")).unwrap_or(true);
+        match (height, values) {
+            (Some(h), Some(m)) if !extra => {
+                if out.iter().any(|(x, _)| *x == h) { error.get_or_insert(format!("params entry {}: a second entry at height {}", i, h)); }
+                out.push((h, m.clone()));
+            }
+            _ => { error.get_or_insert(format!("params entry {} must be {{\"height\": <integer >= 0>, \"values\": {{ ... }}}} and nothing else", i)); }
+        }
+    }
+    out.sort_by_key(|(h, _)| *h);
+    (out, error)
+}
+
 impl Config {
     /// value of a tunable parameter at a height: the last schedule entry at or below the height that sets it, else the default
     pub fn param(&self, name: &str, height: i64) -> i64 {
@@ -171,6 +200,7 @@ impl Config {
     }
     /// refuses a schedule with unknown names, non-integer values or values outside [min, max]; checked when the rules are loaded
     pub fn check_params(&self) -> Result<(), String> {
+        if let Some(e) = &self.params_error { return Err(e.clone()); }
         for (h, m) in &self.params {
             for (name, v) in m {
                 let (_, _, min, max) = PARAMS.iter().find(|(n, ..)| n == name).ok_or_else(|| format!("unknown parameter {} at height {}", name, h))?;
@@ -206,13 +236,8 @@ impl Config {
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
             block_limit_height: height("blockLimitHeight"),
-            params: {
-                let mut l: Vec<(i64, Map<String, Value>)> = k.get("params").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|e| {
-                    Some((e.get("height").and_then(|v| v.as_i64())?, e.get("values").and_then(|v| v.as_object())?.clone()))
-                }).collect()).unwrap_or_default();
-                l.sort_by_key(|(h, _)| *h);
-                l
-            },
+            params: params_of(k).0,
+            params_error: params_of(k).1,
         }
     }
 }
