@@ -164,6 +164,16 @@ fn sum_ok(d: &State) -> Result<(), String> {
     Ok(())
 }
 
+/// After a single apply_tx (outside a block) the fee has left the sender's balance but is paid to the miner only by the
+/// block, so supply exceeds the balances by exactly the fee collected: either 0 (no fee charged) or the tx's fee.
+fn sum_ok_with_fee(d: &State, t: &Value) -> Result<(), String> {
+    let total: i64 = d.balance.values().sum();
+    let held = d.supply - total;
+    if held != 0 && held != tx_fee(t) { return Err(format!("supply {} - sum of balances {} = {}, expected 0 or the fee {}", d.supply, total, held, tx_fee(t))); }
+    if let Some((a, b)) = d.balance.iter().find(|(_, b)| **b < 0) { return Err(format!("negative balance {} for {}", b, a)); }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- read_address / write_address
 #[test]
 fn read_address_never_panics_and_round_trips() {
@@ -352,7 +362,7 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
     for (cfg, t) in &cases {
         let mut d = base.clone();
         assert_eq!(apply_tx(&mut d, t, cfg), None, "template must be valid: {}", t);
-        sum_ok(&d).unwrap();
+        sum_ok_with_fee(&d, t).unwrap();
         assert_eq!(apply_tx(&mut d, t, cfg), Some("seq"), "the same tx must not apply twice: {}", t);
     }
     for i in 0..N {
@@ -363,7 +373,7 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
         let res = guard("apply_tx", &text, || apply_tx(&mut d, &m, cfg));
         if res.is_none() {
             assert_eq!(&m, t, "a changed tx was applied: {}", text);
-            sum_ok(&d).unwrap_or_else(|e| panic!("{} after {}", e, text));
+            sum_ok_with_fee(&d, &m).unwrap_or_else(|e| panic!("{} after {}", e, text));
             let from = m["gon"].as_str().unwrap();
             assert_eq!(d.seq.get(from).copied(), Some(base.seq.get(from).copied().unwrap_or(0) + 1));
         }
