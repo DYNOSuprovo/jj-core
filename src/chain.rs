@@ -152,6 +152,9 @@ pub struct Config {
     pub network_sig_height: Option<i64>,
     /// from this height on a block may hold at most BLOCK_TXS txs and BLOCK_BYTES bytes of encoded JSON (whole block)
     pub block_limit_height: Option<i64>,
+    /// from this height on a block has exactly the fields the block hash covers, with exact types (integer `zorluk`,
+    /// array `txler`, string `kazan`, integer `nonce`): nothing outside the hash can be changed by whoever relays it
+    pub strict_block_height: Option<i64>,
 }
 impl Config {
     /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none".
@@ -180,6 +183,7 @@ impl Config {
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
             block_limit_height: height("blockLimitHeight"),
+            strict_block_height: height("strictBlockHeight"),
         }
     }
 }
@@ -279,6 +283,18 @@ pub fn tx_fee(t: &Value) -> i64 {
 }
 
 /// Applies a tx to the state. None if ok, otherwise the error name.
+/// strict block form (from `strictBlockHeight`): only the fields the block hash covers, with exact types
+fn strict_block_ok(b: &Value, timed: bool) -> bool {
+    const UNTIMED: [&str; 8] = ["hash", "yukseklik", "onceki", "kazan", "zorluk", "txler", "odeme", "nonce"];
+    let o = match b.as_object() { Some(o) => o, None => return false };
+    let allowed = |k: &str| UNTIMED.contains(&k) || (timed && (k == "zaman" || k == "is"));
+    o.keys().all(|k| allowed(k))
+        && b["zorluk"].as_i64().is_some()
+        && b["nonce"].as_u64().is_some()
+        && b["kazan"].is_string()
+        && b["txler"].is_array()
+        && b["odeme"].is_object()
+}
 pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static str> {
     let t = match t.as_object() { Some(t) => t, None => return Some("sig") };
     let strict = fee_on(d, config);
@@ -513,6 +529,7 @@ impl Chain {
         if self.config.block_limit_height.map(|h| height_field >= h).unwrap_or(false)
             && (txs(b).len() > BLOCK_TXS || b.to_string().len() > BLOCK_BYTES) { return Err("too-large"); }
         let timed = self.timed(height_field);
+        if self.config.strict_block_height.map(|h| height_field >= h).unwrap_or(false) && !strict_block_ok(b, timed) { return Err("format"); }
         if !timed {
             if b.get("zaman").is_some() || b.get("is").is_some() { return Err("rules"); }
             let z = b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
