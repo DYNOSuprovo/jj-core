@@ -39,7 +39,7 @@ fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>, time: Option<
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let empty = State::empty();
     let d = z.states.get(parent).map(|r| &**r).unwrap_or(&empty);
-    let payouts: Map<String, Value> = payouts_sorted(d, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(d, &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
     if let Some(t) = time {
         b["zaman"] = json!(t);

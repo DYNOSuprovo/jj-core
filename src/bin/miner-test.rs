@@ -38,10 +38,15 @@ impl Line {
     fn response(&mut self, id: u64, work: &mut Option<Work>) -> Value {
         let t = Instant::now();
         loop {
+            // every line of one read is handled: the node writes the reply and the next job notification back to back, and both
+            // often arrive in one read. Returning at the reply used to drop the job that came with it, and the node, having
+            // announced that job once, did not send it again (the "no new job" failures, #40).
+            let mut reply = None;
             for v in self.lines_(Duration::from_millis(200)) {
                 if v["method"] == "job" { if let Some(y) = decode_work(&v["params"]) { *work = Some(y); } }
-                else if v["id"] == json!(id) { return v; }
+                else if v["id"] == json!(id) { reply = Some(v); }
             }
+            if let Some(v) = reply { return v; }
             if t.elapsed() > Duration::from_secs(20) { panic!("no response"); }
         }
     }
@@ -80,22 +85,23 @@ fn main() {
         let value = |m: &mut Light, data: &[u8]| { let o = m.hash_(data); let o = if i.v2 { commitment(data, &o) } else { o }; (u64::from_le_bytes(o[24..32].try_into().unwrap()), o) };
 
         // once: send a result that misses the target and one for a stale job; both must be rejected
+        let mut new_during_cheat: Option<Work> = None;     // a job notification arriving during the two rejected submits is kept
         if found == 2 && !cheat_tried {
             cheat_tried = true;
             let bad = (0u32..).find(|n| { data[39..43].copy_from_slice(&n.to_le_bytes()); value(m, &data).0 >= i.target }).unwrap();
             seq += 1;
             line.send_(json!({ "id": seq, "jsonrpc": "2.0", "method": "submit", "params": { "id": session, "job_id": i.no, "nonce": hex::encode(bad.to_le_bytes()), "result": hex::encode(value(m, &data).1), "algo": i.algo } }));
-            let mut none = None;
-            let c = line.response(seq, &mut none);
+            let c = line.response(seq, &mut new_during_cheat);
             check(format!("result missing the target rejected (\"{}\")", c["error"]["message"].as_str().unwrap_or("")), c["error"]["message"] == "Low difficulty share");
             if let Some(old) = &old_work {
                 seq += 1;
                 line.send_(json!({ "id": seq, "jsonrpc": "2.0", "method": "submit", "params": { "id": session, "job_id": old, "nonce": "00000000", "result": "00", "algo": i.algo } }));
-                let c = line.response(seq, &mut none);
+                let c = line.response(seq, &mut new_during_cheat);
                 check(format!("result for a stale job rejected (\"{}\")", c["error"]["message"].as_str().unwrap_or("")), c["error"].is_object());
             }
         }
 
+        if let Some(w) = new_during_cheat { work = Some(w); continue; }      // a newer job came during the rejected submits: mine that one
         let mut new_: Option<Work> = None;
         let mut nonce = 0u32;
         let was_found = loop {
@@ -130,8 +136,7 @@ fn main() {
     check(format!("{} blocks mined ({:.1} s, {} tries, {:.0} hashes per second, {} distinct keys)", found, duration, tried, tried as f64 / duration, keys_), found == wanted);
     seq += 1;
     line.send_(json!({ "id": seq, "jsonrpc": "2.0", "method": "keepalived", "params": { "id": session } }));
-    let mut none = None;
-    check("keepalive answered".into(), line.response(seq, &mut none)["result"]["status"] == "KEEPALIVED");
+    check("keepalive answered".into(), line.response(seq, &mut work)["result"]["status"] == "KEEPALIVED");
     println!("\n{} ok, {} failed", ok_, remaining);
     std::process::exit(if remaining > 0 { 1 } else { 0 });
 }

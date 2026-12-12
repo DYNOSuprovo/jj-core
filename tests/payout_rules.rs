@@ -19,7 +19,7 @@ fn chain(rules: Value) -> Chain { Chain::new_(config(rules)) }
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
     let height = z.height_[parent] + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
-    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
     seal(z, &mut b);
     b
@@ -66,7 +66,7 @@ fn share_table_gives_half_to_nodes() {
     assert_eq!(THRESHOLD, 0.6);
     // with nobody qualifying, the miner takes reward + fees
     let m = acct(9);
-    assert_eq!(payouts_sorted(&State::empty(), 1, &m.address, 7), vec![(m.address.clone(), 5 * UNIT + 7)]);
+    assert_eq!(payouts_sorted(&State::empty(), &Config::default(), 1, &m.address, 7), vec![(m.address.clone(), 5 * UNIT + 7)]);
 }
 
 // ---------------------------------------------------------------- F257: the 0.6 threshold (inclusive)
@@ -74,13 +74,13 @@ fn share_table_gives_half_to_nodes() {
 fn threshold_is_inclusive() {
     let (x, y, w, m) = (acct(1), acct(2), acct(3), acct(9));
     let d = scored(&[("mesaj", &x, 0.6), ("mesaj", &y, 0.59), ("site", &w, 0.6)]);
-    assert_eq!(compute_payouts(&d, 1, &m.address, 0), map(&[(&x, 100_000_000), (&w, 75_000_000)], (&m, 325_000_000)));
+    assert_eq!(compute_payouts(&d, &Config::default(), 1, &m.address, 0), map(&[(&x, 100_000_000), (&w, 75_000_000)], (&m, 325_000_000)));
     // one ulp-ish below the threshold: not paid, the pool stays with the miner
     let d = scored(&[("mail", &y, THRESHOLD - 1e-12)]);
-    assert_eq!(compute_payouts(&d, 1, &m.address, 0), map(&[], (&m, 500_000_000)));
+    assert_eq!(compute_payouts(&d, &Config::default(), 1, &m.address, 0), map(&[], (&m, 500_000_000)));
     // a score above 1 is impossible through probes (p * 0.9 + 0.1 <= 1), but the formula only depends on the ratio
     let d = scored(&[("isim", &x, 1.0)]);
-    assert_eq!(compute_payouts(&d, 1, &m.address, 0), map(&[(&x, 25_000_000)], (&m, 475_000_000)));
+    assert_eq!(compute_payouts(&d, &Config::default(), 1, &m.address, 0), map(&[(&x, 25_000_000)], (&m, 475_000_000)));
 }
 
 // ---------------------------------------------------------------- F257: proportional shares, floor rounding, miner gets the rest, order
@@ -89,7 +89,7 @@ fn proportional_shares_with_floor_rounding() {
     let (a, b, c, d_, e, m) = (acct(1), acct(2), acct(3), acct(4), acct(5), acct(9));
     let d = scored(&[("site", &a, 0.75), ("site", &b, 0.625), ("site", &c, 1.0), ("isim", &a, 0.875), ("isim", &d_, 0.875), ("isim", &e, 0.875)]);
     let fees = 123;
-    let list = payouts_sorted(&d, 1, &m.address, fees);
+    let list = payouts_sorted(&d, &Config::default(), 1, &m.address, fees);
     // site pool 75,000,000 split 0.75 : 0.625 : 1.0 -> 23,684,210 + 19,736,842 + 31,578,947 (1 unit left over)
     // isim pool 25,000,000 split three ways -> 8,333,333 each (1 unit left over); a gets both of its shares in one entry
     let got: BTreeMap<String, i64> = list.iter().cloned().collect();
@@ -102,7 +102,7 @@ fn proportional_shares_with_floor_rounding() {
     second.sort();
     let want: Vec<String> = first.into_iter().chain(second).chain([m.address.clone()]).collect();
     assert_eq!(list.iter().map(|x| x.0.clone()).collect::<Vec<_>>(), want);
-    assert_eq!(compute_payouts(&d, 1, &m.address, fees), got);
+    assert_eq!(compute_payouts(&d, &Config::default(), 1, &m.address, fees), got);
 }
 
 // ---------------------------------------------------------------- F257: reward addresses (bag), merging, miner as a member
@@ -112,25 +112,25 @@ fn reward_address_redirects_and_merges() {
     let all = |p: f64| scored(&[("mesaj", &a, p), ("site", &a, p), ("mail", &a, p), ("isim", &a, p)]);
     // a node in all four kinds takes all four pools: exactly half
     let d = all(0.73);
-    assert_eq!(payouts_sorted(&d, 1, &m.address, 0), vec![(a.address.clone(), 250_000_000), (m.address.clone(), 250_000_000)]);
+    assert_eq!(payouts_sorted(&d, &Config::default(), 1, &m.address, 0), vec![(a.address.clone(), 250_000_000), (m.address.clone(), 250_000_000)]);
     // its reward address receives instead
     let mut d = all(0.73);
     d.reward_address.insert(a.address.clone(), r.address.clone());
-    assert_eq!(payouts_sorted(&d, 1, &m.address, 0), vec![(r.address.clone(), 250_000_000), (m.address.clone(), 250_000_000)]);
+    assert_eq!(payouts_sorted(&d, &Config::default(), 1, &m.address, 0), vec![(r.address.clone(), 250_000_000), (m.address.clone(), 250_000_000)]);
     // the miner IS that reward address: one entry
-    assert_eq!(payouts_sorted(&d, 1, &r.address, 9), vec![(r.address.clone(), 500_000_009)]);
+    assert_eq!(payouts_sorted(&d, &Config::default(), 1, &r.address, 9), vec![(r.address.clone(), 500_000_009)]);
     // an empty reward address means "pay the node itself"
     let mut d = all(0.73);
     d.reward_address.insert(a.address.clone(), String::new());
-    assert_eq!(payouts_sorted(&d, 1, &m.address, 0)[0], (a.address.clone(), 250_000_000));
+    assert_eq!(payouts_sorted(&d, &Config::default(), 1, &m.address, 0)[0], (a.address.clone(), 250_000_000));
     // two nodes sending to one reward address: one entry with both shares
     let mut d = scored(&[("mesaj", &a, 1.0), ("mesaj", &b, 1.0)]);
     d.reward_address.insert(a.address.clone(), r.address.clone());
     d.reward_address.insert(b.address.clone(), r.address.clone());
-    assert_eq!(payouts_sorted(&d, 1, &m.address, 0), vec![(r.address.clone(), 100_000_000), (m.address.clone(), 400_000_000)]);
+    assert_eq!(payouts_sorted(&d, &Config::default(), 1, &m.address, 0), vec![(r.address.clone(), 100_000_000), (m.address.clone(), 400_000_000)]);
     // the miner is itself a member: its share and the rest are one entry, at the member's place
     let d = scored(&[("mesaj", &m, 1.0), ("site", &a, 1.0)]);
-    assert_eq!(payouts_sorted(&d, 1, &m.address, 5), vec![(m.address.clone(), 425_000_005), (a.address.clone(), 75_000_000)]);
+    assert_eq!(payouts_sorted(&d, &Config::default(), 1, &m.address, 5), vec![(m.address.clone(), 425_000_005), (a.address.clone(), 75_000_000)]);
 }
 
 // ---------------------------------------------------------------- F257: halving and tail emission scale the pools
@@ -138,10 +138,10 @@ fn reward_address_redirects_and_merges() {
 fn pools_follow_halving_and_tail_emission() {
     let (a, b, c, d_, e, m) = (acct(1), acct(2), acct(3), acct(4), acct(5), acct(9));
     let d = scored(&[("mesaj", &a, 1.0), ("isim", &b, 0.6)]);
-    assert_eq!(compute_payouts(&d, HALVING, &m.address, 0), map(&[(&a, 50_000_000), (&b, 12_500_000)], (&m, 187_500_000)));
-    assert_eq!(compute_payouts(&d, HALVING - 1, &m.address, 0), map(&[(&a, 100_000_000), (&b, 25_000_000)], (&m, 375_000_000)));
+    assert_eq!(compute_payouts(&d, &Config::default(), HALVING, &m.address, 0), map(&[(&a, 50_000_000), (&b, 12_500_000)], (&m, 187_500_000)));
+    assert_eq!(compute_payouts(&d, &Config::default(), HALVING - 1, &m.address, 0), map(&[(&a, 100_000_000), (&b, 25_000_000)], (&m, 375_000_000)));
     let d = scored(&[("mesaj", &a, 1.0), ("site", &b, 0.7), ("site", &c, 0.9), ("mail", &d_, 0.6), ("isim", &e, 1.0)]);
-    assert_eq!(compute_payouts(&d, 4 * HALVING, &m.address, 5),
+    assert_eq!(compute_payouts(&d, &Config::default(), 4 * HALVING, &m.address, 5),
         map(&[(&a, 10_000_000), (&b, 3_281_250), (&c, 4_218_750), (&d_, 5_000_000), (&e, 2_500_000)], (&m, 25_000_005)));
 }
 
@@ -164,7 +164,7 @@ fn payout_sum_and_bounds_on_random_tables() {
         let miner = &pool[next(pool.len() as u64) as usize].address;
         let height = heights[next(heights.len() as u64) as usize];
         let fees = next(1_000_000_000) as i64;
-        let list = payouts_sorted(&d, height, miner, fees);
+        let list = payouts_sorted(&d, &Config::default(), height, miner, fees);
         let total = reward(height) as i64;
         let ctx = format!("round {round}, height {height}, fees {fees}");
         assert_eq!(list.iter().map(|x| x.1).sum::<i64>(), total + fees, "{ctx}: sum = reward + fees");
@@ -180,7 +180,7 @@ fn payout_sum_and_bounds_on_random_tables() {
         }
         want.insert(miner.clone());
         assert_eq!(names.into_iter().cloned().collect::<BTreeSet<_>>(), want, "{ctx}: payee set");
-        assert_eq!(compute_payouts(&d, height, miner, fees), list.iter().cloned().collect::<BTreeMap<_, _>>());
+        assert_eq!(compute_payouts(&d, &Config::default(), height, miner, fees), list.iter().cloned().collect::<BTreeMap<_, _>>());
     }
 }
 
