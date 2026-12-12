@@ -290,12 +290,14 @@ try {
   console.log('5) a peer that lies about its tip (height 10,000,000, never serves the block)');
   const FAKE_TIP = hex(32), firstListed = sentinel(LIST1), lateListed = sentinel(LIST26);
   const liarPeers = [u(LIST1), ...Array.from({ length: 24 }, (_, i) => `http://127.0.3.${i + 1}:${DEAD}`), u(LIST26), ...Array.from({ length: 5000 }, (_, i) => `http://127.${4 + (i >> 8)}.0.${(i & 255) + 1}:${DEAD}`)];
-  let liarTips = 0, liarBlocks = 0;
+  let liarTips = 0, liarBlocks = 0, badChunkedServed = 0, chunkedServed = 0;
   fakePeer(LIAR, (q, s) => {
     const p = q.path.split('?')[0];
     if (p === '/rules') return send(s, 200, hRules);
     if (p === '/time') return send(s, 200, { saat: Date.now() });
-    if (p === '/tip') { const n = liarTips++; return n % 3 === 0 ? send(s, 200, { tepe: FAKE_TIP, yukseklik: 10_000_000 }) : n % 3 === 1 ? sendChunked(s, { tepe: FAKE_TIP, yukseklik: 10_000_000 }) : sendBadChunked(s, n); }
+    // the malformed reply comes first: the node holds its poll on the never-answered /block/ request, so only a couple of /tip
+    // polls reach the liar in the measured window, and the check below needs the malformed replies to have actually been served
+    if (p === '/tip') { const n = liarTips++; if (n % 3 === 0) { return sendBadChunked(s, badChunkedServed++); } if (n % 3 === 1) { chunkedServed++; return sendChunked(s, { tepe: FAKE_TIP, yukseklik: 10_000_000 }); } return send(s, 200, { tepe: FAKE_TIP, yukseklik: 10_000_000 }); }
     if (p.startsWith('/block/')) { liarBlocks++; return; }                       // never answers: the socket is held open
     if (p === '/peers') return send(s, 200, liarPeers);
     if (p === '/finality-votes' || p === '/pending' || p === '/sites' || p === '/mailboxes-stamped') return send(s, 200, []);
@@ -314,7 +316,7 @@ try {
   check(`from the liar's 5026-entry /peers list only the first 20 are probed (entry 1 probed ${firstListed.hits}x, entry 26 never)`, firstListed.hits > 0 && lateListed.hits === 0, JSON.stringify([firstListed.hits, lateListed.hits]));
   const vPeers = (await get(u(V) + '/peers')) || [];
   check('V\'s peer list stayed {H, liar}', vPeers.length === 2 && vPeers.includes(u(H)) && vPeers.includes(u(LIAR)), JSON.stringify(vPeers));
-  check('malformed chunked replies (bad sizes, size overflow, truncated) did not take the node down', procs.get(V).exitCode === null && liarTips >= 3);
+  check(`malformed chunked replies did not take the node down (${Math.min(badChunkedServed, BAD_CHUNKED.length)} of the ${BAD_CHUNKED.length} malformed kinds served, ${chunkedServed} valid chunked replies)`, procs.get(V).exitCode === null && badChunkedServed >= 1 && chunkedServed >= 1);
   await stop(V);
   for (const x of [firstListed, lateListed]) await closeServer(x.srv);
 
