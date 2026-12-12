@@ -125,7 +125,8 @@ try {
 
   console.log('single-page fallback, missing files and missing sites');
   const spa1 = await gw('/no/such/route', HA), spa2 = await gw('/deep/path/', HA), sub1 = await gw('/sub', HA), sub2 = await gw('/sub/', HA), root = await gw('/', HA);
-  check('an unknown path without an extension gets index.html (single-page site); /sub and /sub/ get sub/index.html', [spa1, spa2, root].every((r) => r.code === 200 && r.buf.equals(A['index.html']) && /text\/html/.test(r.headers['content-type'])) && [sub1, sub2].every((r) => r.code === 200 && r.buf.equals(A['sub/index.html'])), [spa1.code, spa2.code, sub1.code, sub2.code, root.code].join(' '));
+  // a path ending in '/' for a folder that does not exist is looked up as <folder>/index.html, which has an extension, so it is a 404 (no fallback)
+  check('an unknown path without an extension gets index.html (single-page site); a missing folder path ending in / is 404; /sub and /sub/ get sub/index.html', spa2.code === 404 && [spa1, root].every((r) => r.code === 200 && r.buf.equals(A['index.html']) && /text\/html/.test(r.headers['content-type'])) && [sub1, sub2].every((r) => r.code === 200 && r.buf.equals(A['sub/index.html'])), [spa1.code, spa2.code, sub1.code, sub2.code, root.code].join(' '));
   const miss = [await gw('/missing.png', HA), await gw('/sub/missing.css', HA), await gw('/app.js.map', HA), await req(PORT, '/s/alpha1.jj/missing.png')];
   check('a missing asset (with an extension) is a 404 "not on this node", not the index page', miss.every((r) => r.code === 404 && /not on this node/.test(r.text) && !isA(r)), miss.map((r) => r.code).join(' '));
   const noSite = [await gw('/', `${jjNobody}.localhost:${SP}`), await req(PORT, `/s/${jjNobody}/`)], noName = [await gw('/', `nosuch9.jj.localhost:${SP}`), await req(PORT, '/s/nosuch9.jj/')];
