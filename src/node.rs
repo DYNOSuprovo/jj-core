@@ -7,7 +7,7 @@
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
 use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
-use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, BindState, BridgeConfig, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
+use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, tomb_decode, tomb_fresh, tomb_key_jj, BindState, BridgeConfig, TombBy, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
 use crate::randomx::{work_value, Light};
 use crate::chain::{tx_fee, block_hash, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
@@ -81,7 +81,7 @@ fn private_address(ip: &std::net::IpAddr) -> bool {
 fn public_allowed(method: &str, full_path: &str) -> bool {
     let path_ = full_path.split('?').next().unwrap_or("");
     match method {
-        "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/peers" | "/pending" | "/finality-votes" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
+        "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/bind-tombs" | "/peers" | "/pending" | "/finality-votes" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
             || ["/block/", "/bind/", "/name/", "/names/", "/seq/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
         "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
         _ => false,
@@ -250,8 +250,10 @@ fn wait_page(header: &str, description: &str) -> Reply {
     let body = format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"8\"><title>{b}</title><body style=\"margin:0;background:#1A0D2E;color:#e9e4f5;font:18px/1.7 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh\"><div style=\"max-width:32em;padding:2em;border-left:2px solid #7C3AED\"><h1 style=\"font-weight:300;margin:0 0 .5em\">{b}</h1><p style=\"color:#cfc8de\">{a}</p><p style=\"color:#8d86a0\">This page refreshes itself.</p></div></body>", b = header, a = description);
     Reply { code_: 404, kind: "text/html; charset=utf-8".into(), body: body.into_bytes(), extra: vec![("cache-control", "no-store".into())] }
 }
-/// BindFresh(name, time): whether a binding record of that time could be taken (newer than the binding held and the last removal, not too old)
-enum Query { BlockKnown(String), StateKnown(String), BindFresh(String, i64) }
+/// BindFresh(name, JJ address, time): whether a binding record could be taken (newer than the binding held and every tombstone covering it, not too old)
+/// TombFresh(key, time): whether a signed tombstone is newer than the one held under its key (and not dated in the future)
+/// BindHeld(name, JJ address, time): whether the node holds exactly that binding (already verified)
+enum Query { BlockKnown(String), StateKnown(String), BindFresh(String, String, i64), TombFresh(String, i64), BindHeld(String, String, i64) }
 enum Event {
     Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, response: mpsc::Sender<Reply> },
     Block { block: Value, sender: Option<String>, propagate: bool, response: Option<mpsc::Sender<Option<String>>> },
@@ -265,6 +267,12 @@ enum Event {
     Unbind { name_: String, owner: String },
     /// name bridge: result of a periodic re-check that did not drop the bind. ok: the owner was read and matched · !ok: the network could not be read
     BindChecked { name_: String, owner: String, ok: bool },
+    /// name bridge: a signed tombstone whose signature is valid and (owner form) whose signer was verified as the name's current owner
+    Tomb { log: Value, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
+    /// name bridge: a signed owner tombstone that could not be verified (network unreadable): kept pending, not applied, retried by the re-check thread
+    TombPending { log: Value },
+    /// name bridge: the re-check thread takes the pending tombstones to retry them
+    TombsPendingTake { response: mpsc::Sender<Vec<Value>> },
     /// miner endpoint: current job for this reward address (None if the RandomX rule is not active)
     MiningJob { reward: String, response: mpsc::Sender<Option<Value>> },
     /// miner endpoint: the result found by the miner
@@ -304,6 +312,29 @@ fn apply_bind(main_: &mpsc::Sender<Event>, bridge: &BridgeConfig, log: &Value, s
     let owner = binding.signer.clone();
     let (g, a) = mpsc::channel();
     if main_.send(Event::Bind { log: log.clone(), owner, sender, response: g }).is_err() { return error("closed"); }
+    match a.recv() { Ok(Ok(())) | Ok(Err("old-version")) => ok_(), Ok(Err(n)) => error(n), Err(_) => error("closed") }
+}
+/// NAME BRIDGE: verifies a signed tombstone and hands it to the node (see bridge.rs, "signed tombstones", for who may sign one).
+/// Owner form: the signer must be the name's CURRENT owner on the external network. JJ form (scoped to bindings pointing to that JJ address): the
+/// attached binding record must be one the node holds, or its signer must be the name's current owner. If the external network cannot be read the
+/// tombstone is kept PENDING (not applied, not spread) and answered 503 "unreadable"; the re-check thread retries it.
+fn apply_unbind(main_: &mpsc::Sender<Event>, bridge: &BridgeConfig, log: &Value, sender: Option<String>) -> Reply {
+    let t = match tomb_decode(log) { Ok(t) => t, Err(n) => return error(n) };
+    if !ask(main_, Query::TombFresh(t.key(), t.time_)) { return ok_(); }           // already held (or newer), or dated in the future: nothing to do
+    let must_own = match &t.by {
+        TombBy::Owner(signer) => Some(signer.clone()),
+        TombBy::Jj { address, bind_signer, bind_time } => if ask(main_, Query::BindHeld(t.name_.clone(), address.clone(), *bind_time)) { None } else { Some(bind_signer.clone()) },
+    };
+    if let Some(signer) = must_own {
+        match check_owner(bridge, &t.name_, &signer) {
+            Ok(Verdict::Owner) => {}
+            Ok(_) => return error("not-owner"),
+            Err("unreadable") => { let _ = main_.send(Event::TombPending { log: log.clone() }); return j(503, json!({ "hata": "unreadable", "bekliyor": true })); }
+            Err(n) => return error(n),
+        }
+    }
+    let (g, a) = mpsc::channel();
+    if main_.send(Event::Tomb { log: log.clone(), sender, response: g }).is_err() { return error("closed"); }
     match a.recv() { Ok(Ok(())) | Ok(Err("old-version")) => ok_(), Ok(Err(n)) => error(n), Err(_) => error("closed") }
 }
 /// Downloads missing ancestors from a peer and hands them to the node in order (however long the chain is)
@@ -375,6 +406,8 @@ struct Node {
     binds: BTreeMap<String, BindRecord>, bridge_on: bool,
     /// name bridge: per name, the time of its last removal (tombstone; a new record must be newer) · failed re-checks before suspension · max age of a new record (ms)
     bind_tombs: BTreeMap<String, i64>, bind_fail_limit: u32, bind_max_age: i64,
+    /// name bridge: signed tombstones (shared): key ("name" or "name|JJ address") -> (time, record) · pending: owner tombstones not yet verified
+    bind_signed_tombs: BTreeMap<String, (i64, Value)>, bind_pending_tombs: BTreeMap<String, Value>,
     gateway_requests: Vec<GatewayRequest>, gateway_key: String, gateway_wait: i64,
     /// miner endpoint: issued jobs (no -> candidate block, for which tip, job sent to the miner) and the last job of each reward address
     mining_jobs: HashMap<u64, (Value, String, Value)>, mining_last: HashMap<String, (u64, usize, Instant)>, mining_counter: u64,
@@ -695,10 +728,28 @@ impl Node {
         let b = bind_decode(log)?;
         // newer than the binding held and than the name's last removal (tombstone: an older public record cannot be replayed after an unbind);
         // for records arriving now also: not dated in the future, not older than bind_max_age
-        bind_fresh(b.time_, self.binds.get(&b.name_).map(|o| o.time_), self.bind_tombs.get(&b.name_).copied(), if from_disk { None } else { Some((self.now_(), self.bind_max_age)) })?;
+        bind_fresh(b.time_, self.binds.get(&b.name_).map(|o| o.time_), self.tomb_time(&b.name_, &b.address), if from_disk { None } else { Some((self.now_(), self.bind_max_age)) })?;
         if !from_disk { self.add("hizmet.jsonl", &json!({ "t": "bag", "kayit": log, "sahip": owner })); self.broadcast("/bind", json!({ "bag": log }), sender); self.write_(&format!("name bound {}", b.name_)); }
         let checked = if from_disk { None } else { Some(self.now_()) };           // a record arriving now was verified just before (apply_bind)
         self.binds.insert(b.name_, BindRecord { log: log.clone(), address: b.address, time_: b.time_, owner: owner.to_string(), checked, failures: 0 });
+        Ok(())
+    }
+    /// latest tombstone covering a binding of `name_` pointing to `address`: local automatic drop, signed owner tombstone, signed JJ tombstone
+    fn tomb_time(&self, name_: &str, address: &str) -> Option<i64> {
+        [self.bind_tombs.get(name_).copied(), self.bind_signed_tombs.get(name_).map(|x| x.0), self.bind_signed_tombs.get(&tomb_key_jj(name_, address)).map(|x| x.0)].into_iter().flatten().max()
+    }
+    /// Name bridge: stores, applies and spreads a verified signed tombstone (forward only per key). Drops the held binding it covers.
+    fn tomb_put(&mut self, log: &Value, sender: Option<&str>, from_disk: bool) -> Result<(), &'static str> {
+        let t = tomb_decode(log)?;
+        let key = t.key();
+        tomb_fresh(t.time_, self.bind_signed_tombs.get(&key).map(|x| x.0), if from_disk { None } else { Some(self.now_()) })?;
+        if self.bind_pending_tombs.get(&key).and_then(|p| p["zaman"].as_i64()).map(|p| p <= t.time_).unwrap_or(false) { self.bind_pending_tombs.remove(&key); }
+        if !from_disk { self.add("hizmet.jsonl", &json!({ "t": "bag-sil", "isim": t.name_, "zaman": t.time_, "kayit": log })); self.broadcast("/unbind", json!({ "bag_sil": log }), sender); }
+        self.bind_signed_tombs.insert(key, (t.time_, log.clone()));
+        if self.binds.get(&t.name_).map(|b| t.covers(b.time_, &b.address)).unwrap_or(false) {
+            self.binds.remove(&t.name_);
+            if !from_disk { self.write_(&format!("name bind removed by a signed tombstone ({}) {}", if matches!(t.by, TombBy::Jj { .. }) { "its JJ address" } else { "the name's owner" }, t.name_)); }
+        }
         Ok(())
     }
     /// state of a held binding: Verified, Unverified (re-check failing, or not checked since this start) or Suspended
@@ -906,6 +957,7 @@ impl Node {
                     "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } }))
             }
             (_, "/chain") => { let mut l: Vec<&Value> = self.z.path_(&self.z.tip).iter().map(|h| &self.z.blocks[h].value).collect(); l.reverse(); j(200, json!(l)) }
+            (_, "/bind-tombs") => j(200, Value::Array(self.bind_signed_tombs.values().take(5000).map(|x| x.1.clone()).collect())),        // signed tombstones (shared; local automatic drops are not listed)
             (_, "/binds") => j(200, Value::Array(self.binds.values().take(1000).map(|b| if query.contains("full=1") { json!({ "bag": b.log, "sahip": b.owner }) } else { b.log.clone() }).collect())),
             // wallet gateway, wallet window side: hands out pending site requests and takes results. Calls without the key are rejected.
             (false, "/wallet-requests") => {
@@ -1235,6 +1287,7 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
         let mut body = buffer[start_end + 4..].to_vec();
         while body.len() < height { if skip_(&started) { return; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
         let result = if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
+            else if method == "POST" && path_ == "/unbind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_unbind(&main_, &bridge, &v["bag_sil"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "POST" && path_ == "/bind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_bind(&main_, &bridge, &v["bag"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "GET" && path_.split('?').next() == Some("/metrics") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../metrics-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
             else if method == "GET" && path_.split('?').next() == Some("/bridge") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../bridge-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
@@ -1277,7 +1330,7 @@ pub fn run(o: HashMap<String, String>) {
     // --base-rpc: Base (.base.eth) · --kaia-rpc: Kaia (.kaia) · --sol-rpc: Solana (.sol)
     // Each takes several endpoints, comma-separated (--eth-rpc https://a,https://b,https://c): every read goes to all of them and a result counts only
     // when more than half agree. With a single endpoint the node warns at startup (that endpoint alone decides).
-    // --bind-fail-limit N (default 6): consecutive failed re-checks after which a binding is suspended · --bind-max-age D (days, default 30; 0: off):
+    // --bind-fail-limit N (default 6): consecutive failed re-checks after which a binding is suspended · --bind-max-age D (days, default 0 = off; an age limit makes nodes disagree):
     // largest age of a new binding record · --bind-renew S (default 600): re-check interval in seconds
     let read_url = |name: &str| o.get(name).map(|u| endpoints(u)).unwrap_or_default();
     let bridge = Arc::new(BridgeConfig { eth_rpc: read_url("eth-rpc"), polygon_rpc: read_url("polygon-rpc"), base_rpc: read_url("base-rpc"), kaia_rpc: read_url("kaia-rpc"), sol_rpc: read_url("sol-rpc") });
@@ -1367,7 +1420,7 @@ pub fn run(o: HashMap<String, String>) {
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data, finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock_diff, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
-        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 30).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new() };
+        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new() };
 
     for w in bridge.warnings() { d.write_(&w); }
     // chain, finality, envelopes and service records are reloaded from disk
@@ -1415,7 +1468,8 @@ pub fn run(o: HashMap<String, String>) {
                 Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); d.put_file(&inner); } let _ = d.put_site(&k["beyan"], None, true); }
                 Some("kutu") => { let _ = d.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); }
                 Some("bag") => { let _ = d.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); }
-                Some("bag-sil") => {           // tombstone: the removal time (older files have none: the removed record's time is used)
+                Some("bag-sil") if k.get("kayit").is_some() => { let _ = d.tomb_put(&k["kayit"], None, true); }          // signed (shared) tombstone
+                Some("bag-sil") => {           // local tombstone (automatic drop): the removal time (older files have none: the removed record's time is used)
                     let name_ = k["isim"].as_str().unwrap_or("").to_string();
                     let removed = d.binds.remove(&name_).map(|b| b.time_);
                     if let Some(t) = k["zaman"].as_i64().into_iter().chain(removed).max() { let e = d.bind_tombs.entry(name_).or_insert(t); *e = (*e).max(t); }
@@ -1547,10 +1601,15 @@ pub fn run(o: HashMap<String, String>) {
                 }
                 if rpc4.open_() {            // name binds: those we lack or that are newer are taken after verifying them ourselves
                     let ours: HashMap<String, i64> = make_request(&main4, "GET", "/binds", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|x| (x["isim"].as_str().unwrap_or("").to_string(), x["zaman"].as_i64().unwrap_or(0))).collect();
+                    // signed tombstones FIRST, so a replayed old binding that the peer still lists is already refused (a node joining later gets both)
+                    for x in get_json(&format!("{}/bind-tombs", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                        if let Ok(t) = tomb_decode(&x) { if ask(&main4, Query::TombFresh(t.key(), t.time_)) { apply_unbind(&main4, &rpc4, &x, Some(peer.clone())); } }
+                    }
                     for x in get_json(&format!("{}/binds", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                         let (name_, time_) = (x["isim"].as_str().unwrap_or("").to_string(), x["zaman"].as_i64().unwrap_or(0));
-                        // cheap check first (tombstone, age): a record the node would refuse anyway costs no read of the other network
-                        if ours.get(&name_).copied().unwrap_or(0) < time_ && ask(&main4, Query::BindFresh(name_, time_)) { apply_bind(&main4, &rpc4, &x, Some(peer.clone())); }
+                        let address = x["adres"].as_str().and_then(crate::services::read_address).unwrap_or_default();
+                        // cheap check first (tombstones, age): a record the node would refuse anyway costs no read of the other network
+                        if ours.get(&name_).copied().unwrap_or(0) < time_ && ask(&main4, Query::BindFresh(name_, address, time_)) { apply_bind(&main4, &rpc4, &x, Some(peer.clone())); }
                     }
                 }
             }
@@ -1601,6 +1660,9 @@ pub fn run(o: HashMap<String, String>) {
         std::thread::spawn(move || { let mut wait = interval6.min(5); loop {
             std::thread::sleep(Duration::from_secs(wait));
             wait = interval6;
+            // pending owner tombstones (could not be verified when they arrived): retried; still unreadable -> pending again
+            let (g, a) = mpsc::channel();
+            if main6.send(Event::TombsPendingTake { response: g }).is_ok() { for x in a.recv().unwrap_or_default() { apply_unbind(&main6, &rpc, &x, None); } }
             for x in make_request(&main6, "GET", "/binds?full=1", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                 let (name_, owner) = (x["bag"]["isim"].as_str().unwrap_or("").to_string(), x["sahip"].as_str().unwrap_or("").to_string());
                 let _ = match check_owner(&rpc, &name_, &owner) {
@@ -1640,7 +1702,9 @@ pub fn run(o: HashMap<String, String>) {
             Ok(Event::Sig { hash_, address, sig, sender }) => d.add_sig(&hash_, &address, &sig, sender.as_deref()),
             Ok(Event::Query { what, response }) => { let _ = response.send(match what {
                 Query::BlockKnown(h) => d.z.blocks.contains_key(&h), Query::StateKnown(h) => d.z.states.contains_key(&h),
-                Query::BindFresh(name_, time_) => bind_fresh(time_, d.binds.get(&name_).map(|b| b.time_), d.bind_tombs.get(&name_).copied(), Some((d.now_(), d.bind_max_age))).is_ok(),
+                Query::BindFresh(name_, address, time_) => bind_fresh(time_, d.binds.get(&name_).map(|b| b.time_), d.tomb_time(&name_, &address), Some((d.now_(), d.bind_max_age))).is_ok(),
+                Query::BindHeld(name_, address, time_) => d.binds.get(&name_).map(|b| b.address == address && b.time_ == time_).unwrap_or(false),
+                Query::TombFresh(key, time_) => tomb_fresh(time_, d.bind_signed_tombs.get(&key).map(|x| x.0), Some(d.now_())).is_ok(),
             }); }
             Ok(Event::FileEntry(inner)) => { d.put_file(&inner); }
             Ok(Event::Bind { log, owner, sender, response }) => { let _ = response.send(d.bind_put(&log, &owner, sender.as_deref(), false)); }
@@ -1654,6 +1718,15 @@ pub fn run(o: HashMap<String, String>) {
                     d.write_(&format!("name bind dropped (owner changed, expired or gone) {}", name_));
                 }
             }
+            Ok(Event::Tomb { log, sender, response }) => { let _ = response.send(d.tomb_put(&log, sender.as_deref(), false)); }
+            Ok(Event::TombPending { log }) => {           // newest per key; at most 1000 kept (not applied, not spread, not written to disk)
+                if let Ok(t) = tomb_decode(&log) {
+                    let key = t.key();
+                    let newer = d.bind_pending_tombs.get(&key).and_then(|p| p["zaman"].as_i64()).map(|p| p < t.time_).unwrap_or(true);
+                    if newer && (d.bind_pending_tombs.len() < 1000 || d.bind_pending_tombs.contains_key(&key)) { d.bind_pending_tombs.insert(key, log); }
+                }
+            }
+            Ok(Event::TombsPendingTake { response }) => { let _ = response.send(std::mem::take(&mut d.bind_pending_tombs).into_values().collect()); }
             Ok(Event::BindChecked { name_, owner, ok }) => {
                 let (now_, limit) = (d.now_(), d.bind_fail_limit);
                 let note = match d.binds.get_mut(&name_).filter(|b| b.owner == owner) {

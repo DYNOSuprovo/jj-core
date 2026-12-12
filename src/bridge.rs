@@ -463,14 +463,17 @@ pub fn check_owner(config: &BridgeConfig, name_: &str, signer: &str) -> Result<V
 }
 
 // ---------------------------------------------------------------- binding freshness and state (node service data, not consensus)
-/// Largest allowed age of a NEW binding record (its signed time), default 30 days: bounds replays of old public records on nodes that never saw the removal.
-pub const BIND_MAX_AGE_MS: i64 = 30 * 86_400_000;
+/// Default largest age of a NEW binding record: 0 = off. An age limit would make nodes disagree (a node that has held a binding for months keeps it,
+/// a node joining later refuses it) and would force honest owners to re-sign. Replays are stopped by shared signed tombstones instead (see below).
+/// The node option --bind-max-age D (days) can still turn a limit on.
+pub const BIND_MAX_AGE_MS: i64 = 0;
 /// A record may be dated at most this far in the future (a future-dated record must not lock out later changes).
 pub const BIND_FUTURE_MS: i64 = 600_000;
 /// Consecutive failed re-checks after which a binding is suspended (with the default 600 s re-check interval about one hour).
 pub const BIND_FAIL_LIMIT: u32 = 6;
 /// Whether a binding record with signed time `time_` may replace what the node holds for that name.
-/// `current`: time of the binding held now · `tombstone`: time of the name's last removal (or the removed record's time, whichever is later).
+/// `current`: time of the binding held now · `tombstone`: the latest tombstone covering this record (local automatic drop, signed owner tombstone
+/// for the name, or signed JJ tombstone for the name and this record's JJ address; the caller takes the largest).
 /// `clock`: Some((now, max_age_ms)) for records arriving now (from a wallet or a peer); None when reloading the node's own file (no clock checks).
 /// Errors: "time" (dated in the future) · "old-version" (not newer than the binding held) · "tombstone" (not newer than the last removal) · "too-old".
 pub fn bind_fresh(time_: i64, current: Option<i64>, tombstone: Option<i64>, clock: Option<(i64, i64)>) -> Result<(), &'static str> {
@@ -496,6 +499,85 @@ pub fn bind_state(failures: u32, limit: u32) -> BindState {
 impl BindState {
     /// code used in the node's JSON answers
     pub fn code(&self) -> &'static str { match self { BindState::Verified => "dogrulandi", BindState::Unverified => "dogrulanamiyor", BindState::Suspended => "askida" } }
+}
+
+// ---------------------------------------------------------------- signed tombstones (removal of a binding; node service data, not consensus)
+// A tombstone says "bindings for this name with a time up to T are invalid". It is stored in hizmet.jsonl and spread exactly like binding
+// records (broadcast POST /unbind, peers poll GET /bind-tombs, a node joining later receives them with the bindings). Per key, tombstones only move
+// forward: an older one never replaces a newer one. A binding record is accepted only if its time is newer than every tombstone that covers it.
+// WHO MAY CREATE ONE (forging one must not drop someone else's binding):
+//  1) the name's CURRENT external owner: signs unbind_text(name, T) with the same wallet scheme as the bind (EIP-191 / Solana ed25519 with `imzalayan`).
+//     Every node that receives it verifies on the external network, at acceptance, that the signer holds the name now (check_owner == Owner:
+//     registry owner + address record + not expired). Covers every binding of the name up to T, whatever JJ address it points to. Key: the name.
+//     That owner could rebind or re-point the name anyway, so this gives them nothing new over other people's bindings; an old owner's tombstone
+//     presented after a transfer fails the owner check. T may be at most BIND_FUTURE_MS ahead (it can delay a later owner by at most that long).
+//     Unverifiable (network down, malformed reply, endpoints disagree) = unknown: the node keeps it PENDING, does not apply or spread it, and retries.
+//  2) the JJ address a binding points to: signs unbind_text_jj(name, jj1, T) with its JJ key and attaches the binding record it removes (`bag`:
+//     same name, pointing to that JJ address, time <= T). It is SCOPED: it covers only bindings of that name that point to that same JJ address
+//     (key: "name|address"), so a JJ key holder can refuse to be the target of a name (its own binding) but never drop or block a binding that
+//     points elsewhere. (An unscoped JJ form would let a former target, or anyone who signs a record for a name pointing at itself, wipe the owner's
+//     current binding to another address.) Acceptance also needs the attached record to be genuine NOW: either the node holds exactly that binding
+//     (already verified), or the record's signer is verified as the name's current owner on the external network (unreadable -> pending).
+//     Without that rule anyone could mint unlimited JJ keys and flood every node with tombstones for arbitrary names; with it, a tombstone
+//     exists only for a binding a real owner actually made to that JJ address.
+// The node's own automatic drop (a definite "no" on re-check) stays a LOCAL tombstone: it is not signed, not spread; every peer re-verifies itself.
+/// Text the name's external owner signs to remove its bindings up to `time_`
+pub fn unbind_text(name_: &str, time_: i64) -> String {
+    format!("JJ bag-sil\nisim: {}\nzaman: {}", name_, time_)
+}
+/// Text the bound JJ address signs (JJ key, ed25519 over these bytes) to remove the bindings of `name_` that point to it, up to `time_`
+pub fn unbind_text_jj(name_: &str, jj1: &str, time_: i64) -> String {
+    format!("JJ bag-sil\nisim: {}\nadres: {}\nzaman: {}", name_, jj1, time_)
+}
+/// Who signed a tombstone: the external owner (Ethereum-style 0x address or Solana base58; must be verified as the current owner on the external
+/// network before the tombstone is applied) or a JJ address (88 hex; already verified by its signature, scoped to bindings pointing to it)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TombBy {
+    /// signer: the external owner's address (must be the current owner)
+    Owner(String),
+    /// address: the JJ address that signed (88 hex) · bind_signer, bind_time: the attached binding record's external signer and time
+    Jj { address: String, bind_signer: String, bind_time: i64 },
+}
+pub struct Tomb { pub name_: String, pub time_: i64, pub by: TombBy }
+impl Tomb {
+    /// storage key: the name (owner tombstone) or "name|JJ address" (JJ tombstone)
+    pub fn key(&self) -> String { match &self.by { TombBy::Owner(_) => self.name_.clone(), TombBy::Jj { address, .. } => tomb_key_jj(&self.name_, address) } }
+    /// whether this tombstone covers a binding of its name with this time pointing to this JJ address
+    pub fn covers(&self, bind_time: i64, bind_address: &str) -> bool {
+        bind_time <= self.time_ && match &self.by { TombBy::Owner(_) => true, TombBy::Jj { address, .. } => address == bind_address }
+    }
+}
+pub fn tomb_key_jj(name_: &str, address: &str) -> String { format!("{}|{}", name_, address) }
+/// Decodes a tombstone record and checks its signature. Owner form: { isim, zaman, imza [, imzalayan for .sol] }.
+/// JJ form: { isim, adres: "jj1...", zaman, imza (JJ key), bag: the binding record it removes }. Whether an Owner signer (or, JJ form, the attached
+/// record's signer) holds the name now is checked SEPARATELY (`check_owner`).
+pub fn tomb_decode(log: &Value) -> Result<Tomb, &'static str> {
+    let name_ = log["isim"].as_str().filter(|i| is_bridge_name(i)).ok_or("name")?;
+    let time_ = log["zaman"].as_f64().filter(|z| z.fract() == 0.0 && *z > 0.0 && *z < 9e15).ok_or("time")? as i64;
+    let sig = log["imza"].as_str().unwrap_or("");
+    let by = if let Some(jj1) = log.get("adres").filter(|a| !a.is_null()) {
+        let jj1 = jj1.as_str().ok_or("address")?;
+        let address = read_address(jj1).ok_or("address")?;
+        if !crate::chain::sig_valid(&address, sig, unbind_text_jj(name_, jj1, time_).as_bytes()) { return Err("sig"); }
+        let b = bind_decode(&log["bag"]).map_err(|_| "bind")?;
+        if b.name_ != name_ || b.address != address || b.time_ > time_ { return Err("bind"); }
+        TombBy::Jj { address, bind_signer: b.signer, bind_time: b.time_ }
+    } else {
+        let text = unbind_text(name_, time_);
+        TombBy::Owner(if is_sol_name(name_) {
+            let a = log["imzalayan"].as_str().filter(|a| sol_sig_valid(a, &text, sig)).ok_or("sig")?;
+            b58_encode(&sol_key(a).ok_or("sig")?)
+        } else { eth_signer(&text, sig).ok_or("sig")? })
+    };
+    Ok(Tomb { name_: name_.to_string(), time_, by })
+}
+/// Whether a tombstone with time `time_` may be stored under its key. `current`: time of the tombstone held under that key (forward only).
+/// `now`: Some for tombstones arriving now (not more than BIND_FUTURE_MS ahead); None when reloading the node's own file.
+/// Errors: "time" (dated in the future) · "old-version" (not newer than the one held).
+pub fn tomb_fresh(time_: i64, current: Option<i64>, now: Option<i64>) -> Result<(), &'static str> {
+    if let Some(now) = now { if time_ > now + BIND_FUTURE_MS { return Err("time"); } }
+    if current.map(|c| c >= time_).unwrap_or(false) { return Err("old-version"); }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- binding record

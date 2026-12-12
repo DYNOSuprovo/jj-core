@@ -1,9 +1,10 @@
 // Name bridge rules that need no network (issues #15, #16, #17, #25, #26): majority of several endpoints, how RPC replies are classified
-// (malformed = unknown, never "no such name"), expiry, binding freshness (tombstone, age), the verified / unverified / suspended state,
-// high-S EIP-191 signatures and strict ed25519. Reading real or mock networks is covered by tests/e2e/bridge-*.mjs.
+// (malformed = unknown, never "no such name"), expiry, binding freshness (tombstones, optional age), signed shared tombstones (who may sign one,
+// scope, forward only), the verified / unverified / suspended state, high-S EIP-191 signatures and strict ed25519. Reading real or mock networks is covered by tests/e2e/bridge-*.mjs.
 // Run: cargo test --release --test bridge_rules
 use jj_core::bridge::*;
-use jj_core::services::base64_encode;
+use jj_core::services::{base64_encode, write_address};
+use jj_core::wallet::account_from_seed;
 use serde_json::json;
 
 const UNR: Result<u32, &str> = Err("unreadable");
@@ -110,7 +111,9 @@ fn solana_account_replies_are_classified() {
 #[test]
 fn binding_freshness() {
     let now = 1_800_000_000_000i64;
-    let clock = Some((now, BIND_MAX_AGE_MS));
+    const MONTH: i64 = 30 * 86_400_000;
+    assert_eq!(BIND_MAX_AGE_MS, 0, "no age limit by default: nodes must not disagree about old but valid bindings");
+    let clock = Some((now, MONTH));
     assert_eq!(bind_fresh(now, None, None, clock), Ok(()));
     assert_eq!(bind_fresh(now + BIND_FUTURE_MS + 1, None, None, clock), Err("time"));
     assert_eq!(bind_fresh(now + BIND_FUTURE_MS, None, None, clock), Ok(()));
@@ -123,10 +126,10 @@ fn binding_freshness() {
     assert_eq!(bind_fresh(latest, None, Some(removed), clock), Err("tombstone"));
     assert_eq!(bind_fresh(removed, None, Some(removed), clock), Err("tombstone"));
     assert_eq!(bind_fresh(removed + 1, None, Some(removed), clock), Ok(()));
-    // maximum age of a new record
-    assert_eq!(bind_fresh(now - BIND_MAX_AGE_MS - 1, None, None, clock), Err("too-old"));
-    assert_eq!(bind_fresh(now - BIND_MAX_AGE_MS, None, None, clock), Ok(()));
-    assert_eq!(bind_fresh(now - BIND_MAX_AGE_MS - 1, None, None, Some((now, 0))), Ok(()), "max age 0: off");
+    // optional maximum age (--bind-max-age); off by default: a year-old valid record with no tombstone is taken
+    assert_eq!(bind_fresh(now - MONTH - 1, None, None, clock), Err("too-old"));
+    assert_eq!(bind_fresh(now - MONTH, None, None, clock), Ok(()));
+    assert_eq!(bind_fresh(now - 12 * MONTH, None, None, Some((now, BIND_MAX_AGE_MS))), Ok(()), "default: old but valid binding accepted (node joining later)");
     // the node's own file: no clock checks, but order and tombstones still apply
     assert_eq!(bind_fresh(1, None, None, None), Ok(()));
     assert_eq!(bind_fresh(1, None, Some(2), None), Err("tombstone"));
@@ -196,4 +199,85 @@ fn solana_signature_is_verified_strictly() {
     let mut carry = 0u16;
     for i in 0..32 { let v = b[32 + i] as u16 + L[i] as u16 + carry; b[32 + i] = v as u8; carry = v >> 8; }
     if carry == 0 { assert!(!sol_sig_valid(&address, "JJ baglama", &hex::encode(&b)), "s + l refused"); }
+}
+
+// ---------------------------------------------------------------- signed tombstones (shared)
+const ETH_SECRET: &str = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+const ETH_OTHER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+fn owner_tomb(secret: &str, name: &str, time: i64) -> serde_json::Value {
+    json!({ "isim": name, "zaman": time, "imza": eth_sign(secret, &unbind_text(name, time)).unwrap() })
+}
+
+#[test]
+fn owner_tombstone_signature_and_scope() {
+    let owner = eth_address(ETH_SECRET).unwrap();
+    let t = tomb_decode(&owner_tomb(ETH_SECRET, "test.eth", 5_000)).unwrap();
+    assert_eq!((t.name_.as_str(), t.time_, t.by.clone()), ("test.eth", 5_000, TombBy::Owner(owner.clone())), "the signer is recovered; whether it owns the name is checked on the network");
+    assert_eq!(t.key(), "test.eth");
+    assert!(t.covers(5_000, "any") && t.covers(1, "other") && !t.covers(5_001, "any"), "covers every binding of the name up to its time, whatever JJ address");
+    // a forged tombstone: signed by someone else -> decodes to that someone (then refused as not-owner on the network), never to the owner
+    let forged = tomb_decode(&owner_tomb(ETH_OTHER, "test.eth", 5_000)).unwrap();
+    assert_ne!(forged.by, TombBy::Owner(owner.clone()));
+    // the owner's signature moved onto another name or another time does not verify as the owner
+    let mut moved = owner_tomb(ETH_SECRET, "test.eth", 5_000);
+    moved["isim"] = json!("other.eth");
+    assert_ne!(tomb_decode(&moved).map(|t| t.by).ok(), Some(TombBy::Owner(owner.clone())));
+    moved = owner_tomb(ETH_SECRET, "test.eth", 5_000);
+    moved["zaman"] = json!(9_000);
+    assert_ne!(tomb_decode(&moved).map(|t| t.by).ok(), Some(TombBy::Owner(owner.clone())));
+    // a bind signature is not a tombstone signature (different text)
+    let bind = json!({ "isim": "test.eth", "zaman": 5_000, "imza": eth_sign(ETH_SECRET, &bind_text("test.eth", "jj1x", 5_000)).unwrap() });
+    assert_ne!(tomb_decode(&bind).map(|t| t.by).ok(), Some(TombBy::Owner(owner)));
+    assert_eq!(tomb_decode(&json!({ "isim": "test.eth", "zaman": 5_000, "imza": "0x12" })).err(), Some("sig"));
+    assert_eq!(tomb_decode(&json!({ "isim": "Test.eth", "zaman": 5_000, "imza": "" })).err(), Some("name"));
+    assert_eq!(tomb_decode(&json!({ "isim": "test.eth", "zaman": 0, "imza": "" })).err(), Some("time"));
+    // Solana owner: checked against `imzalayan`
+    let sol_secret = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    let sol_owner_ = sol_address(sol_secret).unwrap();
+    let st = json!({ "isim": "x.sol", "zaman": 7, "imza": sol_sign(sol_secret, &unbind_text("x.sol", 7)).unwrap(), "imzalayan": sol_owner_ });
+    assert_eq!(tomb_decode(&st).unwrap().by, TombBy::Owner(sol_owner_.clone()));
+    let mut wrong = st.clone();
+    wrong["imzalayan"] = json!("11111111111111111111111111111111");
+    assert_eq!(tomb_decode(&wrong).err(), Some("sig"));
+}
+
+#[test]
+fn jj_tombstone_is_scoped_to_its_own_binding() {
+    let (target, stranger) = (account_from_seed([7; 32]), account_from_seed([8; 32]));
+    let (jj_target, jj_stranger) = (write_address(&target.address).unwrap(), write_address(&stranger.address).unwrap());
+    let bind = |jj: &str, time: i64| json!({ "isim": "test.eth", "adres": jj, "zaman": time, "imza": eth_sign(ETH_SECRET, &bind_text("test.eth", jj, time)).unwrap() });
+    let tomb = |who: &jj_core::wallet::Account, jj: &str, time: i64, b: serde_json::Value| json!({ "isim": "test.eth", "adres": jj, "zaman": time, "imza": who.sign_(unbind_text_jj("test.eth", jj, time).as_bytes()), "bag": b });
+    // the bound JJ address removes its own binding
+    let t = tomb_decode(&tomb(&target, &jj_target, 9_000, bind(&jj_target, 8_000))).unwrap();
+    assert_eq!(t.by, TombBy::Jj { address: target.address.clone(), bind_signer: eth_address(ETH_SECRET).unwrap(), bind_time: 8_000 });
+    assert_eq!(t.key(), format!("test.eth|{}", target.address));
+    assert!(t.covers(8_000, &target.address) && t.covers(9_000, &target.address));
+    assert!(!t.covers(8_000, &stranger.address), "never covers a binding that points to another JJ address");
+    assert!(!t.covers(9_001, &target.address));
+    // forged: signed by another JJ key for the target's address -> sig
+    assert_eq!(tomb_decode(&tomb(&stranger, &jj_target, 9_000, bind(&jj_target, 8_000))).err(), Some("sig"));
+    // a stranger's own tombstone with a record pointing at the target (not at itself) -> bind
+    assert_eq!(tomb_decode(&tomb(&stranger, &jj_stranger, 9_000, bind(&jj_target, 8_000))).err(), Some("bind"));
+    // the attached record must be older than or equal to the tombstone, for the same name, and genuinely signed
+    assert_eq!(tomb_decode(&tomb(&target, &jj_target, 7_000, bind(&jj_target, 8_000))).err(), Some("bind"));
+    let mut other_name = bind(&jj_target, 8_000);
+    other_name["isim"] = json!("other.eth");
+    assert_eq!(tomb_decode(&tomb(&target, &jj_target, 9_000, other_name)).err(), Some("bind"));
+    assert_eq!(tomb_decode(&tomb(&target, &jj_target, 9_000, json!(null))).err(), Some("bind"), "no attached record: refused (prevents flooding with tombstones for arbitrary names)");
+    // the owner form and the JJ form never share a key
+    assert_ne!(t.key(), tomb_decode(&owner_tomb(ETH_SECRET, "test.eth", 9_000)).unwrap().key());
+}
+
+#[test]
+fn tombstones_only_move_forward() {
+    let now = 1_800_000_000_000i64;
+    assert_eq!(tomb_fresh(now, None, Some(now)), Ok(()));
+    assert_eq!(tomb_fresh(now - 10, Some(now), Some(now)), Err("old-version"), "an older tombstone never replaces a newer one");
+    assert_eq!(tomb_fresh(now, Some(now), Some(now)), Err("old-version"));
+    assert_eq!(tomb_fresh(now + 1, Some(now), Some(now)), Ok(()));
+    assert_eq!(tomb_fresh(now + BIND_FUTURE_MS + 1, None, Some(now)), Err("time"), "a far-future tombstone could lock a later owner out");
+    assert_eq!(tomb_fresh(5, Some(9), None), Err("old-version"), "also when reloading the node's own file");
+    // a binding is accepted only if newer than the latest tombstone covering it
+    assert_eq!(bind_fresh(now - 1, None, Some(now), Some((now, 0))), Err("tombstone"), "replay of the deleted binding's old signature");
+    assert_eq!(bind_fresh(now + 1, None, Some(now), Some((now + 1, 0))), Ok(()), "signed after the removal");
 }

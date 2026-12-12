@@ -5,6 +5,7 @@
 // a binding needs the registry owner AND the address record to be the signer and the name not expired.
 // Usage: node tests/e2e/bridge-test.mjs [--live]     (--live: at the end, reads vitalik.eth from real Ethereum; needs internet)
 import { spawn, spawnSync } from 'node:child_process';
+import { sign as edSign } from 'node:crypto';
 import http from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -55,7 +56,7 @@ const mock = http.createServer((req, res) => {
 const setOwner = (name, address, extra = {}) => { const d = tool('node', name); address ? table.set(d, { addr: address, owner: extra.registrant || address, wrapped: !!extra.wrapped }) : table.delete(d); };
 const expire = (name) => expired.add(tool('label', name.split('.').slice(-2)[0]));
 const raw = async (url) => { try { const r = await fetch(url, { signal: AbortSignal.timeout(5000) }); return { code: r.status, body: await r.json().catch(() => null) }; } catch { return { code: 0, body: null }; } };
-const [A, B, C] = [7971, 7972, 7973], RPC = 'http://127.0.0.1:7990';
+const [A, B, C, D] = [7971, 7972, 7973, 7974], RPC = 'http://127.0.0.1:7990';       // D: a node joining later (signed tombstones)
 
 try {
   const selftest = spawnSync(TOOL, ['selftest'], { encoding: 'utf8' });
@@ -151,7 +152,48 @@ try {
   check('after an unbind, replaying an older record of the returning holder is refused (tombstone) and the name stays unbound', rp?.hata === 'tombstone' && (await get(u(A) + '/bind/replay.eth')) === null, JSON.stringify(rp));
   check('a record signed after the removal binds again', (await post(u(A) + '/bind', { bag: signed(s1, 'replay.eth', j1, Date.now()) }))?.tamam === true);
   setOwner('aged.eth', a1);
-  check('a record older than 30 days is refused (too-old)', (await post(u(A) + '/bind', { bag: signed(s1, 'aged.eth', j1, Date.now() - 31 * 86400000) }))?.hata === 'too-old');
+  const ag = await post(u(A) + '/bind', { bag: signed(s1, 'aged.eth', j1, Date.now() - 400 * 86400000) });
+  check('an old but valid record (400 days, no tombstone) is accepted after verification on the network: there is no age limit by default', ag?.tamam === true && (await get(u(A) + '/bind/aged.eth'))?.adres === w1.address, JSON.stringify(ag));
+
+  console.log('signed tombstones (shared)');
+  const unsigned = (secret, name, time) => JSON.parse(tool('unsign', secret, name, String(time)));
+  const tombsOn = async (port) => (await get(u(port) + '/bind-tombs')) || [];
+  setOwner('gone.eth', a1);
+  const og = signed(s1, 'gone.eth', j1, Date.now());
+  await post(u(A) + '/bind', { bag: og });
+  await until(async () => (await get(u(B) + '/bind/gone.eth'))?.adres === w1.address, 15000);
+  const tg = Date.now() + 1000, tomb1 = unsigned(s1, 'gone.eth', tg);
+  const ut = await post(u(A) + '/unbind', { bag_sil: tomb1 });
+  const gd = await until(async () => (await get(u(A) + '/bind/gone.eth')) === null && (await get(u(B) + '/bind/gone.eth')) === null, 15000);
+  check(`the name's current owner signed a tombstone: the binding was removed on both nodes, the tombstone spread (${(gd / 1000).toFixed(1)} s)`, ut?.tamam === true && gd >= 0 && (await tombsOn(B)).some((t) => t.isim === 'gone.eth' && t.zaman === tg), JSON.stringify(ut));
+  const rg = await post(u(B) + '/bind', { bag: og });
+  check('the deleted binding replayed with its old signature is refused (tombstone), the owner still holding the name', rg?.hata === 'tombstone' && (await get(u(B) + '/bind/gone.eth')) === null, JSON.stringify(rg));
+  const old1 = unsigned(s1, 'gone.eth', tg - 5000);
+  await post(u(A) + '/unbind', { bag_sil: old1 });
+  check('an older tombstone does not replace the newer one', (await tombsOn(A)).filter((t) => t.isim === 'gone.eth').map((t) => t.zaman).join() === String(tg));
+  const fg = await post(u(A) + '/unbind', { bag_sil: unsigned(s2, 'second.eth', Date.now()) });
+  check('a forged tombstone (signed by a key that does not hold the name) is refused (not-owner) and the binding stays', fg?.hata === 'not-owner' && (await get(u(A) + '/bind/second.eth'))?.adres === w1.address && !(await tombsOn(A)).some((t) => t.isim === 'second.eth'), JSON.stringify(fg));
+  setOwner('held.eth', a2);
+  const ob = await post(u(A) + '/unbind', { bag_sil: unsigned(s1, 'held.eth', Date.now()) });
+  check("a tombstone signed by a former or other holder of a name is refused (not-owner)", ob?.hata === 'not-owner', JSON.stringify(ob));
+  // JJ form: the JJ address a binding points to removes its own binding (scoped: other bindings of the name are not touched)
+  setOwner('target.eth', a1);
+  const tb = signed(s1, 'target.eth', j2, Date.now());
+  await post(u(A) + '/bind', { bag: tb });
+  const jjTomb = (w, jj, time, bag) => ({ isim: 'target.eth', adres: jj, zaman: time, imza: edSign(null, Buffer.from(`JJ bag-sil\nisim: target.eth\nadres: ${jj}\nzaman: ${time}`), w.privateKey).toString('hex'), bag });
+  const jf = await post(u(A) + '/unbind', { bag_sil: jjTomb(w1, j2, Date.now(), tb) });
+  check('a JJ tombstone signed by another JJ key than the bound address is refused (sig) and the binding stays', jf?.hata === 'sig' && (await get(u(A) + '/bind/target.eth'))?.adres === w2.address, JSON.stringify(jf));
+  const jt = await post(u(A) + '/unbind', { bag_sil: jjTomb(w2, j2, Date.now(), tb) });
+  check('the bound JJ address signed a tombstone for its own binding: removed', jt?.tamam === true && (await get(u(A) + '/bind/target.eth')) === null, JSON.stringify(jt));
+  const tb2 = signed(s1, 'target.eth', j1, Date.now() + 1000);
+  check("the JJ tombstone is scoped: the owner can still point the name to another JJ address; the replayed record to the removed address is refused", (await post(u(A) + '/bind', { bag: tb }))?.hata === 'tombstone' && (await post(u(A) + '/bind', { bag: tb2 }))?.tamam === true);
+  // a node joining later receives the tombstones together with the bindings
+  start(D, ['--peers', u(A), '--eth-rpc', RPC, '--bind-renew', '2']); await ready(D);
+  const dj = await until(async () => (await tombsOn(D)).some((t) => t.isim === 'gone.eth') && (await get(u(D) + '/bind/aged.eth'))?.adres === w1.address, 20000);
+  check(`a node joining later took the signed tombstones and the bindings from its peer, including the old but valid one (${(dj / 1000).toFixed(1)} s)`, dj >= 0);
+  const rd = await post(u(D) + '/bind', { bag: og });
+  check('on the late node the deleted binding replayed with its old signature is refused (tombstone received from the peer)', rd?.hata === 'tombstone' && (await get(u(D) + '/bind/gone.eth')) === null, JSON.stringify(rd));
+  procs.get(D).kill();
   // a malformed reply is unknown: a new binding is refused as unreadable (not no-name) and existing bindings are kept, not dropped
   mode = 'short';
   const mr = await post(u(A) + '/bind', { bag: signed(s1, 'second.eth', j2, Date.now()) });
@@ -194,8 +236,9 @@ try {
   procs.get(A).kill(); await sleep(800);
   start(A, ['--eth-rpc', RPC, '--bind-renew', '2']); await ready(A);
   const d = await get(u(A) + '/status');
-  check('after the node restarted, bindings came back from disk (the dropped ones did not)', d?.bagSayisi === 5 && d?.kopru === true && (await get(u(A) + '/bind/test.eth'))?.sahip === a2 && (await get(u(A) + '/bind/second.eth'))?.adres === w1.address && (await get(u(A) + '/bind/xfer.eth')) === null, `binding count ${d?.bagSayisi}`);
+  check('after the node restarted, bindings came back from disk (the dropped ones did not)', d?.bagSayisi === 7 && d?.kopru === true && (await get(u(A) + '/bind/test.eth'))?.sahip === a2 && (await get(u(A) + '/bind/second.eth'))?.adres === w1.address && (await get(u(A) + '/bind/xfer.eth')) === null, `binding count ${d?.bagSayisi}`);
   setOwner('xfer.eth', a1);                                                            // xfer.eth comes back to a1; its old record (dropped before the restart) must not bind
+  check('after the restart the signed tombstone came back from disk: the deleted binding replayed is refused', (await post(u(A) + '/bind', { bag: og }))?.hata === 'tombstone');
   check('after the restart a record older than the removal (read back from disk) is refused (tombstone)', (await post(u(A) + '/bind', { bag: signed(s1, 'xfer.eth', j1, t0 + 30) }))?.hata === 'tombstone');
   console.log(`         (the mock read endpoint was asked ${reads} times)`);
 
