@@ -41,13 +41,20 @@ jobs:
 
       - name: Known defects (expected to fail until fixed; does not fail the build)
         continue-on-error: true
-        run: cargo test --release -- --ignored
+        run: cargo test --release --no-fail-fast -- --ignored
 
-      - name: End-to-end suites (fast, no outside network)
+      - name: End-to-end suites (local nodes only, no outside network)
         run: |
-          set -e
-          for t in format-test supervisor-test supervisor-control-test; do
+          failed=""
+          for t in format-test fee-test node-test public-port-test metrics-test network-test network-id-test \
+                   mining-test wallet-test mail-test gateway-test supervisor-test rx-finality-test \
+                   attack-public attack-sync bridge-test bridge-sol-test bridge-ud-test bridge-base-kaia-test supervisor-control-test \
+                   mail-privacy-test site-serving-test gateway-adversarial-test faucet-test; do
+            [ -f "tests/e2e/$t.mjs" ] || continue
             echo "::group::$t"
-            node "tests/e2e/$t.mjs"
+            start=$(date +%s)
+            node "tests/e2e/$t.mjs" || failed="$failed $t"
+            echo "$t took $(( $(date +%s) - start )) s"
             echo "::endgroup::"
           done
+          if [ -n "$failed" ]; then echo "failed suites:$failed"; exit 1; fi

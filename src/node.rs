@@ -3,7 +3,7 @@
 //! relays message envelopes, stores mailbox records and mail, keeps and serves sites and their files, resolves names; site gateway (port + 10).
 //! NOT INCLUDED: the old "fake ledger" endpoints and the cheating node kind (used only in tests).
 //! Usage: node --port 7803 --data <dir> --peers http://127.0.0.1:7801,... [--name name] [--reward <address>] [--mine 0] [--difficulty 16] [--rate 3000]
-//!        [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
+//!        [--faucet 1] (test faucet POST /pay, off by default) [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
 use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
@@ -359,7 +359,7 @@ fn mail_trace(whom: &[u64], bucketed: bool) -> Value {
 }
 struct Node {
     z: Chain, name: String, self_addr: String, port: u16, peers: Peers, candidates: Peers, rules: Value, difficulty: i64,
-    data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String,
+    data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
     sigs: HashMap<String, Vec<(String, String)>>, sig_order: VecDeque<String>, signed_by_me: HashMap<i64, String>,
     clock_diff: i64, clock_offset: i64, mined: u64,
     envelopes: HashMap<String, Vec<EnvelopeRecord>>, envelope_seen: HashSet<String>,
@@ -934,7 +934,8 @@ impl Node {
                 if r.is_none() { self.broadcast("/tx", json!({ "tx": b["tx"] }), sender); }
                 j(200, json!({ "sonuc": r }))
             }
-            (true, "/pay") => {          // faucet for testing: the node sends from the JJ it mined itself
+            (true, "/pay") => {          // faucet for testing: the node sends from the JJ it mined itself. Off unless the node runs with --faucet 1.
+                if !self.faucet { return j(403, json!({ "hata": "closed" })); }
                 let fee = match b["ucret"].as_i64().filter(|&u| u != 0) { Some(u) => u, None if self.rules.get("feeHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0 => self.rules.get("minFee").and_then(|v| v.as_i64()).unwrap_or(MIN_FEE), None => 0 };
                 let tx = self.signed_tx(vec![("tur", json!("para")), ("gon", json!(self.identity.address)), ("al", b["al"].clone()), ("miktar", b["miktar"].clone()), ("ucret", json!(fee)), ("sira", json!(self.seq(&self.identity.address)))]);
                 let r = self.z.add_tx(&tx);
@@ -1198,7 +1199,10 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
     let header = |name: &str| start.lines().find_map(|l| { let (a, value) = l.split_once(':')?; if a.eq_ignore_ascii_case(name) { Some(value.trim().to_string()) } else { None } });
     let height: usize = header("content-length").and_then(|x| x.parse().ok()).unwrap_or(0);
     let limit = if path_ == "/file" || path_ == "/site" { 9 * 1024 * 1024 } else if path_ == "/mail" { 600 * 1024 } else if path_ == "/tx" { 8192 } else { 256 * 1024 };
-    let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
+    // A browser page must never reach the faucet: browsers send Origin (and usually Referer) with a cross-site POST, even one
+    // that needs no preflight (text/plain). Tools and tests call it without those headers.
+    let from_browser = header("origin").is_some() || header("referer").is_some();
+    let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if !gateway && path_.split('?').next() == Some("/pay") && from_browser { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
         let mut body = buffer[start_end + 4..].to_vec();
         while body.len() < height { if skip_(&started) { return; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
         let result = if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
@@ -1328,7 +1332,7 @@ pub fn run(o: HashMap<String, String>) {
     // wallet gateway key: renewed at each start and written to the data dir. Only the wallet window on this computer reads it; sites cannot.
     let gateway_key = hex::encode(crate::services::random32());
     if let Some(v) = &data { let _ = std::fs::write(v.join("kapi-anahtari.txt"), &gateway_key); }
-    let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data, finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward,
+    let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data, finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock_diff, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new() };
