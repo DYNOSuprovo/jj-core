@@ -94,6 +94,19 @@ pub fn stamp_ok(what: &str, stamp: Option<&Value>, bit: i64) -> bool {
 // ---------------------------------------------------------------- site manifest
 pub struct SiteFile { pub path_: String, pub hash_: String, pub height: usize, pub kind: String }
 pub struct Site { pub owner: String, pub version: i64, pub files: Vec<SiteFile> }
+/// A site file's content type is written into an HTTP header when the file is served, so only the plain form is allowed:
+/// `type/subtype` with optional `; name=value` parameters, all made of token characters. No spaces except one after `;`, and
+/// no line breaks or other control characters: these would let a site add its own response headers (for example to remove
+/// the sandbox policy of the path-based gateway).
+pub fn content_type_ok(t: &str) -> bool {
+    let token = |x: &str| !x.is_empty() && x.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&c));
+    if t.is_empty() || t.len() > 80 { return false; }
+    let mut parts = t.split(';');
+    let media = parts.next().unwrap_or("");
+    match media.split_once('/') { Some((a, b)) if token(a) && token(b) => {}, _ => return false }
+    parts.all(|p| match p.strip_prefix(' ').unwrap_or(p).split_once('=') { Some((k, v)) => token(k) && token(v), None => false })
+}
+
 /// Site manifest: the file list signed by the owner ({ govde, imza }; govde = JSON { tur:'site', sahip, surum, dosyalar })
 pub fn verify_site(manifest: &Value) -> Result<Site, &'static str> {
     let body = manifest["govde"].as_str().ok_or("broken")?;
@@ -110,7 +123,10 @@ pub fn verify_site(manifest: &Value) -> Result<Site, &'static str> {
     for (path_, x) in files {
         if path_.encode_utf16().count() > 200 || path_.starts_with('/') || path_.contains('\\') || path_.split('/').any(|b| b.is_empty() || b == "." || b == "..") { return Err("yol"); }
         let (hash_, height, kind) = match (x["ozet"].as_str(), full(x.get("boy")), x["tur"].as_str()) {
-            (Some(o), Some(b), Some(t)) if o.len() == 64 && lower_hex(o) && b >= 1 && b as usize <= FILE_LIMIT && t.encode_utf16().count() <= 80 => (o.to_string(), b as usize, t.to_string()),
+            (Some(o), Some(b), Some(t)) if o.len() == 64 && lower_hex(o) && b >= 1 && b as usize <= FILE_LIMIT && t.encode_utf16().count() <= 80 => {
+                if !content_type_ok(t) { return Err("content-type"); }
+                (o.to_string(), b as usize, t.to_string())
+            }
             _ => return Err("boy"),
         };
         total += height;
