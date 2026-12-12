@@ -2,7 +2,7 @@
 // backups. The supervisor runs from a temporary data folder on its own port (7693) with one harmless job; it never
 // touches a running supervisor or live data.
 // Checked: GET /stop and GET /backup (what an <img> or a link can send) are refused; a cross-site POST (it carries
-// Origin and Referer) is refused; the supervisor keeps running after all of them; `jjnet supervisor stop` still works.
+// Origin and Referer) is refused; a POST without the control key (written by the supervisor into the data directory) is refused; the supervisor keeps running after all of them; `jjnet supervisor stop` still works.
 // Usage: node tests/e2e/supervisor-control-test.mjs
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
@@ -50,6 +50,11 @@ try {
   const originOnly = await hit('POST', '/stop', { 'content-type': 'text/plain', origin: 'null' }, 'x');
   await sleep(2500);
   check('Origin "null" alone (a sandboxed page) is refused too', originOnly === 403 && exited === null && running(), 'status ' + originOnly);
+
+  const noKey = await hit('POST', '/stop', { 'content-type': 'application/json' }, '{}');
+  const wrongKey = await hit('POST', '/stop?key=00', { 'content-type': 'application/json' }, '{}');
+  await sleep(2500);
+  check('a POST without the control key (or with a wrong one) is refused too', noKey === 403 && wrongKey === 403 && exited === null && running(), JSON.stringify([noKey, wrongKey]));
 
   const status = await hit('GET', '/status');
   check('GET /status still answers', status === 200);
