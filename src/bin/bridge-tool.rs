@@ -3,9 +3,11 @@
 //!   bridge-tool gen                                   random Ethereum key for testing: "secret address"
 //!   bridge-tool sign <secret> <name> <jj1> <time>     prints a binding record (JSON)
 //!   bridge-tool node <name>                           ENS namehash
-//!   bridge-tool read <rpc url> <name>                 reads a .eth name's address from Ethereum (read only)
+//!   bridge-tool label <label>                         keccak of one label (base registrar token id)
+//!   bridge-tool unsign <secret> <name> <time>         prints a signed tombstone of the name's owner (JSON); unsign-sol: Solana key
+//!   bridge-tool read <rpc url> <name>                 reads a .eth name's address from Ethereum (read only; several URLs comma-separated: majority)
 use jj_core::services::random32;
-use jj_core::bridge::{b58_decode, b58_encode, sol_address, sol_sig_valid, sol_sign, sol_name_account, is_sol_name, sol_owner, bind_text, base_address, is_base_name, ens_address, ens_namehash, eth_address, eth_sign, eth_signer, is_eth_name, kaia_address, is_kaia_name, keccak, is_bridge_name, is_ud_name, ud_owner};
+use jj_core::bridge::{unbind_text, endpoints, b58_decode, b58_encode, sol_address, sol_sig_valid, sol_sign, sol_name_account, is_sol_name, sol_owner, bind_text, base_address, is_base_name, ens_address, ens_namehash, eth_address, eth_sign, eth_signer, is_eth_name, kaia_address, is_kaia_name, keccak, is_bridge_name, is_ud_name, ud_owner};
 use serde_json::json;
 
 fn main() {
@@ -47,16 +49,29 @@ fn main() {
             let time_: i64 = p(5).parse().unwrap_or(0);
             println!("{}", json!({ "isim": p(3), "adres": p(4), "zaman": time_, "imza": eth_sign(p(2), &bind_text(p(3), p(4), time_)).unwrap_or_default() }));
         }
+        // unsign <secret> <name> <time>: a signed tombstone of the name's owner (Ethereum-style key), JSON
+        "unsign" => {
+            let time_: i64 = p(4).parse().unwrap_or(0);
+            println!("{}", json!({ "isim": p(3), "zaman": time_, "imza": eth_sign(p(2), &unbind_text(p(3), time_)).unwrap_or_default() }));
+        }
+        // unsign-sol <secret> <name> <time> [address to write as signer]: the same with a Solana key
+        "unsign-sol" => {
+            let time_: i64 = p(4).parse().unwrap_or(0);
+            let signer = if p(5).is_empty() { sol_address(p(2)).unwrap_or_default() } else { p(5).to_string() };
+            println!("{}", json!({ "isim": p(3), "zaman": time_, "imza": sol_sign(p(2), &unbind_text(p(3), time_)).unwrap_or_default(), "imzalayan": signer }));
+        }
         "node" => println!("{}", hex::encode(ens_namehash(p(2)))),
-        "read" => match ens_address(p(2), p(3)) { Ok(Some(x)) => println!("{}", x), Ok(None) => println!("none"), Err(n) => { println!("ERROR {}", n); std::process::exit(1); } },
+        // label <label>: keccak of one label (the token id at an ENS-style base registrar, e.g. for nameExpires)
+        "label" => println!("{}", hex::encode(keccak(p(2).as_bytes()))),
+        "read" => match ens_address(&endpoints(p(2)), p(3)) { Ok(Some(x)) => println!("{}", x), Ok(None) => println!("none"), Err(n) => { println!("ERROR {}", n); std::process::exit(1); } },
         // read-ud <polygon rpc> <ethereum rpc or -> <name>: reads the owner of an Unstoppable Domains name (read only)
         "read-ud" => {
             if !is_ud_name(p(4)) { println!("ERROR name"); std::process::exit(1); }
-            match ud_owner(p(2), Some(p(3)).filter(|x| *x != "-"), p(4)) { Ok(Some(x)) => println!("{}", x), Ok(None) => println!("none"), Err(n) => { println!("ERROR {}", n); std::process::exit(1); } }
+            match ud_owner(&endpoints(p(2)), &endpoints(p(3)), p(4)) { Ok(Some(x)) => println!("{}", x), Ok(None) => println!("none"), Err(n) => { println!("ERROR {}", n); std::process::exit(1); } }
         }
         // read-base <base rpc> <name> · read-kaia <kaia rpc> <name>: reads the address the name points to from that network (read only)
         "read-base" | "read-kaia" => {
-            let (valid, result) = if p(1) == "read-base" { (is_base_name(p(3)), base_address(p(2), p(3))) } else { (is_kaia_name(p(3)), kaia_address(p(2), p(3))) };
+            let (valid, result) = if p(1) == "read-base" { (is_base_name(p(3)), base_address(&endpoints(p(2)), p(3))) } else { (is_kaia_name(p(3)), kaia_address(&endpoints(p(2)), p(3))) };
             if !valid { println!("ERROR name"); std::process::exit(1); }
             match result { Ok(Some(x)) => println!("{}", x), Ok(None) => println!("none"), Err(n) => { println!("ERROR {}", n); std::process::exit(1); } }
         }
@@ -71,8 +86,8 @@ fn main() {
         "b58-hex" => println!("{}", b58_decode(p(2)).map(hex::encode).unwrap_or_else(|| "ERROR".into())),
         "read-sol" => {
             if !is_sol_name(p(3)) { println!("ERROR name"); std::process::exit(1); }
-            match sol_owner(p(2), p(3)) { Ok(Some(x)) => println!("{}", x), Ok(None) => println!("none"), Err(n) => { println!("ERROR {}", n); std::process::exit(1); } }
+            match sol_owner(&endpoints(p(2)), p(3)) { Ok(Some(x)) => println!("{}", x), Ok(None) => println!("none"), Err(n) => { println!("ERROR {}", n); std::process::exit(1); } }
         }
-        _ => eprintln!("usage: bridge-tool selftest | gen | sign <secret> <name> <jj1> <time> | node <name> | read <rpc> <name> | read-ud <polygon rpc> <eth rpc|-> <name> | read-base <rpc> <name> | read-kaia <rpc> <name> | gen-sol | sign-sol <secret> <name> <jj1> <time> | sol-account <name> | read-sol <rpc> <name>"),
+        _ => eprintln!("usage: bridge-tool selftest | gen | sign <secret> <name> <jj1> <time> | node <name> | label <label> | unsign <secret> <name> <time> | unsign-sol <secret> <name> <time> | read <rpc> <name> | read-ud <polygon rpc> <eth rpc|-> <name> | read-base <rpc> <name> | read-kaia <rpc> <name> | gen-sol | sign-sol <secret> <name> <jj1> <time> | sol-account <name> | read-sol <rpc> <name>"),
     }
 }
