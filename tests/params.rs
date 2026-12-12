@@ -70,3 +70,25 @@ fn block_limit_follows_the_schedule() {
     let five_at_3 = block_on(&z, &m.address, txs[6..11].to_vec());
     assert_eq!(z.add_block(&five_at_3, i64::MAX), Ok(()));
 }
+
+#[test]
+fn malformed_entries_and_duplicate_heights_are_refused() {
+    for bad in [
+        json!({ "params": { "height": 1, "values": { "blockMaxTxs": 5 } } }),
+        json!({ "params": [{ "values": { "blockMaxTxs": 5 } }] }),
+        json!({ "params": [{ "height": 1 }] }),
+        json!({ "params": [{ "height": "1", "values": { "blockMaxTxs": 5 } }] }),
+        json!({ "params": [{ "height": -1, "values": { "blockMaxTxs": 5 } }] }),
+        json!({ "params": [{ "height": 1, "values": [] }] }),
+        json!({ "params": [{ "height": 1, "values": {} }] }),
+        json!({ "params": [{ "height": 1, "value": { "blockMaxTxs": 5 } }] }),
+        json!({ "params": [{ "height": 1, "values": { "blockMaxTxs": 5 }, "note": "x" }] }),
+        json!({ "params": [7] }),
+        json!({ "params": [{ "height": 1, "values": { "blockMaxTxs": 5 } }, { "height": 1, "values": { "blockMaxBytes": 20000 } }] }),
+    ] { assert!(config(bad.clone()).check_params().is_err(), "{} must be refused", bad); }
+    // a well-formed schedule with distinct heights still loads, in any file order
+    let ok = config(json!({ "params": [{ "height": 9, "values": { "blockMaxTxs": 7 } }, { "height": 0, "values": { "blockMaxTxs": 5 } }] }));
+    assert!(ok.check_params().is_ok());
+    assert_eq!((ok.param("blockMaxTxs", 8), ok.param("blockMaxTxs", 9)), (5, 7));
+    assert!(config(json!({ "params": null })).check_params().is_ok());
+}

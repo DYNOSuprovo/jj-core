@@ -366,7 +366,8 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 
 - A value applies to blocks at heights at or above its entry. Earlier blocks are always checked with the value of their own height.
 - An entry that does not name a parameter keeps the earlier value.
-- A rules file with an unknown name, a non-integer, or a value outside the allowed range is refused at start (`rules invalid`). The node does not run with it.
+- Each entry is exactly `{ "height": <integer >= 0>, "values": { <at least one name> } }`. Two entries at the same height are not allowed, because which one wins would depend on file order.
+- A rules file with a malformed entry, a duplicate height, an unknown name, a non-integer, or a value outside the allowed range is refused at start (`rules invalid`). The node does not run with it.
 - Values are always integers. Ratios are in basis points (1/100 of a percent).
 
 | Name | Default | Unit | Range | Active from | Why this default |
