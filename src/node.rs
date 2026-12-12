@@ -9,7 +9,7 @@ use crate::services::{content_type_ok, read_address, write_address, base64_decod
 use crate::services::is_address;
 use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, tomb_decode, tomb_fresh, tomb_key_jj, BindState, BridgeConfig, TombBy, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
 use crate::randomx::{work_value, Light};
-use crate::chain::{block_hash, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
+use crate::chain::{name_end, name_taken, block_hash, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -649,7 +649,7 @@ impl Node {
         if self.z.config.probers.iter().any(|d| d == owner) { return true; }
         let (d, height_) = (self.z.state(), self.height());
         let share = ((height + SITE_ALLOWANCE - 1) / SITE_ALLOWANCE).max(1) as i64;
-        let named = d.names.values().any(|k| k.owner == owner && k.expiry >= height_);
+        let named = d.names.values().any(|k| k.owner == owner && name_taken(k, &self.z.config, height_));
         d.balance.get(owner).copied().unwrap_or(0) >= (share - if named { 1 } else { 0 }) * UNIT
     }
     fn is_site_suspended(&self, owner: &str) -> bool { site_suspended().lock().unwrap().get(owner).map(|(first_, _, missing, _)| *missing && self.height() - *first_ > SITE_GRACE.load(Ordering::Relaxed)).unwrap_or(false) }
@@ -784,7 +784,7 @@ impl Node {
         if name.len() == 62 && name.starts_with("jj1") && name.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()) { return read_address(name); }
         if lower_hex(name, 88) { return Some(name.to_string()); }
         if is_bridge_name(name) { return self.bind_active(name).map(|b| b.address.clone()); }           // a name on another network: the JJ address it is bound to (not if suspended)
-        self.z.state().names.get(name.strip_suffix(".jj").unwrap_or(name)).filter(|k| k.expiry >= self.height()).map(|k| k.owner.clone())
+        self.z.state().names.get(name.strip_suffix(".jj").unwrap_or(name)).filter(|k| name_taken(k, &self.z.config, self.height())).map(|k| k.owner.clone())
     }
     /// serves a site file to the browser. An empty path means index.html; an unknown path without an extension also goes to index.html (single-page sites)
     fn serve_site(&mut self, owner: &str, path_of: &str, limited: bool) -> Reply {
@@ -832,7 +832,7 @@ impl Node {
                 for t in txs {
                     let tr = t["tur"].as_str().unwrap_or("?");
                     *kind.entry(tr.to_string()).or_insert(0) += 1;
-                    if tr == "para" || tr == "devir" { fee += t["ucret"].as_i64().unwrap_or(0); }
+                    if tr == "para" || tr == "devir" || tr == "isim-niyet" { fee += t["ucret"].as_i64().unwrap_or(0); }
                     if tr == "isim" { burned += t["isim"].as_str().filter(|i| !i.is_empty()).map(name_price).unwrap_or(0); }
                     if let Some(g) = g { let k = day.entry(g).or_insert([0; 4]); if tr == "deneme" { k[2] += 1; } else if tr == "para" || tr == "isim" || tr == "devir" { k[1] += 1; } if tr == "isim" { k[3] += 1; } }
                 }
@@ -850,7 +850,7 @@ impl Node {
         let required = if self.z.timed(height + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
         let duration = self.rules.get("blockTime").and_then(|v| v.as_f64()).filter(|x| *x > 0.0).unwrap_or(60_000.0);
         let live = json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": duration as i64,
-            "arz": d.supply, "hesap": d.balance.values().filter(|m| **m > 0).count(), "isim": d.names.values().filter(|k| k.expiry >= height).count(), "site": self.sites.len(),
+            "arz": d.supply, "hesap": d.balance.values().filter(|m| **m > 0).count(), "isim": d.names.values().filter(|k| name_taken(k, &self.z.config, height)).count(), "site": self.sites.len(),
             "duranMesaj": self.envelope_count(), "duranMail": self.mail_count(), "postaKutusu": self.mailboxes.len(), "disIsim": self.binds.len(), "bekleyenIslem": self.z.pending.len(),
             "kilitUyesi": self.members(&self.z.tip).len(), "bilinenEs": self.peers.lock().unwrap().len(), "gerekenIs": required as i64, "kazmaGucu": required / (duration / 1000.0),
             "minFee": self.rules.get("minFee").and_then(|v| v.as_i64()).unwrap_or(MIN_FEE), "birim": UNIT, "randomx": self.z.rx_on(height + 1), "ad": self.name });
@@ -860,7 +860,7 @@ impl Node {
     }
     fn network_status(&self) -> Value {
         let (d, height) = (self.z.state(), self.height());
-        let valid: Vec<(&String, i64)> = d.names.iter().filter(|(_, k)| k.expiry >= height).map(|(i, k)| (i, k.expiry)).collect();
+        let valid: Vec<(&String, i64)> = d.names.iter().filter(|(_, k)| name_taken(k, &self.z.config, height)).map(|(i, k)| (i, k.expiry)).collect();
         json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": self.rules.get("blockTime").filter(|v| v.as_f64().unwrap_or(0.0) != 0.0),
             "dugum": self.members(&self.z.tip).len(), "isimSayisi": valid.len(), "sonIsim": valid.iter().max_by_key(|(_, b)| *b).map(|(i, _)| (*i).clone()), "siteSayisi": self.sites.len(), "zarf": self.envelope_count(), "mail": self.mail_count() })
     }
@@ -1051,7 +1051,7 @@ impl Node {
             }
             (_, "/sites") => j(200, Value::Array(self.sites.iter().map(|(owner, x)| json!({ "askida": self.is_site_suspended(owner), "sahip": owner, "adres": write_address(owner), "surum": x.version, "boy": x.height, "dosya": x.files.len(), "ozetler": x.files.iter().take(40).map(|d| &d.hash_).collect::<Vec<_>>() })).collect())),
             // ---- name (.jj): returns the record on the chain
-            (_, "/name-list") => j(200, json!(self.z.state().names.iter().filter(|(_, k)| k.expiry >= height_).map(|(i, _)| i).take(500).collect::<Vec<_>>())),
+            (_, "/name-list") => j(200, json!(self.z.state().names.iter().filter(|(_, k)| name_taken(k, &self.z.config, height_)).map(|(i, _)| i).take(500).collect::<Vec<_>>())),
             // ---- mailbox manifest and mail
             (true, "/mailbox-of") => match self.put_mailbox(&b["beyan"], sender, false, b.get("damga").cloned()) { Ok(()) | Err("old-version") => ok_(), Err(n) => error(n) },
             (_, "/mailboxes") => j(200, Value::Array(self.mailboxes.values().map(|k| k.manifest.clone()).collect())),
@@ -1128,9 +1128,18 @@ impl Node {
                 if let Some(s) = part("/mailbox-of/", 88) { return match self.mailboxes.get(s) { Some(k) => j(200, k.manifest.clone()), None => none() }; }
                 if let Some(e) = part("/mail/", 24) { return j(200, Value::Array(self.mails.get(e).map(|l| l.iter().map(|x| json!({ "zarf": x.envelope, "zaman": x.time_ })).collect()).unwrap_or_default())); }
                 if let Some(e) = part("/envelope/", 24) { return j(200, Value::Array(self.envelopes.get(e).map(|l| l.iter().map(|x| x.envelope.clone()).collect()).unwrap_or_default())); }
-                if let Some(a) = part("/names/", 88) { return j(200, json!(self.z.state().names.iter().filter(|(_, k)| k.owner == a && k.expiry >= height_).map(|(i, _)| i).collect::<Vec<_>>())); }
+                if let Some(a) = part("/names/", 88) { return j(200, json!(self.z.state().names.iter().filter(|(_, k)| k.owner == a && name_taken(k, &self.z.config, height_)).map(|(i, _)| i).collect::<Vec<_>>())); }
                 if let Some(name_) = path_.strip_prefix("/name/").filter(|i| (1..=32).contains(&i.len()) && i.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')) {
-                    return match self.z.state().names.get(name_).filter(|k| k.expiry >= height_) { Some(k) => j(200, json!({ "isim": name_, "sahip": k.owner, "adres": write_address(&k.owner), "bitis": k.expiry })), None => j(200, json!({ "isim": name_, "bos": true, "fiyat": name_price(name_) })) };
+                    // a name in grace (after its expiry, under the commit-reveal rule) still resolves; `ekSureSonu` is the last height of its grace
+                    return match self.z.state().names.get(name_).filter(|k| name_taken(k, &self.z.config, height_)) {
+                        Some(k) => {
+                            let mut r = json!({ "isim": name_, "sahip": k.owner, "adres": write_address(&k.owner), "bitis": k.expiry });
+                            let end = name_end(k, &self.z.config, height_);
+                            if end != k.expiry { r["ekSureSonu"] = end.into(); }
+                            j(200, r)
+                        }
+                        None => j(200, json!({ "isim": name_, "bos": true, "fiyat": name_price(name_) })),
+                    };
                 }
                 if let Some(remaining) = path_.strip_prefix("/s/") {           // path-based gateway: works in every browser; the site opens in a restricted origin
                     let (name, lower) = match remaining.find('/') { Some(i) => (&remaining[..i], Some(&remaining[i..])), None => (remaining, None) };

@@ -17,13 +17,14 @@ the source; this file is generated from it.
 
 ## Record kinds
 
-Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `devir`, `bag`, `deneme`) and service record kinds
+Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`) and service record kinds
 (`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`).
 
 | Name | Meaning |
 |---|---|
 | `para` | transfer |
 | `isim` | name registration |
+| `isim-niyet` | name commitment (commit-reveal: hash of name, salt and sender, with a locked deposit) |
 | `devir` | name transfer |
 | `bag` | bind a node identity to a reward address |
 | `bag-sil` | remove a bind |
@@ -172,6 +173,8 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `damga` | work stamp |
 | `deneme` | probe |
 | `denemeIslemi` | probe tx count |
+| `depozito` | deposit (locked by a name commitment) |
+| `ekSureSonu` | last height of a name's grace period |
 | `disIsim` | external name |
 | `dolgu` | padding |
 | `dosya` | file |
@@ -371,7 +374,14 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 |---|---|---|---|---|---|
 | `blockMaxTxs` | 1000 | txs per block | 1 to 100000 | `blockLimitHeight` | 5x the largest block seen on the running chain (200 txs), small enough that a block verifies in well under a second. |
 | `blockMaxBytes` | 1000000 | bytes of compact block JSON | 10000 to 100000000 | `blockLimitHeight` | 12x the largest block seen (78603 bytes), and the size a slow link still relays within one block interval. |
+| `nameCommitMinAge` | 3 | blocks | 1 to 10000 | `nameCommitHeight` | A reveal needs its commitment this deep, so a name seen in the queue cannot be answered with a fresh commitment in the next blocks. |
+| `nameCommitMaxAge` | 1440 | blocks | 2 to 1000000 | `nameCommitHeight` | About one day: an unrevealed commitment's deposit burns after this, so keeping a standing ambush costs a deposit per day. |
+| `nameDepositBps` | 1000 | basis points of the name price | 0 to 10000 | `nameCommitHeight` | 10%: a day of ambush costs a tenth of the price (about 36 times the price per year); more would reveal the price class, less would make ambushes cheap. |
+| `nameCommitsPerSender` | 20 | open commitments | 1 to 1000 | `nameCommitHeight` | Bounds cheap commitment piling by one sender. |
+| `nameGraceBlocks` | 10080 | blocks | 0 to 1000000 | `nameCommitHeight` (names expiring at or after it) | About a week after expiry in which the name still resolves and only its owner can renew it. |
 
-Rules added later (name commitments, finality) add their parameters to this table.
+The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, raising `nameCommitMaxAge` to 1,000,000 from some height X while an older ownership ended with the old grace of 10,081 blocks would allow that: a registration lasts at least 525,600 + grace blocks, which is less than a 1,000,000-block window, so the answer could be wrong. Such a schedule is refused at start.
+
+Rules added later (finality) add their parameters to this table.
 
 Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.
