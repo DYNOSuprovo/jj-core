@@ -220,11 +220,11 @@ fn site_limit_30_mb_at_limit_and_one_over() {
 }
 
 #[test]
-#[ignore = "known defect: verify_site accepts any text up to 80 UTF-16 units as a file's content type; CR/LF in 'tur' is written raw into the HTTP response header (header injection, can push the /s/ sandbox CSP header into the body)"]
+// fixed in #8: a content type with control characters is refused with "content-type"
 fn content_type_with_control_characters_is_rejected() {
     let a = acct(1);
     for t in ["text/html\r\nx-injected: 1", "text/html\r\n\r\n<script>alert(1)</script>", "text/html\nx: 1", "text/html\u{0}"] {
-        assert_eq!(err(&manifest(&a, files(&[("index.html", json!({ "ozet": HASH, "boy": 1, "tur": t }))]))), Some("boy"), "tur {:?} must be rejected", t);
+        assert_eq!(err(&manifest(&a, files(&[("index.html", json!({ "ozet": HASH, "boy": 1, "tur": t }))]))), Some("content-type"), "tur {:?} must be rejected", t);
     }
 }
 

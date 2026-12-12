@@ -221,8 +221,7 @@ try {
   const C = { 'index.html': Buffer.from('<p>C ' + randomBytes(4).toString('hex') + '</p>') };
   const pc = await publish(wC, C, 1, { 'index.html': 'text/html; charset=utf-8\r\nx-injected: 1' });
   const ci = await req(PORT, `/s/${jjC}/`), cg = await gw('/', `${jjC}.localhost:${SP}`);
-  knownDefect('a content type with CR/LF in the signed list cannot add response headers or push the /s/ sandbox CSP out of the header block', ci.headers['x-injected'] === undefined && cg.headers['x-injected'] === undefined && (ci.code !== 200 || ci.headers['content-security-policy'] === 'sandbox allow-scripts'),
-    'verify_site allows any "tur" up to 80 UTF-16 units and the node writes it raw after "content-type: "', JSON.stringify({ publish: pc.s, code: ci.code, injected: ci.headers['x-injected'] }));
+  check('a content type with CR/LF in the signed list is refused and cannot add response headers or push the /s/ sandbox CSP out of the header block (#8)', ci.headers['x-injected'] === undefined && cg.headers['x-injected'] === undefined && (ci.code !== 200 || ci.headers['content-security-policy'] === 'sandbox allow-scripts'), JSON.stringify({ publish: pc.s, code: ci.code, injected: ci.headers['x-injected'] }));
 
   console.log('site proof (F122)');
   const hI = sha(A['index.html']), salt16 = randomBytes(8).toString('hex'), salt64 = randomBytes(32).toString('hex');
