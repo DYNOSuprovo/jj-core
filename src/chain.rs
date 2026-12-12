@@ -19,6 +19,9 @@ pub const THRESHOLD: f64 = 0.6;
 pub const NAME_YEAR: i64 = 525_600;
 pub const MIN_FEE: i64 = 100_000;
 pub const TX_SIZE: usize = 700;
+/// from `blockLimitHeight` on: at most this many txs per block, and at most BLOCK_BYTES of encoded block JSON
+pub const BLOCK_TXS: usize = 1000;
+pub const BLOCK_BYTES: usize = 1_000_000;
 pub const BIND_BITS: u32 = 20;
 pub const BLOCK_TIME: f64 = 60_000.0;
 pub const WINDOW: usize = 20;
@@ -147,6 +150,8 @@ pub struct Config {
     pub network: Option<String>,
     /// on a named network every tx from this height on must carry the network name (field `ag`, covered by the signature); 1 on a new named network
     pub network_sig_height: Option<i64>,
+    /// from this height on a block may hold at most BLOCK_TXS txs and BLOCK_BYTES bytes of encoded JSON (whole block)
+    pub block_limit_height: Option<i64>,
 }
 impl Config {
     /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none".
@@ -174,6 +179,7 @@ impl Config {
             state_depth: k.get("stateDepth").and_then(|v| v.as_f64()).map(|x| x as i64),
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
+            block_limit_height: height("blockLimitHeight"),
         }
     }
 }
@@ -504,6 +510,8 @@ impl Chain {
         if self.blocks.contains_key(&hash) { return Err("exists"); }
         if block_hash(b) != hash { return Err("hash"); }
         let height_field = full(b.get("yukseklik")).ok_or("height")?;
+        if self.config.block_limit_height.map(|h| height_field >= h).unwrap_or(false)
+            && (txs(b).len() > BLOCK_TXS || b.to_string().len() > BLOCK_BYTES) { return Err("too-large"); }
         let timed = self.timed(height_field);
         if !timed {
             if b.get("zaman").is_some() || b.get("is").is_some() { return Err("rules"); }
