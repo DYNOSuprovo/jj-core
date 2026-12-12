@@ -54,6 +54,10 @@ try {
 
   start(A, ['--sol-rpc', SRPC, '--bind-renew', '2']); await ready(A);
   start(B, ['--peers', u(A), '--sol-rpc', SRPC, '--bind-renew', '2']); start(C, ['--peers', u(A)]); await ready(B); await ready(C);
+  // A pushes a new binding only to peers it already knows; A learns about B only when B announces itself. Wait for that,
+  // so the spread check below measures the push, not the poll interval.
+  const known = await until(async () => { const p = await get(u(A) + '/peers'); return Array.isArray(p) && p.some((x) => String(x).includes(':' + B)); }, 20000);
+  check(`A knows B as a peer before the binding is sent (${(known / 1000).toFixed(1)} s)`, known >= 0, JSON.stringify(await get(u(A) + '/peers')));
 
   console.log('binding');
   const r1 = await post(u(A) + '/bind', { bag: signed(s1, 'example.sol', j1, t0) });
