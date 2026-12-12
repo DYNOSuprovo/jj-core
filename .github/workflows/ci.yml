@@ -46,7 +46,7 @@ jobs:
       - name: End-to-end suites (fast, no outside network)
         run: |
           set -e
-          for t in format-test; do
+          for t in format-test supervisor-test supervisor-control-test; do
             echo "::group::$t"
             node "tests/e2e/$t.mjs"
             echo "::endgroup::"
