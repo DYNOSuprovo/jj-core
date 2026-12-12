@@ -32,6 +32,13 @@ pub const RX_INITIAL_WORK: f64 = 1000.0;
 /// Mined blob: the format xmrig expects (nonce at byte 39, 4 bytes, little-endian)
 pub const RX_BLOB_SIZE: usize = 76;
 pub const RX_NONCE_OFFSET: usize = 39;
+/// Name commit-reveal (from config.name_commit_height on): a reveal needs a commitment mined at least NAME_COMMIT_MIN_AGE and at most
+/// NAME_COMMIT_MAX_AGE blocks before the reveal's block; a sender has at most NAME_COMMIT_LIMIT open commitments; a new registration
+/// stays provisional (can be taken by a reveal with an older commitment) through NAME_CONTEST_WINDOW blocks after its block.
+pub const NAME_COMMIT_MIN_AGE: i64 = 3;
+pub const NAME_COMMIT_MAX_AGE: i64 = 1440;
+pub const NAME_COMMIT_LIMIT: usize = 20;
+pub const NAME_CONTEST_WINDOW: i64 = 6;
 const SAFE: f64 = 9_007_199_254_740_991.0;
 const SPKI: &str = "302a300506032b6570032100";
 
@@ -76,6 +83,11 @@ fn is_name(s: &str) -> bool {
     let letter = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     !b.is_empty() && b.len() <= 32 && letter(b[0]) && letter(b[b.len() - 1]) && b.iter().all(|&c| letter(c) || c == b'-')
 }
+/// Commitment hash of a name registration: sha256_hex("JJ isim|" + name + "|" + salt + "|" + sender). `salt`: 32 lowercase hex chars (16 bytes).
+pub fn name_commit_hash(name_: &str, salt: &str, from_: &str) -> String {
+    sha(&format!("JJ isim|{}|{}|{}", name_, salt, from_))
+}
+fn is_salt(s: &str) -> bool { s.len() == 32 && lower_hex(s) }
 pub fn name_price(name_: &str) -> i64 {
     [500, 100, 20, 5, 1][name_.chars().map(|c| c.len_utf16()).sum::<usize>().min(5) - 1] * UNIT
 }
@@ -147,6 +159,8 @@ pub struct Config {
     pub network: Option<String>,
     /// on a named network every tx from this height on must carry the network name (field `ag`, covered by the signature); 1 on a new named network
     pub network_sig_height: Option<i64>,
+    /// from this height on, a new name registration needs a prior commitment (`isim-niyet`, commit-reveal); unset: the old one-step registration
+    pub name_commit_height: Option<i64>,
 }
 impl Config {
     /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none".
@@ -174,6 +188,7 @@ impl Config {
             state_depth: k.get("stateDepth").and_then(|v| v.as_f64()).map(|x| x as i64),
             network: k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from),
             network_sig_height: height("networkSigHeight"),
+            name_commit_height: height("nameCommitHeight"),
         }
     }
 }
@@ -182,6 +197,25 @@ impl Config {
 pub struct Name {
     pub owner: String,
     pub expiry: i64,
+}
+/// An open name commitment (`isim-niyet`), keyed by (sender, hash) in State::commits
+#[derive(Clone, Debug, PartialEq)]
+pub struct Commit {
+    /// position of the commitment tx: block height and index in the block
+    pub height: i64,
+    pub index: i64,
+    pub used: bool,
+}
+/// A name registered under commit-reveal that can still be taken by a reveal with an older commitment
+#[derive(Clone, Debug, PartialEq)]
+pub struct Provisional {
+    /// last block height in which the registration can be contested
+    pub until: i64,
+    /// position of the owner's commitment
+    pub commit_height: i64,
+    pub commit_index: i64,
+    /// price the owner paid (refunded if the name is taken)
+    pub paid: i64,
 }
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -192,6 +226,12 @@ pub struct State {
     pub reward_address: BTreeMap<String, String>,
     pub names: BTreeMap<String, Name>,
     pub height: i64,
+    /// name commit-reveal (only filled from config.name_commit_height on): open commitments by (sender, hash), provisional registrations by name.
+    /// Keyed by sender too: the hash covers the sender, so another sender's copy of a hash can never be revealed and must not block the owner's commitment.
+    pub commits: BTreeMap<(String, String), Commit>,
+    pub provisional: BTreeMap<String, Provisional>,
+    /// index of the next tx in the block being applied (reset to 0 before a block's txs are applied)
+    pub tx_index: i64,
 }
 impl State {
     pub fn empty() -> State {
@@ -232,8 +272,14 @@ fn sig_ok(t: &Map<String, Value>, address: Option<&str>) -> bool {
 pub fn fee_on(d: &State, config: &Config) -> bool {
     config.fee_height.map(|b| d.height >= b).unwrap_or(false)
 }
-fn allowed_fields(kind: &str) -> Option<&'static [&'static str]> {
+pub fn name_commit_on(d: &State, config: &Config) -> bool {
+    config.name_commit_height.map(|b| d.height >= b).unwrap_or(false)
+}
+/// Under the commit-reveal rule `isim` may carry `tuz` and the `isim-niyet` kind exists; before it the field lists are unchanged.
+fn allowed_fields(kind: &str, commit_on: bool) -> Option<&'static [&'static str]> {
     Some(match kind {
+        "isim" if commit_on => &["tur", "gon", "isim", "sira", "tuz", "imza"],
+        "isim-niyet" if commit_on => &["tur", "gon", "ozet", "sira", "ucret", "imza"],
         "para" => &["tur", "gon", "al", "miktar", "ucret", "sira", "imza"],
         "deneme" => &["tur", "gon", "dugum", "is", "basari", "sira", "imza"],
         "bag" => &["tur", "gon", "odul", "sira", "damga", "imza"],
@@ -269,16 +315,18 @@ pub fn fee_order(pending: &[Value]) -> Vec<&Value> {
     seq
 }
 pub fn tx_fee(t: &Value) -> i64 {
-    match text(t.get("tur")) { Some("para") | Some("devir") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
+    // `isim-niyet` exists only under the commit-reveal rule; before it such a tx is invalid and never reaches a block or the queue
+    match text(t.get("tur")) { Some("para") | Some("devir") | Some("isim-niyet") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
 }
 
 /// Applies a tx to the state. None if ok, otherwise the error name.
 pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static str> {
     let t = match t.as_object() { Some(t) => t, None => return Some("sig") };
     let strict = fee_on(d, config);
+    let commit_on = name_commit_on(d, config);
     let kind = text(t.get("tur"));
     if strict {
-        let permission = match kind.and_then(allowed_fields) { Some(i) => i, None => return Some("kind") };
+        let permission = match kind.and_then(|k| allowed_fields(k, commit_on)) { Some(i) => i, None => return Some("kind") };
         if t.keys().any(|k| !permission.contains(&k.as_str()) && !(k == "ag" && config.network.is_some())) || Value::Object(t.clone()).to_string().encode_utf16().count() > TX_SIZE { return Some("format"); }
     }
     // Network name: on a named network a tx carries the network name (field `ag`; the signature covers the whole body, so it covers this too).
@@ -325,6 +373,7 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             let log = d.names.get(&name_).cloned();
             let valid = log.as_ref().map(|k| k.expiry >= d.height).unwrap_or(false);
             let price = name_price(&name_);
+            if commit_on { return name_reveal(d, t, &from_, seq, name_, log, valid, price); }
             if valid && log.as_ref().unwrap().owner != from_ { return Some("name-taken"); }
             if *d.balance.get(&from_).unwrap_or(&0) < price { return Some("balance"); }
             *d.balance.entry(from_.clone()).or_insert(0) -= price;
@@ -337,14 +386,76 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             let (name_, get_json) = match (text(t.get("isim")), text(t.get("al"))) { (Some(i), Some(a)) if is_name(i) && is_address(a) => (i.to_string(), a.to_string()), _ => return Some("format") };
             let fee = match full(t.get("ucret")) { Some(u) if u >= at_least => u, _ => return Some("fee") };
             let log = match d.names.get(&name_) { Some(k) if k.expiry >= d.height && k.owner == from_ => k.clone(), _ => return Some("name-owner") };
+            if commit_on && d.provisional.get(&name_).map(|p| d.height <= p.until).unwrap_or(false) { return Some("name-provisional"); }
             if *d.balance.get(&from_).unwrap_or(&0) < fee { return Some("balance"); }
             *d.balance.entry(from_.clone()).or_insert(0) -= fee;
             d.names.insert(name_, Name { owner: get_json, expiry: log.expiry });
         }
+        Some("isim-niyet") if commit_on => {
+            let hash = match text(t.get("ozet")) { Some(o) if o.len() == 64 && lower_hex(o) => o.to_string(), _ => return Some("format") };
+            let fee = match full(t.get("ucret")) { Some(u) if u >= at_least => u, _ => return Some("fee") };
+            let key = (from_.clone(), hash);
+            if d.commits.contains_key(&key) { return Some("commit-exists"); }
+            let oldest_usable = d.height - NAME_COMMIT_MAX_AGE;
+            let open = d.commits.range((from_.clone(), String::new())..).take_while(|((g, _), _)| *g == from_).filter(|(_, c)| !c.used && c.height >= oldest_usable).count();
+            if open >= NAME_COMMIT_LIMIT { return Some("too-many-commits"); }
+            if *d.balance.get(&from_).unwrap_or(&0) < fee { return Some("balance"); }
+            *d.balance.entry(from_.clone()).or_insert(0) -= fee;
+            d.commits.insert(key, Commit { height: d.height, index: d.tx_index, used: false });
+        }
         _ => return Some("kind"),
     }
     d.seq.insert(from_, seq + 1);
+    d.tx_index += 1;
     None
+}
+
+/// `isim` under the commit-reveal rule. Renewal (the name is live and the sender's): no commitment and no `tuz`, and not while provisional.
+/// A new registration carries `tuz`; the matching unused commitment of the same sender must be NAME_COMMIT_MIN_AGE..=NAME_COMMIT_MAX_AGE
+/// blocks older than this block. A name still provisional goes to a reveal whose commitment is older (height, then index in block);
+/// the previous provisional owner's price is refunded.
+#[allow(clippy::too_many_arguments)]
+fn name_reveal(d: &mut State, t: &Map<String, Value>, from_: &str, seq: i64, name_: String, log: Option<Name>, valid: bool, price: i64) -> Option<&'static str> {
+    let provisional = d.provisional.get(&name_).filter(|p| d.height <= p.until).cloned();
+    if valid && log.as_ref().unwrap().owner == from_ {
+        if t.contains_key("tuz") { return Some("format"); }
+        if provisional.is_some() { return Some("name-provisional"); }
+        if *d.balance.get(from_).unwrap_or(&0) < price { return Some("balance"); }
+        *d.balance.entry(from_.to_string()).or_insert(0) -= price;
+        d.supply -= price;
+        d.names.insert(name_, Name { owner: from_.to_string(), expiry: log.unwrap().expiry + NAME_YEAR });
+        d.seq.insert(from_.to_string(), seq + 1);
+        d.tx_index += 1;
+        return None;
+    }
+    let salt = match t.get("tuz") { None => return Some("name-commit"), Some(v) => match v.as_str() { Some(s) if is_salt(s) => s, _ => return Some("format") } };
+    let key = (from_.to_string(), name_commit_hash(&name_, salt, from_));
+    let c = match d.commits.get(&key) { Some(c) if !c.used => c.clone(), _ => return Some("name-commit") };
+    let age = d.height - c.height;
+    if !(NAME_COMMIT_MIN_AGE..=NAME_COMMIT_MAX_AGE).contains(&age) { return Some("name-commit"); }
+    // live and someone else's: only a provisional registration with a younger commitment can be taken
+    let previous = if valid {
+        match &provisional { Some(p) if (c.height, c.index) < (p.commit_height, p.commit_index) => Some((log.as_ref().unwrap().owner.clone(), p.paid)), _ => return Some("name-taken") }
+    } else { None };
+    if *d.balance.get(from_).unwrap_or(&0) < price { return Some("balance"); }
+    if let Some((owner, paid)) = previous {
+        *d.balance.entry(owner).or_insert(0) += paid;
+        d.supply += paid;
+    }
+    *d.balance.entry(from_.to_string()).or_insert(0) -= price;
+    d.supply -= price;
+    d.names.insert(name_.clone(), Name { owner: from_.to_string(), expiry: d.height + NAME_YEAR });
+    d.provisional.insert(name_, Provisional { until: d.height + NAME_CONTEST_WINDOW, commit_height: c.height, commit_index: c.index, paid: price });
+    d.commits.get_mut(&key).unwrap().used = true;
+    d.seq.insert(from_.to_string(), seq + 1);
+    d.tx_index += 1;
+    None
+}
+/// End of a block under the commit-reveal rule: commitments too old for the next block and registrations past their contest window are dropped.
+fn name_commit_block_end(d: &mut State) {
+    let h = d.height;
+    d.commits.retain(|_, c| c.height + NAME_COMMIT_MAX_AGE > h);
+    d.provisional.retain(|_, p| p.until > h);
 }
 
 /// The block's payout list, in the order the original JavaScript prototype writes it (work kinds in order, addresses in order within each kind, miner last).
@@ -419,6 +530,7 @@ fn tx_name(r: &'static str) -> &'static str {
     match r {
         "sig" => "tx-sig", "kind" => "tx-kind", "format" => "tx-format", "seq" => "tx-seq", "amount" => "tx-amount", "recipient" => "tx-recipient", "fee" => "tx-fee", "balance" => "tx-balance",
         "unauthorized" => "tx-auth", "work" => "tx-work", "reward" => "tx-reward", "stamp" => "tx-stamp", "name-format" => "tx-name-format", "name-taken" => "tx-name-taken", "name-owner" => "tx-name-owner",
+        "name-commit" => "tx-name-commit", "commit-exists" => "tx-commit-exists", "too-many-commits" => "tx-too-many-commits", "name-provisional" => "tx-name-provisional",
         _ => "tx",
     }
 }
@@ -531,6 +643,7 @@ impl Chain {
         }
         let mut d = (*before).clone();
         d.height = height_field;
+        d.tx_index = 0;
         let mut fees = 0i64;
         let empty = Vec::new();
         for t in b.get("txler").and_then(|t| t.as_array()).unwrap_or(&empty) {
@@ -544,6 +657,7 @@ impl Chain {
         let mut printing = 0i64;
         for (a, m) in &correct { *d.balance.entry(a.clone()).or_insert(0) += m; printing += m; }
         d.supply += printing - fees;
+        if name_commit_on(&d, &self.config) { name_commit_block_end(&mut d); }
         let total_work = self.work[&prev] + if timed { work.unwrap() as f64 } else { 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) };
         self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
         self.states.insert(hash.clone(), Rc::new(d));
@@ -619,6 +733,7 @@ impl Chain {
         if stale {
             let mut d = self.state().clone();
             d.height = self.height_[&self.tip] + 1;
+            d.tx_index = 0;
             let config = &self.config;
             self.pending.retain(|x| apply_tx(&mut d, x, config).is_none());
             self.queue = Some((self.tip.clone(), self.pending.len(), d));
@@ -651,6 +766,7 @@ impl Chain {
         let height_field = self.height_[&self.tip] + 1;
         let mut d = self.state().clone();
         d.height = height_field;
+        d.tx_index = 0;
         let (mut picked, mut fees) = (Vec::new(), 0i64);
         for t in fee_order(&self.pending) {
             if picked.len() >= limit_tx { break; }

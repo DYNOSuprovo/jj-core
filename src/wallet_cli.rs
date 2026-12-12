@@ -8,7 +8,7 @@
 use crate::client::{get_json, request, send_to};
 use crate::wallet::*;
 use crate::services::{is_address, read_address, write_address, base64_encode, verify_mailbox_manifest, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
-use crate::chain::{name_price, sha, UNIT, MIN_FEE};
+use crate::chain::{name_price, sha, UNIT, MIN_FEE, NAME_COMMIT_MIN_AGE, NAME_CONTEST_WINDOW};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
@@ -232,6 +232,47 @@ fn name_terms(k: &Value, node_: &str) -> Outcome<Vec<(String, usize, Option<i64>
     }
     Ok(o)
 }
+// ---------------------------------------------------------------- name commit-reveal (rules `nameCommitHeight`)
+/// Commitments waiting for their reveal are kept next to the keystore (name, salt, commitment signature), so a crash between the two steps loses nothing.
+fn commits_path(keystore: &Path) -> PathBuf {
+    keystore.parent().map(|p| p.join("name-commits.json")).unwrap_or_else(|| PathBuf::from("name-commits.json"))
+}
+fn read_commits(p: &Path) -> Value {
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object()).unwrap_or_else(|| json!({}))
+}
+fn write_commits(p: &Path, v: &Value) -> Outcome<()> {
+    std::fs::write(p, v.to_string()).map_err(|e| format!("cannot write {}: {}", p.display(), e))
+}
+fn tip_height(node_: &str) -> Outcome<i64> {
+    get_json(&format!("{}/tip", node_)).and_then(|t| t["yukseklik"].as_i64()).ok_or_else(|| format!("cannot reach node: {}", node_))
+}
+fn in_pending(node_: &str, sig: &str) -> bool {
+    get_json(&format!("{}/pending", node_)).and_then(|l| l.as_array().map(|l| l.iter().any(|t| t["imza"] == sig))).unwrap_or(false)
+}
+/// height of the block holding the tx with this signature, searching back from the tip at most `depth` blocks
+fn mined_height(node_: &str, sig: &str, depth: usize) -> Option<i64> {
+    let mut h = get_json(&format!("{}/tip", node_))?["tepe"].as_str()?.to_string();
+    for _ in 0..depth {
+        let b = get_json(&format!("{}/block/{}", node_, h))?;
+        if b["txler"].as_array().map(|l| l.iter().any(|t| t["imza"] == sig)).unwrap_or(false) { return b["yukseklik"].as_i64(); }
+        h = b["onceki"].as_str()?.to_string();
+    }
+    None
+}
+/// Waits until the commitment with this signature is mined and deep enough for a reveal in the next block. Error if it is lost.
+fn wait_for_commit(node_: &str, sig: &str) -> Outcome<()> {
+    let mut last = None;
+    loop {
+        let tip = tip_height(node_)?;
+        match mined_height(node_, sig, 64) {
+            Some(y) if tip + 1 - y >= NAME_COMMIT_MIN_AGE => { println!("commitment is {} blocks deep (block {})", tip + 1 - y, y); return Ok(()); }
+            Some(y) => if last != Some(tip) { println!("commitment mined in block {}; waiting for {} more block(s)...", y, NAME_COMMIT_MIN_AGE - (tip + 1 - y)); last = Some(tip); },
+            None if in_pending(node_, sig) => if last != Some(tip) { println!("waiting for the commitment to be mined (chain height {})...", tip); last = Some(tip); },
+            None => return Err("the commitment is neither pending nor in a recent block (dropped, or lost in a reorg)".into()),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
 fn html_escape(m: &str) -> String {
     m.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -367,9 +408,65 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let k = get_json(&format!("{}/name/{}", node_, name_)).ok_or_else(unreachable_)?;
             let (t, h) = unlock(&mut input)?;
             if let Some(s) = k["sahip"].as_str() { if s != h.address { return Err(format!("{}.jj belongs to someone else: {}", name_, short(s))); } }
-            let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
-            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_tx(&h, &name_, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
-            if !r["sonuc"].is_null() { return Err(format!("node rejected it: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ needed)", jj(name_price(&name_))) } else { r["sonuc"].to_string() })); }
+            let network = network_name(&node_)?;
+            let seq_of = |h: &Account| get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_);
+            let rejected = |r: &Value| format!("node rejected it: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ needed)", jj(name_price(&name_))) } else { r["sonuc"].to_string() });
+            let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
+            let commit_height = rules_r["nameCommitHeight"].as_i64().unwrap_or(0);
+            let renewal = k["sahip"].as_str() == Some(h.address.as_str());
+            if commit_height != 0 && !renewal && tip_height(&node_)? + 1 >= commit_height {
+                // commit-reveal: 1) a commitment carrying only a hash of name + salt; 2) once it is NAME_COMMIT_MIN_AGE blocks deep, the name with the salt
+                let path = commits_path(&keystore_path);
+                let key = format!("{}|{}", h.address, name_);
+                let mut all = read_commits(&path);
+                let mut resumed = all.get(&key).cloned();
+                if let Some(e) = resumed.clone() {        // an earlier run stopped between the steps
+                    let sig = e["imza"].as_str().unwrap_or("");
+                    if !(in_pending(&node_, sig) || mined_height(&node_, sig, 64).is_some()) {
+                        // mined longer ago than the search reaches (or lost): try the reveal right away
+                        let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_reveal_tx(&h, &name_, e["tuz"].as_str().unwrap_or(""), seq_of(&h)?, network.as_deref()) })).ok_or_else(unreachable_)?;
+                        if !r["sonuc"].is_null() && r["sonuc"] != "name-commit" { return Err(format!("{} (the commitment is kept in {})", rejected(&r), path.display())); }
+                        all.as_object_mut().unwrap().remove(&key);
+                        write_commits(&path, &all)?;
+                        if r["sonuc"].is_null() {
+                            prepare_mailbox(&t, &h);
+                            println!("{}.jj is yours with the earlier commitment ({} JJ burned; processed in the next block; final after {} more blocks)", name_, jj(name_price(&name_)), NAME_CONTEST_WINDOW);
+                            return Ok(());
+                        }
+                        println!("the earlier commitment is no longer usable; starting again");
+                        resumed = None;
+                    }
+                }
+                let (salt, sig) = match resumed {
+                    Some(e) => { println!("resuming the earlier commitment for {}.jj", name_); (e["tuz"].as_str().unwrap_or("").to_string(), e["imza"].as_str().unwrap_or("").to_string()) }
+                    None => {
+                        let salt = new_name_salt();
+                        let fee = rules_r["minFee"].as_i64().unwrap_or(MIN_FEE);
+                        let tx = name_commit_tx(&h, &name_, &salt, fee, seq_of(&h)?, network.as_deref());
+                        let sig = tx["imza"].as_str().unwrap_or("").to_string();
+                        all[key.as_str()] = json!({ "isim": name_, "tuz": salt, "imza": sig });
+                        write_commits(&path, &all)?;             // written before sending: the salt is never lost
+                        let r = send_to(&format!("{}/tx", node_), &json!({ "tx": tx })).ok_or_else(unreachable_)?;
+                        if !r["sonuc"].is_null() {
+                            all.as_object_mut().unwrap().remove(&key);
+                            write_commits(&path, &all)?;
+                            return Err(format!("node rejected the commitment: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ fee needed)", jj(fee)) } else { r["sonuc"].to_string() }));
+                        }
+                        println!("step 1/2: commitment for {}.jj sent (fee {} JJ); the name stays hidden until it is {} blocks deep", name_, jj(fee), NAME_COMMIT_MIN_AGE);
+                        (salt, sig)
+                    }
+                };
+                wait_for_commit(&node_, &sig).map_err(|e| format!("{}; run name-register {} again", e, name_))?;
+                let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_reveal_tx(&h, &name_, &salt, seq_of(&h)?, network.as_deref()) })).ok_or_else(unreachable_)?;
+                if !r["sonuc"].is_null() { return Err(format!("{} (the commitment is kept in {}; run name-register {} again)", rejected(&r), path.display(), name_)); }
+                all.as_object_mut().unwrap().remove(&key);
+                write_commits(&path, &all)?;
+                prepare_mailbox(&t, &h);
+                println!("step 2/2: {}.jj is yours ({} JJ burned; processed in the next block; final after {} more blocks). Your page: {}/s/{}", name_, jj(name_price(&name_)), NAME_CONTEST_WINDOW, node_, name_);
+                return Ok(());
+            }
+            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_tx(&h, &name_, seq_of(&h)?, network.as_deref()) })).ok_or_else(unreachable_)?;
+            if !r["sonuc"].is_null() { return Err(rejected(&r)); }
             prepare_mailbox(&t, &h);                       // so the name owner can receive mail and messages right away
             println!("{}.jj {} ({} JJ burned; processed in the next block). Your page: {}/s/{}", name_, if k["sahip"].is_string() { "extended by one year" } else { "is yours" }, jj(name_price(&name_)), node_, name_);
         }

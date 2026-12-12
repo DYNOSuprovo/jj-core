@@ -762,7 +762,7 @@ impl Node {
                 for t in txs {
                     let tr = t["tur"].as_str().unwrap_or("?");
                     *kind.entry(tr.to_string()).or_insert(0) += 1;
-                    if tr == "para" || tr == "devir" { fee += t["ucret"].as_i64().unwrap_or(0); }
+                    if tr == "para" || tr == "devir" || tr == "isim-niyet" { fee += t["ucret"].as_i64().unwrap_or(0); }
                     if tr == "isim" { burned += t["isim"].as_str().filter(|i| !i.is_empty()).map(name_price).unwrap_or(0); }
                     if let Some(g) = g { let k = day.entry(g).or_insert([0; 4]); if tr == "deneme" { k[2] += 1; } else if tr == "para" || tr == "isim" || tr == "devir" { k[1] += 1; } if tr == "isim" { k[3] += 1; } }
                 }

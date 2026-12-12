@@ -110,6 +110,11 @@ export const probeTx = (w, node, work, success, seq) => sign({ tur: 'deneme', go
 export const namePrice = (name) => [500, 100, 20, 5, 1][Math.min(name.length, 5) - 1] * UNIT;     // 1 char 500 JJ ... 5+ chars 1 JJ
 export const nameTx = (w, name, seq) => sign({ tur: 'isim', gon: w.address, isim: name, sira: seq }, w);
 export const nameTransferTx = (w, name, to, fee, seq) => sign({ tur: 'devir', gon: w.address, isim: name, al: to, ucret: fee, sira: seq }, w);
+// name commit-reveal (rules nameCommitHeight): the commitment carries sha256("JJ isim|" + name + "|" + salt + "|" + sender), salt = 32 lowercase hex chars;
+// the reveal is a name registration carrying the salt. The ReferenceChain below does not implement this rule (it follows the chain without nameCommitHeight).
+export const nameCommitHash = (name, salt, sender) => sha('JJ isim|' + name + '|' + salt + '|' + sender);
+export const nameCommitTx = (w, name, salt, fee, seq) => sign({ tur: 'isim-niyet', gon: w.address, ozet: nameCommitHash(name, salt, w.address), sira: seq, ucret: fee }, w);
+export const nameRevealTx = (w, name, salt, seq) => sign({ tur: 'isim', gon: w.address, isim: name, sira: seq, tuz: salt }, w);
 export const txFee = (t) => (t.tur === 'para' || t.tur === 'devir' ? t.ucret : 0);      // fee paid to the block miner
 // reward binding: a node identity names the wallet that receives its service share. `stamped` adds a work stamp (`damga`).
 export const bindTx = (w, rewardAddress, seq, stamped) => { const t = { tur: 'bag', gon: w.address, odul: rewardAddress, sira: seq }; if (stamped) for (t.damga = 0; !workOk(sha(JSON.stringify(t)), BIND_BITS); t.damga++); return sign(t, w); };

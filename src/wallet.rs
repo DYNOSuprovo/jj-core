@@ -7,7 +7,7 @@
 //!   envelope : X25519 + HKDF-SHA256 ("jj-zarf") + AES-256-GCM; mail and messages go inside, with the sender's signature
 //! SECRET RULE: the 24 words and the password are never written to the command line, to a file (unencrypted) or to a log.
 use crate::services::{is_address, file_hash, content_type, random32};
-use crate::chain::{sig_valid, work_ok, sha};
+use crate::chain::{sig_valid, work_ok, sha, name_commit_hash};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use ed25519_dalek::{Signer, SigningKey};
@@ -223,4 +223,16 @@ pub fn name_tx(h: &Account, name_: &str, seq: i64, network: Option<&str>) -> Val
 }
 pub fn transfer_tx(h: &Account, name_: &str, get_json: &str, fee: i64, seq: i64, network: Option<&str>) -> Value {
     h.signed(add_network(vec![("tur", json!("devir")), ("gon", json!(h.address)), ("isim", json!(name_)), ("al", json!(get_json)), ("ucret", json!(fee)), ("sira", json!(seq))], network))
+}
+/// Random salt for a name commitment: 16 bytes as 32 lowercase hex chars
+pub fn new_name_salt() -> String {
+    hex::encode(&random32()[..16])
+}
+/// Name commitment (`isim-niyet`, commit-reveal rule): carries only the hash of name, salt and sender; the fee goes to the miner
+pub fn name_commit_tx(h: &Account, name_: &str, salt: &str, fee: i64, seq: i64, network: Option<&str>) -> Value {
+    h.signed(add_network(vec![("tur", json!("isim-niyet")), ("gon", json!(h.address)), ("ozet", json!(name_commit_hash(name_, salt, &h.address))), ("sira", json!(seq)), ("ucret", json!(fee))], network))
+}
+/// Name reveal: a name registration carrying the salt of an earlier commitment (needed for a new name under the commit-reveal rule)
+pub fn name_reveal_tx(h: &Account, name_: &str, salt: &str, seq: i64, network: Option<&str>) -> Value {
+    h.signed(add_network(vec![("tur", json!("isim")), ("gon", json!(h.address)), ("isim", json!(name_)), ("sira", json!(seq)), ("tuz", json!(salt))], network))
 }

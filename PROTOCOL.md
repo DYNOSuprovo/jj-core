@@ -17,13 +17,14 @@ the source; this file is generated from it.
 
 ## Record kinds
 
-Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `devir`, `bag`, `deneme`) and service record kinds
+Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`) and service record kinds
 (`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`).
 
 | Name | Meaning |
 |---|---|
 | `para` | transfer |
 | `isim` | name registration |
+| `isim-niyet` | name commitment (commit-reveal: hash of name, salt and sender) |
 | `devir` | name transfer |
 | `bag` | bind a node identity to a reward address |
 | `bag-sil` | remove a bind |

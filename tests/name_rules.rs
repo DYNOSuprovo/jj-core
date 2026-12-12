@@ -1,9 +1,9 @@
 // Name rules, Namecoin-style (TEST-PLAN.md section 2 "Namecoin", section 0.1).
 // Rules that need a block context use an in-memory chain with a tiny SHA-256 difficulty; expiry (one year = NAME_YEAR blocks) is
 // tested through apply_tx on a state whose height is set directly, exactly as add_block sets it before applying a block's txs.
-// Run: cargo test --release --test name_rules            known defects: cargo test --release --test name_rules -- --ignored
+// Run: cargo test --release --test name_rules
 use jj_core::chain::{apply_tx, find_work, name_price, payouts_sorted, tx_fee, Chain, Config, Name, State, MIN_FEE, NAME_YEAR, UNIT};
-use jj_core::wallet::{account_from_seed, name_tx, transfer_tx, Account};
+use jj_core::wallet::{account_from_seed, name_commit_tx, name_reveal_tx, name_tx, transfer_tx, Account};
 use serde_json::{json, Map, Value};
 
 // ---------------------------------------------------------------- helpers (each integration test file is its own crate)
@@ -205,16 +205,15 @@ fn reorg_moves_name_to_winning_fork_owner() {
     assert_eq!(z.add_tx(&name_tx(&a, "alpha", 0, None)), Some("name-taken"));
 }
 
-// ---------------------------------------------------------------- KNOWN GAP (TEST-PLAN 0, #1): name front-running
+// ---------------------------------------------------------------- 8. name front-running (TEST-PLAN 0, #1)
 // Threat: a name tx carries the name in clear ({tur: "isim", gon, isim, sira, imza}) and waits in the public queue (/pending).
 // Whoever sees it can send their own registration of the same name; the block's miner chooses which txs enter and in what order
 // (consensus does not enforce fee_order), so a miner simply includes its own tx and leaves the victim's out. The victim's tx then
 // fails with name-taken. The attacker pays only the burn price, holds the name for a year and can sell it to the victim.
-// A non-miner can race the same way by reaching a miner first. Namecoin prevents this with commit-reveal (name_new + name_firstupdate).
-// This test asserts the DESIRED outcome (the victim, who announced first, gets the name), so it fails under --ignored until a fix exists.
+// Without the `nameCommitHeight` rule this still works (first test). With it (commit-reveal, as Namecoin's name_new + name_firstupdate),
+// a registration needs a commitment mined K blocks earlier, and while the registration is provisional (W blocks) an older commitment wins.
 #[test]
-#[ignore = "known defect: name registration can be front-run (no commit-reveal; issue to be filed)"]
-fn name_front_running_should_not_be_possible() {
+fn name_front_running_possible_without_name_commit_height() {
     let (victim, attacker) = (acct(1), acct(2));
     let mut z = chain(json!({}));
     mine(&mut z, &victim.address, vec![]);
@@ -228,8 +227,45 @@ fn name_front_running_should_not_be_possible() {
     assert_eq!(z.add_block(&block_on(&z, &tip, &attacker.address, vec![stolen.clone(), wanted.clone()]), i64::MAX), Err("tx-name-taken"),
         "including both is invalid, so the miner just drops the victim's tx");
     mine(&mut z, &attacker.address, vec![stolen]);
-    let victim_retry = z.add_tx(&wanted);
-    let got = owner(z.state(), "myshop").map(String::from);
-    assert_eq!(got.as_deref(), Some(victim.address.as_str()),
-        "front-run: the attacker owns the name the victim announced first (victim's tx now fails with {victim_retry:?})");
+    assert_eq!(z.add_tx(&wanted), Some("name-taken"));
+    assert_eq!(owner(z.state(), "myshop"), Some(attacker.address.as_str()), "old rules: the front-runner keeps the name");
+}
+
+#[test]
+fn name_front_running_should_not_be_possible() {
+    let (victim, attacker, honest) = (acct(1), acct(2), acct(3));
+    let (salt, attacker_salt) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+    let mut z = chain(json!({ "nameCommitHeight": 1 }));
+    mine(&mut z, &victim.address, vec![]);                                                              // 1
+    mine(&mut z, &attacker.address, vec![]);                                                            // 2
+    let commitment = name_commit_tx(&victim, "myshop", salt, MIN_FEE, 0, None);
+    assert!(!commitment.to_string().contains("myshop"), "the commitment does not show the name");
+    mine(&mut z, &honest.address, vec![commitment]);                                                    // 3
+    mine(&mut z, &honest.address, vec![]);                                                              // 4
+    mine(&mut z, &honest.address, vec![]);                                                              // 5
+    let wanted = name_reveal_tx(&victim, "myshop", salt, 1, None);
+    assert_eq!(z.add_tx(&wanted), None, "victim's reveal (commitment 3 blocks deep) is valid and public in the queue");
+    let seen = z.pending.iter().find_map(|t| t["isim"].as_str()).unwrap().to_string();
+    // copying the name without a commitment fails
+    assert_eq!(z.add_tx(&name_tx(&attacker, &seen, 0, None)), Some("name-commit"));
+    // the attacker mines the next blocks itself, leaves the victim's reveal out, commits now and reveals as soon as it can
+    mine(&mut z, &attacker.address, vec![name_commit_tx(&attacker, &seen, attacker_salt, MIN_FEE, 0, None)]);   // 6
+    mine(&mut z, &attacker.address, vec![]);                                                            // 7
+    mine(&mut z, &attacker.address, vec![]);                                                            // 8
+    let stolen = name_reveal_tx(&attacker, &seen, attacker_salt, 1, None);
+    let tip = z.tip.clone();
+    assert_eq!(z.add_block(&block_on(&z, &tip, &attacker.address, vec![wanted.clone(), stolen.clone()]), i64::MAX), Err("tx-name-taken"),
+        "after the victim's registration the attacker's younger commitment loses");
+    mine(&mut z, &attacker.address, vec![stolen]);                                                      // 9: attacker holds it provisionally
+    assert_eq!(owner(z.state(), "myshop"), Some(attacker.address.as_str()));
+    let attacker_balance = z.state().balance[&attacker.address];
+    // the first honest block within the contest window carries the victim's reveal: the older commitment takes the name, the attacker is refunded
+    mine(&mut z, &honest.address, vec![wanted]);                                                        // 10
+    assert_eq!(owner(z.state(), "myshop"), Some(victim.address.as_str()));
+    assert_eq!(z.state().balance[&attacker.address], attacker_balance + name_price("myshop"));
+    assert_eq!(z.state().supply, z.state().balance.values().sum::<i64>());
+    // the attacker can never take it back with its (used, younger) commitment
+    for _ in 0..8 { mine(&mut z, &honest.address, vec![]); }
+    assert_eq!(z.add_tx(&name_reveal_tx(&attacker, &seen, attacker_salt, 2, None)), Some("name-commit"));
+    assert_eq!(owner(z.state(), "myshop"), Some(victim.address.as_str()));
 }
