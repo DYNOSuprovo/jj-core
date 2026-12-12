@@ -11,6 +11,7 @@ fn main() {
     let difficulty: i64 = a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16);
     let rules: Value = serde_json::from_str(&std::fs::read_to_string(&a[2]).expect("could not read rules")).expect("rules are broken");
     let mut config = Config::from_rules(&rules, difficulty);
+    if let Err(e) = config.check_params() { eprintln!("rules invalid: {}", e); std::process::exit(2); }
     config.state_depth = Some(1_000_000_000);       // states are never pruned, so forks get verified too
     let mut z = Chain::new_(config);
     let file_ = std::fs::read_to_string(&a[1]).expect("could not read chain");

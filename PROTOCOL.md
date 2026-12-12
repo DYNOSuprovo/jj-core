@@ -337,3 +337,25 @@ at startup and leaves the old file in place:
 | `agImzaBoyu` | networkSigHeight |
 | `deneyiciler` | probers |
 | `ag` | network |
+
+## Parameters
+
+Tunable consensus values come from the rules file. Each value has a default, which is what applies when the file sets nothing. A schedule changes values from a height on:
+
+```json
+"params": [{ "height": 120000, "values": { "blockMaxTxs": 2000 } }]
+```
+
+- A value applies to blocks at heights at or above its entry. Earlier blocks are always checked with the value of their own height.
+- An entry that does not name a parameter keeps the earlier value.
+- A rules file with an unknown name, a non-integer, or a value outside the allowed range is refused at start (`rules invalid`). The node does not run with it.
+- Values are always integers. Ratios are in basis points (1/100 of a percent).
+
+| Name | Default | Unit | Range | Active from | Why this default |
+|---|---|---|---|---|---|
+| `blockMaxTxs` | 1000 | txs per block | 1 to 100000 | `blockLimitHeight` | 5x the largest block seen on the running chain (200 txs), small enough that a block verifies in well under a second. |
+| `blockMaxBytes` | 1000000 | bytes of compact block JSON | 10000 to 100000000 | `blockLimitHeight` | 12x the largest block seen (78603 bytes), and the size a slow link still relays within one block interval. |
+
+Rules added later (name commitments, finality) add their parameters to this table.
+
+Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.
