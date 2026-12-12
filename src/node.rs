@@ -5,7 +5,7 @@
 //! Usage: node --port 7803 --data <dir> --peers http://127.0.0.1:7801,... [--name name] [--reward <address>] [--mine 0] [--difficulty 16] [--rate 3000]
 //!        [--faucet 1] (test faucet POST /pay, off by default) [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
-use crate::services::{read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
+use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
 use crate::bridge::{bind_decode, is_bridge_name, is_owner, BridgeConfig};
 use crate::randomx::{work_value, Light};
@@ -728,7 +728,9 @@ impl Node {
         let (log, inner) = match log.and_then(|k| self.read_file(&k.hash_).map(|inner| (k, inner))) { Some(x) => x, None => return Reply { code_: 404, kind: "text/plain; charset=utf-8".into(), body: "this file is not on this node".into(), extra: vec![] } };
         let mut extra = vec![("x-jj-hash", log.hash_.clone()), ("x-jj-version", x.version.to_string()), ("cache-control", "no-store".into()), ("access-control-allow-origin", "*".into())];
         if limited { extra.push(("content-security-policy", "sandbox allow-scripts".into())); }
-        let (kind, html) = (log.kind.clone(), log.kind.starts_with("text/html"));
+        // a type that is not plain `type/subtype; k=v` is never written into the header (manifests from before the rule may still hold one)
+        let kind = if content_type_ok(&log.kind) { log.kind.clone() } else { "application/octet-stream".to_string() };
+        let html = kind.starts_with("text/html");
         if html { self.site_request += 1; }
         Reply { code_: 200, kind, body: inner, extra }
     }
@@ -1060,8 +1062,11 @@ impl Node {
                 if let Some(remaining) = path_.strip_prefix("/s/") {           // path-based gateway: works in every browser; the site opens in a restricted origin
                     let (name, lower) = match remaining.find('/') { Some(i) => (&remaining[..i], Some(&remaining[i..])), None => (remaining, None) };
                     if (1..=88).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == b'.' || c == b'-') {
-                        let owner = match self.site_owner(name) { Some(s) => s, None => return wait_page("This name is not on the chain yet", "If you just registered the name, wait for the next block; it takes about a minute.") };
-                        return match lower { None => Reply { code_: 302, kind: "text/plain".into(), body: Vec::new(), extra: vec![("location", format!("{}/", path_))] }, Some(lower) => self.serve_site(&owner, lower, true) };
+                        let owner = match self.site_owner(name) { Some(s) => s, None => { let mut r = wait_page("This name is not on the chain yet", "If you just registered the name, wait for the next block; it takes about a minute."); r.extra.push(("content-security-policy", "sandbox allow-scripts".into())); return r; } };
+                        let mut reply = match lower { None => Reply { code_: 302, kind: "text/plain".into(), body: Vec::new(), extra: vec![("location", format!("{}/", path_))] }, Some(lower) => self.serve_site(&owner, lower, true) };
+                        // every reply on the path-based gateway carries the sandbox policy (the node port is a shared origin)
+                        if !reply.extra.iter().any(|(k, _)| *k == "content-security-policy") { reply.extra.push(("content-security-policy", "sandbox allow-scripts".into())); }
+                        return reply;
                     }
                 }
                 none()

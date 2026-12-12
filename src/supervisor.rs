@@ -9,6 +9,7 @@
 //!   { "kapi": 7899, "yedek": true, "isler": [ { "ad", "komut", "arg": [..], "kayit", "bekle": sec, "nabiz": "http://.../tip" } ] }
 //!   komut "@jjag": this program itself · "@veri" inside arg: the data dir (e.g. "@veri\\deneyici.json")
 use crate::client::request;
+use crate::services::random32;
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
@@ -129,6 +130,8 @@ fn close_tree(pid: u32) {
     #[cfg(not(windows))]
     { let _ = Command::new("kill").args(["-9", &pid.to_string()]).status(); }
 }
+/// file in the data directory that holds the control key of the running supervisor
+const KEY_FILE: &str = "supervisor-key.txt";
 fn data_dir() -> PathBuf {
     std::env::var("JJ_DATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())).join("JJ"))
 }
@@ -138,11 +141,17 @@ pub fn run(a: Vec<String>) {
     let config: Value = fs::read_to_string(jj.join("bekci.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
     let gateway = config["kapi"].as_u64().unwrap_or(7899);
     if let Some(command) = a.first().filter(|k| ["status", "stop", "backup"].contains(&k.as_str())) {
-        match request("GET", &format!("http://127.0.0.1:{}/{}", gateway, command), None, 60000) { Some((_, g)) => { println!("{}", String::from_utf8_lossy(&g).trim_end()); } None => { println!("supervisor not running"); std::process::exit(1); } }
+        // stop and backup carry the key the running supervisor wrote into the data directory
+        let key = fs::read_to_string(jj.join(KEY_FILE)).unwrap_or_default();
+        let url = if command == "status" { format!("http://127.0.0.1:{}/status", gateway) } else { format!("http://127.0.0.1:{}/{}?key={}", gateway, command, key.trim()) };
+        match request(if command == "status" { "GET" } else { "POST" }, &url, if command == "status" { None } else { Some("{}") }, 60000) { Some((_, g)) => { println!("{}", String::from_utf8_lossy(&g).trim_end()); } None => { println!("supervisor not running"); std::process::exit(1); } }
         return;
     }
     let listener = match TcpListener::bind(("127.0.0.1", gateway as u16)) { Ok(d) => d, Err(_) => return };      // another supervisor is running
     let _ = fs::create_dir_all(&jj);
+    // control key: a new random value at every start, readable only through the data directory (a web page cannot read it)
+    let control_key = hex::encode(random32());
+    let _ = fs::write(jj.join(KEY_FILE), &control_key);
     let me = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "jjnet".into());
     let swap_places = |s: &str| s.replace("@veri", &jj.to_string_lossy());
     let mut jobs: Vec<Work> = config["isler"].as_array().map(|l| l.iter().filter_map(|i| Some(Work {
@@ -179,13 +188,24 @@ pub fn run(a: Vec<String>) {
     for connection in listener.incoming().flatten() {
         let mut connection = connection;
         let _ = connection.set_read_timeout(Some(Duration::from_secs(4)));
-        let mut buffer = [0u8; 1024];
-        let n = connection.read(&mut buffer).unwrap_or(0);
-        let request_line = String::from_utf8_lossy(&buffer[..n]).to_string();
-        let path_ = request_line.split_whitespace().nth(1).unwrap_or("/").to_string();
-        let body = match path_.as_str() { "/stop" => "supervisor stopping".to_string(), "/backup" => b.backup(true), _ => b.state() };
-        let _ = connection.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes());
+        // read the whole header block (up to 8 KB), so that no header can be pushed out of view
+        let (mut buffer, mut part) = (Vec::new(), [0u8; 1024]);
+        while buffer.len() < 8192 && !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+            match connection.read(&mut part) { Ok(0) | Err(_) => break, Ok(n) => buffer.extend_from_slice(&part[..n]) }
+        }
+        let request_line = String::from_utf8_lossy(&buffer).to_string();
+        let target = request_line.split_whitespace().nth(1).unwrap_or("/").to_string();
+        let path_ = target.split('?').next().unwrap_or("/").to_string();
+        let key_ok = target.split_once('?').map(|(_, q)| q.split('&').any(|p| p.strip_prefix("key=") == Some(control_key.as_str()))).unwrap_or(false);
+        // /stop and /backup change things: only a POST without browser headers. A web page can make the browser send a GET
+        // (an <img> is enough) or a cross-site POST, but a cross-site POST always carries Origin (and usually Referer).
+        let method = request_line.split_whitespace().next().unwrap_or("").to_string();
+        let from_browser = request_line.lines().skip(1).any(|l| { let k = l.split(':').next().unwrap_or("").trim(); k.eq_ignore_ascii_case("origin") || k.eq_ignore_ascii_case("referer") });
+        let changing = path_ == "/stop" || path_ == "/backup";
+        let refused = changing && (method != "POST" || from_browser || !key_ok);
+        let body = if refused { "refused: use `jjnet supervisor stop` or `jjnet supervisor backup`".to_string() } else { match path_.as_str() { "/stop" => "supervisor stopping".to_string(), "/backup" => b.backup(true), _ => b.state() } };
+        let _ = connection.write_all(format!("HTTP/1.0 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if refused { "403 Forbidden" } else { "200 OK" }, body.len(), body).as_bytes());
         drop(connection);
-        if path_ == "/stop" { b.stop(); std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); }
+        if path_ == "/stop" && !refused { b.stop(); std::thread::sleep(Duration::from_millis(1500)); std::process::exit(0); }
     }
 }
