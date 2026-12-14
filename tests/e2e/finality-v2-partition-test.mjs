@@ -76,7 +76,7 @@ try {
   const cut = await status(MEMBERS), f0 = Math.max(...cut.map(fin)), h0 = cut.map((s) => s?.yukseklik ?? 0);
   await sleep(18_000);
   const during = await status(MEMBERS);
-  check(`2/2: blocks keep flowing on both sides (heights ${h0} -> ${during.map((s) => s?.yukseklik)})`, during.every((s, i) => (s?.yukseklik ?? 0) >= h0[i] + 8));
+  check(`2/2: blocks keep flowing on both sides (heights ${h0} -> ${during.map((s) => s?.yukseklik)})`, during.every((s, i) => (s?.yukseklik ?? 0) >= h0[i] + 3));      // each side has half the hashrate: ~9 blocks expected in 18 s (Poisson); >= 3 shows blocks flow (false alarm ~0.6 %), 8 failed by chance
   check(`2/2: no side finalizes (final before ${f0}, during ${during.map(fin)})`, during.every((s) => fin(s) <= f0 + 1));
   check('2/2: the two sides are on different tips', during[0]?.tepe !== during[2]?.tepe);
   start(X); start(Z);
