@@ -1187,7 +1187,11 @@ impl Chain {
     pub fn finality(&mut self, h: &str, sigs: &Value) -> bool {
         // handover: with finalityV2Height = H set, V1 votes count only for blocks below H (an earlier V1 final stays respected
         // through `is_finalized`); from H on, finality is v2's. Without the key nothing changes.
-        if let Some(v2) = self.config.finality_v2_height { if self.height_.get(h).map(|y| *y >= v2).unwrap_or(true) { return false; } }
+        // From the moment the tip itself has v2 data (it reached the start block H - 1), V1 votes change nothing at all: no final,
+        // no tip switch; only v2's fork choice moves the tip.
+        if let Some(v2) = self.config.finality_v2_height {
+            if self.height_.get(h).map(|y| *y >= v2).unwrap_or(true) || self.finality_v2(&self.tip).is_some() { return false; }
+        }
         let my_hash = format!("kilit|{}", h);
         let mut valid: HashSet<&str> = HashSet::new();
         for x in sigs.as_array().map(|v| v.as_slice()).unwrap_or(&[]) {

@@ -310,6 +310,67 @@ fn the_depth_rule_without_v2_finality_refuses_a_fork_below_tip_minus_e() {
     assert_eq!(z.tip, pf, "fork point 10 >= 14 - 8");
 }
 
+#[test]
+fn the_depth_limit_also_holds_after_finality() {
+    // 3 is final on main; a fork from 5 (it contains 3) is followed block by block and becomes heavier when the tip is at 14:
+    // 5 < 14 - E = 6. Before review #47 any finality lifted the tip - E limit; now the limit is max(last final, tip - E).
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let build = |allow: bool| {
+        let mut z = chain(&rules(Some(3), json!({})));
+        z.allow_deep_reorg = allow;
+        let b = base(&mut z);
+        let b3 = add(&mut z, &b[1], None).unwrap();
+        let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
+        let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();
+        let t4 = cp(&z, &b4);
+        let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();   // 3 final, 4 justified
+        let (mut pm, mut pf) = (b5.clone(), b5.clone());
+        for _ in 6..=14 {
+            pm = add(&mut z, &pm, None).unwrap();
+            pf = add_by(&mut z, &pf, None, &acct(2).address).unwrap();
+        }
+        let deep = add_by(&mut z, &pf, None, &acct(2).address).unwrap();
+        (z, pm, deep)
+    };
+    let (z, pm, _) = build(false);
+    assert_eq!(z.tip, pm, "fork point 5 is below tip 14 - E 8, although the fork contains the final block");
+    let (z, _, deep) = build(true);
+    assert_eq!(z.tip, deep, "override");
+}
+
+#[test]
+fn liveness_cost_of_the_depth_limit_a_deep_fork_with_a_higher_final() {
+    // The concrete case against the limit: a partition longer than E. This node's side (main) grew to 14 without finality;
+    // the other side (fork from 5) finalized 8. When the fork arrives it is better in finality and contains this node's final
+    // (the start block), but forks below 14 - 8 = 6: not followed without the override. (A real node would not even load it:
+    // its states below tip - stateDepth are pruned, and E > stateDepth; here states are kept so that the rule itself shows.)
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let build = |allow: bool| {
+        let mut z = chain(&rules(Some(3), json!({})));
+        z.config.state_depth = Some(1000);
+        z.allow_deep_reorg = allow;
+        let b = base(&mut z);
+        let main = grow(&mut z, &b[1], 3);                                     // 3, 4, 5
+        grow(&mut z, &main[2], 9);                                             // 6..14, no votes
+        let s = cp(&z, &b[1]);
+        let f6 = add_by(&mut z, &main[2], None, &acct(2).address).unwrap();
+        let t6 = cp(&z, &f6);
+        let f7 = add_by(&mut z, &f6, Some(votes(&r[..3], &s, &t6)), &acct(2).address).unwrap();
+        let t7 = cp(&z, &f7);
+        let f8 = add_by(&mut z, &f7, Some(votes(&r[..3], &t6, &t7)), &acct(2).address).unwrap();   // 6 final on the fork
+        let t8 = cp(&z, &f8);
+        let f9 = add_by(&mut z, &f8, Some(votes(&r[..3], &t7, &t8)), &acct(2).address).unwrap();   // 7 final
+        let f10 = add_by(&mut z, &f9, None, &acct(2).address).unwrap();
+        (z, f10)
+    };
+    let (z, f10) = build(false);
+    assert!(fin_of(&z, &f10).branch.highest_final().height == 7 && z.tip != f10, "the better-finalized deep fork is not followed");
+    let (z, f10) = build(true);
+    assert_eq!(z.tip, f10, "the operator override follows it");
+}
+
 // ---------------------------------------------------------------- without the key: byte for byte the same
 
 fn snapshot(z: &Chain) -> Value {
@@ -393,19 +454,49 @@ fn v1_handover() {
     let v1: Vec<Account> = (120..123).map(acct).collect();
     let list: Vec<String> = v1.iter().map(|a| a.address.clone()).collect();
     let mut z = chain(&rules(Some(5), json!({ "finalityMembers": list })));
-    let b = base(&mut z);
-    let up = grow(&mut z, &b[1], 5);                                          // 3..7
     let sigs = |h: &str| Value::Array(v1.iter().map(|a| json!({ "adres": a.address, "imza": a.sign_(format!("kilit|{}", h).as_bytes()) })).collect());
-    assert!(z.finality(&up[0], &sigs(&up[0])), "V1 votes still count below finalityV2Height");
+    let b = base(&mut z);
+    let f3 = block(&z, &b[1], vec![], None, &acct(2).address);                 // a fork block on 2, kept for later
+    let b3 = add(&mut z, &b[1], None).unwrap();
+    assert!(z.finality(&b3, &sigs(&b3)), "before the tip reaches the start block (4), V1 works as before");
     assert_eq!(z.finalized_height, 3);
-    assert!(!z.finality(&up[3], &sigs(&up[3])), "from finalityV2Height on V1 votes are ignored");
+    let up = grow(&mut z, &b3, 4);                                            // 4..7: the tip has v2 data
+    assert!(!z.finality(&up[0], &sigs(&up[0])), "a block below H, but the tip is in v2: ignored");
+    assert!(!z.finality(&up[2], &sigs(&up[2])), "a block at or above H: ignored");
     assert_eq!(z.finalized_height, 3);
-    // the V1 final block 3 stays respected after activation: a heavier fork from 2 is not followed (V1 rule), with or without
-    // the v2 override
+    // the V1 final block 3 stays respected after activation, also with the v2 override: below it no state is kept, so a fork
+    // from 2 cannot even be added, and `is_finalized` refuses any chain without block 3
     z.allow_deep_reorg = true;
-    let fork = grow_by(&mut z, &b[1], 7, &acct(2).address);
-    assert_eq!(z.tip, up[4]);
-    assert!(z.blocks.contains_key(&fork[6]));
+    assert_eq!(z.add_block(&f3, i64::MAX), Err("unknown-parent"));
+    assert!(!z.is_finalized(&hash_of(&f3)) || !z.blocks.contains_key(&hash_of(&f3)));
+    assert_eq!(z.tip, up[3]);
+}
+
+#[test]
+fn v1_can_never_change_the_tip_after_h() {
+    // tip 7 (v2 data from 4 on); a lighter fork f3 from 2. Before the fix, V1 votes for f3 (height 3 < H = 5) would have made
+    // f3 the V1 final AND switched the tip to it (`finality` switches to a final block that is not an ancestor of the tip).
+    let v1: Vec<Account> = (120..123).map(acct).collect();
+    let list: Vec<String> = v1.iter().map(|a| a.address.clone()).collect();
+    let sigs = |h: &str| Value::Array(v1.iter().map(|a| json!({ "adres": a.address, "imza": a.sign_(format!("kilit|{}", h).as_bytes()) })).collect());
+    let mut z = chain(&rules(Some(5), json!({ "finalityMembers": list.clone() })));
+    let b = base(&mut z);
+    let up = grow(&mut z, &b[1], 5);                                           // 3..7
+    let f3 = add_by(&mut z, &b[1], None, &acct(2).address).unwrap();
+    let tip = z.tip.clone();
+    assert_eq!(tip, up[4]);
+    assert!(!z.finality(&f3, &sigs(&f3)));
+    assert_eq!((z.tip.clone(), z.finalized_height, z.finality_tip.clone()), (tip.clone(), 0, None), "tip, V1 final: unchanged");
+    for h in &up { assert!(!z.finality(h, &sigs(h))); }
+    assert_eq!((z.tip.clone(), z.finalized_height), (tip, 0));
+    // without the key the same votes do switch the tip (V1 unchanged)
+    let mut old = chain(&rules(None, json!({ "finalityMembers": list })));
+    let b = base(&mut old);
+    let up = grow(&mut old, &b[1], 5);
+    let f3 = add_by(&mut old, &b[1], None, &acct(2).address).unwrap();
+    assert!(old.finality(&f3, &sigs(&f3)));
+    assert_eq!(old.tip, f3);
+    let _ = up;
 }
 
 // ---------------------------------------------------------------- pool and candidate

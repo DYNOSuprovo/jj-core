@@ -52,9 +52,10 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   `rules.json` there.
 - The node mines by default; `--mine 0` turns mining off. `--reward <address>` sets where block rewards go.
 - More nodes join with `--peers http://127.0.0.1:7801` and the same `--network`.
-- `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule. From `finalityV2Height` on a node never switches to a
-  chain that does not contain its highest final block, and while there is no v2 finality yet never to one that forks more than
-  `finalityEpochBlocks` (E) blocks below its tip. Use the flag only as a deliberate operator decision, for example to follow a
+- `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule. From `finalityV2Height` on a node never switches
+  below max(its highest final block, tip - `finalityEpochBlocks`): the other chain must contain that final block and share the
+  block E below the tip. After a partition longer than E, a node whose side did not finalize therefore does not follow the
+  other side's chain by itself. Use the flag only as a deliberate operator decision, for example to follow a
   chain chosen after a CONFLICTING FINALITY halt; it applies to that node only and is not a consensus rule.
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
 - For the other options, see the header of [`src/node.rs`](src/node.rs).
