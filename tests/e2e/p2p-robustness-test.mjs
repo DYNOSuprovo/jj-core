@@ -46,7 +46,9 @@ const status = async (url, options = {}) => { try { const r = await fetch(url, {
 const post = async (url, body, timeout = 10000) => { try { const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeout) }); return { code: r.status, ...(await r.json()) }; } catch (e) { return { code: 0, hata: String(e) }; } };
 const until = async (cond, ms, step = 300) => { const t = Date.now(); while (Date.now() - t < ms) { if (await cond()) return Date.now() - t; await sleep(step); } return -1; };
 const dirOf = (port) => join(temp, 'd' + port);
-const start = (port, options) => { mkdirSync(dirOf(port), { recursive: true }); const p = spawn(NODE, ['--port', String(port), '--name', 'n' + port, '--data', dirOf(port), '--difficulty', '8', ...options], { stdio: 'ignore' }); procs.set(port, p); return p; };
+// Nodes run with --p2p-encryption off: the fake peers below (liar, eclipse attacker, sentinels) speak plain HTTP like an old node,
+// and this suite tests plain peer handling. The Noise transport has its own suite (p2p-encryption-test.mjs).
+const start = (port, options) => { mkdirSync(dirOf(port), { recursive: true }); const p = spawn(NODE, ['--port', String(port), '--name', 'n' + port, '--data', dirOf(port), '--difficulty', '8', '--p2p-encryption', 'off', ...options], { stdio: 'ignore' }); procs.set(port, p); return p; };
 const stop = async (port) => { procs.get(port)?.kill(); procs.delete(port); await sleep(700); };
 const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
 const tip = (port) => get(u(port) + '/tip');

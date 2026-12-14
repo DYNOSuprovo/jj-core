@@ -1,0 +1,43 @@
+# Dependencies added on purpose
+
+Every dependency added to `Cargo.toml` for a design-gap change is listed here: name, exact version, license, why it is
+needed, and what is known about its review status. Versions are pinned in `Cargo.toml` (`=x.y.z`) and by `Cargo.lock`.
+
+## snow `=0.10.3`
+
+- **License:** Apache-2.0 OR MIT.
+- **Repository:** https://github.com/mcginty/snow. MSRV 1.87.
+- **Why:** node-to-node encrypted and authenticated transport, design gap 3d. See `core-notlar/NOISE-DESIGN.md`,
+  `src/p2p.rs` and PROTOCOL.md "Node-to-node transport (Noise)". We do not write our own handshake or AEAD framing.
+- **Used for:** one pattern only, `Noise_XX_25519_ChaChaPoly_SHA256`. There is no negotiation; `src/p2p.rs` parses only that
+  name.
+- **Features:** `default-features = false`, then `std`, `use-curve25519`, `use-chacha20poly1305`, `use-sha2`,
+  `use-getrandom`. No `ring` backend, and none of the experimental primitives (P-256, XChaCha, BLAKE3).
+- **Crates this brings into the build:**
+  - `chacha20poly1305` 0.11.0, `chacha20` 0.10.2, `poly1305` 0.9.1 (RustCrypto);
+  - `curve25519-dalek` 5.1.0;
+  - `sha2` 0.11.3;
+  - `getrandom` 0.4.3;
+  - their RustCrypto support crates.
+
+  Cargo.lock also lists snow's optional dependencies (`ring`, `p256`, `blake2`, `blake3`), because a
+  lockfile resolves every feature. They are not compiled with the feature set above.
+- **Review status, as found on 2026-12-15:**
+  - **Not stated as audited for the version we pin.** The README shipped inside the 0.10.3 crate says: "This library has not
+    received any formal audit."
+  - The current README on GitHub says snow "has received one security audit by Trail of Bits, finding only a few minor
+    issues". It does not say which version was audited, and the release notes do not mention it.
+  - Security releases: 0.9.5 (GHSA-7g9j-g5jg-3vv3, a decryption logic flaw in `TransportState`), 0.10.2
+    (GHSA-hxgq-9wwm-g797) and 0.10.3 (GHSA-5396-6p4r-5hxg and GHSA-wgf2-rcv2-vhhr, low-severity correctness issues).
+  - We make no audit claim for snow, nor for the primitive crates at these versions.
+- **What we do about it:**
+  - one fixed pattern and suite;
+  - our own tests run the published Noise test vector for this suite (`tests/vectors/noise_xx_25519_chachapoly_sha256.json`,
+    taken from the cacophony vectors shipped with snow 0.10.3) plus handshake, binding, framing and downgrade tests
+    (`tests/p2p_noise.rs`);
+  - a fuzz target for the frame and handshake parser (`fuzz/fuzz_targets/p2p_frames.rs`);
+  - the identity binding, pinning and downgrade logic are ours, in `src/p2p.rs`;
+  - watch the snow security advisories, and update deliberately: change the pin, re-run the vector test.
+- **Alternative considered:** rustls (TLS 1.3, mutual authentication with self-signed Ed25519 certificates and a pinning
+  verifier). There is an audit report in its repository, but it is much heavier (X.509, `ring` or `aws-lc-rs`). Not chosen;
+  see the design note.

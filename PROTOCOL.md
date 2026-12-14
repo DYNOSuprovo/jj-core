@@ -71,6 +71,8 @@ then every `kanit`, each in array order. The forms are exact (no other fields; e
 | `jj-zarf` | HKDF label of the envelope key |
 | `jj-mail\|{}` | mail tag input |
 | `jj-mesaj\|{}\|{}` | message tag input |
+| `JJ noise static\n{}\n{}` | node-to-node transport: the node identity signs (network root, Noise static public key hex) |
+| `jj-noise/1\|{}` | node-to-node transport: Noise prologue (network root); also the HTTP Upgrade token `jj-noise/1` |
 
 ## Work-stamp inputs
 
@@ -136,6 +138,8 @@ envelopes never enter the chain. A wallet older than format 1 cannot open a padd
 | `zincir.jsonl` | chain |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
+| `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
+| `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
 | `kimlik.json` | node identity key |
 | `hizmet.jsonl` | sites, mailboxes, mail, binds |
 | `zarflar.jsonl` | message envelopes |
@@ -285,6 +289,8 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `kova` | bucket |
 | `kural` | rules |
 | `kutu` | mailbox |
+| `id` | node-to-node transport binding: the node identity address |
+| `sig` | node-to-node transport binding: the identity's signature over the Noise static key |
 | `mailEtiketi` | mail tag |
 | `maili` | the mail |
 | `mailler` | mails |
@@ -382,6 +388,12 @@ at startup and leaves the old file in place:
 | `deneyiciler` | probers |
 | `ag` | network |
 
+Rules keys that are not consensus parameters:
+
+| Key | Meaning |
+|---|---|
+| `p2pEncryption` | default node-to-node transport mode (`off`, `prefer`, `require`); written as `require` by a new network |
+
 ## Peer selection
 
 Node settings only; no consensus effect (`src/peers.rs`).
@@ -400,6 +412,54 @@ Node settings only; no consensus effect (`src/peers.rs`).
 - **Warnings.** `/status` has `peerWarnings` (absent when empty), and the log has `PEER WARNING`, when no new block has arrived
   for `--stall-warn <s>` (default: 30 block times, at least 10 min), or when 2 or more outgoing peers are all in one group.
 - `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no seeds, no announcements.
+
+## Node-to-node transport (Noise)
+
+Transport only; no consensus effect (`src/p2p.rs`, design note `core-notlar/NOISE-DESIGN.md`).
+
+- **Pattern.** `Noise_XX_25519_ChaChaPoly_SHA256` (snow 0.10.3) and nothing else: no negotiation. Prologue
+  `jj-noise/1|<network root hash>`, so nodes of different networks fail the handshake.
+- **Upgrade on the same port.**
+  - The initiator sends `GET /p2p HTTP/1.1` with `Connection: Upgrade` and `Upgrade: jj-noise/1`.
+  - A node with encryption answers `101 Switching Protocols` (same Upgrade header), and the handshake follows on that socket.
+  - An older node, or one run with `--p2p-encryption off`, answers 404 on its main port and 403 on its public port. A node
+    still opening answers 503, which is not taken as "old".
+  - `/p2p` works on the public port; the wallet gateway port never upgrades.
+- **Binding.** The identity (`kimlik.json`) signs `JJ noise static\n<root>\n<static public key hex>`. `{ "id", "sig" }` is the
+  payload of handshake messages 2 and 3, at most 512 bytes. It is checked against the static key the handshake proved, so a
+  copied binding or one for another network is refused.
+- **Frames.** Every frame is a 2-byte big-endian length plus its bytes:
+  - at most 65,535 bytes per frame;
+  - handshake messages at most 1,024 bytes, and the whole handshake within 5 s;
+  - after the handshake, one plain HTTP/1.0 request, then its response, each as data frames (at most 65,519 plaintext
+    bytes each) ended by an empty frame;
+  - request at most 10 MB, response at most 32 MB;
+  - both sides rekey (Noise REKEY) every 64 frames in each direction;
+  - one request per connection, as with plain HTTP.
+- **Modes.** `--p2p-encryption off|prefer|require`; otherwise the rules key `p2pEncryption`; otherwise `prefer`.
+  - A network created by this binary writes `"p2pEncryption": "require"` into its rules. Test networks are created that way.
+  - `prefer` exists only for the legacy network, whose rules predate the key, during migration.
+  - A `--p2p-encryption` value weaker than the rules is allowed (tests, rollback) but logged as `P2P ENCRYPTION WEAKENED`.
+  - `off`: plain only, and `/p2p` is answered like an old node.
+  - `prefer`: an old peer (it answered 4xx to `/p2p`) is used in plain and remembered as plain for 1 hour.
+    **Known weakness:** under `prefer`, an active attacker who answers 404 in place of a peer this node has never completed a
+    handshake with gets plain HTTP to it. Once a handshake has succeeded, the peer is pinned and a 404 from it is refused
+    (`downgrade`).
+  - `require`: an old peer is refused, and dropped from the peer list. A plain request is served as a client (reads, wallet
+    POSTs), but its `kimden` never makes it a peer.
+  - In every mode, a handshake that starts but fails never falls back to plain.
+- **Pins.** After a handshake the node pins URL -> identity and identity -> static key in `peer-ids.json`, which survives
+  restarts. `--peers <identity>@http://host:port` pins up front.
+  - A known identity showing another static key is refused (`static-key-changed`). Another identity at a pinned URL is
+    refused (`identity-mismatch`). Both are logged as `P2P REFUSED`.
+  - A pin with no successful contact for 30 days is forgotten.
+  - **No key rotation in v1.** A node that loses `noise-key.json` gets a new static key, and its peers refuse it until they
+    delete its entries from their `peer-ids.json`, or until 30 days pass.
+- **Plain on purpose.**
+  - The wallet gateway port and every browser or wallet request, which are clients, not peers.
+  - The network check, a client-style plain `GET /rules`, because a node of another network cannot complete our handshake.
+  - The `/rules` and `/time` reads while a node is still starting.
+- **`/status` `p2p`.** `{ mode, encrypted, plain, refused }`: counts of encrypted requests, plain fallbacks and refusals.
 
 ## Block size
 

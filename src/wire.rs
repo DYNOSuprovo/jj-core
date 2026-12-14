@@ -46,6 +46,8 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("jj-zarf", "HKDF label of the envelope key"),
     ("jj-mail|{}", "mail tag input"),
     ("jj-mesaj|{}|{}", "message tag input"),
+    ("JJ noise static\n{}\n{}", "node-to-node transport: the node identity signs (network root, Noise static public key hex)"),
+    ("jj-noise/1|{}", "node-to-node transport: Noise prologue (network root); also the HTTP Upgrade token jj-noise/1"),
 ];
 
 /// Work-stamp inputs (anti-spam proof of work over these texts; nodes recompute them).
@@ -171,6 +173,8 @@ pub const DATA_FIELDS: &[(&str, &str)] = &[
     ("kova", "bucket"),
     ("kural", "rules"),
     ("kutu", "mailbox"),
+    ("id", "node-to-node transport binding: the node identity address"),
+    ("sig", "node-to-node transport binding: the identity's signature over the Noise static key"),
     ("mailEtiketi", "mail tag"),
     ("maili", "the mail"),
     ("mailler", "mails"),
@@ -258,6 +262,8 @@ pub const DATA_FILES: &[(&str, &str)] = &[
     ("cuzdan.json", "keystore"), ("cuzdan-parola-unutuldu.json", "old keystore kept after a restore"), ("deneyici.json", "prober key"),
     ("bekci.json", "supervisor config"), ("bekci.txt", "supervisor log"), ("kazici.txt", "mining node log"), ("zincir", "default data directory of the node"),
     ("oy-kaydi.jsonl", "finality v2 vote log: every vote the node signed, fsynced before it is sent"),
+    ("noise-key.json", "node-to-node transport: the node's Noise static key ({ secret })"),
+    ("peer-ids.json", "node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact)"),
 ];
 
 /// Supervisor config (`bekci.json`): keys and placeholders.

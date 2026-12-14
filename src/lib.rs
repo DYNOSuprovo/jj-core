@@ -6,6 +6,7 @@ pub mod wallet;
 pub mod wallet_cli;
 pub mod prober;
 pub mod node;
+pub mod p2p;
 pub mod peers;
 pub mod services;
 pub mod wire;

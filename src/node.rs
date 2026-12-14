@@ -10,6 +10,8 @@
 //!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
 //!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
 //!        [--mail-envelope-max bytes] [--message-envelope-max bytes] (largest encrypted mail / message body taken; node settings)
+//!        [--p2p-encryption off|prefer|require] (node-to-node Noise transport, p2p.rs; default from the rules, "require" on networks
+//!        created by this binary; "off" behaves like an old node) — a --peers entry may pin an identity: <identity>@http://host:port
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
 //!        peer selection (peers.rs): [--seeds url,...] [--min-outgoing 8] [--max-outgoing 16] [--max-incoming 16] [--peer-groups 0]
 //!        (one discovered outgoing peer per /16 or /32 group unless 0) [--peer-drop s] (drop a silent found peer, default 600) [--stall-warn s]
@@ -254,17 +256,35 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
     }
 }
 /// sends a request to `http://host:port/path`; returns (status code, body)
-fn http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> {
+fn http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> { http_via(method, url, body, duration_ms, true) }
+/// `noise`: false only for the network check (a client-style read of a peer's public /rules, which must work even when the
+/// Noise prologue, which carries the network, cannot match)
+fn http_via(method: &str, url: &str, body: Option<&str>, duration_ms: u64, noise: bool) -> Option<(u16, Vec<u8>)> {
     let remaining = url.strip_prefix("http://")?;
     let (server, path_) = match remaining.find('/') { Some(i) => (&remaining[..i], &remaining[i..]), None => (remaining, "/") };
     let address = server.to_socket_addrs().ok()?.next()?;
     if PUBLIC_MODE.load(Ordering::SeqCst) && private_address(&address.ip()) && !trusted(url) { return None; }      // announced address points into the internal network: not followed
     let duration = Duration::from_millis(duration_ms);
+    let g = body.unwrap_or("");
+    let request = format!("{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", method, path_, server, g.len(), g);
+    // node-to-node transport (p2p.rs): the /p2p upgrade first; plain HTTP only for an old peer and only where the rules allow it
+    if let Some(ctx) = crate::p2p::context().filter(|_| noise) {
+        let base = format!("http://{}", server);
+        if ctx.pins.lock().unwrap().plan(&base, ctx.mode, local_time()) == crate::p2p::Plan::Noise {
+            match crate::p2p::request(ctx, &address, server, &base, request.as_bytes(), duration) {
+                crate::p2p::Outcome::Response(r) => {
+                    OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
+                    INCOMING.fetch_add(r.len() as u64, Ordering::Relaxed);
+                    return parse_response(&r);
+                }
+                crate::p2p::Outcome::Refused => return None,
+                crate::p2p::Outcome::Plain => {}
+            }
+        }
+    }
     let mut b = TcpStream::connect_timeout(&address, duration).ok()?;
     b.set_read_timeout(Some(duration)).ok()?;
     b.set_write_timeout(Some(duration)).ok()?;
-    let g = body.unwrap_or("");
-    let request = format!("{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", method, path_, server, g.len(), g);
     b.write_all(request.as_bytes()).ok()?;
     OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
     // response: total time limit (twice the requested duration) and 32 MB limit. A server that trickles or never ends the response cannot hold the thread.
@@ -274,6 +294,10 @@ fn http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option
         match b.read(&mut part) { Ok(0) => break, Ok(n) => response.extend_from_slice(&part[..n]), Err(_) => return None }
     }
     INCOMING.fetch_add(response.len() as u64, Ordering::Relaxed);
+    parse_response(&response)
+}
+/// status and body of a raw HTTP response
+fn parse_response(response: &[u8]) -> Option<(u16, Vec<u8>)> {
     let separator = response.windows(4).position(|w| w == b"\r\n\r\n")?;
     let start = String::from_utf8_lossy(&response[..separator]).to_string();
     let code_: u16 = start.split_whitespace().nth(1)?.parse().ok()?;
@@ -284,6 +308,11 @@ fn http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option
 const HTTP_RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
 fn get_json(url: &str, duration_ms: u64) -> Option<Value> {
     let (code_, body) = http("GET", url, None, duration_ms)?;
+    if (200..300).contains(&code_) { serde_json::from_slice(&body).ok() } else { None }
+}
+/// GET of public JSON as a plain client (see http_via)
+fn get_json_plain(url: &str, duration_ms: u64) -> Option<Value> {
+    let (code_, body) = http_via("GET", url, None, duration_ms, false)?;
     if (200..300).contains(&code_) { serde_json::from_slice(&body).ok() } else { None }
 }
 fn get_binary(url: &str, duration_ms: u64) -> Option<Vec<u8>> {
@@ -327,7 +356,7 @@ fn wait_page(header: &str, description: &str) -> Reply {
 /// BindHeld(name, JJ address, time): whether the node holds exactly that binding (already verified)
 enum Query { BlockKnown(String), StateKnown(String), BindFresh(String, String, i64), TombFresh(String, i64), BindHeld(String, String, i64) }
 enum Event {
-    Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, response: mpsc::Sender<Reply> },
+    Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, plain_net: bool, response: mpsc::Sender<Reply> },
     Block { block: Value, sender: Option<String>, propagate: bool, response: Option<mpsc::Sender<Option<String>>> },
     Sig { hash_: String, address: String, sig: String, sender: Option<String> },
     Query { what: Query, response: mpsc::Sender<bool> },
@@ -355,12 +384,13 @@ fn ask(main_: &mpsc::Sender<Event>, what: Query) -> bool {
     main_.send(Event::Query { what, response: g }).is_ok() && a.recv().unwrap_or(false)
 }
 /// Hands a request to the node. If files of a site manifest are missing (internal code 599), downloads them from the node that sent the manifest, hands them to the node and retries.
-fn make_request(main_: &mpsc::Sender<Event>, method: &str, path_: &str, body: Vec<u8>) -> Option<Reply> { make_request_from(main_, method, path_, body, None) }
+fn make_request(main_: &mpsc::Sender<Event>, method: &str, path_: &str, body: Vec<u8>) -> Option<Reply> { make_request_from(main_, method, path_, body, None, false) }
 /// who: sender's address if the request came via the public port (for limits and the RandomX penalty); None for internal requests
-fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, body: Vec<u8>, who: Option<std::net::IpAddr>) -> Option<Reply> {
+/// plain_net: the request came over a plain (unencrypted) network connection; under "require" its sender is a client, not a peer
+fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, body: Vec<u8>, who: Option<std::net::IpAddr>, plain_net: bool) -> Option<Reply> {
     for kind in 0..2 {
         let (g, a) = mpsc::channel();
-        main_.send(Event::Request { method: method.into(), path_: path_.into(), body: body.clone(), who, response: g }).ok()?;
+        main_.send(Event::Request { method: method.into(), path_: path_.into(), body: body.clone(), who, plain_net, response: g }).ok()?;
         let y = a.recv().ok()?;
         if y.code_ != 599 { return Some(y); }
         if kind == 1 { break; }
@@ -513,6 +543,8 @@ struct Node {
     /// slot for syncs started by a block pushed from outside (internal syncing does not wait for it) and the RandomX budget (window start, count)
     busy_public: Arc<AtomicBool>, rx_window: (Instant, u32),
     /// public-port address of the request being handled now; under RandomX, senders of fake proof of work (penalty expiry) and senders of valid blocks
+    /// the request being handled came over a plain network connection (p2p.rs: under "require" its sender never becomes a peer)
+    request_plain: bool,
     request_from: Option<std::net::IpAddr>, rx_penalty: HashMap<std::net::IpAddr, Instant>, rx_good: HashSet<std::net::IpAddr>,
     /// finality v2: every vote this node signed (vote log plus its own votes found on chain), the state of the vote log (Err: broken,
     /// the node does not vote), the halt reason after conflicting finals, votes seen per voter (to build evidence), and whether
@@ -1163,7 +1195,9 @@ impl Node {
         let b: Value = if outbox { match serde_json::from_slice(body) { Ok(b) => b, Err(_) if body.is_empty() => json!({}), Err(_) => return error("broken") } } else { Value::Null };
         let sender = b["kimden"].as_str().map(String::from);
         let sender = sender.as_deref();
-        if let Some(k) = sender { self.add_candidate(k); }
+        // under "require" a sender on a plain connection is served as a client, never taken as a peer
+        let client_only = self.request_plain && crate::p2p::context().map(|c| c.mode == crate::p2p::Mode::Require).unwrap_or(false);
+        if let Some(k) = sender { if !client_only { self.add_candidate(k); } }
         match (outbox, path_) {
             (_, "/tip") => j(200, json!({ "tepe": self.z.tip, "yukseklik": height_ })),
             (_, "/rules") => j(200, self.rules.clone()),
@@ -1191,7 +1225,7 @@ impl Node {
                     "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
                     "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
                     "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock.diff,
-                    "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
+                    "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "p2p": crate::p2p::context().map(|c| c.status()), "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
                 if !self.peer_warnings.is_empty() { st["peerWarnings"] = json!(self.peer_warnings); }          // only while there is something to warn about
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
@@ -1524,14 +1558,34 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
     let _ = b.set_read_timeout(Some(Duration::from_secs(if public { 5 } else { 10 })));
     let _ = b.set_write_timeout(Some(Duration::from_secs(if public { 10 } else { 60 })));
     let who = if public { b.peer_addr().ok().map(|a| public_key_of(&a.ip())) } else { None };
+    if serve_http(&mut b, &main_, gateway, public, clock_offset, &ready, &bridge, who, true, !gateway) { serve_noise(b, &main_, public, clock_offset, &ready, &bridge, who); }
+}
+/// The node-to-node side of the /p2p upgrade (p2p.rs): 101, the Noise XX handshake as responder, then one tunnelled HTTP request
+/// handled exactly like a plain one, and its response, encrypted.
+fn serve_noise(mut b: TcpStream, main_: &mpsc::Sender<Event>, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>) {
+    let Some(ctx) = crate::p2p::context() else { return };
+    if b.write_all(crate::p2p::UPGRADE_RESPONSE.as_bytes()).is_err() { return; }
+    let _ = b.set_read_timeout(Some(crate::p2p::HANDSHAKE_TIMEOUT));
+    let mut ch = match crate::p2p::respond(&mut b, &ctx.local) { Ok((ch, _)) => ch, Err(_) => { ctx.refused.fetch_add(1, Ordering::Relaxed); return; } };
+    let limit = Duration::from_secs(if public { 20 } else { 60 });
+    let _ = b.set_read_timeout(Some(limit));
+    let inner = match ch.recv_message(&mut b, crate::p2p::REQUEST_LIMIT, Instant::now() + limit) { Ok(x) => x, Err(_) => return };
+    let mut d = crate::p2p::Duplex::new(inner);
+    serve_http(&mut d, main_, false, public, clock_offset, ready, bridge, who, false, false);
+    if ch.send_message(&mut b, &d.output).is_ok() { ctx.encrypted.fetch_add(1, Ordering::Relaxed); }
+}
+/// Reads one HTTP request from `b` and writes the response. Returns true, having written nothing, when the request is a
+/// node-to-node /p2p upgrade the caller must take over (only with `allow_upgrade`).
+#[allow(clippy::too_many_arguments)]
+fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>, plain_net: bool, allow_upgrade: bool) -> bool {
     let started = std::time::Instant::now(); let skip_ = |t: &std::time::Instant| public && t.elapsed() > Duration::from_secs(20);      // on the public port, a connection writing slowly is dropped after 20 seconds
     const HEADER_LIMIT: usize = 16384;      // the whole header block, its closing blank line included
     let (mut buffer, mut read_bytes) = (Vec::<u8>::new(), [0u8; 16384]);
     let start_end = loop {
-        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") { if i + 4 > HEADER_LIMIT { return; } break i; }
+        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") { if i + 4 > HEADER_LIMIT { return false; } break i; }
         // no end of the header block within the limit: it cannot end inside the limit any more
-        if buffer.len() >= HEADER_LIMIT || skip_(&started) { return; }
-        match b.read(&mut read_bytes) { Ok(0) | Err(_) => return, Ok(n) => buffer.extend_from_slice(&read_bytes[..n]) }
+        if buffer.len() >= HEADER_LIMIT || skip_(&started) { return false; }
+        match b.read(&mut read_bytes) { Ok(0) | Err(_) => return false, Ok(n) => buffer.extend_from_slice(&read_bytes[..n]) }
     };
     let start = String::from_utf8_lossy(&buffer[..start_end]).to_string();
     let mut first_ = start.lines().next().unwrap_or("").split_whitespace();
@@ -1540,20 +1594,29 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
     let height: usize = header("content-length").and_then(|x| x.parse().ok()).unwrap_or(0);
     // the body limit is chosen by the path without its query string (request() routes "/tx?x" to /tx as well)
     let route = path_.split('?').next().unwrap_or("");
+    // node-to-node upgrade (p2p.rs): taken over by the caller unless this node runs with --p2p-encryption off, in which case
+    // /p2p is answered like on an old node (404, or 403 on the public port); while the node is opening, 503 (not "old node")
+    if allow_upgrade && method == "GET" && route == "/p2p" && header("upgrade").map(|u| u.eq_ignore_ascii_case(crate::p2p::UPGRADE)).unwrap_or(false) {
+        match crate::p2p::context() {
+            Some(c) if c.mode != crate::p2p::Mode::Off => return buffer.len() == start_end + 4,      // nothing may follow the upgrade request
+            Some(_) => {}
+            None => { let _ = b.write_all(b"HTTP/1.1 503 Status\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: 18\r\nconnection: close\r\n\r\n{\"hata\":\"opening\"}"); return false; }
+        }
+    }
     let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" || route == "/vote" || route == "/evidence" { 8192 } else { 256 * 1024 };
     // A browser page must never reach the faucet: browsers send Origin (and usually Referer) with a cross-site POST, even one
     // that needs no preflight (text/plain). Tools and tests call it without those headers.
     let from_browser = header("origin").is_some() || header("referer").is_some();
     let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if !gateway && path_.split('?').next() == Some("/pay") && from_browser { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
         let mut body = buffer[start_end + 4..].to_vec();
-        while body.len() < height { if skip_(&started) { return; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
+        while body.len() < height { if skip_(&started) { return false; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return false, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
         let result = if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
             else if method == "POST" && path_ == "/unbind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_unbind(&main_, &bridge, &v["bag_sil"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "POST" && path_ == "/bind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_bind(&main_, &bridge, &v["bag"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "GET" && path_.split('?').next() == Some("/metrics") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../metrics-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
             else if method == "GET" && path_.split('?').next() == Some("/bridge") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../bridge-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
-            else { make_request_from(&main_, &method, &path_, body, who) };
-        match result { Some(y) => y, None => return }
+            else { make_request_from(main_, &method, &path_, body, who, plain_net) };
+        match result { Some(y) => y, None => return false }
     };
     let mut start = format!("HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n", reply.code_, if reply.code_ == 200 { "OK" } else { "Status" }, reply.kind, reply.body.len());
     for (name, value) in &reply.extra { start.push_str(&format!("{}: {}\r\n", name, value)); }
@@ -1561,6 +1624,7 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
     INCOMING.fetch_add((start_end + 4 + height) as u64, Ordering::Relaxed);
     OUTGOING.fetch_add((start.len() + reply.body.len()) as u64, Ordering::Relaxed);
     let _ = b.write_all(start.as_bytes()).and_then(|_| b.write_all(&reply.body));
+    false
 }
 
 /// Runs the node; does not return (runs until the process exits).
@@ -1568,7 +1632,9 @@ pub fn run(o: HashMap<String, String>) {
     let number = |name: &str, otherwise: i64| o.get(name).and_then(|x| x.parse::<f64>().ok()).map(|x| x as i64).unwrap_or(otherwise);
     let port = number("port", 7803) as u16;
     let name = o.get("name").cloned().unwrap_or_else(|| format!("r{}", port));
-    let peers: Vec<String> = o.get("peers").map(|e| e.split(',').filter(|x| !x.is_empty()).map(|x| x.trim_end_matches('/').to_string()).collect()).unwrap_or_default();
+    // --peers url,... ; an entry may pin the peer's identity: <identity address>@http://host:port (p2p.rs)
+    let peer_entries: Vec<(Option<String>, String)> = o.get("peers").map(|e| e.split(',').filter(|x| !x.is_empty()).map(|x| match x.split_once("@http://") { Some((id, rest)) => (Some(id.to_string()), format!("http://{}", rest.trim_end_matches('/'))), None => (None, x.trim_end_matches('/').to_string()) }).collect()).unwrap_or_default();
+    let peers: Vec<String> = peer_entries.iter().map(|(_, u)| u.clone()).collect();
     let self_addr = o.get("address").filter(|a| is_peer_address(a)).cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", port));
     let finality_height = Arc::new(AtomicI64::new(0));
     let difficulty = number("difficulty", 16);
@@ -1678,6 +1744,7 @@ pub fn run(o: HashMap<String, String>) {
             if !timed && o.contains_key("block-time") && !chain_file.as_ref().map(|d| d.exists()).unwrap_or(false) {
                 rules = json!({ "timedHeight": 1, "blockTime": (o["block-time"].parse::<f64>().unwrap_or(60.0) * 1000.0).round() as i64, "window": 20, "initialWork": 2f64.powi(difficulty as i32) as i64, "scoreHeight": 1 });
                 if number("fee-height", 0) != 0 { rules["feeHeight"] = number("fee-height", 0).into(); }
+                rules["p2pEncryption"] = "require".into();          // a network created by this binary never falls back to plain node-to-node HTTP (p2p.rs)
                 if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); }       // the network name is written into the new chain's rules (below: the root is bound to it)
                 // RandomX rule on a new chain (for test chains): --randomx-height N [--randomx-version 1|2] [--randomx-epoch] [--randomx-lag] [--randomx-initial-work]
                 if number("finality-v2-height", 0) != 0 { rules["finalityV2Height"] = number("finality-v2-height", 0).into(); }
@@ -1717,9 +1784,21 @@ pub fn run(o: HashMap<String, String>) {
         peer_set: peer_set.clone(), tip_seen: (String::new(), Instant::now()), stall_warn_ms, peer_warnings: Vec::new(), finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
-        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
+        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
         own_votes: Vec::new(), vote_log_ok: Ok(()), halted: None, seen_votes: HashMap::new(), warned_no_finality: false };
 
+    // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
+    {
+        let (mode, warning) = match crate::p2p::resolve_mode(o.get("p2p-encryption").map(|s| s.as_str()), &d.rules) { Ok(x) => x, Err(e) => { d.write_(&format!("P2P ENCRYPTION SETTING INVALID: {} (node not starting)", e)); std::process::exit(3); } };
+        if let Some(w) = warning { d.write_(&w); }
+        let secret = match crate::p2p::load_or_create_key(d.data.as_ref().map(|v| v.join("noise-key.json")).as_deref()) { Ok(k) => k, Err(e) => { d.write_(&format!("NOISE KEY: {} (node not starting)", e)); std::process::exit(3); } };
+        let (mut pins, broken) = crate::p2p::PinStore::load(d.data.as_ref().map(|v| v.join("peer-ids.json")), local_time());
+        if let Some(b) = broken { d.write_(&b); }
+        for (id, url) in &peer_entries { if let Some(id) = id { if is_address(id) { pins.pin_explicit(url, id, local_time()); } else { d.write_(&format!("--peers: '{}' is not an identity address; {} is not pinned", id, url)); } } }
+        let local = crate::p2p::Local::new(&d.identity, secret, &d.z.root);
+        d.write_(&format!("p2p encryption: {} ({})", mode.as_str(), crate::p2p::PATTERN));
+        crate::p2p::install(crate::p2p::Context { mode, local, pins: Mutex::new(pins), name: d.name.clone(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) });
+    }
     for w in bridge.warnings() { d.write_(&w); }
     // finality v2 depth rule override (operator decision only; see README): switch to any heavier chain, even below the last
     // final block or, without v2 finality, below tip - E
@@ -1799,9 +1878,17 @@ pub fn run(o: HashMap<String, String>) {
                 loop {
                     std::thread::sleep(Duration::from_secs(if first_ { 1 } else { 15 }));
                     first_ = false;
+                    // under "require" a peer that turned out to be a plain (old) node is dropped
+                    if let Some(ctx) = crate::p2p::context() {
+                        for e in ctx.pins.lock().unwrap().refused_plain() {
+                            let mut set = set0.lock().unwrap();
+                            if set.contains(&e) { set.remove(&e); *peers0.lock().unwrap() = set.all(); println!("{} {} PEER DROPPED (plain peer, p2p encryption required): {}", clock_text(), name0, e); }
+                        }
+                    }
                     let list: Vec<String> = peers0.lock().unwrap().clone();
                     for e in list {
-                        let k = match get_json(&format!("{}/rules", e), 2000) { Some(k) => k, None => continue };
+                        // a client-style plain read: a node of another network cannot complete our Noise handshake (the network is in the prologue)
+                        let k = match get_json_plain(&format!("{}/rules", e), 2000) { Some(k) => k, None => continue };
                         let its = k.get("network").and_then(|v| v.as_str()).unwrap_or("");
                         if its != my_network {
                             { let mut set = set0.lock().unwrap(); set.remove(&e); *peers0.lock().unwrap() = set.all(); }
@@ -2019,7 +2106,7 @@ pub fn run(o: HashMap<String, String>) {
     let cleanup_interval = Duration::from_secs(if number("cleanup-interval", 0) != 0 { number("cleanup-interval", 0) as u64 } else { 300 });
     loop {
         match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(Event::Request { method, path_, body, who, response }) => { d.request_from = who; let y = d.request(&method, &path_, &body); d.request_from = None; let _ = response.send(y); }
+            Ok(Event::Request { method, path_, body, who, plain_net, response }) => { d.request_from = who; d.request_plain = plain_net; let y = d.request(&method, &path_, &body); d.request_from = None; d.request_plain = false; let _ = response.send(y); }
             Ok(Event::Block { block, sender, propagate, response }) => { let r = d.block_arrived(&block, sender.as_deref(), propagate); if let Some(c) = response { let _ = c.send(r); } }
             Ok(Event::Sig { hash_, address, sig, sender }) => d.add_sig(&hash_, &address, &sig, sender.as_deref()),
             Ok(Event::Query { what, response }) => { let _ = response.send(match what {
