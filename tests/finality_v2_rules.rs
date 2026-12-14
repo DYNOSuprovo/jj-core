@@ -207,14 +207,18 @@ fn epoch_length_must_exceed_the_state_depth_once_finality_v2_is_set() {
     assert!(ok(json!({ "finalityV2Height": 100 })).is_ok(), "720 > 300, 1440 >= 720");
     assert!(ok(json!({ "finalityV2Height": 100, "stateDepth": 720 })).is_err(), "E = stateDepth");
     assert!(ok(json!({ "finalityV2Height": 100, "stateDepth": 719 })).is_ok());
-    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityEpochBlocks": 300 } }] })).is_err());
-    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityEpochBlocks": 301 } }] })).is_ok());
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalityEpochBlocks": 300 } }] })).is_err());
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalityEpochBlocks": 301 } }] })).is_ok());
+    // E and K cannot change after finalityV2Height - 1 (epochs are numbered from the start block on)
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityEpochBlocks": 800 } }] })).is_err());
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalitySpanEpochs": 4 } }] })).is_err());
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityEpochBlocks": 720 } }] })).is_ok(), "the same value is no change");
     assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityInactivityBlocks": 719 } }] })).is_err(), "L < E");
     assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityInactivityBlocks": 720 } }] })).is_ok(), "L = E");
-    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityEpochBlocks": 2000 } }] })).is_err(), "E raised above L");
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalityEpochBlocks": 2000 } }] })).is_err(), "E raised above L");
     assert!(ok(json!({ "finalityV2Height": 1 })).is_err(), "start block would be height 0");
-    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalitySpanEpochs": 1 } }] })).is_err(), "K >= 2");
-    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalitySpanEpochs": 2 } }] })).is_ok());
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalitySpanEpochs": 1 } }] })).is_err(), "K >= 2");
+    assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalitySpanEpochs": 2 } }] })).is_ok());
     assert!(ok(json!({ "params": [{ "height": 500, "values": { "finalitySpanEpochs": 1 } }] })).is_ok(), "not checked without finalityV2Height");
 }
 
@@ -412,7 +416,9 @@ fn justification_and_finality_need_more_than_two_thirds_and_a_direct_child() {
     assert!(st[4].is_justified(&b(3)) && !st[4].is_final(&b(1)), "a link to a grandchild does not finalize");
     assert!(st[5].is_final(&b(3)) && st[5].is_justified(&b(4)) && !st[5].is_final(&b(4)));
     assert_eq!(st[5].finals(), vec![b(0), b(3)]);
-    assert_eq!((st[5].f1(3), st[5].f2(3), st[5].f1(2), st[5].f2(7)), (b(3), b(0), b(0), b(0)));
+    // F1 as the rules use it: the last final at or below a height above the highest final (the window keeps only what lies
+    // at or above the highest final, see `oy-final`); before 3 was final, F1(2) was the start block
+    assert_eq!((st[5].f1(3), st[5].f1(7), st[4].f1(2)), (b(3), b(3), b(0)));
     assert_eq!(st[5].last_finality_block(), 5);
 }
 
@@ -499,8 +505,14 @@ fn source_lower_bound() {
     let on = run(&tree, 9, &recs, &sets, &rules());
     assert!(on[5].is_final(&b(3)) && on[5].is_justified(&b(2)));
     assert!(!on[9].is_justified(&b(5)), "h_s 2 below h(F(t)) 3");
+    // In version 4 the window refuses it too: a source below the highest final is no longer a justified checkpoint of the
+    // window. The switch is shown in the version-3 mode, which keeps everything.
     let off = Rules { checks: Checks { source_bound: false, ..Checks::ALL }, ..rules() };
-    assert!(run(&tree, 9, &recs, &sets, &off)[6].is_justified(&b(5)), "the switch shows the rule is what refuses it");
+    assert!(!run(&tree, 9, &recs, &sets, &off)[9].is_justified(&b(5)), "version 4: the window alone refuses it");
+    let v3_off = Rules { checks: Checks { source_bound: false, ..Checks::V3 }, ..rules() };
+    assert!(run(&tree, 9, &recs, &sets, &v3_off)[6].is_justified(&b(5)), "the switch shows the rule is what refuses it");
+    let v3_on = Rules { checks: Checks::V3, ..rules() };
+    assert!(!run(&tree, 9, &recs, &sets, &v3_on)[9].is_justified(&b(5)));
 }
 
 #[test]

@@ -1,15 +1,24 @@
 //! Verifies a chain file (zincir.jsonl) from start to end and writes the resulting state as JSON.
-//! Usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty=16]
+//! Usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty=16] [--finality-v2-height H]
+//! `--finality-v2-height H` is a rehearsal: it sets `finalityV2Height` = H in the rules before loading (H may lie in the past),
+//! so every existing block is checked with finality v2 on from H; the output then has a `finalityV2` part (start block, the first
+//! epoch's members, highest justified and final).
 use jj_core::chain::{Config, Chain};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let rehearsal: Option<i64> = a.iter().position(|x| x == "--finality-v2-height").map(|i| {
+        let h = a.get(i + 1).and_then(|x| x.parse().ok()).unwrap_or_else(|| { eprintln!("--finality-v2-height needs a height"); std::process::exit(2) });
+        a.drain(i..i + 2);
+        h
+    });
     if a.len() < 4 { eprintln!("usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty]"); std::process::exit(2); }
     let difficulty: i64 = a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16);
-    let rules: Value = serde_json::from_str(&std::fs::read_to_string(&a[2]).expect("could not read rules")).expect("rules are broken");
+    let mut rules: Value = serde_json::from_str(&std::fs::read_to_string(&a[2]).expect("could not read rules")).expect("rules are broken");
+    if let Some(h) = rehearsal { rules["finalityV2Height"] = h.into(); }
     let mut config = Config::from_rules(&rules, difficulty);
     if let Err(e) = config.check_params() { eprintln!("rules invalid: {}", e); std::process::exit(2); }
     config.state_depth = Some(1_000_000_000);       // states are never pruned, so forks get verified too
@@ -24,11 +33,21 @@ fn main() {
     }
     let ms = t0.elapsed().as_millis();
     let d = z.state();
+    let kilit2 = z.finality_v2_tip().map(|f| json!({
+        "start": f.branch.start.height, "startHash": f.branch.start.hash, "members": f.sets.init.0.iter().collect::<Vec<_>>(),
+        "justified": f.branch.highest_justified().height, "final": f.branch.highest_final().height,
+    }));
     let output = json!({
         "tepe": z.tip, "yukseklik": z.height_[&z.tip], "toplamIs": z.work[&z.tip], "kabul": accept, "ret": ret,
         "arz": d.supply, "bakiye": d.balance, "sira": d.seq, "odulAdres": d.reward_address, "puan": jj_core::chain::all_scores(d, &z.config),
         "isimler": d.names.iter().map(|(k, v)| (k.clone(), json!({ "sahip": v.owner, "bitis": v.expiry }))).collect::<BTreeMap<_, _>>(),
     });
+    let mut output = output;
+    if rehearsal.is_some() { output["finalityV2"] = kilit2.unwrap_or(Value::Null); }
     std::fs::write(&a[3], serde_json::to_string(&output).unwrap()).expect("could not write output");
     println!("rust: {} blocks accepted, rejected {:?}, height {}, {} ms", accept, ret, z.height_[&z.tip], ms);
+    if let Some(f) = z.finality_v2_tip() {
+        println!("finality v2 rehearsal: start block {} ({}), first epoch members {}, highest justified {}, highest final {}",
+            f.branch.start.height, &f.branch.start.hash[..12.min(f.branch.start.hash.len())], f.sets.init.len(), f.branch.highest_justified().height, f.branch.highest_final().height);
+    }
 }

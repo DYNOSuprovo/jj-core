@@ -24,6 +24,12 @@ pub const TX_KINDS: &[(&str, &str)] = &[
     ("deneme", "probe result (written by a prober)"),
 ];
 
+/// Finality v2 record kinds (`tur` field of the records in a block's `oylar` field; from `finalityV2Height` on).
+pub const FINALITY_RECORD_KINDS: &[(&str, &str)] = &[
+    ("oy", "finality vote record (one signed vote)"),
+    ("kanit", "slashing evidence record (two signed votes of one member)"),
+];
+
 /// Work kinds a prober reports in a probe transaction (`is` field of a `deneme` transaction).
 pub const PROBE_WORK_KINDS: &[(&str, &str)] = &[("site", "site"), ("mail", "mail"), ("mesaj", "message"), ("isim", "name lookup")];
 
@@ -34,6 +40,7 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("JJ baglama\nisim: {}\nadres: {}\nzaman: {}", "name-bridge binding text, signed by an external wallet (Ethereum, Solana)"),
     ("JJ ag {}", "root hash input of a named network"),
     ("kilit|{}", "finality vote text, signed by a finality member"),
+    ("kilit2|{}|{}|{}|{}", "finality v2 vote text (target height, target hash, source height, source hash), signed by a member"),
     ("JJ RandomX tohum 0", "RandomX key of the first epoch"),
     ("jj posta kutusu", "HMAC label that derives a mailbox key from the seed"),
     ("jj-zarf", "HKDF label of the envelope key"),
@@ -118,6 +125,8 @@ pub const DATA_FIELDS: &[(&str, &str)] = &[
     ("ic", "inner"),
     ("icerik", "content"),
     ("imza", "signature"),
+    ("imza1", "signature of the first vote of a kanit record"),
+    ("imza2", "signature of the second vote of a kanit record"),
     ("imzalar", "signatures"),
     ("imzalayan", "signer"),
     ("imzaTamam", "signature valid"),
@@ -208,6 +217,10 @@ pub const DATA_FIELDS: &[(&str, &str)] = &[
     ("toplamUcret", "total fees"),
     ("trafik", "traffic"),
     ("tur", "kind"),
+    ("oy", "vote text of an oy record"),
+    ("oy1", "first vote text of a kanit record"),
+    ("oy2", "second vote text of a kanit record"),
+    ("oylar", "finality records of a block (oy and kanit), from finalityV2Height on; hashed as v"),
     ("tuz", "salt"),
     ("txler", "transactions"),
     ("ucret", "fee"),
