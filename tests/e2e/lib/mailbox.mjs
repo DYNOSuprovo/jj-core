@@ -1,7 +1,8 @@
 // JJ site and mail helpers for the end-to-end test suites. Node built-ins only.
 //   site manifest   : the owner signs the file list of a site ({ tur: 'site', sahip, surum, dosyalar }).
 //   mailbox         : an x25519 key derived from the wallet seed; its public key is announced in a signed manifest.
-//   mail / message  : JSON signed by the sender, sealed to the mailbox key (x25519 + HKDF-SHA256 "jj-zarf" + AES-256-GCM).
+//   mail / message  : JSON signed by the sender, sealed to the mailbox key (x25519 + HKDF-SHA256 "jj-zarf" + AES-256-GCM),
+//                     the plaintext padded to size buckets (format 1).
 // Signed/hashed texts, HKDF/HMAC labels and JSON keys are protocol bytes and keep their original spelling.
 //
 // Signed manifests keep the wire shape { govde, imza }.
@@ -14,20 +15,40 @@ const sigOk = (body, address, sig) => { if (typeof sig !== 'string' || !/^[0-9a-
 const signed = (w, body) => ({ govde: body, imza: sign(null, Buffer.from(body), w.privateKey).toString('hex') });
 
 // ---------------- envelope (sealed box)
-export function seal(text, mailboxPublicHex) {
+// Padding (format 1, same as src/wallet.rs): plaintext = 0xFF, 0x01, text length (u32 BE), text, zero bytes up to the bucket
+// (256 B, 1 KB, 4 KB, 16 KB, 64 KB, then 64 KB steps; never over `max`: mail 200,000, message 10,000). `unseal` also opens
+// the older unpadded form (the UTF-8 text itself).
+export const PAD_BUCKETS = [256, 1024, 4096, 16384, 65536], PAD_STEP = 65536, MAIL_ENVELOPE_MAX = 200000, MESSAGE_ENVELOPE_MAX = 10000;
+export function padText(text, max = MAIL_ENVELOPE_MAX) {
+  const t = Buffer.from(text, 'utf8'), need = 6 + t.length;
+  const size = Math.max(need, Math.min(max, PAD_BUCKETS.find((b) => b >= need) ?? Math.ceil(need / PAD_STEP) * PAD_STEP));
+  const p = Buffer.alloc(size);
+  p[0] = 0xff; p[1] = 1; p.writeUInt32BE(t.length, 2); t.copy(p, 6);
+  return p;
+}
+export function unpadText(p) {
+  if (p[0] !== 0xff) return new TextDecoder('utf-8', { fatal: true }).decode(p);
+  if (p.length < 6 || p[1] !== 1) throw new Error('padding format');
+  const end = 6 + p.readUInt32BE(2);
+  if (end > p.length || p.subarray(end).some((b) => b !== 0)) throw new Error('padding');
+  return new TextDecoder('utf-8', { fatal: true }).decode(p.subarray(6, end));
+}
+// sealBytes seals the plaintext as it is (older form, or a hand-made padded plaintext)
+export function sealBytes(plain, mailboxPublicHex) {
   const ephemeral = generateKeyPairSync('x25519');
   const secret = diffieHellman({ privateKey: ephemeral.privateKey, publicKey: publicKeyOf(mailboxPublicHex) });
   const key = Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), 'jj-zarf', 32));
   const iv = randomBytes(12), c = createCipheriv('aes-256-gcm', key, iv);
-  const content = Buffer.concat([c.update(text, 'utf8'), c.final()]);
+  const content = Buffer.concat([c.update(plain), c.final()]);
   return { gecici: ephemeral.publicKey.export({ type: 'spki', format: 'der' }).toString('hex'), iv: iv.toString('hex'), etiket: c.getAuthTag().toString('hex'), icerik: content.toString('hex') };
 }
+export const seal = (text, mailboxPublicHex, max = MAIL_ENVELOPE_MAX) => sealBytes(padText(text, max), mailboxPublicHex);
 export function unseal(z, mailboxPrivate) {
   const secret = diffieHellman({ privateKey: mailboxPrivate, publicKey: publicKeyOf(z.gecici) });
   const key = Buffer.from(hkdfSync('sha256', secret, Buffer.alloc(0), 'jj-zarf', 32));
   const d = createDecipheriv('aes-256-gcm', key, Buffer.from(z.iv, 'hex'));
   d.setAuthTag(Buffer.from(z.etiket, 'hex'));
-  return Buffer.concat([d.update(Buffer.from(z.icerik, 'hex')), d.final()]).toString('utf8');
+  return unpadText(Buffer.concat([d.update(Buffer.from(z.icerik, 'hex')), d.final()]));
 }
 
 // ---------------- site manifest

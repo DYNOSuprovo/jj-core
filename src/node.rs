@@ -8,6 +8,7 @@
 //!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block)
 //!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
 //!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
+//!        [--mail-envelope-max bytes] [--message-envelope-max bytes] (largest encrypted mail / message body taken; node settings)
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements)
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
 use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
@@ -36,6 +37,11 @@ static SITE_GRACE: AtomicI64 = AtomicI64::new(120);
 fn site_suspended() -> &'static Mutex<HashMap<String, (i64, bool, bool, i64)>> { static S: std::sync::OnceLock<Mutex<HashMap<String, (i64, bool, bool, i64)>>> = std::sync::OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }      // owner -> (height when the stake was first seen missing, logged as suspended?, missing right now?, first height of uninterrupted presence)
 const QUEUE_PER_SENDER: usize = 100;
 const ENVELOPE_LIMIT: usize = 200_000;
+// Largest encrypted body (icerik) taken for a mail and for a message, in characters (wallets write hex: two per byte).
+// Node settings (--mail-envelope-max / --message-envelope-max, in bytes), not consensus: envelopes never enter the chain, the
+// limit only bounds what this node stores and relays (see the padding note in wallet.rs). The defaults match the wallet's padding.
+static MAIL_ENVELOPE_CHARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2 * crate::wallet::MAIL_ENVELOPE_MAX);
+static MESSAGE_ENVELOPE_CHARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2 * crate::wallet::MESSAGE_ENVELOPE_MAX);
 const MAIL_BYTE_LIMIT: usize = 1_000_000_000;
 const PENDING_FILE_LIMIT: usize = 64 * 1024 * 1024;
 // files arriving with a signed site list wait in a separate pool: someone filling the unsigned pool with junk cannot block a real publish.
@@ -845,7 +851,7 @@ impl Node {
         Ok(())
     }
     fn put_mail(&mut self, tag: &str, envelope: &Value, time_: i64, sender: Option<&str>, from_disk: bool, stamp: Option<Value>) -> Result<(), &'static str> {
-        let content = match envelope["icerik"].as_str() { Some(i) if lower_hex(tag, 24) && i.encode_utf16().count() <= 400_000 => i, _ => return Err("invalid") };
+        let content = match envelope["icerik"].as_str() { Some(i) if lower_hex(tag, 24) && i.encode_utf16().count() <= MAIL_ENVELOPE_CHARS.load(Ordering::Relaxed) => i, _ => return Err("invalid") };
         if !from_disk && self.strict() {
             if !stamp_ok(&format!("mail|{}|{}", tag, sha(content)), stamp.as_ref(), MAIL_BITS) { return Err("stamp"); }
             if self.mail_bytes > MAIL_BYTE_LIMIT { return Err("full"); }
@@ -1248,7 +1254,7 @@ impl Node {
             }
             // ---- message relay: stores the encrypted envelope by its tag, serves it on request. Cannot read its content or who sent it.
             (true, "/envelope") => {
-                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= 20_000 && envelope_canonical(&b["zarf"]) => (e.to_string(), i), _ => return error("invalid") };
+                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= MESSAGE_ENVELOPE_CHARS.load(Ordering::Relaxed) && envelope_canonical(&b["zarf"]) => (e.to_string(), i), _ => return error("invalid") };
                 let env_key = envelope_key(&tag, &b["zarf"]);
                 if self.envelope_seen.contains(&env_key) { return ok_(); }                   // same envelope: stored once, propagated once
                 // an envelope from a peer carries the time it was first seen (so the one-week lifetime does not restart as it passes from node to node)
@@ -1494,6 +1500,8 @@ pub fn run(o: HashMap<String, String>) {
     let mine = o.get("mine").map(|k| k != "0").unwrap_or(true);
     let rate = number("rate", 3000).max(1) as u64;
     let clock_offset = number("clock-offset", 0);
+    if number("mail-envelope-max", 0) > 0 { MAIL_ENVELOPE_CHARS.store(2 * number("mail-envelope-max", 0) as usize, Ordering::Relaxed); }
+    if number("message-envelope-max", 0) > 0 { MESSAGE_ENVELOPE_CHARS.store(2 * number("message-envelope-max", 0) as usize, Ordering::Relaxed); }
     if number("queue-limit", 0) > 0 { QUEUE_LIMIT.store(number("queue-limit", 0) as usize, Ordering::Relaxed); }
     if number("site-grace", 0) > 0 { SITE_GRACE.store(number("site-grace", 0), Ordering::Relaxed); }
     let (main_, receiver) = mpsc::channel::<Event>();
@@ -1975,6 +1983,28 @@ pub fn run(o: HashMap<String, String>) {
             match d.block_arrived(&b, None, true) {
                 None => { d.mined += 1; d.write_(&format!("mined block {} {}", b["yukseklik"], &b["hash"].as_str().unwrap_or("")[..10])); }
                 Some(n) => d.write_(&format!("MINED BLOCK REJECTED: {} height {}", n, b["yukseklik"])),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::{self, Padding};
+    /// Padded envelopes (format 1) keep the four canonical fields, so the canonical-form check takes them unchanged; the
+    /// default node limits take the largest padded mail and message the wallet writes by default.
+    #[test]
+    fn padded_envelopes_pass_the_canonical_check_and_fit_the_limits() {
+        let (_, mailbox) = wallet::derive_mailbox(&[7u8; 64], 0);
+        for (padding, limit) in [(Padding::mail(), &MAIL_ENVELOPE_CHARS), (Padding::message(), &MESSAGE_ENVELOPE_CHARS)] {
+            for n in [0usize, 250, 251, 1018, 4090, 9_000, 9_994, 60_000, 199_994] {
+                if n + 6 > padding.max { continue; }
+                let z = wallet::seal_envelope_with(&"x".repeat(n), &mailbox, &padding).unwrap();
+                assert!(envelope_canonical(&z), "padded envelope of {n} bytes fails the canonical check");
+                let chars = z["icerik"].as_str().unwrap().len();
+                assert_eq!(chars, 2 * padding.padded_size(n));
+                assert!(chars <= limit.load(Ordering::Relaxed), "padded envelope of {n} bytes ({chars} chars) is over the node limit");
             }
         }
     }

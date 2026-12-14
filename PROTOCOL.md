@@ -80,6 +80,23 @@ then every `kanit`, each in array order. The forms are exact (no other fields; e
 | `mail\|{}\|{}` | mail stamp |
 | `zarf\|{}\|{}` | envelope stamp |
 
+## Envelope plaintext (padding)
+
+A mail or message envelope keeps its four fields (`gecici`, `iv`, `etiket`, `icerik`); no field marks the version. The
+version is the first byte of the encrypted plaintext, so only the recipient sees it:
+
+| Form | Plaintext |
+|---|---|
+| older (unpadded) | the UTF-8 text itself |
+| format 1 (padded) | `0xFF`, `0x01`, text length (u32 big-endian), the UTF-8 text, zero bytes up to the padded size |
+
+`0xFF` never starts UTF-8 text, so the two forms cannot be confused. The padded size is the smallest of 256 B, 1 KB, 4 KB,
+16 KB, 64 KB, then multiples of 64 KB, that holds the 6-byte header and the text, capped at the kind's envelope limit
+(mail 200,000 bytes, message 10,000 bytes). The opener refuses an unknown format byte, a length past the end, a non-zero
+padding byte and text that is not UTF-8; it does not check the bucket. Bucket sizes and the envelope limits are wallet and
+node settings (`wallet::Padding`, node `--mail-envelope-max` / `--message-envelope-max`), not consensus parameters:
+envelopes never enter the chain. A wallet older than format 1 cannot open a padded envelope.
+
 ## Wallet gateway (used by published pages)
 
 | Name | Meaning |
