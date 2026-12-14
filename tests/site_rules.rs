@@ -288,7 +288,7 @@ fn parse_percent_table() {
 }
 
 #[test]
-#[ignore = "known defect: parse_percent hands the two characters after '%' to u8::from_str_radix, which accepts a leading '+': \"%+1\" decodes to byte 0x01 instead of being refused"]
+// was a known defect (#18): u8::from_str_radix accepts a leading '+', so "%+1" decoded to byte 0x01
 fn parse_percent_rejects_a_sign_after_percent() {
     for i in ["%+1", "%+f", "a%+ab"] { assert_eq!(parse_percent(i), None, "{:?}", i); }
 }

@@ -70,8 +70,10 @@ pub fn write_address(inner: &str) -> Option<String> {
 /// jj1... -> 88-char on-chain address; None if invalid (one wrong character breaks the checksum)
 pub fn read_address(text: &str) -> Option<String> {
     let text = text.trim();
-    if text.len() > 90 || (text != text.to_lowercase() && text != text.to_uppercase()) { return None; }
-    let m = text.to_lowercase();
+    // BIP-173: only printable ASCII; case folding is ASCII-only (a non-ASCII letter such as U+212A KELVIN SIGN must not fold into the charset)
+    if text.len() > 90 || !text.bytes().all(|c| (33..=126).contains(&c)) { return None; }
+    if text != text.to_ascii_lowercase() && text != text.to_ascii_uppercase() { return None; }
+    let m = text.to_ascii_lowercase();
     let i = m.rfind('1')?;
     if i < 1 || i + 7 > m.len() { return None; }
     let prefix_ = &m[..i];
@@ -197,7 +199,12 @@ pub fn content_type(path_: &str) -> &'static str {
 pub fn parse_percent(s: &str) -> Option<String> {
     let (b, mut o, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
     while i < b.len() {
-        if b[i] == b'%' { o.push(u8::from_str_radix(s.get(i + 1..i + 3)?, 16).ok()?); i += 3; } else { o.push(b[i]); i += 1; }
+        if b[i] == b'%' {
+            // exactly two hex digits: from_str_radix alone would also take a sign ("%+1")
+            let h = s.get(i + 1..i + 3)?;
+            if !h.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+            o.push(u8::from_str_radix(h, 16).ok()?); i += 3;
+        } else { o.push(b[i]); i += 1; }
     }
     String::from_utf8(o).ok()
 }
