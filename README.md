@@ -52,6 +52,12 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   `rules.json` there.
 - The node mines by default; `--mine 0` turns mining off. `--reward <address>` sets where block rewards go.
 - More nodes join with `--peers http://127.0.0.1:7801` and the same `--network`.
+- Finality v2 (rules key `finalityV2Height`): a member node signs votes on its own, keeps every signed vote in
+  `oy-kaydi.jsonl` (written and fsynced before the vote is sent; with a broken log it does not vote), and gossips votes and
+  slashing evidence (`POST /vote`, `/evidence`). `/status` has a `finalityV2` part; `/confirmed` reports the highest "kilit"
+  block, and `/confirmed?h=<height>` the lock mark of one block (`open`, `kilit` or `recovery`). On CONFLICTING FINALITY the
+  node stops mining and signing and says so in its log and `/status`; the operator picks the chain to follow and restarts with
+  `--finality-checkpoint <a block hash on it>`. `--finality-v2-height h` sets the key on a new test chain.
 - `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule. From `finalityV2Height` on a node never switches
   below max(its highest final block, tip - `finalityEpochBlocks`): the other chain must contain that final block and share the
   block E below the tip, unless it contains that final block, has a higher final, and none of its finals above ours is

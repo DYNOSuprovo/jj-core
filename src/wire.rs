@@ -257,6 +257,7 @@ pub const DATA_FILES: &[(&str, &str)] = &[
     ("zarflar.jsonl", "message envelopes"), ("saat.json", "clock correction"), ("dosya", "site files (directory)"), ("kapi-anahtari.txt", "wallet gateway key"),
     ("cuzdan.json", "keystore"), ("cuzdan-parola-unutuldu.json", "old keystore kept after a restore"), ("deneyici.json", "prober key"),
     ("bekci.json", "supervisor config"), ("bekci.txt", "supervisor log"), ("kazici.txt", "mining node log"), ("zincir", "default data directory of the node"),
+    ("oy-kaydi.jsonl", "finality v2 vote log: every vote the node signed, fsynced before it is sent"),
 ];
 
 /// Supervisor config (`bekci.json`): keys and placeholders.

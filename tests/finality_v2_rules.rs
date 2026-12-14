@@ -626,3 +626,25 @@ fn conflicting_checkpoints() {
     assert!(conflicting(&tree, &cp(2, "x2"), &b(2)) && conflicting(&tree, &cp(2, "x2"), &b(3)));
     assert!(!conflicting(&tree, &cp(2, "x2"), &b(1)));
 }
+
+// ---------------------------------------------------------------- the node's vote log (part 4)
+
+#[test]
+fn vote_log_replay_refuses_a_conflicting_vote_after_a_restart() {
+    // before the restart the node voted (0 -> 5) and (5 -> 8); the log holds both lines
+    let (l1, l2) = (link(0, "b0", 5, "b5"), link(5, "b5", 8, "b8"));
+    let text = format!("{}\n{}\n\n", vote_log_line(&l1), vote_log_line(&l2));
+    let own = parse_vote_log(&text).expect("a good log");
+    assert_eq!(own, vec![l1.clone(), l2.clone()]);
+    // after the restart, the honest-vote rule against the replayed log:
+    assert_eq!(honest_vote(&own, &cp(8, "x8"), &cp(5, "b5")), None, "another block at a height already voted: a double vote");
+    assert_eq!(honest_vote(&own, &cp(7, "b7"), &cp(0, "b0")), None, "at or below the highest target voted");
+    assert_eq!(honest_vote(&own, &cp(12, "b12"), &cp(4, "b4")), None, "(4 -> 12) would surround (5 -> 8)");
+    assert_eq!(honest_vote(&own, &cp(9, "b9"), &cp(8, "b8")), Some(link(8, "b8", 9, "b9")), "the next honest vote");
+    // without the log the same node would sign the double vote: the log is what prevents it
+    assert!(honest_vote(&[], &cp(8, "x8"), &cp(5, "b5")).is_some());
+    // a broken log is reported with its line; the node then does not vote
+    assert_eq!(parse_vote_log(&format!("{}\n{{\"oy\":\"kilit2|x\"}}\n", vote_log_line(&l1))), Err(2));
+    assert_eq!(parse_vote_log("not json\n"), Err(1));
+    assert_eq!(parse_vote_log(""), Ok(vec![]));
+}

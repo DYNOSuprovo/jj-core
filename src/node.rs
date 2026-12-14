@@ -5,11 +5,14 @@
 //! Usage: node --port 7803 --data <dir> --peers http://127.0.0.1:7801,... [--name name] [--reward <address>] [--mine 0] [--difficulty 16] [--rate 3000]
 //!        [--faucet 1] (test faucet POST /pay, off by default) [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
 //!        [--allow-deep-reorg] (finality v2: lifts the depth rule, see README; off by default, an operator decision only)
+//!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block)
+//!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
 use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
 use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, tomb_decode, tomb_fresh, tomb_key_jj, BindState, BridgeConfig, TombBy, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
 use crate::randomx::{work_value, Light};
+use crate::finality as fin;
 use crate::chain::{name_end, name_taken, block_hash, block_hash_legacy, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -84,7 +87,7 @@ fn public_allowed(method: &str, full_path: &str) -> bool {
     match method {
         "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/bind-tombs" | "/peers" | "/pending" | "/finality-votes" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
             || ["/block/", "/bind/", "/name/", "/names/", "/seq/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
-        "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
+        "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/vote" | "/evidence" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
         _ => false,
     }
 }
@@ -437,8 +440,13 @@ struct Node {
     busy_public: Arc<AtomicBool>, rx_window: (Instant, u32),
     /// public-port address of the request being handled now; under RandomX, senders of fake proof of work (penalty expiry) and senders of valid blocks
     request_from: Option<std::net::IpAddr>, rx_penalty: HashMap<std::net::IpAddr, Instant>, rx_good: HashSet<std::net::IpAddr>,
+    /// finality v2: every vote this node signed (vote log plus its own votes found on chain), the state of the vote log (Err: broken,
+    /// the node does not vote), the halt reason after conflicting finals, votes seen per voter (to build evidence), and whether
+    /// the E/2 no-finality warning is out
+    own_votes: Vec<fin::Link>, vote_log_ok: Result<(), String>, halted: Option<String>, seen_votes: HashMap<String, VecDeque<fin::Vote>>, warned_no_finality: bool,
 }
 const RX_PUBLIC_BUDGET: u32 = 20;
+fn lock_text(l: crate::finality::Lock) -> &'static str { match l { crate::finality::Lock::Open => "open", crate::finality::Lock::Final => "kilit", crate::finality::Lock::Recovery => "recovery" } }
 fn balance_json(d: &State) -> Value {
     Value::Object(d.balance.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
 }
@@ -526,6 +534,8 @@ impl Node {
             Ok(()) => {
                 if propagate { self.broadcast("/block", json!({ "blok": b }), sender); }
                 if let Some(h) = b["hash"].as_str() { let h = h.to_string(); self.finality_check(&h); self.finality_sign(&h, b["yukseklik"].as_i64().unwrap_or(0)); }
+                if let Some(r) = b.get(fin::RECORDS_FIELD) { if let Ok((votes, _)) = fin::parse_records(r) { for v in votes { self.vote_seen(&v); } } }
+                self.v2_sign();
                 None
             }
             Err("unknown-parent") if sender.is_some() => {
@@ -571,10 +581,108 @@ impl Node {
     }
     /// sign the new block at the tip: only one block is signed per height (the first one seen)
     fn finality_sign(&mut self, h: &str, height_field: i64) {
+        // with finalityV2Height = H set, V1 signs only below H and while the tip has no v2 data
+        if let Some(v2) = self.z.config.finality_v2_height { if height_field >= v2 || self.z.finality_v2_tip().is_some() { return; } }
         if !self.finality_on || h != self.z.tip || self.signed_by_me.contains_key(&height_field) || !self.members(h).contains(&self.identity.address) { return; }
         self.signed_by_me.insert(height_field, h.to_string());
         let (address, sig) = (self.identity.address.clone(), self.identity.sign_(format!("kilit|{}", h).as_bytes()));
         self.add_sig(h, &address, &sig, None);
+    }
+    // ---- finality v2 (part 4): vote log, signing, gossip, evidence, halt. Inert without finalityV2Height.
+    /// Loads the vote log (`oy-kaydi.jsonl`) and adds this node's own votes found in the chain's blocks (a log restored from an
+    /// old backup misses votes the chain still has; they are appended to the log). A broken log: the node does not vote.
+    fn load_vote_log(&mut self) {
+        if self.z.config.finality_v2_height.is_none() { return; }
+        if let Some(f) = self.file_("oy-kaydi.jsonl") {
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                match fin::parse_vote_log(&text) {
+                    Ok(l) => self.own_votes = l,
+                    Err(n) => { self.vote_log_ok = Err(format!("vote log broken at line {}", n)); self.write_(&format!("WARNING: finality vote log oy-kaydi.jsonl is broken at line {}: this node does NOT vote (repair or move the file away deliberately)", n)); return; }
+                }
+            }
+        }
+        let me = self.identity.address.clone();
+        let mut found: Vec<fin::Link> = Vec::new();
+        for blk in self.z.blocks.values() {
+            if let Some(r) = blk.value.get(fin::RECORDS_FIELD) { if let Ok((votes, _)) = fin::parse_records(r) { for v in votes { if v.voter == me && !self.own_votes.contains(&v.link) && !found.contains(&v.link) { found.push(v.link); } } } }
+        }
+        found.sort();
+        for l in found { if self.log_vote(&l) { self.own_votes.push(l); } else { self.vote_log_ok = Err("vote log not writable".into()); } }
+    }
+    /// appends one vote to the log and fsyncs it; false if that failed (the vote must then not be sent)
+    fn log_vote(&self, l: &fin::Link) -> bool {
+        let f = match self.file_("oy-kaydi.jsonl") { Some(f) => f, None => return true };          // no data dir: memory only
+        let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(f) { Ok(x) => x, Err(_) => return false };
+        file.write_all(format!("{}\n", fin::vote_log_line(l)).as_bytes()).is_ok() && file.sync_all().is_ok()
+    }
+    /// Signs at most one vote for the fork choice's tip (`Chain::vote_choice` + `finality::honest_vote`): only as a member of the
+    /// target epoch's set or as a candidate (activity vote), never a double or surrounding vote against the log, and only after
+    /// the vote is in the log. Conflicting finals: the node halts. Also the E/2 no-finality warning (it keeps signing).
+    fn v2_sign(&mut self) {
+        if self.z.config.finality_v2_height.is_none() || self.halted.is_some() { return; }
+        let (tip, j) = match self.z.vote_choice() {
+            None => return,
+            Some(Err((a, b))) => { self.halt(&format!("conflicting finals {} {} and {} {}", a.height, &a.hash[..10], b.height, &b.hash[..10])); return; }
+            Some(Ok(x)) => x,
+        };
+        if let Some(f) = self.z.finality_v2_tip() {
+            let gap = self.z.height_[&self.z.tip] - f.branch.last_finality_block();
+            let half = fin::Rules::at(&self.z.config, self.height()).epoch_blocks / 2;
+            if gap > half && !self.warned_no_finality { self.warned_no_finality = true; self.write_(&format!("WARNING: no finality for {} blocks (more than E/2 = {}); still signing", gap, half)); }
+            if gap <= half { self.warned_no_finality = false; }
+        }
+        if !self.finality_on || self.vote_log_ok.is_err() || tip != self.z.tip || !self.z.v2_may_vote(&self.identity.address) { return; }
+        let t = fin::Checkpoint::new(self.z.height_[&tip], &tip);
+        let link = match fin::honest_vote(&self.own_votes, &t, &j) { Some(l) => l, None => return };
+        if !self.log_vote(&link) { self.write_("WARNING: could not write the finality vote log; vote not sent"); return; }
+        self.own_votes.push(link.clone());
+        let v = fin::Vote { voter: self.identity.address.clone(), sig: self.identity.sign_(link.text().as_bytes()), link };
+        if self.z.add_vote(v.clone()).is_ok() { self.broadcast("/vote", fin::vote_record(&v), None); }
+    }
+    /// CONFLICTING FINALITY: stop mining and signing, keep serving; an operator decides (restart with --finality-checkpoint)
+    fn halt(&mut self, why: &str) {
+        if self.halted.is_some() { return; }
+        self.halted = Some(why.to_string());
+        self.write_(&format!("CONFLICTING FINALITY: {}. Mining and finality signing STOPPED; the node keeps serving. Operator decision needed: pick the chain to follow and restart with --finality-checkpoint <a block hash on it>", why));
+    }
+    /// a vote seen (received, or inside a block): if it forms a slashable pair with an earlier vote of the same member, the
+    /// evidence goes to the pool and to peers
+    fn vote_seen(&mut self, v: &fin::Vote) {
+        if self.z.config.finality_v2_height.is_none() { return; }
+        if self.seen_votes.len() > 10_000 && !self.seen_votes.contains_key(&v.voter) { self.seen_votes.clear(); }
+        let list = self.seen_votes.entry(v.voter.clone()).or_default();
+        if list.iter().any(|o| o == v) { return; }
+        let found = list.iter().find(|o| fin::is_slashable(&o.link, &v.link)).cloned();
+        list.push_back(v.clone());
+        if list.len() > 512 { list.pop_front(); }
+        if let Some(o) = found {
+            let e = fin::Evidence { first: o, second: v.clone() };
+            if self.z.add_evidence(e.clone()).is_ok() {
+                self.write_(&format!("finality evidence against {}: two slashable votes", &v.voter[24..36.min(v.voter.len())]));
+                self.broadcast("/evidence", fin::evidence_record(&e), None);
+            }
+        }
+    }
+    /// /status part for finality v2 (null without the key)
+    fn v2_status(&self) -> Value {
+        if self.z.config.finality_v2_height.is_none() { return Value::Null; }
+        let f = match self.z.finality_v2_tip() { Some(f) => f, None => return json!({ "active": false, "halted": self.halted, "voteLog": self.vote_log_text() }) };
+        let br = &f.branch;
+        let rules = fin::Rules::at(&self.z.config, self.height() + 1);
+        let tip = fin::Checkpoint::new(self.height(), &self.z.tip);
+        let set = f.epoch_set_for(&self.z, &tip, &rules);
+        let (hj, hf) = (br.highest_justified(), br.highest_final());
+        let gap = self.height() - br.last_finality_block();
+        json!({ "active": true, "start": br.start.height, "justified": { "height": hj.height, "hash": hj.hash }, "final": { "height": hf.height, "hash": hf.hash },
+            "finalLock": lock_text(br.lock(hf.height)), "kilit": self.v2_kilit_height(), "epoch": fin::epoch_of(self.height(), rules.epoch_blocks), "epochSetSize": set.len(),
+            "member": set.contains(&self.identity.address), "candidate": fin::candidates(self.z.state(), &self.z.config).contains(&self.identity.address),
+            "recovery": br.lock(hf.height) == fin::Lock::Recovery, "noFinalityBlocks": gap, "warning": gap > rules.epoch_blocks / 2,
+            "halted": self.halted, "voteLog": self.vote_log_text(), "votes": self.own_votes.len(), "pendingVotes": self.z.pending_votes.len(), "checkpoint": self.z.checkpoint })
+    }
+    fn vote_log_text(&self) -> String { match &self.vote_log_ok { Ok(()) => "ok".into(), Err(e) => e.clone() } }
+    /// the highest block shown as "kilit" on the tip's chain: the highest final whose mark is not RECOVERY
+    fn v2_kilit_height(&self) -> Option<i64> {
+        self.z.finality_v2_tip().and_then(|f| f.branch.marks().iter().filter(|(_, m)| !m.recovery).map(|(h, _)| *h).max())
     }
     /// a tx signed with the node's identity: fields are written in the given order, the signature is appended last
     fn signed_tx(&self, fields: Vec<(&str, Value)>) -> Value {
@@ -603,7 +711,7 @@ impl Node {
     /// Current job for this reward address. Renewed when the tip or the pending txs change, or after 20 s (so the block time does not go stale).
     fn mining_job(&mut self, reward: &str) -> Option<Value> {
         let height = self.height() + 1;
-        if !self.z.rx_on(height) { return None; }
+        if !self.z.rx_on(height) || self.halted.is_some() { return None; }
         if let Some((no, queue, t)) = self.mining_last.get(reward) {
             if let Some((_, tip, work)) = self.mining_jobs.get(no) { if *tip == self.z.tip && *queue == self.z.pending.len() && t.elapsed() < Duration::from_secs(20) { return Some(work.clone()); } }
         }
@@ -975,18 +1083,31 @@ impl Node {
             (_, "/rules") => j(200, self.rules.clone()),
             (false, "/metrics.json") => { let mut y = j(200, self.metrics()); y.extra.push(("cache-control", "no-store".into())); y }
             (_, "/time") => j(200, json!({ "saat": self.local() })),
+            (_, "/confirmed") if self.z.finality_v2_tip().is_some() => {
+                // finality v2: "confirmed" is the highest block shown as kilit (a final that is not RECOVERY); ?h=<height> gives the
+                // lock mark of one block of the tip's chain: open, kilit or recovery
+                let br = &self.z.finality_v2_tip().unwrap().branch;
+                let kilit = self.v2_kilit_height();
+                let hash_at = |h: i64| { use crate::finality::BlockTree; self.z.ancestor_at(&self.z.tip, h).map(|x| x.to_string()) };
+                let balance = kilit.and_then(hash_at).and_then(|k| self.z.states.get(&k)).map(|d| balance_json(d));
+                let asked: Option<i64> = query.split('&').find_map(|p| p.strip_prefix("h=")).and_then(|x| x.parse().ok());
+                j(200, json!({ "yukseklik": kilit, "bakiye": balance, "finalityV2": { "final": br.highest_final().height, "kilit": kilit,
+                    "lock": asked.map(|h| lock_text(br.lock(h))), "h": asked } }))
+            }
             (_, "/confirmed") => j(200, json!({ "yukseklik": self.z.finalized_height, "bakiye": self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|d| balance_json(d)) })),
             (_, "/status") => {
                 let d = self.z.state();
                 let score: Map<String, Value> = crate::chain::all_scores(d, &self.z.config).into_iter().map(|(work, m)| (work, Value::Object(m.into_iter().map(|(a, p)| (a, json!(p))).collect()))).collect();
                 let required = if self.z.timed(height_ + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
                 let final_reward = self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|k| k.balance.get(&self.reward).copied().unwrap_or(0));
-                j(200, json!({ "ad": self.name, "tur": "rust", "adres": self.identity.address, "tepe": self.z.tip, "yukseklik": height_, "kazdigi": self.mined, "arz": d.supply, "bakiye": balance_json(d), "puan": score,
+                let mut st = json!({ "ad": self.name, "tur": "rust", "adres": self.identity.address, "tepe": self.z.tip, "yukseklik": height_, "kazdigi": self.mined, "arz": d.supply, "bakiye": balance_json(d), "puan": score,
                     "zarf": self.envelope_count(), "kutu": 0, "bekleyen": self.z.pending.len(), "kilit": self.finality_on, "kilitYuksekligi": self.z.finalized_height, "uye": self.members(&self.z.tip).contains(&self.identity.address),
                     "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
                     "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
                     "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock_diff,
-                    "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } }))
+                    "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
+                if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
+                j(200, st)
             }
             (_, "/chain") => { let mut l: Vec<&Value> = self.z.path_(&self.z.tip).iter().map(|h| &self.z.blocks[h].value).collect(); l.reverse(); j(200, json!(l)) }
             (_, "/bind-tombs") => j(200, Value::Array(self.bind_signed_tombs.values().take(5000).map(|x| x.1.clone()).collect())),        // signed tombstones (shared; local automatic drops are not listed)
@@ -1016,6 +1137,21 @@ impl Node {
                 j(200, Value::Array(last_.into_iter().take(4).map(|h| json!({ "ozet": h, "yukseklik": self.z.height_.get(h), "imzalar": self.sigs.get(h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
             }
             (true, "/block") => { let r = self.block_arrived_inner(&b["blok"], sender, true, true); j(200, json!({ "sonuc": r })) }
+            (true, "/vote") => {
+                let v = match fin::Vote::from_text(b["adres"].as_str().unwrap_or(""), b["oy"].as_str().unwrap_or(""), b["imza"].as_str().unwrap_or("")) { Some(v) => v, None => return error("format") };
+                if !v.sig_ok() { return j(200, json!({ "sonuc": "oy-signature" })); }
+                self.vote_seen(&v);
+                let r = self.z.add_vote(v.clone()).err();
+                if r.is_none() { self.broadcast("/vote", fin::vote_record(&v), sender); }
+                j(200, json!({ "sonuc": r }))
+            }
+            (true, "/evidence") => {
+                let rec = json!([{ "tur": "kanit", "adres": b["adres"], "oy1": b["oy1"], "imza1": b["imza1"], "oy2": b["oy2"], "imza2": b["imza2"] }]);
+                let e = match fin::parse_records(&rec) { Ok((_, mut e)) if e.len() == 1 => e.pop().unwrap(), _ => return error("format") };
+                let r = self.z.add_evidence(e.clone()).err();
+                if r.is_none() { self.broadcast("/evidence", fin::evidence_record(&e), sender); }
+                j(200, json!({ "sonuc": r }))
+            }
             (true, "/finality") => { self.add_sig(b["ozet"].as_str().unwrap_or(""), b["adres"].as_str().unwrap_or(""), b["imza"].as_str().unwrap_or(""), sender); ok_() }
             (true, "/tx") => {
                 if self.strict() {
@@ -1316,7 +1452,7 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
     let height: usize = header("content-length").and_then(|x| x.parse().ok()).unwrap_or(0);
     // the body limit is chosen by the path without its query string (request() routes "/tx?x" to /tx as well)
     let route = path_.split('?').next().unwrap_or("");
-    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" { 8192 } else { 256 * 1024 };
+    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" || route == "/vote" || route == "/evidence" { 8192 } else { 256 * 1024 };
     // A browser page must never reach the faucet: browsers send Origin (and usually Referer) with a cross-site POST, even one
     // that needs no preflight (text/plain). Tools and tests call it without those headers.
     let from_browser = header("origin").is_some() || header("referer").is_some();
@@ -1435,6 +1571,7 @@ pub fn run(o: HashMap<String, String>) {
                 if number("fee-height", 0) != 0 { rules["feeHeight"] = number("fee-height", 0).into(); }
                 if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); }       // the network name is written into the new chain's rules (below: the root is bound to it)
                 // RandomX rule on a new chain (for test chains): --randomx-height N [--randomx-version 1|2] [--randomx-epoch] [--randomx-lag] [--randomx-initial-work]
+                if number("finality-v2-height", 0) != 0 { rules["finalityV2Height"] = number("finality-v2-height", 0).into(); }
                 if number("randomx-height", 0) != 0 {
                     rules["randomxHeight"] = number("randomx-height", 0).into();
                     rules["randomxVersion"] = number("randomx-version", 1).into();
@@ -1459,12 +1596,15 @@ pub fn run(o: HashMap<String, String>) {
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data, finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock_diff, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
-        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new() };
+        sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
+        own_votes: Vec::new(), vote_log_ok: Ok(()), halted: None, seen_votes: HashMap::new(), warned_no_finality: false };
 
     for w in bridge.warnings() { d.write_(&w); }
     // finality v2 depth rule override (operator decision only; see README): switch to any heavier chain, even below the last
     // final block or, without v2 finality, below tip - E
     d.z.allow_deep_reorg = o.get("allow-deep-reorg").map(|k| k != "0").unwrap_or(false);
+    d.z.checkpoint = o.get("finality-checkpoint").filter(|h| lower_hex(h, 64)).cloned();
+    if let Some(c) = &d.z.checkpoint { d.write_(&format!("finality checkpoint (operator decision): following only chains with block {}", &c[..12])); }
     if d.z.allow_deep_reorg { d.write_("WARNING: --allow-deep-reorg is on: the finality v2 depth rule is lifted"); }
     // chain, finality, envelopes and service records are reloaded from disk
     let t0 = Instant::now();
@@ -1523,6 +1663,7 @@ pub fn run(o: HashMap<String, String>) {
         }
     }
 
+    d.load_vote_log();
     d.write_(&format!("ready {} kind=rust address={} reward={} height={} finality={} sites={} load={} ms", d.self_addr, &d.identity.address[24..36], &d.reward[24..36], d.height(), d.z.finalized_height, d.sites.len(), t0.elapsed().as_millis()));
     // threads polling peers: tip (catches missed broadcasts and late joining), finality votes, clock, missing sites and mailboxes, discovery
     let pick = |peers: &Peers, r: &mut Rng| -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } };
@@ -1799,15 +1940,16 @@ pub fn run(o: HashMap<String, String>) {
             d.mail_bytes = d.mails.values().flat_map(|l| l.iter()).map(|x| x.envelope["icerik"].as_str().map(|s| s.len()).unwrap_or(0)).sum();
         }
         // a node whose clock has not been measured against peers does not timestamp blocks: a future-stamped block from a skewed node disturbs the difficulty (waits at most 10 s)
-        if !mine || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
+        if !mine || d.halted.is_some() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
         // mining: in small slices; the candidate is renewed when the tip or the pending txs change
         let passed = last_tick.elapsed().as_millis() as u64;
         last_tick = Instant::now();
         if d.z.rx_on(d.height() + 1) { candidate = None; continue; }          // at RandomX height the main loop does not mine: built-in miner threads and external miners do
         let now_ = d.now_();
-        if candidate.as_ref().map(|(_, _, tip, queue, _)| *tip != d.z.tip || *queue != d.z.pending.len()).unwrap_or(true) {
+        let queued = d.z.pending.len() + d.z.pending_votes.len() + d.z.pending_evidence.len();       // a new vote renews the candidate too
+        if candidate.as_ref().map(|(_, _, tip, queue, _)| *tip != d.z.tip || *queue != queued).unwrap_or(true) {
             let (b, work) = d.z.candidate(&d.reward, 200, now_);
-            candidate = Some((b, work, d.z.tip.clone(), d.z.pending.len(), random.next_() % 1_000_000_000));
+            candidate = Some((b, work, d.z.tip.clone(), queued, random.next_() % 1_000_000_000));
         }
         let (b, work, _, _, nonce) = candidate.as_mut().unwrap();
         if work.is_some() { b["zaman"] = d.z.next_time(&d.z.tip, now_).into(); }        // the block carries the time it was found

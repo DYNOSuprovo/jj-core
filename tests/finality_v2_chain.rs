@@ -675,3 +675,56 @@ fn a_heavier_branch_that_does_not_see_the_justified_block() {
     println!("v2 fork choice: highest final {}, tip on X {}", new_final, new_on_x);
     assert!(new_on_x && new_final >= 8, "GREEN: the tip follows the justified branch and finality keeps advancing");
 }
+
+// ---------------------------------------------------------------- part 4: halt and the operator checkpoint, who may vote
+
+#[test]
+fn conflicting_finals_halt_until_an_operator_checkpoint() {
+    // the partition of `partition_and_merge_conflicting_finals_are_detected`: A finalized a3, B finalized c3, A gets B's blocks
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let build = |checkpoint_on_c: bool| {
+        let mut a = chain(&rules(Some(3), json!({})));
+        let common = base(&mut a);
+        let s = cp(&a, &common[1]);
+        let a3 = add(&mut a, &common[1], None).unwrap();
+        let ta3 = cp(&a, &a3);
+        let a4 = add(&mut a, &a3, Some(votes(&r[..3], &s, &ta3))).unwrap();
+        let ta4 = cp(&a, &a4);
+        let a5 = add(&mut a, &a4, Some(votes(&r[..3], &ta3, &ta4))).unwrap();
+        let w = acct(2).address;
+        let c3b = block(&a, &common[1], vec![], None, &w);
+        let c3 = hash_of(&c3b);
+        if checkpoint_on_c { a.checkpoint = Some(c3.clone()); }
+        a.add_block(&c3b, i64::MAX).unwrap();
+        let tc3 = cp(&a, &c3);
+        let c4 = add_by(&mut a, &c3, Some(votes(&r[1..4], &s, &tc3)), &w).unwrap();
+        let tc4 = cp(&a, &c4);
+        let c5 = add_by(&mut a, &c4, Some(votes(&r[1..4], &tc3, &tc4)), &w).unwrap();
+        let c6 = add_by(&mut a, &c5, None, &w).unwrap();
+        (a, a5, c6)
+    };
+    let (a, a5, _) = build(false);
+    assert!(matches!(a.vote_choice(), Some(Err(_))), "CONFLICTING FINALITY: the node halts (no vote target, no tip change)");
+    assert_eq!(a.tip, a5);
+    // the operator restarts with --finality-checkpoint <a block of B>: only chains with it count, the conflict is gone
+    let (a, _, c6) = build(true);
+    assert!(matches!(a.vote_choice(), Some(Ok(_))));
+    assert_eq!(a.tip, c6, "the chosen chain is followed");
+}
+
+#[test]
+fn who_may_vote() {
+    // members of the epoch set may; a scored candidate outside the set may (activity vote); an unknown key may not
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let newcomer = acct(77);
+    let b3b = block(&z, &b[1], vec![probe(4, &newcomer.address)], None, &miner());
+    z.add_block(&b3b, i64::MAX).unwrap();
+    assert!(z.v2_may_vote(&members()[0].address));
+    assert!(z.v2_may_vote(&newcomer.address), "a candidate: its vote is an activity record");
+    assert!(!z.v2_may_vote(&acct(78).address));
+    let mut n = chain(&rules(None, json!({})));
+    base(&mut n);
+    assert!(!n.v2_may_vote(&members()[0].address), "without the key nobody signs v2 votes");
+}

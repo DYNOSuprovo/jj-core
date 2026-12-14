@@ -118,6 +118,7 @@ then every `kanit`, each in array order. The forms are exact (no other fields; e
 |---|---|
 | `zincir.jsonl` | chain |
 | `kilit.json` | latest finality proof |
+| `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
 | `kimlik.json` | node identity key |
 | `hizmet.jsonl` | sites, mailboxes, mail, binds |
 | `zarflar.jsonl` | message envelopes |
