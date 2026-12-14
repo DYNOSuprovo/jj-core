@@ -339,36 +339,79 @@ fn the_depth_limit_also_holds_after_finality() {
     assert_eq!(z.tip, deep, "override");
 }
 
-#[test]
-fn liveness_cost_of_the_depth_limit_a_deep_fork_with_a_higher_final() {
-    // The concrete case against the limit: a partition longer than E. This node's side (main) grew to 14 without finality;
-    // the other side (fork from 5) finalized 8. When the fork arrives it is better in finality and contains this node's final
-    // (the start block), but forks below 14 - 8 = 6: not followed without the override. (A real node would not even load it:
-    // its states below tip - stateDepth are pruned, and E > stateDepth; here states are kept so that the rule itself shows.)
+/// A partition longer than E: this node's side (main) grew to 14 without finality; the other side (fork from 5) finalized.
+/// States are kept here (stateDepth 1000) so that the rule itself shows; a running node loads such a fork through a resync.
+/// `fork_finals`: the fork's votes either finalize 6 and 7 normally, or only 12, which is 10 >= E above the start (RECOVERY).
+fn deep_partition(recovery: bool, allow: bool) -> (Chain, String) {
     let m = members();
     let r: Vec<&Account> = m.iter().collect();
-    let build = |allow: bool| {
-        let mut z = chain(&rules(Some(3), json!({})));
-        z.config.state_depth = Some(1000);
-        z.allow_deep_reorg = allow;
-        let b = base(&mut z);
-        let main = grow(&mut z, &b[1], 3);                                     // 3, 4, 5
-        grow(&mut z, &main[2], 9);                                             // 6..14, no votes
-        let s = cp(&z, &b[1]);
-        let f6 = add_by(&mut z, &main[2], None, &acct(2).address).unwrap();
+    let mut z = chain(&rules(Some(3), json!({})));
+    z.config.state_depth = Some(1000);
+    z.allow_deep_reorg = allow;
+    let b = base(&mut z);
+    let main = grow(&mut z, &b[1], 3);                                         // 3, 4, 5
+    grow(&mut z, &main[2], 9);                                                 // 6..14, no votes
+    let s = cp(&z, &b[1]);
+    let w = acct(2).address;
+    let mut p = main[2].clone();
+    if !recovery {
+        let f6 = add_by(&mut z, &p, None, &w).unwrap();
         let t6 = cp(&z, &f6);
-        let f7 = add_by(&mut z, &f6, Some(votes(&r[..3], &s, &t6)), &acct(2).address).unwrap();
+        let f7 = add_by(&mut z, &f6, Some(votes(&r[..3], &s, &t6)), &w).unwrap();
         let t7 = cp(&z, &f7);
-        let f8 = add_by(&mut z, &f7, Some(votes(&r[..3], &t6, &t7)), &acct(2).address).unwrap();   // 6 final on the fork
+        let f8 = add_by(&mut z, &f7, Some(votes(&r[..3], &t6, &t7)), &w).unwrap();   // 6 final
         let t8 = cp(&z, &f8);
-        let f9 = add_by(&mut z, &f8, Some(votes(&r[..3], &t7, &t8)), &acct(2).address).unwrap();   // 7 final
-        let f10 = add_by(&mut z, &f9, None, &acct(2).address).unwrap();
-        (z, f10)
-    };
-    let (z, f10) = build(false);
-    assert!(fin_of(&z, &f10).branch.highest_final().height == 7 && z.tip != f10, "the better-finalized deep fork is not followed");
-    let (z, f10) = build(true);
-    assert_eq!(z.tip, f10, "the operator override follows it");
+        p = add_by(&mut z, &f8, Some(votes(&r[..3], &t7, &t8)), &w).unwrap();        // 7 final
+    } else {
+        let f = grow_by(&mut z, &p, 7, &w);                                    // 6..12
+        let t12 = cp(&z, &f[6]);
+        let f13 = add_by(&mut z, &f[6], Some(votes(&r[..3], &s, &t12)), &w).unwrap();
+        let t13 = cp(&z, &f13);
+        p = add_by(&mut z, &f13, Some(votes(&r[..3], &t12, &t13)), &w).unwrap();     // 12 final, RECOVERY
+    }
+    let last = grow_by(&mut z, &p, 2, &w).pop().unwrap();
+    (z, last)
+}
+
+#[test]
+fn the_lagging_side_of_a_long_partition_follows_the_finalized_side() {
+    // the fork shares main only below 14 - 8 = 6, but contains main's final (the start block), has a higher final (7) and no
+    // RECOVERY above it: followed without the override
+    let (z, last) = deep_partition(false, false);
+    let f = &fin_of(&z, &last).branch;
+    assert!(f.highest_final().height == 7 && !f.mark(6).unwrap().recovery && !f.mark(7).unwrap().recovery);
+    assert_eq!(z.tip, last);
+}
+
+#[test]
+fn a_deep_fork_whose_extra_finality_is_recovery_is_refused() {
+    let (z, last) = deep_partition(true, false);
+    let f = &fin_of(&z, &last).branch;
+    assert!(f.highest_final().height == 12 && f.mark(12).unwrap().recovery);
+    assert_ne!(z.tip, last, "only RECOVERY finality above our final: not followed");
+    let (z, last) = deep_partition(true, true);
+    assert_eq!(z.tip, last, "the operator override follows it");
+}
+
+#[test]
+fn a_candidate_without_our_final_is_refused() {
+    // main: 3 final. A fork from the start block (it lacks block 3) is refused by the depth rule itself, whatever its work
+    // or finality (with a final of its own it would also be a CONFLICTING FINALITY).
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let b3 = add(&mut z, &b[1], None).unwrap();
+    let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
+    let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();
+    let t4 = cp(&z, &b4);
+    let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();
+    let fork = grow_by(&mut z, &b[1], 6, &acct(2).address);
+    let rl = fin::Rules::at(&z.config, 5);
+    let (cur, cand) = (&fin_of(&z, &b5).branch, &fin_of(&z, &fork[5]).branch);
+    assert!(!fin::reorg_allowed(&z, cur, &cp(&z, &fork[5]), cand, &rl, false));
+    assert!(fin::reorg_allowed(&z, cur, &cp(&z, &fork[5]), cand, &rl, true), "only the override");
+    assert_eq!(z.tip, b5);
 }
 
 // ---------------------------------------------------------------- without the key: byte for byte the same

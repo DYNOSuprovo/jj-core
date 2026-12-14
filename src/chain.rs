@@ -873,8 +873,10 @@ pub struct Chain {
     rx: RefCell<Vec<([u8; 32], bool, Light)>>,
     /// operator override of the finality v2 depth rule (`--allow-deep-reorg`, off by default): switch to any heavier chain
     pub allow_deep_reorg: bool,
-    /// TESTS ONLY: the tip rule before review #47 (most work, limited by the depth rule) instead of `v2_choice`, to show that it
-    /// stalls finality. Never set by the node.
+    /// TESTS ONLY (tests/finality_v2_chain.rs): the tip rule before review #47 (most work, limited by the depth rule) instead of
+    /// `v2_choice`, to show that it stalls finality. Nothing in the node, the CLI or the rules file sets it; it is a public field
+    /// only because integration tests cannot see `cfg(test)` items. Never set it anywhere else.
+    #[doc(hidden)]
     pub old_tip_rule: bool,
     /// finality v2 records waiting to enter a block (`add_vote`, `add_evidence`); checked against the tip when added and again
     /// when a block is built
@@ -1046,9 +1048,9 @@ impl Chain {
     fn v2_switch_allowed(&self, hash: &str) -> bool {
         if self.config.finality_v2_height.is_none() || self.blocks[hash].prev == self.tip { return true; }
         let current = match self.states.get(&self.tip).and_then(|d| d.finality.clone()) { Some(f) => f, None => return true };
-        if self.states[hash].finality.is_none() { return self.allow_deep_reorg; }
+        let candidate = match self.states[hash].finality.clone() { Some(f) => f, None => return self.allow_deep_reorg };
         let rules = fin::Rules::at(&self.config, self.height_[&self.tip]);
-        fin::reorg_allowed(self, &current.branch, &fin::Checkpoint::new(self.height_[hash], hash), &rules, self.allow_deep_reorg)
+        fin::reorg_allowed(self, &current.branch, &fin::Checkpoint::new(self.height_[hash], hash), &candidate.branch, &rules, self.allow_deep_reorg)
     }
     /// finality v2 data of a block (None if the block is unknown, its state pruned, or v2 not active there)
     pub fn finality_v2(&self, hash: &str) -> Option<&fin::ChainFinality> { self.states.get(hash).and_then(|d| d.finality.as_deref()) }
