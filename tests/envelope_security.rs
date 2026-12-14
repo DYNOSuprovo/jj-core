@@ -182,11 +182,10 @@ fn fields_from_two_envelopes_cannot_be_mixed() {
     }
 }
 
-/// open_envelope joins icerik and etiket and lets AES-GCM split off the last 16 bytes, so the boundary between the two
-/// fields is not checked: moving one byte from the tag into the ciphertext gives a DIFFERENT envelope that opens to the
-/// same text. Impact is low (malleable encoding; it can defeat byte-based duplicate detection of short envelopes).
+/// open_envelope used to join icerik and etiket and let AES-GCM split off the last 16 bytes, so the boundary between the two
+/// fields was not checked: moving one byte from the tag into the ciphertext gave a DIFFERENT envelope that opened to the
+/// same text (malleable encoding; it defeated byte-based duplicate detection). Was a known defect (#12): etiket must be 16 bytes.
 #[test]
-#[ignore = "known defect: open_envelope does not require etiket to be exactly 16 bytes; the icerik/etiket boundary can be shifted and the envelope still opens"]
 fn tag_must_be_exactly_16_bytes() {
     let b = person(2);
     let z = wallet::seal_envelope("boundary", &b.mailbox).unwrap();
@@ -197,11 +196,11 @@ fn tag_must_be_exactly_16_bytes() {
     assert_eq!(wallet::open_envelope(&shifted_back, &b.secret), None, "a 17-byte etiket was accepted (boundary shifted into etiket)");
 }
 
-/// hex::decode accepts upper-case hex, so the same envelope has many spellings that all open. The node identifies a mail by
-/// the raw text of its `iv` while the work stamp covers only tag and content, so a re-cased `iv` lets the SAME mail be stored
-/// again without new work (see tests/e2e/mail-privacy-test.mjs, replay checks).
+/// hex::decode accepts upper-case hex, so the same envelope had many spellings that all opened. The node identified a mail by
+/// the raw text of its `iv` while the work stamp covers only tag and content, so a re-cased `iv` let the SAME mail be stored
+/// again without new work (see tests/e2e/mail-privacy-test.mjs, replay checks). Was a known defect (#12): only lower-case hex
+/// opens, and the node refuses an envelope that is not in that form.
 #[test]
-#[ignore = "known defect: open_envelope accepts upper-case hex, so one envelope has many encodings (re-cased iv replays a stamped mail as new on the node)"]
 fn envelope_fields_must_be_canonical_lower_case_hex() {
     let b = person(2);
     let z = wallet::seal_envelope("canonical", &b.mailbox).unwrap();
@@ -294,11 +293,10 @@ fn envelope_for_a_is_not_openable_by_b_and_cannot_be_readdressed() {
 }
 
 /// Sign-then-encrypt without naming the recipient inside the signed part ("surreptitious forwarding", D. Davis 2001):
-/// b receives a signed mail from a, opens it and re-seals the same { ic, imza } to c. c sees a valid signature from a,
-/// as if a had written to c. A fix would put the recipient mailbox (or address) into the signed inner record and have
-/// open_mail compare it with the opener's own mailbox.
+/// b receives a signed mail from a, opens it and re-seals the same { ic, imza } to c. c used to see a valid signature from a,
+/// as if a had written to c. Was a known defect (#13): write_mail now puts the recipient mailbox (`kime`) into the signed inner
+/// record and open_mail compares it with the opener's own mailbox. The older form without `kime` still opens (see section 12).
 #[test]
-#[ignore = "known defect: the signed inner record does not name the recipient, so a recipient can re-seal a signed mail to anyone and it still shows a valid sender signature"]
 fn signed_mail_forwarded_to_a_third_party_is_not_shown_as_addressed_to_them() {
     let (a, b, c) = (person(1), person(2), person(3));
     let to_b = wallet::write_mail(&a.account, &b.mailbox, "for b only", "b, the meeting is at 10", 1_794_000_000_000).unwrap();
@@ -306,6 +304,17 @@ fn signed_mail_forwarded_to_a_third_party_is_not_shown_as_addressed_to_them() {
     let forwarded = wallet::seal_envelope(&opened, &c.mailbox).unwrap();         // ... and re-seals the same signed record to c
     let r = wallet::open_mail(&forwarded, &c.secret).expect("c opens it");
     assert!(!r.sig_ok, "c sees a valid signature from a on a mail a addressed to b");
+    assert!(!r.to_me, "c is shown as the recipient of a mail a addressed to b");
+    assert_eq!(r.sender, a.account.address);
+    // control: b, the real recipient, sees it signed and addressed to b
+    let r = wallet::open_mail(&to_b, &b.secret).unwrap();
+    assert!(r.sig_ok && r.to_me);
+    // the recipient is inside the signature: changing kime breaks it
+    let p: Value = serde_json::from_str(&opened).unwrap();
+    let inner = p["ic"].as_str().unwrap().replace(&b.mailbox, &c.mailbox);
+    assert_ne!(inner, p["ic"].as_str().unwrap());
+    let r = wallet::open_mail(&seal_inner(&inner, p["imza"].as_str(), &c.mailbox), &c.secret).unwrap();
+    assert!(!r.sig_ok && !r.to_me, "re-addressed kime still verifies");
 }
 
 // ------------------------------------------------------------------ 5. fresh ephemeral key and IV on every envelope
@@ -582,4 +591,81 @@ fn read_address_catches_every_single_character_error() {
         }
     }
     for bad in ["", "jj1", "jj1qqqqqq", "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"] { assert_eq!(read_address(bad), None, "{bad:?} read as an address"); }
+}
+
+// ------------------------------------------------------------------ 12. backward compatibility: envelopes and mail written before #4, #12, #13
+// The envelope and the mail as the wallet wrote them before the canonical-form, low-order and recipient rules, built here
+// independently of src/wallet.rs, step by step as the old seal_envelope and write_mail did (the original JavaScript wallet,
+// tests/e2e/lib/mailbox.mjs seal / writeMail, writes the same bytes): X25519 with a fresh ephemeral key, HKDF-SHA256 "jj-zarf",
+// AES-256-GCM, every field lower-case hex from a byte encoder, a 16-byte tag; the signed inner record without `kime`.
+fn old_seal(text: &str, mailbox: &str, ephemeral: [u8; 32], iv: [u8; 12]) -> Value {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    let to = PublicKey::from(<[u8; 32]>::try_from(hex::decode(mailbox.strip_prefix(SPKI_X).unwrap()).unwrap().as_slice()).unwrap());
+    let e = StaticSecret::from(ephemeral);
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(None, e.diffie_hellman(&to).as_bytes()).expand(b"jj-zarf", &mut key).unwrap();
+    let c = Aes256Gcm::new_from_slice(&key).unwrap().encrypt(Nonce::from_slice(&iv), text.as_bytes()).unwrap();
+    let (content, tag) = c.split_at(c.len() - 16);
+    json!({ "gecici": format!("{}{}", SPKI_X, hex::encode(PublicKey::from(&e).as_bytes())), "iv": hex::encode(iv), "etiket": hex::encode(tag), "icerik": hex::encode(content) })
+}
+fn old_mail(sender: &Account, mailbox: &str, subject: &str, text: &str, time_: i64, ephemeral: [u8; 32], iv: [u8; 12]) -> Value {
+    let inner = json!({ "kimden": sender.address, "konu": subject, "metin": text, "zaman": time_ }).to_string();
+    old_seal(&json!({ "ic": inner, "imza": sender.sign_(inner.as_bytes()) }).to_string(), mailbox, ephemeral, iv)
+}
+
+#[test]
+fn old_format_envelopes_and_mail_still_open() {
+    let (a, b, c) = (person(1), person(2), person(3));
+    let mut opened = 0;
+    for i in 0..64u8 {
+        let (eph, iv) = ([i.wrapping_mul(37).wrapping_add(1); 32], [i; 12]);
+        // a message envelope (plain text inside), as stored in zarflar.jsonl by an older node
+        let z = old_seal(&format!("old message {i}"), &b.mailbox, eph, iv);
+        assert_eq!(wallet::open_envelope(&z, &b.secret), Some(format!("old message {i}")), "old envelope {i} no longer opens: {z}");
+        // a mail written by an older wallet (no kime in the signed record), as stored in hizmet.jsonl
+        let m = old_mail(&a.account, &b.mailbox, "old subject", &format!("old body {i}"), 1_790_000_000_000 + i as i64, eph, iv);
+        let r = wallet::open_mail(&m, &b.secret).expect("old mail no longer opens");
+        assert!(r.sig_ok, "old mail {i}: the sender signature is no longer accepted");
+        assert!(!r.to_me, "old mail {i}: shown as addressed to the reader although the recipient is not signed");
+        assert_eq!((r.sender.as_str(), r.subject.as_str(), r.text.as_str(), r.time_), (a.account.address.as_str(), "old subject", format!("old body {i}").as_str(), 1_790_000_000_000 + i as i64));
+        // still only for b
+        assert!(wallet::open_mail(&m, &c.secret).is_none());
+        opened += 1;
+    }
+    assert_eq!(opened, 64);
+    // a fixed old envelope (fixed ephemeral key and iv): same bytes every run
+    let fixed = old_seal("fixed old envelope", &b.mailbox, [0x42; 32], [0x24; 12]);
+    assert_eq!(fixed, old_seal("fixed old envelope", &b.mailbox, [0x42; 32], [0x24; 12]));
+    assert_eq!(wallet::open_envelope(&fixed, &b.secret).as_deref(), Some("fixed old envelope"));
+    // the old form forwarded by its recipient still shows the sender's signature, but never as addressed to the third party
+    let old = old_mail(&a.account, &b.mailbox, "s", "t", 1, [9; 32], [9; 12]);
+    let forwarded = wallet::seal_envelope(&wallet::open_envelope(&old, &b.secret).unwrap(), &c.mailbox).unwrap();
+    let r = wallet::open_mail(&forwarded, &c.secret).unwrap();
+    assert!(r.sig_ok && !r.to_me);
+}
+
+/// What the wallet writes now is still the same envelope format (an older reader opens it): four lower-case hex fields of the
+/// old sizes, and the inner record keeps kimden, konu, metin, zaman with their old meaning; `kime` is one more signed field.
+#[test]
+fn new_mail_keeps_the_old_envelope_format() {
+    let (a, b) = (person(1), person(2));
+    let m = wallet::write_mail(&a.account, &b.mailbox, "subject", "body", 7).unwrap();
+    let keys: Vec<&String> = m.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["gecici", "iv", "etiket", "icerik"]);
+    for name in ["gecici", "iv", "etiket", "icerik"] { assert_eq!(field(&m, name), field(&m, name).to_lowercase()); }
+    let p: Value = serde_json::from_str(&wallet::open_envelope(&m, &b.secret).unwrap()).unwrap();
+    let inner: Value = serde_json::from_str(p["ic"].as_str().unwrap()).unwrap();
+    assert_eq!((inner["kimden"].as_str(), inner["kime"].as_str(), inner["konu"].as_str(), inner["metin"].as_str(), inner["zaman"].as_i64()),
+        (Some(a.account.address.as_str()), Some(b.mailbox.as_str()), Some("subject"), Some("body"), Some(7)));
+    // an older reader checks the signature over the raw inner text, as before
+    assert!(jj_core::chain::sig_valid(&a.account.address, p["imza"].as_str().unwrap(), p["ic"].as_str().unwrap().as_bytes()));
+    let r = wallet::open_mail(&m, &b.secret).unwrap();
+    assert!(r.sig_ok && r.to_me);
+    // a mailbox key written in upper case is still the same recipient
+    let up = format!("{}{}", SPKI_X, b.mailbox[24..].to_uppercase());
+    let r = wallet::open_mail(&wallet::write_mail(&a.account, &up, "s", "t", 1).unwrap(), &b.secret).unwrap();
+    assert!(r.sig_ok && r.to_me);
 }
