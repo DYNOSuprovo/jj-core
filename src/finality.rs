@@ -983,14 +983,17 @@ pub fn share_block_at<T: BlockTree + ?Sized>(tree: &T, a: &Checkpoint, b: &Check
     match (tree.ancestor_at(&a.hash, height), tree.ancestor_at(&b.hash, height)) { (Some(x), Some(y)) => x == y, _ => false }
 }
 /// The depth rule (fork choice from finalityV2Height on): may a node whose current tip has branch state `current` switch to
-/// the chain of `candidate`? Never below max(the current branch's highest final, tip - E): the candidate must contain that
-/// final block AND share the current chain's block at tip - E. `allow_deep`: the operator override (`--allow-deep-reorg`).
-/// Known cost: after a partition longer than E blocks, a node whose side did not finalize does not follow the other side's
-/// chain even when that chain has the higher final; the operator decides (`--allow-deep-reorg`).
-pub fn reorg_allowed<T: BlockTree + ?Sized>(tree: &T, current: &BranchState, candidate: &Checkpoint, rules: &Rules, allow_deep: bool) -> bool {
+/// the chain of `candidate` (whose branch state is `candidate_state`)? Never to a chain without the current branch's highest
+/// final F. Below tip - E (the candidate does not share the current chain's block at tip - E) only when the candidate is
+/// better in finality without RECOVERY: its highest final is above F and none of its finals above F is RECOVERY. That is
+/// how the side of a partition longer than E that did not finalize follows the side that did. `allow_deep`: the operator
+/// override (`--allow-deep-reorg`), which lifts all of it.
+pub fn reorg_allowed<T: BlockTree + ?Sized>(tree: &T, current: &BranchState, candidate: &Checkpoint, candidate_state: &BranchState, rules: &Rules, allow_deep: bool) -> bool {
     if allow_deep { return true; }
     let f = current.highest_final();
-    tree.is_ancestor_or_self(&f, candidate) && share_block_at(tree, &current.tip, candidate, current.tip.height - rules.epoch_blocks)
+    if !tree.is_ancestor_or_self(&f, candidate) { return false; }
+    if share_block_at(tree, &current.tip, candidate, current.tip.height - rules.epoch_blocks) { return true; }
+    candidate_state.highest_final().height > f.height && candidate_state.marks().range(f.height + 1..).all(|(_, m)| !m.recovery)
 }
 
 // ---------------------------------------------------------------- the honest member
