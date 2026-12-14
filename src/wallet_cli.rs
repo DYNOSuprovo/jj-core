@@ -507,7 +507,10 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let recipient = find_address(&remaining[1], &node_)?;
             let mailbox = recipient_mailbox(&node_, &recipient)?;
             let (_, h) = unlock(&mut input)?;
-            let envelope = write_mail(&h, &mailbox, &subject, &text, now_()).ok_or("the recipient's mailbox is broken")?;
+            // padding: off by default until the clients are migrated (older wallets cannot open it); --pad 1 turns it on
+            let padding = if mail { Padding::mail() } else { Padding::message() };      // a message envelope has a lower node limit
+            let pad = PADDING_DEFAULT_ON || matches!(pick.get("pad").map(|v| v.as_str()), Some("1") | Some("on"));
+            let envelope = write_mail_padded(&h, &mailbox, &subject, &text, now_(), if pad { Some(&padding) } else { None }).ok_or("the recipient's mailbox is broken")?;
             let content = envelope["icerik"].as_str().unwrap_or("");
             // work stamp: a short computation against spam
             let r = if mail { let tag = mail_tag(&mailbox); send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("mail|{}|{}", tag, sha(content)), MAIL_BITS) })) }

@@ -40,7 +40,7 @@ Marked `#[ignore = "known defect: ..."]` (Rust) or printed as `KNOWN DEFECT` (e2
 
 - **No forward secrecy on the recipient side (#5).** If a mailbox key leaks, every old envelope to that mailbox opens (`known_limit_no_recipient_forward_secrecy_leaked_mailbox_key_opens_all_old_envelopes`).
 - **Mail tag is constant per mailbox (#6).** The message tag changes daily. Both are computed from the public mailbox key, and mailbox manifests are public, so tags map back to owners (`known_limit_mail_tag_is_constant_per_mailbox_while_message_tag_changes_daily`).
-- **No padding (#7).** Ciphertext length equals plaintext length (`known_limit_no_padding_ciphertext_length_equals_plaintext_length`).
+- **Padding (#7, closed).** Plaintext padded to size buckets (format 1): round trip at every bucket boundary, equal ciphertext length within a bucket, malformed padding refused, older unpadded envelopes still open (`padded_envelope_round_trips_at_every_bucket_boundary`, `ciphertext_length_is_the_same_within_a_bucket`, `malformed_padding_is_refused`, `old_format_envelopes_and_mail_still_open`).
 
 ### Sites and the wallet gateway
 
