@@ -312,6 +312,90 @@ impl BlockTree for MapTree {
     }
 }
 
+// ---------------------------------------------------------------- a persistent map (cheap clones)
+
+/// A persistent ordered map (a treap with path copying): `clone` is O(1) and shares every node; `insert` copies only the
+/// O(log n) nodes on its path. The branch state keeps its growing parts here (pending votes, who voted at which height, the
+/// counted links), so the copy kept in every block state costs a few pointers instead of a deep copy. The tree shape follows
+/// a hash of the key (fixed SipHash keys); only lookups and order are observable, so the shape never affects a result.
+pub struct PMap<K, V> { root: Option<Rc<TNode<K, V>>>, len: usize }
+struct TNode<K, V> { key: K, val: V, prio: u64, left: Option<Rc<TNode<K, V>>>, right: Option<Rc<TNode<K, V>>> }
+impl<K: Clone, V: Clone> Clone for TNode<K, V> {
+    fn clone(&self) -> Self { TNode { key: self.key.clone(), val: self.val.clone(), prio: self.prio, left: self.left.clone(), right: self.right.clone() } }
+}
+impl<K, V> Clone for PMap<K, V> { fn clone(&self) -> Self { PMap { root: self.root.clone(), len: self.len } } }
+impl<K, V> Default for PMap<K, V> { fn default() -> Self { PMap { root: None, len: 0 } } }
+impl<K: std::fmt::Debug, V> std::fmt::Debug for PMap<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "PMap({} entries)", self.len) }
+}
+impl<K: Ord + Clone + std::hash::Hash, V: Clone> PMap<K, V> {
+    pub fn new() -> Self { PMap::default() }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    fn prio(k: &K) -> u64 { use std::hash::Hasher; let mut h = std::collections::hash_map::DefaultHasher::new(); k.hash(&mut h); h.finish() }
+    pub fn get(&self, k: &K) -> Option<&V> {
+        let mut cur = self.root.as_deref();
+        while let Some(n) = cur {
+            match k.cmp(&n.key) { std::cmp::Ordering::Less => cur = n.left.as_deref(), std::cmp::Ordering::Greater => cur = n.right.as_deref(), std::cmp::Ordering::Equal => return Some(&n.val) }
+        }
+        None
+    }
+    pub fn contains(&self, k: &K) -> bool { self.get(k).is_some() }
+    pub fn insert(&mut self, k: K, v: V) {
+        let p = Self::prio(&k);
+        let mut added = false;
+        self.root = Some(Self::ins(&self.root, k, v, p, &mut added));
+        if added { self.len += 1; }
+    }
+    fn ins(node: &Option<Rc<TNode<K, V>>>, key: K, val: V, p: u64, added: &mut bool) -> Rc<TNode<K, V>> {
+        let n = match node { None => { *added = true; return Rc::new(TNode { key, val, prio: p, left: None, right: None }); } Some(n) => n };
+        let mut m = (**n).clone();
+        match key.cmp(&n.key) {
+            std::cmp::Ordering::Equal => { m.val = val; Rc::new(m) }
+            std::cmp::Ordering::Less => {
+                let l = Self::ins(&n.left, key, val, p, added);
+                if l.prio > m.prio { let mut top = (*l).clone(); m.left = top.right.take(); top.right = Some(Rc::new(m)); Rc::new(top) }
+                else { m.left = Some(l); Rc::new(m) }
+            }
+            std::cmp::Ordering::Greater => {
+                let r = Self::ins(&n.right, key, val, p, added);
+                if r.prio > m.prio { let mut top = (*r).clone(); m.right = top.left.take(); top.left = Some(Rc::new(m)); Rc::new(top) }
+                else { m.right = Some(r); Rc::new(m) }
+            }
+        }
+    }
+    /// every entry, in key order
+    pub fn iter(&self) -> Vec<(&K, &V)> {
+        fn walk<'a, K, V>(n: Option<&'a TNode<K, V>>, out: &mut Vec<(&'a K, &'a V)>) {
+            if let Some(n) = n { walk(n.left.as_deref(), out); out.push((&n.key, &n.val)); walk(n.right.as_deref(), out); }
+        }
+        let mut out = Vec::with_capacity(self.len);
+        walk(self.root.as_deref(), &mut out);
+        out
+    }
+    /// the entries with lo <= key <= hi, in key order
+    pub fn range(&self, lo: &K, hi: &K) -> Vec<(&K, &V)> {
+        fn walk<'a, K: Ord, V>(n: Option<&'a TNode<K, V>>, lo: &K, hi: &K, out: &mut Vec<(&'a K, &'a V)>) {
+            if let Some(n) = n {
+                if &n.key > lo { walk(n.left.as_deref(), lo, hi, out); }
+                if &n.key >= lo && &n.key <= hi { out.push((&n.key, &n.val)); }
+                if &n.key < hi { walk(n.right.as_deref(), lo, hi, out); }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.root.as_deref(), lo, hi, &mut out);
+        out
+    }
+    /// keeps the entries for which `f` holds (a rebuild: used only when the window moves)
+    pub fn retain(&mut self, f: impl Fn(&K, &V) -> bool) {
+        let kept: Vec<(K, V)> = self.iter().into_iter().filter(|(k, v)| f(k, v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if kept.len() == self.len { return; }
+        let mut m = PMap::new();
+        for (k, v) in kept { m.insert(k, v); }
+        *self = m;
+    }
+}
+
 // ---------------------------------------------------------------- branch state
 
 /// How a final checkpoint became final.
@@ -365,11 +449,13 @@ pub struct BranchState {
     /// the branch's canonical justification chain
     justified_by: BTreeMap<i64, (Link, bool)>,
     /// voters of every link with at least one member `oy` record on the branch (activity records never enter it)
-    tally: BTreeMap<Link, BTreeSet<String>>,
+    tally: PMap<Link, PMap<String, ()>>,
     /// links that passed (their effect is permanent)
-    counted: BTreeSet<Link>,
+    counted: PMap<Link, ()>,
     /// (voter, target height) of every `oy` record on the branch
-    voted: BTreeSet<(String, i64)>,
+    voted: PMap<(String, i64), ()>,
+    /// the highest final the window was last pruned to
+    pruned_to: i64,
     /// (voter, epoch of the carrying block) of every activity record on the branch
     activity: BTreeSet<(String, i64)>,
     /// voter -> height of the last block of the branch with an `oy` record of the voter (inactivity at the next snapshot)
@@ -404,8 +490,8 @@ impl BranchState {
         marks.insert(start.height, mark);
         let history = Some(Rc::new(History { event: Event::Final(start.clone(), mark), prev: None }));
         BranchState {
-            tip: start.clone(), justified: justified.clone(), finals: justified, marks, justified_by: BTreeMap::new(), tally: BTreeMap::new(),
-            counted: BTreeSet::new(), voted: BTreeSet::new(), activity: BTreeSet::new(), last_vote: BTreeMap::new(), last_finality_block: start.height,
+            tip: start.clone(), justified: justified.clone(), finals: justified, marks, justified_by: BTreeMap::new(), tally: PMap::new(),
+            counted: PMap::new(), voted: PMap::new(), pruned_to: start.height, activity: BTreeSet::new(), last_vote: BTreeMap::new(), last_finality_block: start.height,
             evidence: BTreeSet::new(), history, inactivity_used: false, first_escape: None, start,
         }
     }
@@ -481,7 +567,9 @@ impl BranchState {
         match self.finals.range(..f1.height).next_back() { Some((h, x)) => Checkpoint::new(*h, x), None => f1 }
     }
     /// the member votes of the links still pending or counted in the window, per link
-    pub fn tally(&self) -> &BTreeMap<Link, BTreeSet<String>> { &self.tally }
+    pub fn tally(&self) -> BTreeMap<Link, BTreeSet<String>> {
+        self.tally.iter().into_iter().map(|(l, v)| (l.clone(), v.iter().into_iter().map(|(a, _)| a.clone()).collect())).collect()
+    }
 
     /// the snapshot block of the epoch of `height`, on the chain of `on` (a block at or above the snapshot)
     fn snapshot<T: BlockTree + ?Sized>(&self, tree: &T, on: &str, height: i64, rules: &Rules) -> Option<Checkpoint> {
@@ -649,9 +737,13 @@ impl BranchState {
         Ok((st, vin, ein))
     }
     fn add_vote(&mut self, v: &Vote, h: i64, is_activity: bool, rules: &Rules) {
-        self.voted.insert((v.voter.clone(), v.link.target.height));
+        self.voted.insert((v.voter.clone(), v.link.target.height), ());
         if is_activity { self.activity.insert((v.voter.clone(), epoch_of(h, rules.epoch_blocks))); }
-        else { self.tally.entry(v.link.clone()).or_default().insert(v.voter.clone()); }
+        else {
+            let mut voters = self.tally.get(&v.link).cloned().unwrap_or_default();
+            voters.insert(v.voter.clone(), ());
+            self.tally.insert(v.link.clone(), voters);
+        }
         self.last_vote.insert(v.voter.clone(), h);
     }
     /// could (voter, target height) still enter this branch
@@ -660,15 +752,17 @@ impl BranchState {
     fn prune(&mut self, h: i64, rules: &Rules) {
         if rules.checks.finality_sets { return; }
         let f = self.highest_final().height;
+        let e = epoch_of(h, rules.epoch_blocks);
+        self.activity.retain(|(_, x)| *x >= e);
+        if f == self.pruned_to { return; }                 // the window only moves when the highest final does
+        self.pruned_to = f;
         self.justified = self.justified.split_off(&f);
         self.finals = self.finals.split_off(&f);
         self.marks = self.marks.split_off(&f);
         self.justified_by = self.justified_by.split_off(&f);
         self.tally.retain(|l, _| l.target.height > f);
-        self.counted.retain(|l| l.target.height > f);
-        self.voted.retain(|(_, t)| *t > f);
-        let e = epoch_of(h, rules.epoch_blocks);
-        self.activity.retain(|(_, x)| *x >= e);
+        self.counted.retain(|l, _| l.target.height > f);
+        self.voted.retain(|(_, t), _| *t > f);
     }
 
     /// version 3 only: is `voter` removed by the old inactivity rule at block height `h`
@@ -677,7 +771,7 @@ impl BranchState {
             && self.last_vote.get(voter).map_or(true, |&b| b <= h - rules.inactivity_blocks)
     }
     /// does the set have a supermajority among `voters` (version 3: after the old inactivity rule)
-    fn passes(&self, set: &MemberSet, voters: &BTreeSet<String>, h: i64, rules: &Rules) -> (bool, bool) {
+    fn passes(&self, set: &MemberSet, voters: &PMap<String, ()>, h: i64, rules: &Rules) -> (bool, bool) {
         let effective: BTreeSet<&String> = set.0.iter().filter(|a| !self.inactive_v3(a, h, rules)).collect();
         let reduced = effective.len() < set.len();
         if effective.len() < rules.min_members.max(1) { return (false, reduced); }
@@ -704,7 +798,7 @@ impl BranchState {
     /// heights (its epoch sets are fixed for the branch, and the source bound only ever refuses more), so a round looks only at
     /// links that got votes in this block or whose source was just justified. Version 3 (sets follow finality) looks at every link.
     fn settle<T: BlockTree + ?Sized>(&mut self, tree: &T, h: i64, sets: &Sets, rules: &Rules, touched: BTreeSet<Link>) {
-        let mut todo: Vec<Link> = if rules.checks.finality_sets { self.tally.keys().cloned().collect() } else { touched.into_iter().collect() };
+        let mut todo: Vec<Link> = if rules.checks.finality_sets { self.tally.iter().into_iter().map(|(l, _)| l.clone()).collect() } else { touched.into_iter().collect() };
         loop {
             let mut passed: Vec<(Link, bool)> = Vec::new();
             for link in &todo {
@@ -748,13 +842,13 @@ impl BranchState {
                     }
                 }
             }
-            for (link, _) in passed { self.counted.insert(link); }
-            todo = if rules.checks.finality_sets { self.tally.keys().cloned().collect() } else {
+            for (link, _) in passed { self.counted.insert(link, ()); }
+            todo = if rules.checks.finality_sets { self.tally.iter().into_iter().map(|(l, _)| l.clone()).collect() } else {
                 let mut v = Vec::new();
                 for src in &new_sources {
                     let lo = Link::new(src.clone(), Checkpoint::new(i64::MIN, ""));
                     let hi = Link::new(src.clone(), Checkpoint::new(i64::MAX, "~"));
-                    v.extend(self.tally.range(lo..=hi).map(|(l, _)| l.clone()));
+                    v.extend(self.tally.range(&lo, &hi).into_iter().map(|(l, _)| l.clone()));
                 }
                 v
             };
@@ -770,16 +864,16 @@ impl BranchState {
 /// are dropped: no counted link can need them (a link spanning more than K epochs counts with its target epoch only).
 /// E must not change after activation (`check_params`).
 #[derive(Clone, Debug)]
-pub struct EpochSets { pub start_height: i64, pub init: MemberSet, pub sets: BTreeMap<i64, MemberSet> }
+pub struct EpochSets { pub start_height: i64, pub init: Rc<MemberSet>, pub sets: BTreeMap<i64, Rc<MemberSet>> }
 impl EpochSets {
-    pub fn start(start_height: i64, init: MemberSet) -> EpochSets { EpochSets { start_height, init, sets: BTreeMap::new() } }
+    pub fn start(start_height: i64, init: MemberSet) -> EpochSets { EpochSets { start_height, init: Rc::new(init), sets: BTreeMap::new() } }
     /// S(e) for the snapshot block `c` of epoch e (the `Sets` callback of a branch). Dropped epochs: the empty set.
     pub fn get(&self, c: &Checkpoint, rules: &Rules) -> MemberSet {
-        if c.height <= self.start_height { return self.init.clone(); }
-        self.sets.get(&(c.height / rules.epoch_blocks + 1)).cloned().unwrap_or_default()
+        if c.height <= self.start_height { return (*self.init).clone(); }
+        self.sets.get(&(c.height / rules.epoch_blocks + 1)).map(|m| (**m).clone()).unwrap_or_default()
     }
     fn set_of_epoch(&self, e: i64, rules: &Rules) -> MemberSet {
-        if snapshot_height(e, rules.epoch_blocks, self.start_height) <= self.start_height { self.init.clone() } else { self.sets.get(&e).cloned().unwrap_or_default() }
+        if snapshot_height(e, rules.epoch_blocks, self.start_height) <= self.start_height { (*self.init).clone() } else { self.sets.get(&e).map(|m| (**m).clone()).unwrap_or_default() }
     }
     /// After the block at `height` (its candidates, its branch state): if it is a snapshot block, the sets with S(e) added.
     pub fn after_block(&self, height: i64, candidates: &MemberSet, st: &BranchState, rules: &Rules) -> Option<EpochSets> {
@@ -788,7 +882,7 @@ impl EpochSets {
         let wanted = wanted_set(candidates, st.excluded(), st.last_votes(), height, self.start_height, rules);
         let next = next_epoch_set(&self.set_of_epoch(e - 1, rules), &wanted, rules);
         let mut out = self.clone();
-        out.sets.insert(e, next);
+        out.sets.insert(e, Rc::new(next));
         out.sets = out.sets.split_off(&(e - rules.span_epochs - 1));
         Some(out)
     }
