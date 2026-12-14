@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { newMnemonic, seed, account, writeKeystore, openKeystore } from './lib/keystore.mjs';
+import { newMnemonic, seed, account, writeKeystore, openKeystore, entropyFromMnemonic } from './lib/keystore.mjs';
 import { ReferenceChain, UNIT } from './lib/protocol.mjs';
 import { deriveMailbox, verifyMailboxManifest, mailTag, messageTag, writeMail, openMail } from './lib/mailbox.mjs';
 import { writeAddress, readAddress } from './lib/address.mjs';
@@ -40,7 +40,11 @@ try {
   }
   check(`12 random mnemonics, 3 accounts each: seed, address, mailbox and tags match the reference (${same}/${total})`, same === total, diff[0]);
   const w1 = newMnemonic(), w2 = newMnemonic(), s1 = seed(w1), s2 = seed(w2), password = 'test password-äßéñåø ①';      // non-ASCII on purpose
-  check('a broken mnemonic is reported invalid', tool({ is: 'derive', kelimeler: w1.split(' ').slice(0, 23).concat('zoo').join(' ') }).kelimeGecerli === false || w1.endsWith(' zoo'));
+  // A different last word keeps a 24-word mnemonic valid with probability 1/256 (8-bit checksum), so a fixed replacement made
+  // this check fail by chance. Pick a last word the reference helper itself rejects, then ask Rust.
+  const broken = ['zoo', 'zone', 'zero', 'abandon', 'ability', 'able', 'about', 'above'].map((x) => w1.split(' ').slice(0, 23).concat(x).join(' '))
+    .find((m) => { try { entropyFromMnemonic(m); return false; } catch { return true; } });
+  check('a broken mnemonic is reported invalid', !!broken && tool({ is: 'derive', kelimeler: broken }).kelimeGecerli === false, broken);
   const refKeystore = join(temp, 'reference-keystore.json'); writeKeystore(refKeystore, w1, password);
   check('Rust opens a keystore written by the reference helper (non-ASCII password)', tool({ is: 'keystore-open', kasa: JSON.parse(readFileSync(refKeystore, 'utf8')), parola: password }).kelimeler === w1);
   check('a keystore does not open with the wrong password', tool({ is: 'keystore-open', kasa: JSON.parse(readFileSync(refKeystore, 'utf8')), parola: password + 'x' }).hata === 'wrong password');
