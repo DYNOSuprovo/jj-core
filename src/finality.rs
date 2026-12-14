@@ -918,6 +918,11 @@ impl ChainFinality {
         let sets = |c: &Checkpoint| self.sets.get(c, rules);
         self.branch.check_evidence_next(tree, &self.branch.tip, e, &sets, rules)
     }
+    /// S(epoch of `target`), the set a vote for `target` (a block on this data's chain) is counted with in its target epoch
+    pub fn epoch_set_for<T: BlockTree + ?Sized>(&self, tree: &T, target: &Checkpoint, rules: &Rules) -> MemberSet {
+        let h = snapshot_height(epoch_of(target.height, rules.epoch_blocks), rules.epoch_blocks, self.branch.start.height);
+        match tree.ancestor_at(&target.hash, h) { Some(x) => self.sets.get(&Checkpoint::new(h, x), rules), None => MemberSet::default() }
+    }
     /// `select_records` for the next block on this data's tip
     pub fn select<T: BlockTree + ?Sized>(&self, tree: &T, votes: &[Vote], evidence: &[Evidence], rules: &Rules, candidates: &MemberSet) -> (Vec<Vote>, Vec<Evidence>) {
         let sets = |c: &Checkpoint| self.sets.get(c, rules);
@@ -961,6 +966,23 @@ pub fn parse_records(v: &Value) -> Result<(Vec<Vote>, Vec<Evidence>), &'static s
         }
     }
     Ok((votes, evidence))
+}
+
+// ---------------------------------------------------------------- the node's vote log
+
+/// One line of a node's vote log (data dir file `oy-kaydi.jsonl`): `{"oy":<vote text>}`. The node appends the line and fsyncs
+/// the file BEFORE it sends the vote, so a vote it ever sent is in the log.
+pub fn vote_log_line(l: &Link) -> String { serde_json::json!({ "oy": l.text() }).to_string() }
+/// Reads a vote log: the links of every line (empty lines are skipped). Err(line number, from 1) at the first line that is not
+/// a valid log line: a broken log, after which the node must not vote (it cannot know what it signed).
+pub fn parse_vote_log(text: &str) -> Result<Vec<Link>, usize> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() { continue; }
+        let l = serde_json::from_str::<Value>(line).ok().and_then(|v| v.get("oy").and_then(|x| x.as_str()).and_then(Link::parse)).ok_or(i + 1)?;
+        out.push(l);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- the depth rule

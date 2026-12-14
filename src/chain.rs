@@ -873,6 +873,9 @@ pub struct Chain {
     rx: RefCell<Vec<([u8; 32], bool, Light)>>,
     /// operator override of the finality v2 depth rule (`--allow-deep-reorg`, off by default): switch to any heavier chain
     pub allow_deep_reorg: bool,
+    /// operator decision after a CONFLICTING FINALITY halt (`--finality-checkpoint <hash>`): from that block's height on, only
+    /// chains containing it are considered at all (by the fork choice and by the conflict check). None: no checkpoint.
+    pub checkpoint: Option<String>,
     /// TESTS ONLY (tests/finality_v2_chain.rs): the tip rule before review #47 (most work, limited by the depth rule) instead of
     /// `v2_choice`, to show that it stalls finality. Nothing in the node, the CLI or the rules file sets it; it is a public field
     /// only because integration tests cannot see `cfg(test)` items. Never set it anywhere else.
@@ -914,7 +917,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new() };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new() };
         z.states.insert(root.clone(), Rc::new(State::empty()));
         z.height_.insert(root.clone(), 0);
         z.work.insert(root, 0.0);
@@ -1079,13 +1082,32 @@ impl Chain {
     #[allow(clippy::type_complexity)]
     pub fn v2_choice(&self) -> Option<Result<(String, fin::Checkpoint), (fin::Checkpoint, fin::Checkpoint)>> {
         if self.config.finality_v2_height.is_none() { return None; }
-        let mut leaves: Vec<String> = self.leaves().into_iter().filter(|h| self.finality_v2(h).is_some()).collect();
-        if self.finality_v2(&self.tip).is_some() && !leaves.contains(&self.tip) { leaves.push(self.tip.clone()); }
+        let mut leaves: Vec<String> = self.leaves().into_iter().filter(|h| self.finality_v2(h).is_some() && self.keeps_checkpoint(h)).collect();
+        if self.finality_v2(&self.tip).is_some() && !leaves.contains(&self.tip) && self.keeps_checkpoint(&self.tip) { leaves.push(self.tip.clone()); }
         if leaves.is_empty() { return None; }
         let input: Vec<(fin::Checkpoint, &fin::BranchState)> = leaves.iter().map(|h| (fin::Checkpoint::new(self.height_[h], h), &self.finality_v2(h).unwrap().branch)).collect();
         let work = |c: &fin::Checkpoint| self.work.get(&c.hash).copied().unwrap_or(0.0);
-        let eligible = |i: usize| leaves[i] == self.tip || (self.is_finalized(&leaves[i]) && self.v2_switch_allowed(&leaves[i]));
+        // a tip that is not on the operator's checkpoint chain no longer limits the switch (the operator decided)
+        let tip_off_checkpoint = !self.keeps_checkpoint(&self.tip);
+        let eligible = |i: usize| leaves[i] == self.tip || (self.is_finalized(&leaves[i]) && (tip_off_checkpoint || self.v2_switch_allowed(&leaves[i])));
         Some(fin::honest_fork_choice_among(self, &input, &work, &eligible).map(|(i, j)| (leaves[i].clone(), j)))
+    }
+    /// with an operator checkpoint: a block below the checkpoint's height, or a block whose chain contains the checkpoint
+    fn keeps_checkpoint(&self, h: &str) -> bool {
+        let c = match &self.checkpoint { Some(c) => c, None => return true };
+        match (self.height_.get(c), self.height_.get(h)) {
+            (Some(ch), Some(hh)) => *hh < *ch || self.is_ancestor(c, h),
+            (None, _) => true,                                             // not loaded yet: nothing to compare with
+            _ => false,
+        }
+    }
+    /// May `address` vote for the tip now: it is in the target epoch's set of the tip's chain, or a candidate in the tip's state
+    /// (then its vote is an activity record). False without v2 data at the tip.
+    pub fn v2_may_vote(&self, address: &str) -> bool {
+        let f = match self.finality_v2_tip() { Some(f) => f, None => return false };
+        let rules = fin::Rules::at(&self.config, self.height_[&self.tip] + 1);
+        let tip = fin::Checkpoint::new(self.height_[&self.tip], &self.tip);
+        f.epoch_set_for(self, &tip, &rules).contains(address) || (fin::candidates(self.state(), &self.config).contains(address) && !f.branch.excluded().contains(address))
     }
     /// Adds a vote to the pool, checked against the tip (`ChainFinality::check_vote`). Ok(true): an activity record.
     pub fn add_vote(&mut self, v: fin::Vote) -> Result<bool, &'static str> {
