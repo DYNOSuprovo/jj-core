@@ -160,10 +160,10 @@ fn tampered_tag_is_rejected() {
 fn tampered_ciphertext_is_rejected() {
     let b = person(2);
     let text = "tamper icerik: every single byte of this ciphertext is checked";
-    let z = wallet::seal_envelope(text, &b.mailbox).unwrap();
+    let z = wallet::seal_envelope_with(text, &b.mailbox, &wallet::Padding::mail()).unwrap();
     let c = field(&z, "icerik").to_string();
-    assert_eq!(c.len(), text.len() * 2);
-    for i in 0..text.len() { for mask in [0x01u8, 0x80] { assert_eq!(wallet::open_envelope(&with(&z, "icerik", json!(flip(&c, i, mask))), &b.secret), None, "icerik byte {i} changed and it still opened"); } }
+    assert_eq!(c.len(), 2 * 256, "padded to the 256-byte bucket");
+    for i in 0..c.len() / 2 { for mask in [0x01u8, 0x80] { assert_eq!(wallet::open_envelope(&with(&z, "icerik", json!(flip(&c, i, mask))), &b.secret), None, "icerik byte {i} changed and it still opened"); } }
     for bad in [json!(""), json!(&c[..c.len() - 2]), json!(format!("{}00", c)), json!(format!("00{}", c)), json!(format!("{}0", c)), json!(1), Value::Null] {
         assert_eq!(wallet::open_envelope(&with(&z, "icerik", bad.clone()), &b.secret), None, "icerik = {bad} opened");
     }
@@ -436,30 +436,95 @@ fn known_limit_mail_tag_is_constant_per_mailbox_while_message_tag_changes_daily(
     assert_eq!(owner_of_tag.get(&wallet::message_tag(&b.mailbox, day0)), Some(&b.account.address));
 }
 
-// ------------------------------------------------------------------ 9. KNOWN LIMIT (TEST-PLAN 0 #7): no padding
-/// KNOWN LIMIT, documented on purpose (TEST-PLAN section 0, #7; low importance). PASSES today.
-/// seal_envelope encrypts the text as it is: the ciphertext is exactly as long as the plaintext (AES-GCM is a stream mode),
-/// so the length of every mail and message is visible to every node. When padding to fixed buckets is added, change this test.
+// ------------------------------------------------------------------ 9. padding (TEST-PLAN 0 #7, DESIGN-GAPS 3c)
+// Format 1: plaintext = 0xFF, 0x01, text length (u32 big-endian), text, zero bytes up to the bucket (256 B, 1 KB, 4 KB, 16 KB,
+// 64 KB, then multiples of 64 KB; never over the kind's envelope limit). The ciphertext body is as long as the padded plaintext.
+const HEADER: usize = 6;
+/// the largest text that fits in a padded plaintext of `size` bytes
+fn fits(size: usize) -> usize { size - HEADER }
+/// every bucket boundary of a padding setting, up to its limit: the buckets, the 64 KB steps, and the limit itself
+fn boundaries(p: &wallet::Padding) -> Vec<usize> {
+    let mut v: Vec<usize> = p.buckets.iter().copied().chain((2..=p.max / p.step + 1).map(|k| k * p.step)).filter(|&b| b < p.max).collect();
+    v.push(p.max);
+    v
+}
+
 #[test]
-fn known_limit_no_padding_ciphertext_length_equals_plaintext_length() {
+fn padded_envelope_round_trips_at_every_bucket_boundary() {
+    let b = person(2);
+    for padding in [wallet::Padding::mail(), wallet::Padding::message()] {
+        let edges = boundaries(&padding);
+        for (k, &edge) in edges.iter().enumerate() {
+            for n in [fits(edge) - 1, fits(edge), fits(edge) + 1] {
+                let text: String = (0..n).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+                let z = wallet::seal_envelope_with(&text, &b.mailbox, &padding).unwrap();
+                assert_eq!(wallet::open_envelope(&z, &b.secret).as_deref(), Some(text.as_str()), "{n} bytes (edge {edge}) does not round trip");
+                let body = field(&z, "icerik").len() / 2;
+                let expect = if n <= fits(edge) { edge } else { edges.get(k + 1).copied().unwrap_or(n + HEADER) };
+                assert_eq!(body, expect, "{n} bytes: body {body}, expected the bucket {expect} (max {})", padding.max);
+                assert_eq!((field(&z, "etiket").len(), field(&z, "iv").len(), field(&z, "gecici").len()), (32, 24, 88));
+            }
+        }
+    }
+    // the empty text and multi-byte UTF-8 also round trip
+    for t in ["", "é", "ğüşiöç 中文 🙂"] { assert_eq!(wallet::open_envelope(&wallet::seal_envelope(t, &b.mailbox).unwrap(), &b.secret).as_deref(), Some(t)); }
+}
+
+#[test]
+fn ciphertext_length_is_the_same_within_a_bucket() {
     let (a, b) = (person(1), person(2));
-    for n in (0..=1024usize).chain([4095, 4096, 4097, 20_000]) {
-        let text = "x".repeat(n);
-        let z = wallet::seal_envelope(&text, &b.mailbox).unwrap();
-        assert_eq!(field(&z, "icerik").len(), 2 * n, "known limit changed: ciphertext of {n} bytes is padded; update this test");
-        assert_eq!(field(&z, "etiket").len(), 32);
-        assert_eq!(field(&z, "iv").len(), 24);
-        assert_eq!(field(&z, "gecici").len(), 88);
-        if n % 97 == 0 { assert_eq!(wallet::open_envelope(&z, &b.secret).as_deref(), Some(text.as_str())); }
+    let mail = wallet::Padding::mail();
+    let mut low = 0usize;
+    for edge in boundaries(&mail).into_iter().take(7) {
+        let lens: HashSet<usize> = [low, low + 1, (low + fits(edge)) / 2, fits(edge)].iter().map(|&n| field(&wallet::seal_envelope_with(&"x".repeat(n), &b.mailbox, &mail).unwrap(), "icerik").len()).collect();
+        assert_eq!(lens.into_iter().collect::<Vec<_>>(), vec![2 * edge], "texts of {low}..={} bytes do not all give a {edge}-byte body", fits(edge));
+        low = fits(edge) + 1;
     }
-    // UTF-8 bytes, not characters: "é" is two bytes
-    assert_eq!(field(&wallet::seal_envelope("éé", &b.mailbox).unwrap(), "icerik").len(), 8);
-    // mail: k more ASCII letters in the text give exactly k more ciphertext bytes
-    let base = field(&wallet::write_mail(&a.account, &b.mailbox, "same subject", "short", 1).unwrap(), "icerik").len();
-    for k in [1usize, 2, 15, 16, 17, 100, 1000] {
-        let longer = wallet::write_mail(&a.account, &b.mailbox, "same subject", &format!("short{}", "y".repeat(k)), 1).unwrap();
-        assert_eq!(field(&longer, "icerik").len(), base + 2 * k, "mail length is padded for k = {k}");
+    // mail: a few more letters in the text give the same ciphertext length (was base + 2k before padding)
+    let base = field(&wallet::write_mail_with(&a.account, &b.mailbox, "same subject", "short", 1, &mail).unwrap(), "icerik").len();
+    for k in [1usize, 2, 15, 16, 17, 100] {
+        let longer = wallet::write_mail_with(&a.account, &b.mailbox, "same subject", &format!("short{}", "y".repeat(k)), 1, &mail).unwrap();
+        assert_eq!(field(&longer, "icerik").len(), base, "mail length leaks for k = {k}");
     }
+    // messages: between 4 KB and the message limit every envelope is as long as the limit
+    let m = wallet::Padding::message();
+    for n in [4091usize, 6000, fits(m.max)] { assert_eq!(field(&wallet::seal_envelope_with(&"x".repeat(n), &b.mailbox, &m).unwrap(), "icerik").len(), 2 * m.max); }
+    // a bucket override is honoured, and the opener does not depend on it
+    let custom = wallet::Padding { buckets: vec![100], step: 500, max: 10_000 };
+    let z = wallet::seal_envelope_with("short", &b.mailbox, &custom).unwrap();
+    assert_eq!(field(&z, "icerik").len(), 200);
+    assert_eq!(wallet::open_envelope(&z, &b.secret).as_deref(), Some("short"));
+    assert_eq!(field(&wallet::seal_envelope_with(&"x".repeat(200), &b.mailbox, &custom).unwrap(), "icerik").len(), 1000);
+}
+
+#[test]
+fn malformed_padding_is_refused() {
+    let b = person(2);
+    let good = wallet::pad_text("hello", &wallet::Padding::mail()).unwrap();
+    assert_eq!(good.len(), 256);
+    assert_eq!(wallet::open_envelope(&wallet::seal_bytes(&good, &b.mailbox).unwrap(), &b.secret).as_deref(), Some("hello"));
+    let changed = |f: &dyn Fn(&mut Vec<u8>)| { let mut p = good.clone(); f(&mut p); p };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("unknown format 0", changed(&|p| p[1] = 0)),
+        ("unknown format 2", changed(&|p| p[1] = 2)),
+        ("length one past the end", changed(&|p| p[2..6].copy_from_slice(&(251u32).to_be_bytes()))),
+        ("length far past the end", changed(&|p| p[2..6].copy_from_slice(&u32::MAX.to_be_bytes()))),
+        ("non-zero padding byte", changed(&|p| p[200] = 1)),
+        ("non-zero last byte", changed(&|p| *p.last_mut().unwrap() = 0x80)),
+        ("length shorter than the text (text bytes left in the padding)", changed(&|p| p[2..6].copy_from_slice(&(3u32).to_be_bytes()))),
+        ("text not UTF-8", changed(&|p| p[6] = 0xC3)),
+        ("header cut short", vec![0xFF, 0x01, 0, 0, 0]),
+        ("mark only", vec![0xFF]),
+        ("older form, not UTF-8", vec![b'a', 0xFF, b'b']),
+    ];
+    for (what, p) in cases {
+        let z = wallet::seal_bytes(&p, &b.mailbox).unwrap();
+        assert_eq!(wallet::open_envelope(&z, &b.secret), None, "malformed padding opened: {what}");
+        assert!(wallet::open_mail(&z, &b.secret).is_none(), "malformed padding opened as mail: {what}");
+    }
+    // length zero with all-zero padding is the empty text, and an empty plaintext is the older form of the empty text
+    assert_eq!(wallet::open_envelope(&wallet::seal_bytes(&changed(&|p| { p[2..6].copy_from_slice(&0u32.to_be_bytes()); p[6..11].fill(0); }), &b.mailbox).unwrap(), &b.secret).as_deref(), Some(""));
+    assert_eq!(wallet::open_envelope(&wallet::seal_bytes(&[], &b.mailbox).unwrap(), &b.secret).as_deref(), Some(""));
 }
 
 // ------------------------------------------------------------------ 10. mailbox manifest (identity of the mailbox; MITM protection)
@@ -642,13 +707,17 @@ fn old_format_envelopes_and_mail_still_open() {
     assert_eq!(wallet::open_envelope(&fixed, &b.secret).as_deref(), Some("fixed old envelope"));
     // the old form forwarded by its recipient still shows the sender's signature, but never as addressed to the third party
     let old = old_mail(&a.account, &b.mailbox, "s", "t", 1, [9; 32], [9; 12]);
-    let forwarded = wallet::seal_envelope(&wallet::open_envelope(&old, &b.secret).unwrap(), &c.mailbox).unwrap();
+    let forwarded = wallet::seal_envelope_with(&wallet::open_envelope(&old, &b.secret).unwrap(), &c.mailbox, &wallet::Padding::mail()).unwrap();
     let r = wallet::open_mail(&forwarded, &c.secret).unwrap();
     assert!(r.sig_ok && !r.to_me);
+    // the forwarded copy is written in the padded form, the old one is not: the same reader opens both
+    assert_eq!(field(&forwarded, "icerik").len() % 512, 0);
+    assert_eq!(field(&old, "icerik").len() / 2, wallet::open_envelope(&old, &b.secret).unwrap().len());
 }
 
-/// What the wallet writes now is still the same envelope format (an older reader opens it): four lower-case hex fields of the
-/// old sizes, and the inner record keeps kimden, konu, metin, zaman with their old meaning; `kime` is one more signed field.
+/// What the wallet writes now keeps the same outer envelope (four lower-case hex fields of the old sizes, so every node takes
+/// it), and the inner record keeps kimden, konu, metin, zaman with their old meaning; `kime` is one more signed field.
+/// The plaintext is padded (format 1): a wallet older than the padding cannot open it (it expects UTF-8 text).
 #[test]
 fn new_mail_keeps_the_old_envelope_format() {
     let (a, b) = (person(1), person(2));
@@ -668,4 +737,18 @@ fn new_mail_keeps_the_old_envelope_format() {
     let up = format!("{}{}", SPKI_X, b.mailbox[24..].to_uppercase());
     let r = wallet::open_mail(&wallet::write_mail(&a.account, &up, "s", "t", 1).unwrap(), &b.secret).unwrap();
     assert!(r.sig_ok && r.to_me);
+}
+
+// Padding ships OFF by default (older wallets cannot open format 1); the default seal is the older, unpadded form.
+#[test]
+fn padding_is_off_by_default_until_clients_are_migrated() {
+    let b = person(2);
+    assert!(!wallet::PADDING_DEFAULT_ON);
+    let text = "short";
+    let z = wallet::seal_envelope(text, &b.mailbox).unwrap();
+    assert_eq!(field(&z, "icerik").len() / 2, text.len(), "unpadded: the body is the text itself");
+    assert_eq!(wallet::open_envelope(&z, &b.secret).as_deref(), Some(text));
+    let p = wallet::seal_envelope_with(text, &b.mailbox, &wallet::Padding::mail()).unwrap();
+    assert_eq!(field(&p, "icerik").len(), 2 * 256);
+    assert_eq!(wallet::open_envelope(&p, &b.secret).as_deref(), Some(text));
 }

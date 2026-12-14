@@ -80,6 +80,23 @@ then every `kanit`, each in array order. The forms are exact (no other fields; e
 | `mail\|{}\|{}` | mail stamp |
 | `zarf\|{}\|{}` | envelope stamp |
 
+## Envelope plaintext (padding)
+
+A mail or message envelope keeps its four fields (`gecici`, `iv`, `etiket`, `icerik`); no field marks the version. The
+version is the first byte of the encrypted plaintext, so only the recipient sees it:
+
+| Form | Plaintext |
+|---|---|
+| older (unpadded) | the UTF-8 text itself |
+| format 1 (padded) | `0xFF`, `0x01`, text length (u32 big-endian), the UTF-8 text, zero bytes up to the padded size |
+
+`0xFF` never starts UTF-8 text, so the two forms cannot be confused. The padded size is the smallest of 256 B, 1 KB, 4 KB,
+16 KB, 64 KB, then multiples of 64 KB, that holds the 6-byte header and the text, capped at the kind's envelope limit
+(mail 200,000 bytes, message 10,000 bytes). The opener refuses an unknown format byte, a length past the end, a non-zero
+padding byte and text that is not UTF-8; it does not check the bucket. Bucket sizes and the envelope limits are wallet and
+node settings (`wallet::Padding`, node `--mail-envelope-max` / `--message-envelope-max`), not consensus parameters:
+envelopes never enter the chain. A wallet older than format 1 cannot open a padded envelope.
+
 ## Wallet gateway (used by published pages)
 
 | Name | Meaning |
@@ -398,6 +415,25 @@ This is what `serde_json::Value::to_string` produces, and another implementation
 From `strictBlockHeight` on, a block contains only the fields the block hash covers (plus, inside `txler`, transaction
 bodies, which their signatures cover). The measured bytes are therefore all hashed or signed content: a copy inflated with
 extra fields is rejected by the strict form before its size matters.
+
+## Timestamp games and the node clock
+
+No consensus rule changes here; this records what the time rules allow (measured by `tests/time_games.rs`, a model of 3000
+blocks with a fixed hash rate; work relative to the equilibrium).
+
+| Game | Untimed rule | Timed, before `timeHeight` (2 h ahead) | Timed, from `timeHeight` (3 min ahead) |
+|---|---|---|---|
+| Push time ahead (any share of blocks) | impossible (no time field) | work falls once to 0.050, overshoots to at most 2.25, back to 1.00; chain clock up to 2 h ahead; the 2 h gained once | work dips once to 0.853, at most 1.015, back to 1.00; chain clock at most 3 min ahead; the 3 min gained once |
+| Parent + 1 ms (share p) | impossible | p <= 0.5: work at most 1.053; p = 0.75: 1.186; p = 0.9: 2.091 then a dip to 0.881; never faster than the target | same as before `timeHeight` |
+| Every miner at parent + 1 ms | impossible | work grows without bound, the chain stalls until one honest block | same |
+
+The difficulty window is a sliding 20 blocks and its span is newest minus oldest, clamped to 1/4..4 times 20 min, so a
+timestamp can only shift the span by the future limit; "later than the parent" keeps time from going back.
+
+**Node clock.** A node corrects its clock by the median of its peers' offsets (`GET /time`), at most ±10 min
+(`--clock-max-correction <seconds>`, a node setting). If the median is beyond the cap, the node applies the capped value,
+stops producing blocks (own mining and the miner endpoint), and warns in the log and in `/status` under `clockWarning`
+(`needed`, `cap`, `applied`, `producing`) until a measurement is within the cap again. The key is absent while the clock is fine.
 
 ## Parameters
 

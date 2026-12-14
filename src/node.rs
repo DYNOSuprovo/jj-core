@@ -4,10 +4,12 @@
 //! NOT INCLUDED: the old "fake ledger" endpoints and the cheating node kind (used only in tests).
 //! Usage: node --port 7803 --data <dir> --peers http://127.0.0.1:7801,... [--name name] [--reward <address>] [--mine 0] [--difficulty 16] [--rate 3000]
 //!        [--faucet 1] (test faucet POST /pay, off by default) [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
+//!        [--clock-max-correction s] (largest clock correction taken from peers, default 600; beyond it the node stops producing blocks)
 //!        [--allow-deep-reorg] (finality v2: lifts the depth rule, see README; off by default, an operator decision only)
 //!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block)
 //!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
 //!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
+//!        [--mail-envelope-max bytes] [--message-envelope-max bytes] (largest encrypted mail / message body taken; node settings)
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
 //!        peer selection (peers.rs): [--seeds url,...] [--min-outgoing 8] [--max-outgoing 16] [--max-incoming 16] [--peer-groups 0]
 //!        (one discovered outgoing peer per /16 or /32 group unless 0) [--peer-drop s] (drop a silent found peer, default 600) [--stall-warn s]
@@ -39,6 +41,11 @@ static SITE_GRACE: AtomicI64 = AtomicI64::new(120);
 fn site_suspended() -> &'static Mutex<HashMap<String, (i64, bool, bool, i64)>> { static S: std::sync::OnceLock<Mutex<HashMap<String, (i64, bool, bool, i64)>>> = std::sync::OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }      // owner -> (height when the stake was first seen missing, logged as suspended?, missing right now?, first height of uninterrupted presence)
 const QUEUE_PER_SENDER: usize = 100;
 const ENVELOPE_LIMIT: usize = 200_000;
+// Largest encrypted body (icerik) taken for a mail and for a message, in characters (wallets write hex: two per byte).
+// Node settings (--mail-envelope-max / --message-envelope-max, in bytes), not consensus: envelopes never enter the chain, the
+// limit only bounds what this node stores and relays (see the padding note in wallet.rs). The defaults match the wallet's padding.
+static MAIL_ENVELOPE_CHARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2 * crate::wallet::MAIL_ENVELOPE_MAX);
+static MESSAGE_ENVELOPE_CHARS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2 * crate::wallet::MESSAGE_ENVELOPE_MAX);
 const MAIL_BYTE_LIMIT: usize = 1_000_000_000;
 const PENDING_FILE_LIMIT: usize = 64 * 1024 * 1024;
 // files arriving with a signed site list wait in a separate pool: someone filling the unsigned pool with junk cannot block a real publish.
@@ -141,6 +148,67 @@ type Peers = Arc<Mutex<Vec<String>>>;
 /// can this be a peer address: http://host:port, no path
 fn is_peer_address(u: &str) -> bool {
     match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false), None => false }
+}
+
+// ---------------------------------------------------------------- network clock
+/// Default largest correction this node takes from its peers' clocks: 10 min. A node setting (--clock-max-correction <seconds>),
+/// not a consensus parameter: it only decides how far this node trusts its peers over its own clock; blocks are judged by the same
+/// rules whatever it is.
+pub const CLOCK_MAX_CORRECTION: i64 = 600_000;
+const CLOCK_WARN_EVERY: Duration = Duration::from_secs(600);
+/// This node's correction to its own clock, from its peers' clocks (GET /time).
+/// The correction is the median of the peers' offsets together with this node's own clock (offset 0), as before, capped at
+/// `cap`: peers that lie about the time (even most of them) move this node's clock by at most `cap`, and within the cap the
+/// correction is exactly the old one. Only when at least STOP_MIN_PEERS peers answered and the median is still beyond the cap
+/// (so most of them agree that this clock is off by more than the cap) does the node stop producing blocks, and warn in /status
+/// (`clockWarning`) and in the log until a measurement falls within the cap again. With 0 or 1 answers it only applies the
+/// capped correction and keeps producing: one peer (or none) is no reason to stop. Syncing, polling and taking blocks from
+/// others never depend on this.
+#[derive(Debug, Clone)]
+pub struct ClockGuard { pub cap: i64, pub diff: i64, pub needed: Option<i64>, warned: Option<Instant> }
+impl ClockGuard {
+    /// fewest peer answers in a measurement that can stop block production
+    pub const STOP_MIN_PEERS: usize = 2;
+    pub fn new(cap: i64) -> Self { ClockGuard { cap: cap.max(0), diff: 0, needed: None, warned: None } }
+    /// a correction kept from an earlier run (saat.json), capped; no warning (the next measurement decides)
+    pub fn restore(&mut self, diff: i64) { self.diff = diff.clamp(-self.cap, self.cap); }
+    /// One measurement from the peers' offsets (ms): (median of the offsets and this node's own 0, number of peer answers).
+    /// None without any answer.
+    pub fn measure(peer_offsets: &[f64]) -> Option<(i64, usize)> {
+        let answers: Vec<f64> = peer_offsets.iter().copied().filter(|x| x.is_finite()).collect();
+        if answers.is_empty() { return None; }
+        let n = answers.len();
+        let mut all = answers;
+        all.push(0.0);
+        Some((Self::median(&all)?, n))
+    }
+    /// plain median (ms); None for an empty list
+    pub fn median(offsets: &[f64]) -> Option<i64> {
+        let mut f: Vec<f64> = offsets.iter().copied().filter(|x| x.is_finite()).collect();
+        if f.is_empty() { return None; }
+        f.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = f.len();
+        let m = if n % 2 == 1 { f[n / 2] } else { (f[n / 2 - 1] + f[n / 2]) / 2.0 };
+        Some(m.round().clamp(i64::MIN as f64 / 2.0, i64::MAX as f64 / 2.0) as i64)
+    }
+    /// Takes a measurement (the median `needed` from `answers` peers). Returns a log line when production stops, while it stays
+    /// stopped (every 10 min), and when it resumes.
+    pub fn apply(&mut self, needed: i64, answers: usize) -> Option<String> {
+        self.diff = needed.clamp(-self.cap, self.cap);
+        if needed.abs() <= self.cap || answers < Self::STOP_MIN_PEERS {
+            self.warned = None;
+            return self.needed.take().map(|_| format!("CLOCK OK AGAIN: correction {} ms is within the {} ms cap; block production resumes", needed, self.cap));
+        }
+        self.needed = Some(needed);
+        if self.warned.map(|w| w.elapsed() < CLOCK_WARN_EVERY).unwrap_or(false) { return None; }
+        self.warned = Some(Instant::now());
+        Some(format!("CLOCK WARNING: the peers' clocks differ from this machine's clock by {} ms, more than the {} ms cap; this node does not produce blocks until the clock is fixed (correct the system clock, or check the peers)", needed, self.cap))
+    }
+    pub fn may_produce(&self) -> bool { self.needed.is_none() }
+    /// the /status `clockWarning` object; None while the clock is within the cap (then /status has no such key)
+    pub fn warning(&self) -> Option<Value> {
+        self.needed.map(|n| json!({ "needed": n, "cap": self.cap, "applied": self.diff, "producing": false }))
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -264,7 +332,7 @@ enum Event {
     Sig { hash_: String, address: String, sig: String, sender: Option<String> },
     Query { what: Query, response: mpsc::Sender<bool> },
     FileEntry(Vec<u8>),
-    Clock(i64),
+    Clock(i64, usize),
     /// name bridge: verified bind record (signature and name owner checked in the calling thread)
     Bind { log: Value, owner: String, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
     /// name bridge: the name's owner changed (or it expired, or it is gone), the bind is dropped
@@ -429,7 +497,7 @@ struct Node {
     peer_set: Arc<Mutex<PeerSet>>, tip_seen: (String, Instant), stall_warn_ms: i64, peer_warnings: Vec<String>,
     data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
     sigs: HashMap<String, Vec<(String, String)>>, sig_order: VecDeque<String>, signed_by_me: HashMap<i64, String>,
-    clock_diff: i64, clock_offset: i64, mined: u64,
+    clock: ClockGuard, clock_offset: i64, mined: u64,
     envelopes: HashMap<String, Vec<EnvelopeRecord>>, envelope_seen: HashSet<String>,
     mailboxes: BTreeMap<String, MailboxRecord>, mails: HashMap<String, Vec<MailRecord>>, mail_seen: HashSet<String>, mail_bytes: usize,
     sites: BTreeMap<String, SiteRecord>, memory_files: HashMap<String, Vec<u8>>, pending_files: HashMap<String, (usize, i64, Option<String>)>, site_request: u64, file_hold: i64,
@@ -462,7 +530,7 @@ fn object(fields: Vec<(&str, Option<Value>)>) -> Value {
 }
 impl Node {
     fn local(&self) -> i64 { local_time() + self.clock_offset }
-    fn now_(&self) -> i64 { self.local() + self.clock_diff }
+    fn now_(&self) -> i64 { self.local() + self.clock.diff }
     fn write_(&self, m: &str) { println!("{} {} {}", clock_text(), self.name, m); }
     fn file_(&self, name: &str) -> Option<PathBuf> { self.data.as_ref().map(|v| v.join(name)) }
     fn add(&self, name: &str, line_: &Value) {
@@ -728,7 +796,7 @@ impl Node {
     /// Current job for this reward address. Renewed when the tip or the pending txs change, or after 20 s (so the block time does not go stale).
     fn mining_job(&mut self, reward: &str) -> Option<Value> {
         let height = self.height() + 1;
-        if !self.z.rx_on(height) || self.halted.is_some() { return None; }
+        if !self.z.rx_on(height) || self.halted.is_some() || !self.clock.may_produce() { return None; }
         if let Some((no, queue, t)) = self.mining_last.get(reward) {
             if let Some((_, tip, work)) = self.mining_jobs.get(no) { if *tip == self.z.tip && *queue == self.z.pending.len() && t.elapsed() < Duration::from_secs(20) { return Some(work.clone()); } }
         }
@@ -746,6 +814,7 @@ impl Node {
         Some(json)
     }
     fn mining_result(&mut self, no: u64, nonce: u32) -> Result<(), String> {
+        if !self.clock.may_produce() { return Err("Clock beyond the correction cap".into()); }
         let mut b = match self.mining_jobs.get(&no) { None => return Err("Unknown job".into()), Some((_, tip, _)) if *tip != self.z.tip => return Err("Block expired".into()), Some((candidate, _, _)) => candidate.clone() };
         b["nonce"] = nonce.into();
         let h = block_hash(&b);
@@ -860,7 +929,7 @@ impl Node {
         Ok(())
     }
     fn put_mail(&mut self, tag: &str, envelope: &Value, time_: i64, sender: Option<&str>, from_disk: bool, stamp: Option<Value>) -> Result<(), &'static str> {
-        let content = match envelope["icerik"].as_str() { Some(i) if lower_hex(tag, 24) && i.encode_utf16().count() <= 400_000 => i, _ => return Err("invalid") };
+        let content = match envelope["icerik"].as_str() { Some(i) if lower_hex(tag, 24) && i.encode_utf16().count() <= MAIL_ENVELOPE_CHARS.load(Ordering::Relaxed) => i, _ => return Err("invalid") };
         if !from_disk && self.strict() {
             if !stamp_ok(&format!("mail|{}|{}", tag, sha(content)), stamp.as_ref(), MAIL_BITS) { return Err("stamp"); }
             if self.mail_bytes > MAIL_BYTE_LIMIT { return Err("full"); }
@@ -1121,10 +1190,11 @@ impl Node {
                     "zarf": self.envelope_count(), "kutu": 0, "bekleyen": self.z.pending.len(), "kilit": self.finality_on, "kilitYuksekligi": self.z.finalized_height, "uye": self.members(&self.z.tip).contains(&self.identity.address),
                     "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
                     "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
-                    "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock_diff,
+                    "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock.diff,
                     "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
                 if !self.peer_warnings.is_empty() { st["peerWarnings"] = json!(self.peer_warnings); }          // only while there is something to warn about
+                if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
                 j(200, st)
             }
             (_, "/chain") => { let mut l: Vec<&Value> = self.z.path_(&self.z.tip).iter().map(|h| &self.z.blocks[h].value).collect(); l.reverse(); j(200, json!(l)) }
@@ -1264,7 +1334,7 @@ impl Node {
             }
             // ---- message relay: stores the encrypted envelope by its tag, serves it on request. Cannot read its content or who sent it.
             (true, "/envelope") => {
-                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= 20_000 && envelope_canonical(&b["zarf"]) => (e.to_string(), i), _ => return error("invalid") };
+                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= MESSAGE_ENVELOPE_CHARS.load(Ordering::Relaxed) && envelope_canonical(&b["zarf"]) => (e.to_string(), i), _ => return error("invalid") };
                 let env_key = envelope_key(&tag, &b["zarf"]);
                 if self.envelope_seen.contains(&env_key) { return ok_(); }                   // same envelope: stored once, propagated once
                 // an envelope from a peer carries the time it was first seen (so the one-week lifetime does not restart as it passes from node to node)
@@ -1524,6 +1594,8 @@ pub fn run(o: HashMap<String, String>) {
     let mine = o.get("mine").map(|k| k != "0").unwrap_or(true);
     let rate = number("rate", 3000).max(1) as u64;
     let clock_offset = number("clock-offset", 0);
+    if number("mail-envelope-max", 0) > 0 { MAIL_ENVELOPE_CHARS.store(2 * number("mail-envelope-max", 0) as usize, Ordering::Relaxed); }
+    if number("message-envelope-max", 0) > 0 { MESSAGE_ENVELOPE_CHARS.store(2 * number("message-envelope-max", 0) as usize, Ordering::Relaxed); }
     if number("queue-limit", 0) > 0 { QUEUE_LIMIT.store(number("queue-limit", 0) as usize, Ordering::Relaxed); }
     if number("site-grace", 0) > 0 { SITE_GRACE.store(number("site-grace", 0), Ordering::Relaxed); }
     let (main_, receiver) = mpsc::channel::<Event>();
@@ -1565,20 +1637,25 @@ pub fn run(o: HashMap<String, String>) {
     }
     if o.contains_key("exit-with-parent") { std::thread::spawn(|| { let mut t = [0u8; 256]; let mut g = std::io::stdin(); while let Ok(n) = g.read(&mut t) { if n == 0 { break; } } std::process::exit(0); }); }
 
-    // network clock: median of the differences to the peers' clocks; the last known correction is kept on disk
+    // network clock: median of the differences to the peers' clocks, capped (ClockGuard); the last applied correction is kept on disk
     let clock_file = data.as_ref().map(|v| v.join("saat.json"));
-    let mut clock_diff: i64 = clock_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["fark"].as_f64()).map(|x| x as i64).unwrap_or(0);
-    let clock_measure = move |peers: &[String]| -> Option<i64> {
+    let mut clock = ClockGuard::new(if o.contains_key("clock-max-correction") { number("clock-max-correction", 0).max(0).saturating_mul(1000) } else { CLOCK_MAX_CORRECTION });
+    clock.restore(clock_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["fark"].as_f64()).map(|x| x as i64).unwrap_or(0));
+    // (median of the peers' offsets and our own 0, number of answers); None if no peer answered
+    let clock_measure = move |peers: &[String]| -> Option<(i64, usize)> {
         let local = || local_time() + clock_offset;
-        let mut f: Vec<f64> = vec![0.0];
+        let mut f: Vec<f64> = Vec::new();
         for e in peers { let t0 = local(); if let Some(s) = get_json(&format!("{}/time", e), 3000).and_then(|r| r["saat"].as_f64()) { f.push(s - (t0 + local()) as f64 / 2.0); } }
-        if f.len() == 1 && !peers.is_empty() { return None; }
-        f.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let m = if f.len() % 2 == 1 { f[(f.len() - 1) / 2] } else { (f[f.len() / 2 - 1] + f[f.len() / 2]) / 2.0 };
-        Some((m.round() as i64).clamp(-4_200_000, 4_200_000))
+        ClockGuard::measure(&f)
+    };
+    // takes a measurement: applies it (capped), logs a warning or the recovery, and keeps the applied correction on disk
+    let take_clock = |clock: &mut ClockGuard, (y, answers): (i64, usize), file: &Option<PathBuf>, name: &str| {
+        let before = clock.diff;
+        if let Some(m) = clock.apply(y, answers) { println!("{} {} {}", clock_text(), name, m); }
+        if (clock.diff - before).abs() > 2000 { if let Some(f) = file { let _ = std::fs::write(f, json!({ "fark": clock.diff }).to_string()); } }
     };
     let mut clock_ok = peers.is_empty() || clock_file.as_ref().map(|d| d.exists()).unwrap_or(false);
-    if let Some(y) = clock_measure(&peers) { clock_ok = true; if (y - clock_diff).abs() > 2000 { if let Some(f) = &clock_file { let _ = std::fs::write(f, json!({ "fark": y }).to_string()); } } clock_diff = y; }
+    if let Some(y) = clock_measure(&peers) { clock_ok = true; take_clock(&mut clock, y, &clock_file, &name); }
 
     // network name (--network <name>): separates a test network from the main network. On a new chain it is written into the rules; if the rules came from disk or a peer and their network
     // does not match the requested one, the node does NOT START. Without a name, whatever the rules say applies (the main network has no name).
@@ -1638,7 +1715,7 @@ pub fn run(o: HashMap<String, String>) {
     let stall_warn_ms = if o.contains_key("stall-warn") { number("stall-warn", 0).max(1).saturating_mul(1000) } else { ((30.0 * block_time_ms) as i64).max(600_000) };
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data,
         peer_set: peer_set.clone(), tip_seen: (String::new(), Instant::now()), stall_warn_ms, peer_warnings: Vec::new(), finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
-        sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock_diff, clock_offset, mined: 0,
+        sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
         own_votes: Vec::new(), vote_log_ok: Ok(()), halted: None, seen_votes: HashMap::new(), warned_no_finality: false };
@@ -1771,7 +1848,7 @@ pub fn run(o: HashMap<String, String>) {
         }
         let (main3, peers3) = (main_.clone(), common_peers.clone());
         let first_measure = clock_ok;
-        std::thread::spawn(move || { let mut measured = first_measure; loop { std::thread::sleep(Duration::from_secs(if measured { 20 } else { 1 })); let l = peers3.lock().unwrap().clone(); if l.is_empty() { continue; } if let Some(y) = clock_measure(&l) { measured = true; let _ = main3.send(Event::Clock(y)); } } });
+        std::thread::spawn(move || { let mut measured = first_measure; loop { std::thread::sleep(Duration::from_secs(if measured { 20 } else { 1 })); let l = peers3.lock().unwrap().clone(); if l.is_empty() { continue; } if let Some(y) = clock_measure(&l) { measured = true; let _ = main3.send(Event::Clock(y.0, y.1)); } } });
         // fill in missing pages and mailboxes from peers: a node that joined late or was down catches up this way
         let (main4, peers4, interval, rpc4) = (main_.clone(), common_peers.clone(), number("peer-interval", 20).max(1) as u64, bridge.clone());
         std::thread::spawn(move || {
@@ -1983,9 +2060,8 @@ pub fn run(o: HashMap<String, String>) {
             }
             Ok(Event::MiningJob { reward, response }) => { let _ = response.send(d.mining_job(&reward)); }
             Ok(Event::MiningResult { no, nonce, response }) => { let _ = response.send(d.mining_result(no, nonce)); }
-            Ok(Event::Clock(y)) => {
-                if (y - d.clock_diff).abs() > 2000 { if let Some(f) = &clock_file { let _ = std::fs::write(f, json!({ "fark": y }).to_string()); } }
-                d.clock_diff = y;
+            Ok(Event::Clock(y, answers)) => {
+                take_clock(&mut d.clock, (y, answers), &clock_file, &d.name);
                 clock_ok = true;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2001,7 +2077,8 @@ pub fn run(o: HashMap<String, String>) {
             d.mail_bytes = d.mails.values().flat_map(|l| l.iter()).map(|x| x.envelope["icerik"].as_str().map(|s| s.len()).unwrap_or(0)).sum();
         }
         // a node whose clock has not been measured against peers does not timestamp blocks: a future-stamped block from a skewed node disturbs the difficulty (waits at most 10 s)
-        if !mine || d.halted.is_some() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
+        // a clock beyond the correction cap (ClockGuard) stops block production until it is fixed
+        if !mine || d.halted.is_some() || !d.clock.may_produce() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
         // mining: in small slices; the candidate is renewed when the tip or the pending txs change
         let passed = last_tick.elapsed().as_millis() as u64;
         last_tick = Instant::now();
@@ -2022,6 +2099,28 @@ pub fn run(o: HashMap<String, String>) {
             match d.block_arrived(&b, None, true) {
                 None => { d.mined += 1; d.write_(&format!("mined block {} {}", b["yukseklik"], &b["hash"].as_str().unwrap_or("")[..10])); }
                 Some(n) => d.write_(&format!("MINED BLOCK REJECTED: {} height {}", n, b["yukseklik"])),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wallet::{self, Padding};
+    /// Padded envelopes (format 1) keep the four canonical fields, so the canonical-form check takes them unchanged; the
+    /// default node limits take the largest padded mail and message the wallet writes by default.
+    #[test]
+    fn padded_envelopes_pass_the_canonical_check_and_fit_the_limits() {
+        let (_, mailbox) = wallet::derive_mailbox(&[7u8; 64], 0);
+        for (padding, limit) in [(Padding::mail(), &MAIL_ENVELOPE_CHARS), (Padding::message(), &MESSAGE_ENVELOPE_CHARS)] {
+            for n in [0usize, 250, 251, 1018, 4090, 9_000, 9_994, 60_000, 199_994] {
+                if n + 6 > padding.max { continue; }
+                let z = wallet::seal_envelope_with(&"x".repeat(n), &mailbox, &padding).unwrap();
+                assert!(envelope_canonical(&z), "padded envelope of {n} bytes fails the canonical check");
+                let chars = z["icerik"].as_str().unwrap().len();
+                assert_eq!(chars, 2 * padding.padded_size(n));
+                assert!(chars <= limit.load(Ordering::Relaxed), "padded envelope of {n} bytes ({chars} chars) is over the node limit");
             }
         }
     }

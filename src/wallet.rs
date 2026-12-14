@@ -4,7 +4,8 @@
 //!   seed     : PBKDF2-HMAC-SHA512, 2048 rounds
 //!   key      : SLIP-0010 ed25519, path m/44'/19018'/<account>'/0'/0'  (19018 is PROVISIONAL, not registered)
 //!   keystore : the 24 words encrypted with a password (scrypt + AES-256-GCM); addresses stay in clear
-//!   envelope : X25519 + HKDF-SHA256 ("jj-zarf") + AES-256-GCM; mail and messages go inside, with the sender's signature
+//!   envelope : X25519 + HKDF-SHA256 ("jj-zarf") + AES-256-GCM; mail and messages go inside, with the sender's signature;
+//!              the plaintext is padded to size buckets (format 1, see seal_envelope); older unpadded envelopes still open
 //! SECRET RULE: the 24 words and the password are never written to the command line, to a file (unencrypted) or to a log.
 use crate::services::{is_address, file_hash, content_type, random32};
 use crate::chain::{sig_valid, work_ok, sha, name_commit_hash};
@@ -179,25 +180,96 @@ fn envelope_key(common: &[u8]) -> [u8; 32] {
     Hkdf::<Sha256>::new(None, common).expand(b"jj-zarf", &mut o).expect("hkdf");
     o
 }
+// ---- envelope padding (format 1)
+// AES-GCM keeps the plaintext length, so an unpadded envelope tells every node how long the mail or message is. The text is
+// therefore padded before encryption:
+//   plaintext = 0xFF, 0x01 (format), text length (u32 big-endian), text (UTF-8), zero bytes up to the padded size
+// The padded size is the smallest bucket that holds the 6-byte header and the text (256 B, 1 KB, 4 KB, 16 KB, 64 KB, then
+// multiples of 64 KB), never more than the envelope limit of the kind (above it the text is sealed with no extra padding and
+// the node refuses it, as before). 0xFF never starts UTF-8 text and an older envelope always holds UTF-8 text, so the first
+// byte tells the two forms apart: no field is added and the node's canonical-form check (four fields) is unchanged.
+//
+// These sizes are wallet and node SETTINGS, not consensus parameters (chain Params / rules file): envelopes never enter the
+// chain, the values only trade privacy against bandwidth and storage, and two nodes with different settings still agree on
+// every block. The opener reads the length from the prefix and does not check the bucket, so the sender's choice of buckets
+// binds no reader; a node with a lower limit only relays fewer large envelopes.
+/// Default padding buckets in bytes (format header included); past the last one, sizes grow in steps of PAD_STEP.
+pub const PAD_BUCKETS: [usize; 5] = [256, 1024, 4096, 16 * 1024, 64 * 1024];
+pub const PAD_STEP: usize = 64 * 1024;
+/// Default largest encrypted body (icerik, in bytes) a node takes for a mail (POST /mail). Node setting: --mail-envelope-max.
+pub const MAIL_ENVELOPE_MAX: usize = 200_000;
+/// Default largest encrypted body (icerik, in bytes) a node takes for a message (POST /envelope). Node setting: --message-envelope-max.
+pub const MESSAGE_ENVELOPE_MAX: usize = 10_000;
+/// Whether a wallet pads by default. OFF until the clients are migrated (MAINNET-READINESS stage 4): wallets older than
+/// format 1 cannot open a padded envelope. Later, a recipient that advertises support in its mailbox manifest will be padded
+/// for regardless of this default. The CLI turns it on per command with --pad.
+pub const PADDING_DEFAULT_ON: bool = false;
+const PAD_MARK: u8 = 0xFF;
+const PAD_FORMAT: u8 = 1;
+const PAD_HEADER: usize = 6;
+/// Padding settings of a wallet: the defaults above, or an override (all fields public).
+#[derive(Clone, Debug)]
+pub struct Padding { pub buckets: Vec<usize>, pub step: usize, pub max: usize }
+impl Padding {
+    pub fn mail() -> Self { Padding { buckets: PAD_BUCKETS.to_vec(), step: PAD_STEP, max: MAIL_ENVELOPE_MAX } }
+    pub fn message() -> Self { Padding { max: MESSAGE_ENVELOPE_MAX, ..Self::mail() } }
+    /// Padded plaintext size (header included) for a text of `n` bytes.
+    pub fn padded_size(&self, n: usize) -> usize {
+        let need = PAD_HEADER + n;
+        let step = self.step.max(1);
+        let bucket = self.buckets.iter().copied().filter(|&b| b >= need).min().unwrap_or_else(|| need.div_ceil(step) * step);
+        bucket.min(self.max).max(need)
+    }
+}
+/// The padded plaintext of `text` (format 1). None if the text is longer than a u32 length can say.
+pub fn pad_text(text: &str, padding: &Padding) -> Option<Vec<u8>> {
+    let n = u32::try_from(text.len()).ok()?;
+    let mut p = Vec::with_capacity(padding.padded_size(text.len()));
+    p.extend_from_slice(&[PAD_MARK, PAD_FORMAT]);
+    p.extend_from_slice(&n.to_be_bytes());
+    p.extend_from_slice(text.as_bytes());
+    p.resize(padding.padded_size(text.len()), 0);
+    Some(p)
+}
+/// The text of a decrypted envelope: format 1 (padded) or the older form (the UTF-8 text itself). Padded form: the format
+/// byte must be 1, the length must fit, and every padding byte must be zero (one plaintext has one padded form).
+pub fn unpad_text(p: Vec<u8>) -> Option<String> {
+    if p.first() != Some(&PAD_MARK) { return String::from_utf8(p).ok(); }
+    if p.len() < PAD_HEADER || p[1] != PAD_FORMAT { return None; }
+    let n = u32::from_be_bytes(p[2..6].try_into().ok()?) as usize;
+    let end = PAD_HEADER.checked_add(n).filter(|&e| e <= p.len())?;
+    if p[end..].iter().any(|&b| b != 0) { return None; }
+    String::from_utf8(p[PAD_HEADER..end].to_vec()).ok()
+}
+/// Encrypts text to the recipient's mailbox: { gecici, iv, etiket, icerik }; padded with the default mail settings when
+/// PADDING_DEFAULT_ON, otherwise in the older unpadded form (readable by every wallet).
+pub fn seal_envelope(text: &str, mailbox_public: &str) -> Option<Value> {
+    if !PADDING_DEFAULT_ON { return seal_bytes(text.as_bytes(), mailbox_public); }
+    seal_envelope_with(text, mailbox_public, &Padding::mail())
+}
 /// Encrypts text to the recipient's mailbox: { gecici, iv, etiket, icerik }. Only the mailbox owner can open it.
 /// Refuses a low-order mailbox key (RFC 7748 section 6.1): its shared secret is all zero and the envelope key would be public.
-pub fn seal_envelope(text: &str, mailbox_public: &str) -> Option<Value> {
+pub fn seal_envelope_with(text: &str, mailbox_public: &str, padding: &Padding) -> Option<Value> {
+    seal_bytes(&pad_text(text, padding)?, mailbox_public)
+}
+/// Seals the given plaintext bytes as they are (no padding). Public for tests of the older form and of malformed padding.
+pub fn seal_bytes(plain: &[u8], mailbox_public: &str) -> Option<Value> {
     let (r1, r2) = (random32(), random32());
     let temporary = StaticSecret::from(r1);
     let common = temporary.diffie_hellman(&decode_mailbox_public(mailbox_public)?);
     if !common.was_contributory() { return None; }
-    let c = Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.encrypt(Nonce::from_slice(&r2[..12]), text.as_bytes()).ok()?;
+    let c = Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.encrypt(Nonce::from_slice(&r2[..12]), plain).ok()?;
     let (content, tag) = c.split_at(c.len() - 16);
     Some(json!({ "gecici": format!("{}{}", SPKI_X, hex::encode(MailboxPublic::from(&temporary).as_bytes())), "iv": hex::encode(&r2[..12]), "etiket": hex::encode(tag), "icerik": hex::encode(content) }))
 }
-/// Opens an envelope written by seal_envelope (or by the original JavaScript wallet: same format). Every field must be in its
-/// canonical form (envelope_fields) and the ephemeral key must not be of low order (all-zero shared secret).
+/// Opens an envelope written by seal_envelope, or an older unpadded one (the original JavaScript wallet and older Rust wallets).
+/// Every field must be in its canonical form (envelope_fields) and the ephemeral key must not be of low order (all-zero shared secret).
 pub fn open_envelope(z: &Value, secret: &StaticSecret) -> Option<String> {
     let (ephemeral, iv, mut data, tag) = envelope_fields(z)?;
     let common = secret.diffie_hellman(&ephemeral);
     if !common.was_contributory() { return None; }
     data.extend_from_slice(&tag);
-    String::from_utf8(Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.decrypt(Nonce::from_slice(&iv), data.as_ref()).ok()?).ok()
+    unpad_text(Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.decrypt(Nonce::from_slice(&iv), data.as_ref()).ok()?)
 }
 /// the 88-character public form of a mailbox secret (what derive_mailbox returns as its second value)
 pub fn mailbox_public_of(secret: &StaticSecret) -> String {
@@ -224,9 +296,25 @@ pub fn site_manifest(h: &Account, files: &[(String, Vec<u8>)], version: i64) -> 
 /// The signed inner record names the recipient's mailbox (`kime`), so a recipient cannot re-seal a signed mail to a third party
 /// and have it shown there as addressed to them ("surreptitious forwarding").
 pub fn write_mail(h: &Account, mailbox_public: &str, subject: &str, text: &str, time_: i64) -> Option<Value> {
+    let padding = Padding::mail();
+    write_mail_padded(h, mailbox_public, subject, text, time_, if PADDING_DEFAULT_ON { Some(&padding) } else { None })
+}
+/// write_mail with padding (Some) or the older unpadded form (None).
+pub fn write_mail_padded(h: &Account, mailbox_public: &str, subject: &str, text: &str, time_: i64, padding: Option<&Padding>) -> Option<Value> {
+    match padding {
+        Some(p) => write_mail_with(h, mailbox_public, subject, text, time_, p),
+        None => {
+            let to = format!("{}{}", SPKI_X, hex::encode(decode_mailbox_public(mailbox_public)?.as_bytes()));
+            let inner = json!({ "kimden": h.address, "kime": to, "konu": subject, "metin": text, "zaman": time_ }).to_string();
+            seal_bytes(json!({ "ic": inner, "imza": h.sign_(inner.as_bytes()) }).to_string().as_bytes(), mailbox_public)
+        }
+    }
+}
+/// write_mail with the given padding settings (a message uses Padding::message(): its node limit is lower).
+pub fn write_mail_with(h: &Account, mailbox_public: &str, subject: &str, text: &str, time_: i64, padding: &Padding) -> Option<Value> {
     let to = format!("{}{}", SPKI_X, hex::encode(decode_mailbox_public(mailbox_public)?.as_bytes()));      // canonical form, as the recipient computes it
     let inner = json!({ "kimden": h.address, "kime": to, "konu": subject, "metin": text, "zaman": time_ }).to_string();
-    seal_envelope(&json!({ "ic": inner, "imza": h.sign_(inner.as_bytes()) }).to_string(), mailbox_public)
+    seal_envelope_with(&json!({ "ic": inner, "imza": h.sign_(inner.as_bytes()) }).to_string(), mailbox_public, padding)
 }
 /// An opened mail or message.
 ///   sig_ok : the sender's signature over the inner record holds, and the record does not name another recipient
