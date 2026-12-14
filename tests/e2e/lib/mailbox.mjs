@@ -75,6 +75,12 @@ export function verifyMailboxManifest(manifest) {
   return sigOk(manifest.govde, body.sahip, manifest.imza) ? { ok: true, body } : { ok: false, reason: 'not-owner' };
 }
 export const mailTag = (mailboxPublic) => sha('jj-mail|' + mailboxPublic).slice(0, 24);
+// epoch mailboxes (same as src/wallet.rs derive_epoch_mailbox / mail_tag_day): one key per 30-day epoch from the seed, announced
+// with caps ["epoch1", "pad1"]; mail goes under a daily tag derived from the epoch key
+export const EPOCH_MS = 30 * 86400000;
+export const epochOf = (ms = Date.now()) => Math.floor(ms / EPOCH_MS);
+export const deriveEpochMailbox = (seedBytes, index = 0, epoch = epochOf()) => mailboxFromSecret(createHmac('sha512', 'jj mailbox epoch').update(seedBytes).update(index + '|' + epoch).digest().subarray(0, 32));
+export const mailTagDay = (mailboxPublic, day) => sha('jj-mail-day|' + mailboxPublic + '|' + day).slice(0, 24);
 // messages use the same sealing as mail; they travel under a daily tag
 export const messageTag = (mailboxPublic, day) => sha('jj-mesaj|' + mailboxPublic + '|' + day).slice(0, 24);
 export const today = () => Math.floor(Date.now() / 86400000);

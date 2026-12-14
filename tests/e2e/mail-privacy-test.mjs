@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, sign as edSign } from 'node:crypto';
 import { findStamp, stampOk, hash, wallet, MESSAGE_BITS, MAIL_BITS, MAILBOX_BITS } from './lib/protocol.mjs';
 import { newMnemonic, seed, account, writeKeystore } from './lib/keystore.mjs';
-import { seal, deriveMailbox, mailboxManifest, verifyMailboxManifest, mailTag, messageTag, today, writeMail, openMail } from './lib/mailbox.mjs';
+import { seal, deriveMailbox, deriveEpochMailbox, mailboxManifest, verifyMailboxManifest, mailTag, mailTagDay, messageTag, today, writeMail, openMail } from './lib/mailbox.mjs';
 import { writeAddress } from './lib/address.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
@@ -69,9 +69,10 @@ try {
   const keystore = (k) => join(temp, k + '.json');
   writeKeystore(keystore('a'), words.a, PW, 2); writeKeystore(keystore('b'), words.b, PW, 2);
   const rc = (k, ...args) => { const r = spawnSync(JJNET, [...args, '--keystore', keystore(k), '--node', u(P)], { input: PW + '\n' + PW + '\n', encoding: 'utf8', timeout: 120000 }); return { code: r.status, output: (r.stdout || '') + (r.stderr || '') }; };
-  const A = { acc: account(seed(words.a), 0), mb: deriveMailbox(seed(words.a), 0) }, B = { acc: account(seed(words.b), 0), mb: deriveMailbox(seed(words.b), 0) };
+  // the Rust wallet announces its current epoch mailbox (caps epoch1, pad1); mail to it goes under today's daily tag
+  const A = { acc: account(seed(words.a), 0), mb: deriveEpochMailbox(seed(words.a), 0) }, B = { acc: account(seed(words.b), 0), mb: deriveEpochMailbox(seed(words.b), 0) };
   A.jj = writeAddress(A.acc.address); B.jj = writeAddress(B.acc.address);
-  const [tagA, tagB] = [mailTag(A.mb.publicKey), mailTag(B.mb.publicKey)];
+  const [tagA, tagB] = [mailTagDay(A.mb.publicKey, today()), mailTagDay(B.mb.publicKey, today())];
   const msgTagsB = [today(), today() - 1].map((d) => messageTag(B.mb.publicKey, d));
   const oa = rc('a', 'mailbox-open'), ob = rc('b', 'mailbox-open');
   const mbOf = async (port, w) => { const m = await get(u(port) + '/mailbox-of/' + w.acc.address); const v = m && verifyMailboxManifest(m); return v?.ok ? v.body : null; };
