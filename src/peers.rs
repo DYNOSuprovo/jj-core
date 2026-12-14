@@ -1,0 +1,157 @@
+//! Peer selection against eclipse attacks (design gap 3e; ideas from Bitcoin Core's address manager, simplified). No consensus effect.
+//!
+//!   outgoing : peers this node chose (--peers, anchors, addresses read from a peer's /peers, seeds). At least `min_outgoing`
+//!              (8) when that many are available, at most `max_outgoing`, and those found by the node come from distinct
+//!              network groups: /16 for IPv4, /32 for IPv6. A loopback, private or link-local address is a group of its own
+//!              (per address), so a test network on one machine is not squeezed into one group.
+//!   incoming : peers that announced themselves to this node (POST with `kimden`). They are used like any peer (polled, sent
+//!              blocks) but sit in their own `max_incoming` slots and never fill or block an outgoing slot, so an attacker who
+//!              floods announcements cannot take over the peers this node picked.
+//!   fixed    : the --peers given by the operator: always kept (never dropped for silence) and exempt from the group rule.
+//!   anchors  : the last 2 outgoing peers that answered are saved (anchors.json in the data directory) and tried first on restart.
+//!   seeds    : addresses from the rules (`seeds`) and/or the --seeds option, none built in. They are the fallback source
+//!              whenever the node has fewer outgoing peers than `min_outgoing`.
+//!   warnings : no new block for a long time; all outgoing peers in one group (shown in /status `peerWarnings` and logged).
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::path::Path;
+
+/// Peer selection settings (node options; see node.rs usage).
+#[derive(Clone, Debug)]
+pub struct PeerSettings {
+    pub min_outgoing: usize,
+    pub max_outgoing: usize,
+    pub max_incoming: usize,
+    /// one discovered outgoing peer per network group (--peer-groups 0 turns it off)
+    pub groups: bool,
+    /// a non-fixed peer that has not answered for this long is dropped (ms)
+    pub drop_after_ms: i64,
+}
+impl Default for PeerSettings {
+    fn default() -> Self { PeerSettings { min_outgoing: 8, max_outgoing: 16, max_incoming: 16, groups: true, drop_after_ms: 600_000 } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin { Outgoing, Incoming }
+
+/// Network group of an address: "v4:a.b" (/16), "v6:xxxx:xxxx" (/32); a local, private or link-local address is its own group.
+pub fn group_of_ip(ip: &IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            if a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified() || (o[0] == 100 && (o[1] & 0xC0) == 64) { format!("local:{}:{}", a, port) } else { format!("v4:{}.{}", o[0], o[1]) }
+        }
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() { return group_of_ip(&IpAddr::V4(v4), port); }
+            let s = a.segments();
+            if a.is_loopback() || a.is_unspecified() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 { format!("local:[{}]:{}", a, port) } else { format!("v6:{:x}:{:x}", s[0], s[1]) }
+        }
+    }
+}
+/// host and port of `http://host:port`
+fn host_port(url: &str) -> Option<(String, u16)> {
+    let server = url.strip_prefix("http://")?.split('/').next()?;
+    let (host, port) = server.rsplit_once(':')?;
+    Some((host.trim_matches(|c| c == '[' || c == ']').to_string(), port.parse().ok()?))
+}
+/// Group of a peer URL. An IP literal is grouped directly; a name is resolved (blocking), and `localhost` is local.
+/// An address that cannot be resolved is its own group.
+pub fn group_of(url: &str) -> String {
+    let Some((host, port)) = host_port(url) else { return format!("bad:{}", url) };
+    if let Ok(ip) = host.parse::<IpAddr>() { return group_of_ip(&ip, port); }
+    if host.eq_ignore_ascii_case("localhost") { return format!("local:localhost:{}", port); }
+    match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) { Some(a) => group_of_ip(&a.ip(), port), None => format!("name:{}:{}", host, port) }
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry { pub url: String, pub origin: Origin, pub group: String, pub added_ms: i64, pub last_ok_ms: Option<i64> }
+
+/// The peer set: outgoing and incoming peers with their groups. `all()` is the list the node polls and sends to.
+#[derive(Clone, Debug, Default)]
+pub struct PeerSet { pub entries: Vec<Entry>, pub fixed: HashSet<String>, pub settings: PeerSettings }
+impl PeerSet {
+    pub fn new(settings: PeerSettings) -> Self { PeerSet { entries: Vec::new(), fixed: HashSet::new(), settings } }
+    /// operator-given peers (--peers): outgoing, kept, exempt from the group rule and the outgoing limit
+    pub fn add_fixed(&mut self, url: &str, group: String, now_ms: i64) {
+        if self.contains(url) { return; }
+        self.fixed.insert(url.to_string());
+        self.entries.push(Entry { url: url.to_string(), origin: Origin::Outgoing, group, added_ms: now_ms, last_ok_ms: None });
+    }
+    pub fn contains(&self, url: &str) -> bool { self.entries.iter().any(|e| e.url == url) }
+    pub fn all(&self) -> Vec<String> { self.entries.iter().map(|e| e.url.clone()).collect() }
+    pub fn outgoing(&self) -> Vec<&Entry> { self.entries.iter().filter(|e| e.origin == Origin::Outgoing).collect() }
+    pub fn incoming(&self) -> Vec<&Entry> { self.entries.iter().filter(|e| e.origin == Origin::Incoming).collect() }
+    /// Could `url` (in `group`) be admitted with this origin? Err names the reason.
+    pub fn check(&self, url: &str, origin: Origin, group: &str) -> Result<(), &'static str> {
+        if self.contains(url) { return Err("known"); }
+        match origin {
+            Origin::Incoming => if self.incoming().len() >= self.settings.max_incoming { return Err("incoming-full") },
+            Origin::Outgoing => {
+                let found = self.outgoing().iter().filter(|e| !self.fixed.contains(&e.url)).count();
+                if found >= self.settings.max_outgoing { return Err("outgoing-full"); }
+                if self.settings.groups && self.outgoing().iter().any(|e| e.group == group) { return Err("same-group"); }
+            }
+        }
+        Ok(())
+    }
+    pub fn admit(&mut self, url: &str, origin: Origin, group: String, now_ms: i64) -> Result<(), &'static str> {
+        self.check(url, origin, &group)?;
+        self.entries.push(Entry { url: url.to_string(), origin, group, added_ms: now_ms, last_ok_ms: Some(now_ms) });
+        Ok(())
+    }
+    pub fn remove(&mut self, url: &str) { self.entries.retain(|e| e.url != url); self.fixed.remove(url); }
+    pub fn mark_ok(&mut self, url: &str, now_ms: i64) { if let Some(e) = self.entries.iter_mut().find(|e| e.url == url) { e.last_ok_ms = Some(now_ms); } }
+    /// non-fixed peers silent for longer than drop_after_ms (since their last answer, or since they were added)
+    pub fn silent(&self, now_ms: i64) -> Vec<String> {
+        self.entries.iter().filter(|e| !self.fixed.contains(&e.url) && now_ms - e.last_ok_ms.unwrap_or(e.added_ms) > self.settings.drop_after_ms).map(|e| e.url.clone()).collect()
+    }
+    pub fn needs_outgoing(&self) -> bool { self.outgoing().len() < self.settings.min_outgoing }
+    /// Seeds to try now: only while outgoing peers are too few; those not known yet, in the given order.
+    pub fn seed_fallback(&self, seeds: &[String]) -> Vec<String> {
+        if !self.needs_outgoing() { return Vec::new(); }
+        seeds.iter().filter(|s| !self.contains(s)).cloned().collect()
+    }
+    /// the outgoing peers to keep as anchors: the `n` that answered most recently
+    pub fn anchors(&self, n: usize) -> Vec<String> {
+        let mut l: Vec<(&i64, &String)> = self.outgoing().into_iter().filter_map(|e| e.last_ok_ms.as_ref().map(|t| (t, &e.url))).collect();
+        l.sort_by(|a, b| b.0.cmp(a.0).then(a.1.cmp(b.1)));
+        l.into_iter().take(n).map(|(_, u)| u.clone()).collect()
+    }
+    /// warnings for /status and the log
+    pub fn warnings(&self, since_last_block_ms: Option<i64>, stall_ms: i64) -> Vec<String> {
+        let mut w = Vec::new();
+        if let Some(s) = since_last_block_ms.filter(|&s| s > stall_ms) { w.push(format!("no new block for {} s", s / 1000)); }
+        let out = self.outgoing();
+        let groups: HashSet<&str> = out.iter().map(|e| e.group.as_str()).collect();
+        if out.len() >= 2 && groups.len() == 1 { w.push(format!("all {} outgoing peers are in one network group ({})", out.len(), out[0].group)); }
+        w
+    }
+}
+
+/// Seed list: the rules' `seeds` array and the --seeds option (comma-separated), valid http://host:port addresses, no duplicates.
+pub fn seed_list(rules: &serde_json::Value, option: Option<&str>) -> Vec<String> {
+    let from_rules = rules.get("seeds").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for s in from_rules.iter().filter_map(|v| v.as_str().map(String::from)).chain(option.unwrap_or("").split(',').map(|s| s.trim().trim_end_matches('/').to_string())) {
+        if host_port(&s).is_some() && !out.contains(&s) { out.push(s); }
+    }
+    out
+}
+
+/// anchors.json: a JSON array of peer URLs (at most 2 used)
+pub fn load_anchors(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).unwrap_or_default().into_iter().filter(|u| host_port(u).is_some()).take(2).collect()
+}
+pub fn save_anchors(path: &Path, anchors: &[String]) -> bool {
+    std::fs::write(path, serde_json::to_string(anchors).unwrap_or_else(|_| "[]".into())).is_ok()
+}
+
+/// Groups by peer, computed once per address (a name is resolved only the first time).
+#[derive(Default)]
+pub struct GroupCache(HashMap<String, String>);
+impl GroupCache {
+    pub fn get(&mut self, url: &str) -> String {
+        if self.0.len() > 10_000 { self.0.clear(); }
+        self.0.entry(url.to_string()).or_insert_with(|| group_of(url)).clone()
+    }
+}
