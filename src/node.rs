@@ -7,6 +7,8 @@
 //!        [--allow-deep-reorg] (finality v2: lifts the depth rule, see README; off by default, an operator decision only)
 //!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block)
 //!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
+//!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
+//!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements)
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
 use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
@@ -1572,6 +1574,14 @@ pub fn run(o: HashMap<String, String>) {
                 if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); }       // the network name is written into the new chain's rules (below: the root is bound to it)
                 // RandomX rule on a new chain (for test chains): --randomx-height N [--randomx-version 1|2] [--randomx-epoch] [--randomx-lag] [--randomx-initial-work]
                 if number("finality-v2-height", 0) != 0 { rules["finalityV2Height"] = number("finality-v2-height", 0).into(); }
+                // small finality v2 values for test chains: --finality-epoch-blocks E --finality-inactivity-blocks L --finality-span-epochs K
+                // and --state-depth (E must stay above it); rules.json then carries them as a params entry at height 0 and stateDepth
+                let mut values = serde_json::Map::new();
+                for (flag, name) in [("finality-epoch-blocks", "finalityEpochBlocks"), ("finality-inactivity-blocks", "finalityInactivityBlocks"), ("finality-span-epochs", "finalitySpanEpochs")] {
+                    if number(flag, 0) != 0 { values.insert(name.into(), number(flag, 0).into()); }
+                }
+                if !values.is_empty() { rules["params"] = json!([{ "height": 0, "values": values }]); }
+                if number("state-depth", 0) != 0 { rules["stateDepth"] = number("state-depth", 0).into(); }
                 if number("randomx-height", 0) != 0 {
                     rules["randomxHeight"] = number("randomx-height", 0).into();
                     rules["randomxVersion"] = number("randomx-version", 1).into();
@@ -1802,7 +1812,11 @@ pub fn run(o: HashMap<String, String>) {
         // A new address is not added immediately: it is probed first (is it up) and its rules are compared with ours (a node of another network is not added).
         // In the same round the peer's pending txs are fetched too: a tx missed while down catches up this way.
         let (main5, peers5, candidates5, self_addr5, rules5, interval5) = (main_.clone(), common_peers.clone(), candidates.clone(), self_addr.clone(), d.rules.clone(), number("discovery-interval", 30).max(1) as u64);
+        // `--discovery 0` (tests only): the peer list stays exactly --peers (no announcements, no peers learned from /peers), so an
+        // e2e test can cut a network by stopping relay nodes
+        let discovery_on = o.get("discovery").map(|k| k != "0").unwrap_or(true);
         std::thread::spawn(move || {
+            if !discovery_on { return; }
             let mut r = Rng::new_();
             let report = |peer: &str| { http("POST", &format!("{}/peer", peer), Some(&json!({ "kimden": self_addr5 }).to_string()), 2000); };
             let beginning = peers5.lock().unwrap().clone();
