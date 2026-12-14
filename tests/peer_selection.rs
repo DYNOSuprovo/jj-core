@@ -1,0 +1,167 @@
+// Peer selection against eclipse attacks (DESIGN-GAPS 3e): network groups, the outgoing / incoming split, anchors, the seed
+// fallback and the warnings. Tests the selection logic in src/peers.rs; the node uses exactly these calls (discovery thread,
+// tip polling, /status). Run: cargo test --release --test peer_selection
+use jj_core::peers::{group_of, group_of_ip, load_anchors, save_anchors, seed_list, Origin, PeerSet, PeerSettings};
+use serde_json::json;
+use std::net::IpAddr;
+
+const T: i64 = 1_800_000_000_000;
+
+fn set() -> PeerSet { PeerSet::new(PeerSettings::default()) }
+fn add(s: &mut PeerSet, url: &str, origin: Origin) -> Result<(), &'static str> { s.admit(url, origin, group_of(url), T) }
+
+#[test]
+fn groups_are_slash16_for_ipv4_slash32_for_ipv6_and_one_per_local_address() {
+    assert_eq!(group_of("http://8.8.4.4:7803"), "v4:8.8");
+    assert_eq!(group_of("http://8.8.200.1:9000"), "v4:8.8", "same /16, other host and port: same group");
+    assert_ne!(group_of("http://8.9.4.4:7803"), group_of("http://8.8.4.4:7803"));
+    assert_eq!(group_of("http://[2001:db8:1:2::1]:7803"), "v6:2001:db8");
+    assert_eq!(group_of("http://[2001:db8:ffff::9]:7803"), "v6:2001:db8", "same /32");
+    assert_ne!(group_of("http://[2001:db9::1]:7803"), "v6:2001:db8");
+    assert_eq!(group_of_ip(&"::ffff:8.8.1.1".parse::<IpAddr>().unwrap(), 1), "v4:8.8", "IPv4-mapped IPv6 is grouped as IPv4");
+    // loopback, private, link-local, CGNAT and localhost: one group per address (so a test network on one machine still works)
+    let local = ["http://127.0.0.1:7801", "http://127.0.0.1:7802", "http://127.0.3.7:7801", "http://10.1.2.3:7801", "http://10.1.9.9:7801", "http://192.168.1.5:7801",
+        "http://169.254.1.1:7801", "http://100.64.1.1:7801", "http://[::1]:7801", "http://[fd00::1]:7801", "http://localhost:7801"];
+    let groups: std::collections::HashSet<String> = local.iter().map(|u| group_of(u)).collect();
+    assert_eq!(groups.len(), local.len(), "{groups:?}");
+    assert!(groups.iter().all(|g| g.starts_with("local:")));
+}
+
+#[test]
+fn outgoing_peers_come_from_distinct_groups() {
+    let mut s = set();
+    assert_eq!(add(&mut s, "http://8.8.1.1:7803", Origin::Outgoing), Ok(()));
+    assert_eq!(add(&mut s, "http://8.8.2.2:7803", Origin::Outgoing), Err("same-group"), "a second outgoing peer from the same /16 is refused");
+    assert_eq!(add(&mut s, "http://8.8.1.1:7803", Origin::Outgoing), Err("known"));
+    for i in 1..=7 { assert_eq!(add(&mut s, &format!("http://{}.1.1.1:7803", 20 + i), Origin::Outgoing), Ok(())); }
+    assert_eq!(s.outgoing().len(), 8);
+    assert!(!s.needs_outgoing(), "8 outgoing peers from 8 groups");
+    // an attacker holding one /16 (or one /32) gets one outgoing slot, however many addresses it announces in its /peers
+    let mut e = set();
+    let taken = (1..=200).filter(|i| add(&mut e, &format!("http://66.66.{}.{}:7803", i / 250, i % 250), Origin::Outgoing).is_ok()).count();
+    assert_eq!(taken, 1);
+    let taken6 = (1..=50).filter(|i| add(&mut e, &format!("http://[2a00:1:{:x}::1]:7803", i), Origin::Outgoing).is_ok()).count();
+    assert_eq!(taken6, 1);
+    // the outgoing limit counts found peers only
+    let mut f = PeerSet::new(PeerSettings { max_outgoing: 2, ..PeerSettings::default() });
+    f.add_fixed("http://9.9.9.9:7803", group_of("http://9.9.9.9:7803"), T);
+    assert_eq!(add(&mut f, "http://31.1.1.1:7803", Origin::Outgoing), Ok(()));
+    assert_eq!(add(&mut f, "http://32.1.1.1:7803", Origin::Outgoing), Ok(()));
+    assert_eq!(add(&mut f, "http://33.1.1.1:7803", Origin::Outgoing), Err("outgoing-full"));
+    // the group rule can be turned off (--peer-groups 0)
+    let mut g = PeerSet::new(PeerSettings { groups: false, ..PeerSettings::default() });
+    assert_eq!(add(&mut g, "http://8.8.1.1:7803", Origin::Outgoing), Ok(()));
+    assert_eq!(add(&mut g, "http://8.8.2.2:7803", Origin::Outgoing), Ok(()));
+    // local test addresses never collide
+    let mut l = set();
+    for p in 7801..7817 { assert_eq!(add(&mut l, &format!("http://127.0.0.1:{p}"), Origin::Outgoing), Ok(()), "port {p}"); }
+}
+
+#[test]
+fn fixed_peers_are_kept_and_exempt_from_the_group_rule() {
+    let mut s = set();
+    s.add_fixed("http://8.8.1.1:7803", group_of("http://8.8.1.1:7803"), T);
+    s.add_fixed("http://8.8.2.2:7803", group_of("http://8.8.2.2:7803"), T);
+    assert_eq!(s.outgoing().len(), 2, "two --peers in one /16 are both kept");
+    assert_eq!(add(&mut s, "http://8.8.3.3:7803", Origin::Outgoing), Err("same-group"), "but a found peer may not join their group");
+    assert!(s.silent(T + 10 * 3_600_000).is_empty(), "--peers are never dropped for silence");
+}
+
+#[test]
+fn incoming_peers_cannot_fill_outgoing_slots() {
+    let mut s = PeerSet::new(PeerSettings { max_incoming: 4, ..PeerSettings::default() });
+    // a flood of announcements (incoming) from many groups
+    let taken = (1..=100).filter(|i| add(&mut s, &format!("http://{}.{}.1.1:7803", 40 + i / 200, i % 200), Origin::Incoming).is_ok()).count();
+    assert_eq!(taken, 4, "incoming peers stop at max_incoming");
+    assert_eq!(add(&mut s, "http://99.1.1.1:7803", Origin::Incoming), Err("incoming-full"));
+    assert!(s.outgoing().is_empty());
+    assert!(s.needs_outgoing(), "incoming peers do not count as outgoing");
+    // outgoing slots are all still free, and an incoming peer's group does not block an outgoing peer
+    for i in 1..=16 { assert_eq!(add(&mut s, &format!("http://{}.1.1.1:7803", 100 + i), Origin::Outgoing), Ok(()), "outgoing {i}"); }
+    assert_eq!(add(&mut s, "http://40.1.9.9:7803", Origin::Outgoing), Err("outgoing-full"));
+    let mut t = set();
+    assert_eq!(add(&mut t, "http://40.1.1.1:7803", Origin::Incoming), Ok(()));
+    assert_eq!(add(&mut t, "http://40.1.2.2:7803", Origin::Outgoing), Ok(()), "same /16 as an incoming peer is fine for an outgoing one");
+    assert_eq!((t.outgoing().len(), t.incoming().len(), t.all().len()), (1, 1, 2));
+    // all() is what the node polls and sends to: incoming peers are still used, only their slots are separate
+    assert!(t.all().contains(&"http://40.1.1.1:7803".to_string()));
+}
+
+#[test]
+fn anchors_are_the_last_two_outgoing_peers_that_answered_and_survive_a_restart() {
+    let mut s = set();
+    for (i, u) in ["http://21.1.1.1:7803", "http://22.1.1.1:7803", "http://23.1.1.1:7803"].iter().enumerate() {
+        add(&mut s, u, Origin::Outgoing).unwrap();
+        s.mark_ok(u, T + 1000 * i as i64);
+    }
+    add(&mut s, "http://24.1.1.1:7803", Origin::Incoming).unwrap();
+    s.mark_ok("http://24.1.1.1:7803", T + 99_000);
+    s.mark_ok("http://21.1.1.1:7803", T + 50_000);
+    assert_eq!(s.anchors(2), ["http://21.1.1.1:7803", "http://23.1.1.1:7803"], "most recent first; incoming peers are never anchors");
+    let dir = std::env::temp_dir().join(format!("jj-anchors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("anchors.json");
+    assert!(save_anchors(&f, &s.anchors(2)));
+    assert_eq!(load_anchors(&f), s.anchors(2));
+    // a broken or hand-edited file: at most 2 valid addresses, junk ignored
+    std::fs::write(&f, r#"["http://25.1.1.1:7803", "nonsense", "http://26.1.1.1:7803", "http://27.1.1.1:7803"]"#).unwrap();
+    assert_eq!(load_anchors(&f), ["http://25.1.1.1:7803", "http://26.1.1.1:7803"]);
+    std::fs::write(&f, "{").unwrap();
+    assert!(load_anchors(&f).is_empty());
+    assert!(load_anchors(&dir.join("missing.json")).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+    // on restart the anchors are admitted first, so they head the list the node polls
+    let mut r = set();
+    for a in ["http://21.1.1.1:7803", "http://23.1.1.1:7803"] { add(&mut r, a, Origin::Outgoing).unwrap(); }
+    r.add_fixed("http://9.9.9.9:7803", group_of("http://9.9.9.9:7803"), T);
+    assert_eq!(r.all()[..2], ["http://21.1.1.1:7803".to_string(), "http://23.1.1.1:7803".to_string()]);
+}
+
+#[test]
+fn seeds_come_from_the_rules_and_the_option_and_are_the_fallback_when_outgoing_peers_are_few() {
+    let rules = json!({ "seeds": ["http://51.1.1.1:7803", "http://52.1.1.1:7803", "bad", 7] });
+    let seeds = seed_list(&rules, Some("http://53.1.1.1:7803/, http://51.1.1.1:7803,,junk"));
+    assert_eq!(seeds, ["http://51.1.1.1:7803", "http://52.1.1.1:7803", "http://53.1.1.1:7803"]);
+    assert!(seed_list(&json!({}), None).is_empty(), "no address is built in");
+    let mut s = set();
+    assert_eq!(s.seed_fallback(&seeds), seeds, "no peers: every seed is tried");
+    add(&mut s, "http://51.1.1.1:7803", Origin::Outgoing).unwrap();
+    assert_eq!(s.seed_fallback(&seeds), ["http://52.1.1.1:7803", "http://53.1.1.1:7803"], "known seeds are not tried again");
+    for i in 1..=7 { add(&mut s, &format!("http://{}.1.1.1:7803", 60 + i), Origin::Outgoing).unwrap(); }
+    assert!(s.seed_fallback(&seeds).is_empty(), "with 8 outgoing peers the seeds are left alone");
+    // incoming peers do not stop the fallback
+    let mut t = set();
+    for i in 1..=10 { add(&mut t, &format!("http://{}.1.1.1:7803", 80 + i), Origin::Incoming).unwrap(); }
+    assert_eq!(t.seed_fallback(&seeds).len(), 3);
+}
+
+#[test]
+fn silent_found_peers_leave() {
+    let mut s = set();
+    add(&mut s, "http://21.1.1.1:7803", Origin::Outgoing).unwrap();
+    add(&mut s, "http://22.1.1.1:7803", Origin::Incoming).unwrap();
+    s.mark_ok("http://22.1.1.1:7803", T + 500_000);
+    assert!(s.silent(T + 600_000).is_empty());
+    assert_eq!(s.silent(T + 600_001), ["http://21.1.1.1:7803"]);
+    s.remove("http://21.1.1.1:7803");
+    assert_eq!(s.all(), ["http://22.1.1.1:7803"]);
+}
+
+#[test]
+fn warnings_for_a_stalled_chain_and_a_single_group() {
+    let mut s = PeerSet::new(PeerSettings { groups: false, ..PeerSettings::default() });
+    assert!(s.warnings(Some(1000), 600_000).is_empty());
+    assert_eq!(s.warnings(Some(700_000), 600_000), ["no new block for 700 s"]);
+    add(&mut s, "http://8.8.1.1:7803", Origin::Outgoing).unwrap();
+    assert!(s.warnings(None, 600_000).is_empty(), "one outgoing peer: nothing to compare");
+    add(&mut s, "http://8.8.2.2:7803", Origin::Outgoing).unwrap();
+    let w = s.warnings(None, 600_000);
+    assert_eq!(w.len(), 1);
+    assert!(w[0].starts_with("all 2 outgoing peers are in one network group (v4:8.8)"), "{w:?}");
+    add(&mut s, "http://9.9.1.1:7803", Origin::Outgoing).unwrap();
+    assert!(s.warnings(None, 600_000).is_empty());
+    // local test peers (one group per address) never raise the group warning
+    let mut l = set();
+    for p in 7801..7805 { add(&mut l, &format!("http://127.0.0.1:{p}"), Origin::Outgoing).unwrap(); }
+    assert!(l.warnings(None, 600_000).is_empty());
+}

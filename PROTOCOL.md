@@ -382,6 +382,25 @@ at startup and leaves the old file in place:
 | `deneyiciler` | probers |
 | `ag` | network |
 
+## Peer selection
+
+Node settings only; no consensus effect (`src/peers.rs`).
+
+- **Outgoing** peers are the ones the node chose: `--peers`, anchors, addresses read from a peer's `/peers` (first 20), and seeds.
+  The node keeps at least 8 when it can find them (`--min-outgoing`), at most 16 found ones (`--max-outgoing`). Found ones come
+  from distinct network groups: /16 for IPv4, /32 for IPv6. A loopback, private or link-local address is its own group
+  (per address). `--peer-groups 0` turns the group rule off. `--peers` entries are always kept and are exempt from the group rule.
+- **Incoming** peers announced themselves (`kimden` in a POST). They are polled and sent blocks like any peer, but have their
+  own slots (`--max-incoming`, 16) and never fill or block an outgoing slot.
+- **Anchors.** `anchors.json` in the data directory holds the 2 outgoing peers that answered most recently; on restart they
+  are tried first.
+- **Seeds.** The rules key `seeds` (an array of `http://host:port`) and the `--seeds a,b` option. Nothing is built in. Seeds are
+  tried whenever the node has fewer outgoing peers than the minimum.
+- A found peer that has not answered for 10 min (`--peer-drop <s>`) is dropped.
+- **Warnings.** `/status` has `peerWarnings` (absent when empty), and the log has `PEER WARNING`, when no new block has arrived
+  for `--stall-warn <s>` (default: 30 block times, at least 10 min), or when 2 or more outgoing peers are all in one group.
+- `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no seeds, no announcements.
+
 ## Block size
 
 From `blockLimitHeight` on, a block may hold at most `blockMaxTxs` transactions (default 1000), and its size is at most `blockMaxBytes` bytes (default 1,000,000; see Parameters). The size
