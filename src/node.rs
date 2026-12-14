@@ -7,6 +7,7 @@
 //!        [--allow-deep-reorg] (finality v2: lifts the depth rule, see README; off by default, an operator decision only)
 //!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block)
 //!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
+//!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
 use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
@@ -1572,6 +1573,14 @@ pub fn run(o: HashMap<String, String>) {
                 if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); }       // the network name is written into the new chain's rules (below: the root is bound to it)
                 // RandomX rule on a new chain (for test chains): --randomx-height N [--randomx-version 1|2] [--randomx-epoch] [--randomx-lag] [--randomx-initial-work]
                 if number("finality-v2-height", 0) != 0 { rules["finalityV2Height"] = number("finality-v2-height", 0).into(); }
+                // small finality v2 values for test chains: --finality-epoch-blocks E --finality-inactivity-blocks L --finality-span-epochs K
+                // and --state-depth (E must stay above it); rules.json then carries them as a params entry at height 0 and stateDepth
+                let mut values = serde_json::Map::new();
+                for (flag, name) in [("finality-epoch-blocks", "finalityEpochBlocks"), ("finality-inactivity-blocks", "finalityInactivityBlocks"), ("finality-span-epochs", "finalitySpanEpochs")] {
+                    if number(flag, 0) != 0 { values.insert(name.into(), number(flag, 0).into()); }
+                }
+                if !values.is_empty() { rules["params"] = json!([{ "height": 0, "values": values }]); }
+                if number("state-depth", 0) != 0 { rules["stateDepth"] = number("state-depth", 0).into(); }
                 if number("randomx-height", 0) != 0 {
                     rules["randomxHeight"] = number("randomx-height", 0).into();
                     rules["randomxVersion"] = number("randomx-version", 1).into();
