@@ -193,9 +193,11 @@ try {
     await post(u(P) + '/envelope', { etiket: genuineMsg.etiket, zarf: genuineMsg.zarf, damga: mStamp, kimden: u(Q), zaman: Date.now() }),
   ];
   await sleep(2500);
-  const countMail = async (port, z) => ((await get(u(port) + '/mail/' + tagB)) || []).filter((x) => x.zarf?.icerik === z.icerik && x.zarf?.iv === z.iv).length;
+  // copies of the same envelope: all four fields equal (the tampered copies sent earlier share icerik and iv but are other records, #35)
+  const same = (x, z) => ['gecici', 'iv', 'etiket', 'icerik'].every((k) => x?.[k] === z?.[k]);
+  const countMail = async (port, z) => ((await get(u(port) + '/mail/' + tagB)) || []).filter((x) => same(x.zarf, z)).length;
   const countMsg = async (port) => ((await get(u(port) + '/envelope/' + genuineMsg.etiket)) || []).filter((z) => z.icerik === genuineMsg.zarf.icerik).length;
-  const diskMail = (port, z) => jsonLines(join(dirOf(port), 'hizmet.jsonl')).filter((x) => x.t === 'mail' && x.zarf?.icerik === z.icerik && x.zarf?.iv === z.iv).length;
+  const diskMail = (port, z) => jsonLines(join(dirOf(port), 'hizmet.jsonl')).filter((x) => x.t === 'mail' && same(x.zarf, z)).length;
   const diskMsg = (port) => jsonLines(join(dirOf(port), 'zarflar.jsonl')).filter((x) => x.z?.icerik === genuineMsg.zarf.icerik).length;
   check('replays are answered without error (the sender is not told whether it was new)', replays.every((r) => r.tamam === true), JSON.stringify(replays));
   check('the replayed mail is stored once on P and once on Q (memory and disk)', (await countMail(P, genuine.zarf)) === 1 && (await countMail(Q, genuine.zarf)) === 1 && diskMail(P, genuine.zarf) === 1 && diskMail(Q, genuine.zarf) === 1,

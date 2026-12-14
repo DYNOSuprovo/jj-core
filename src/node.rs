@@ -387,14 +387,15 @@ const SPKI_X: &str = "302a300506032b656e032100";
 const ENVELOPE_FIELDS: [&str; 4] = ["gecici", "iv", "etiket", "icerik"];
 /// A mail or message envelope arriving now must be in the one form wallets write, so the same envelope cannot be stored again
 /// under another spelling: an object with no fields other than gecici, iv, etiket, icerik; icerik present; every field that is
-/// present a lower-case hex string of its exact size (gecici the X25519 SPKI prefix + 32 bytes, iv 12 bytes, etiket 16 bytes,
-/// icerik whole bytes). The node cannot open envelopes, so a field may be missing (it is then simply not openable).
+/// present, other than icerik, a lower-case hex string of its exact size (gecici the X25519 SPKI prefix + 32 bytes, iv 12 bytes,
+/// etiket 16 bytes); icerik a non-empty string. The node cannot open envelopes, so a field may be missing (it is then simply not openable).
 fn envelope_canonical(z: &Value) -> bool {
     let o = match z.as_object() { Some(o) => o, None => return false };
     if o.keys().any(|k| !ENVELOPE_FIELDS.contains(&k.as_str())) { return false; }
     let text = |name: &str| o.get(name).map(|v| v.as_str());
-    let hex_ok = |s: &str| s.len() % 2 == 0 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    match text("icerik") { Some(Some(i)) if hex_ok(i) => {} _ => return false }
+    // icerik is covered by the stamp (its hash), so another spelling of it is another stamped record; its encoding is left to the
+    // client (wallets write hex, the prober base64). Only the unstamped fields must be canonical.
+    match text("icerik") { Some(Some(i)) if !i.is_empty() => {} _ => return false }
     let sized = |name: &str, n: usize| match text(name) { None => true, Some(Some(x)) => lower_hex(x, n), Some(None) => false };
     sized("iv", 24) && sized("etiket", 32) && match text("gecici") { None => true, Some(Some(g)) => g.len() == 88 && g.starts_with(SPKI_X) && lower_hex(g, 88), Some(None) => false }
 }
