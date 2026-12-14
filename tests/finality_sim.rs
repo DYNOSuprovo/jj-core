@@ -1268,17 +1268,15 @@ mod sim {
                 let prev = st.finals().into_iter().filter(|x| x.height < fcp.height).map(|x| x.height).max().unwrap_or(0);
                 let mut cur = fcp.height;
                 while let Some((l, esc)) = st.justification(cur) {
-                    if *esc { rep.escape_breaks.push(format!("seed {}: final {} rests on escape link {} -> {}", self.s.seed, fcp.height, l.source.height, l.target.height)); break; }
+                    if esc { rep.escape_breaks.push(format!("seed {}: final {} rests on escape link {} -> {}", self.s.seed, fcp.height, l.source.height, l.target.height)); break; }
                     if l.source.height <= prev { break; }
                     cur = l.source.height;
                 }
             }
             rep.recovery = self.states.iter().any(|s| s.marks().values().any(|m| m.recovery));
             rep.escape = self.states.iter().any(|s| s.first_escape.is_some());
-            rep.final_kilit = self.states.iter().map(|s| {
-                let hf = s.highest_final().height;
-                if s.lock(hf) == Lock::Final { hf } else { s.finals().into_iter().filter(|x| s.lock(x.height) == Lock::Final).map(|x| x.height).max().unwrap_or(0) }
-            }).max().unwrap_or(0);
+            // the highest block shown as "kilit": the highest final that is not RECOVERY (a final's lock is its own mark)
+            rep.final_kilit = self.states.iter().map(|s| s.marks().iter().filter(|(_, m)| !m.recovery).map(|(h, _)| *h).max().unwrap_or(0)).max().unwrap_or(0);
             rep.final_any = first.keys().map(|f| f.height).max().unwrap_or(0);
             rep.top = self.blocks.iter().map(|b| b.height).max().unwrap();
             rep.detected = (0..self.n_honest()).any(|i| self.nodes[i].detected);

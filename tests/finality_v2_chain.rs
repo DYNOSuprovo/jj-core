@@ -1,0 +1,488 @@
+// Finality v2 wired into Chain (rules key finalityV2Height; CONSENSUS-FIXES.md section 4, part 3): real blocks with proof of work
+// at difficulty 1 (old SHA-256 rule, untimed, so every block adds the same work and "heavier" means "longer").
+//
+// Members come from probe scores: the prober (rules "probers") writes one successful `mesaj` probe per member in block 1, which
+// gives score 0.7 * 0.9 + 0.1 = 0.73 >= 0.6 (no scoreHeight). E = 8, L = 16, K = 3, stateDepth = 7 (E > stateDepth, L >= E).
+//
+// Run: cargo test --release --test finality_v2_chain
+use jj_core::chain::{block_hash, block_hash_legacy, find_work, payouts_sorted, tx_fee, Chain, Config};
+use jj_core::finality::{self as fin, evidence_record, vote_record, Checkpoint, Evidence, Link, Lock, Vote, RECORDS_FIELD};
+use jj_core::wallet::{account_from_seed, Account};
+use serde_json::{json, Map, Value};
+
+const DIFF: i64 = 1;
+fn acct(n: u8) -> Account { account_from_seed([n; 32]) }
+fn prober() -> Account { acct(9) }
+fn members() -> Vec<Account> { (100..104).map(acct).collect() }
+fn miner() -> String { acct(1).address }
+
+/// rules: the prober, E = 8, L = 16, stateDepth 7, and finalityV2Height = `h` if given; `extra` is merged in
+fn rules(h: Option<i64>, extra: Value) -> Value {
+    let mut r = json!({ "probers": [prober().address], "stateDepth": 7,
+        "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } }] });
+    if let Some(h) = h { r["finalityV2Height"] = json!(h); }
+    if let Some(o) = extra.as_object() { for (k, v) in o { r[k] = v.clone(); } }
+    r
+}
+fn chain(r: &Value) -> Chain {
+    let c = Config::from_rules(r, DIFF);
+    assert!(c.check_params().is_ok(), "{:?}", c.check_params());
+    Chain::new_(c)
+}
+fn probe(seq: i64, node: &str) -> Value {
+    let p = prober();
+    p.signed(vec![("tur", json!("deneme")), ("gon", json!(p.address)), ("dugum", json!(node)), ("is", json!("mesaj")), ("basari", json!(true)), ("sira", json!(seq))])
+}
+/// a block on `parent` with `txs` and, if given, the records field; proof of work found
+fn block(z: &Chain, parent: &str, txs: Vec<Value>, records: Option<Vec<Value>>, who: &str) -> Value {
+    let height = z.height_[parent] + 1;
+    let fees: i64 = txs.iter().map(tx_fee).sum();
+    let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, who, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let mut b = Map::new();
+    b.insert("yukseklik".into(), json!(height));
+    b.insert("onceki".into(), json!(parent));
+    b.insert("kazan".into(), json!(who));
+    b.insert("zorluk".into(), json!(z.config.difficulty));
+    b.insert("txler".into(), Value::Array(txs));
+    b.insert("odeme".into(), Value::Object(payouts));
+    b.insert("nonce".into(), json!(0));
+    if let Some(r) = records { b.insert(RECORDS_FIELD.into(), Value::Array(r)); }
+    let mut b = Value::Object(b);
+    find_work(&mut b, None, z.config.difficulty, 0, u64::MAX).expect("pow");
+    b
+}
+fn hash_of(b: &Value) -> String { b["hash"].as_str().unwrap().to_string() }
+fn add(z: &mut Chain, parent: &str, records: Option<Vec<Value>>) -> Result<String, &'static str> {
+    add_by(z, parent, records, &miner())
+}
+fn add_by(z: &mut Chain, parent: &str, records: Option<Vec<Value>>, who: &str) -> Result<String, &'static str> {
+    let b = block(z, parent, vec![], records, who);
+    z.add_block(&b, i64::MAX).map(|_| hash_of(&b))
+}
+fn cp(z: &Chain, h: &str) -> Checkpoint { Checkpoint::new(z.height_[h], h) }
+fn vote(a: &Account, s: &Checkpoint, t: &Checkpoint) -> Vote {
+    let l = Link::new(s.clone(), t.clone());
+    Vote { voter: a.address.clone(), sig: a.sign_(l.text().as_bytes()), link: l }
+}
+fn votes(who: &[&Account], s: &Checkpoint, t: &Checkpoint) -> Vec<Value> { who.iter().map(|a| vote_record(&vote(a, s, t))).collect() }
+/// block 1 carries the probes that make the four members candidates; returns [b1, b2] (b2 is the start block when H = 3)
+fn base(z: &mut Chain) -> Vec<String> {
+    let m = members();
+    let txs: Vec<Value> = m.iter().enumerate().map(|(i, a)| probe(i as i64, &a.address)).collect();
+    let root = z.root.clone();
+    let b1 = block(z, &root, txs, None, &miner());
+    z.add_block(&b1, i64::MAX).expect("b1");
+    let b2 = add(z, &hash_of(&b1), None).unwrap();
+    vec![hash_of(&b1), b2]
+}
+/// `n` empty blocks on `parent`
+fn grow(z: &mut Chain, parent: &str, n: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut p = parent.to_string();
+    for _ in 0..n { p = add(z, &p, None).unwrap(); out.push(p.clone()); }
+    out
+}
+/// `n` empty blocks on `parent` by another miner (so they differ from blocks of the main miner)
+fn grow_by(z: &mut Chain, parent: &str, n: usize, who: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut p = parent.to_string();
+    for _ in 0..n { p = add_by(z, &p, None, who).unwrap(); out.push(p.clone()); }
+    out
+}
+/// a block whose records field was added after mining, so the field lies outside its hash (the pre-v2 hash)
+fn field_outside_hash(z: &Chain, parent: &str, recs: Vec<Value>) -> Value {
+    let mut b = block(z, parent, vec![], None, &acct(3).address);
+    b[RECORDS_FIELD] = Value::Array(recs);
+    b
+}
+fn fin_of<'a>(z: &'a Chain, h: &str) -> &'a fin::ChainFinality { z.finality_v2(h).expect("v2 data") }
+
+// ---------------------------------------------------------------- activation
+
+#[test]
+fn activation_sets_the_start_block_and_the_first_epoch_set() {
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    assert!(z.finality_v2(&b[0]).is_none(), "below the start block: no v2 data");
+    let f = fin_of(&z, &b[1]);
+    assert_eq!(f.branch.start, cp(&z, &b[1]), "start block = height finalityV2Height - 1");
+    assert!(f.branch.is_final(&cp(&z, &b[1])) && f.branch.is_justified(&cp(&z, &b[1])));
+    let m: Vec<String> = members().iter().map(|a| a.address.clone()).collect();
+    assert_eq!(f.sets.init.0.iter().cloned().collect::<Vec<_>>(), { let mut x = m.clone(); x.sort(); x }, "the start block's candidates");
+    // check_params interplay
+    let bad = |r: Value| Config::from_rules(&r, DIFF).check_params().is_err();
+    assert!(bad(rules(Some(1), json!({}))), "finalityV2Height >= 2");
+    assert!(bad(rules(Some(3), json!({ "stateDepth": 8 }))), "E > stateDepth");
+    assert!(bad(json!({ "finalityV2Height": 3, "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } },
+        { "height": 10, "values": { "finalityEpochBlocks": 16 } }], "stateDepth": 7 })), "E cannot change after activation");
+    assert!(!bad(json!({ "finalityV2Height": 30, "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } },
+        { "height": 10, "values": { "finalityEpochBlocks": 9 } }], "stateDepth": 7 })), "a change before activation is fine");
+}
+
+// ---------------------------------------------------------------- records in blocks
+
+#[test]
+fn records_accepted_and_refused() {
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let b3 = add(&mut z, &b[1], None).unwrap();
+    let (s, t) = (cp(&z, &b[1]), cp(&z, &b3));
+    let outsider = acct(77);
+    let good = vote_record(&vote(r[0], &s, &t));
+    let mut bad_sig = good.clone();
+    bad_sig["imza"] = json!(r[1].sign_(b"other text"));
+    let mut extra_field = good.clone();
+    extra_field["fazla"] = json!("x");
+    let carrier_target = vote_record(&vote(r[0], &s, &Checkpoint::new(4, &"0".repeat(64))));
+    let not_slashable = evidence_record(&Evidence { first: vote(r[1], &s, &t), second: vote(r[1], &s, &t) });
+    let table: Vec<(&str, Vec<Value>, Result<(), &str>)> = vec![
+        ("valid vote", vec![good.clone()], Ok(())),
+        ("non-member", vec![vote_record(&vote(&outsider, &s, &t))], Err("oy-member")),
+        ("bad signature", vec![bad_sig], Err("oy-signature")),
+        ("extra field", vec![extra_field], Err("oylar-format")),
+        ("unknown kind", vec![json!({ "tur": "x", "adres": r[0].address, "oy": "", "imza": "" })], Err("oylar-format")),
+        ("target not an ancestor", vec![carrier_target], Err("oy-target")),
+        ("same voter and target height twice", vec![good.clone(), good.clone()], Err("oy-repeat")),
+        ("evidence that is not slashable", vec![not_slashable], Err("kanit-not-slashable")),
+    ];
+    for (name, recs, want) in table {
+        let blk = block(&z, &b3, vec![], Some(recs), &miner());
+        let got = z.add_block(&blk, i64::MAX);
+        assert_eq!(got, want, "{}", name);
+        if want.is_err() { assert!(!z.blocks.contains_key(&hash_of(&blk)), "{}: an invalid block is not stored", name); }
+    }
+    let empty = block(&z, &b3, vec![], Some(vec![]), &miner());
+    assert_eq!(z.add_block(&empty, i64::MAX), Err("oylar-format"), "an empty records field");
+    // before finalityV2Height the field is refused: outside the hash "oylar-height", inside it the old hash does not match
+    let early = field_outside_hash(&z, &b[0], vec![good.clone()]);
+    assert_eq!(z.add_block(&early, i64::MAX), Err("oylar-height"));
+    let early = block(&z, &b[0], vec![], Some(vec![good.clone()]), &miner());
+    assert_eq!(z.add_block(&early, i64::MAX), Err("hash"));
+    // strict block form: the field is allowed only where v2 is on
+    let mut zs = chain(&rules(Some(3), json!({ "strictBlockHeight": 1 })));
+    let bs = base(&mut zs);
+    let early = field_outside_hash(&zs, &bs[0], vec![json!({})]);
+    assert_eq!(zs.add_block(&early, i64::MAX), Err("format"), "strict form below H: an unhashed field");
+    let b3s = add(&mut zs, &bs[1], None).unwrap();
+    let (s2, t2) = (cp(&zs, &bs[1]), cp(&zs, &b3s));
+    assert!(add(&mut zs, &b3s, Some(votes(&r[..3], &s2, &t2))).is_ok(), "strict form from H: the field is hashed, so allowed");
+}
+
+#[test]
+fn records_are_covered_by_the_block_hash() {
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let b3 = add(&mut z, &b[1], None).unwrap();
+    let mut blk = block(&z, &b3, vec![], Some(votes(&r[..3], &cp(&z, &b[1]), &cp(&z, &b3))), &miner());
+    assert_ne!(block_hash(&blk), block_hash_legacy(&blk), "the records enter the hash");
+    // a relay that drops or swaps a record changes the hash: the block no longer matches its own `hash` field
+    blk[RECORDS_FIELD].as_array_mut().unwrap().pop();
+    assert_eq!(z.add_block(&blk, i64::MAX), Err("hash"));
+}
+
+// ---------------------------------------------------------------- justified and final through add_block
+
+#[test]
+fn justified_and_final_advance_through_add_block() {
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let b3 = add(&mut z, &b[1], None).unwrap();
+    let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
+    let b4 = add(&mut z, &b3, Some(votes(&r[..2], &s, &t3))).unwrap();
+    assert!(!fin_of(&z, &b4).branch.is_justified(&t3), "2 of 4 is not more than 2/3");
+    let b5 = add(&mut z, &b4, Some(votes(&r[2..3], &s, &t3))).unwrap();
+    assert!(fin_of(&z, &b5).branch.is_justified(&t3), "the third vote, a block later");
+    let t4 = cp(&z, &b4);
+    let b6 = add(&mut z, &b5, Some(votes(&r[..3], &t3, &t4))).unwrap();
+    let f = &fin_of(&z, &b6).branch;
+    assert!(f.is_final(&t3) && f.is_justified(&t4) && f.highest_final() == t3);
+    assert_eq!((f.lock(3), f.lock(4), f.lock(2)), (Lock::Final, Lock::Open, Lock::Final));
+    assert_eq!(z.tip, b6);
+    assert_eq!(fin_of(&z, &z.tip.clone()).branch.highest_final(), t3, "through the Chain API");
+}
+
+#[test]
+fn a_recovery_final_is_visible_through_the_chain_api() {
+    // start 2, E = 8: 12 is 10 >= E above the start block, so its finalization is RECOVERY; 13 then is normal
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let up = grow(&mut z, &b[1], 10);                                     // heights 3..12
+    let (s, t12) = (cp(&z, &b[1]), cp(&z, &up[9]));
+    let b13 = add(&mut z, &up[9], Some(votes(&r[..3], &s, &t12))).unwrap();
+    let t13 = cp(&z, &b13);
+    let b14 = add(&mut z, &b13, Some(votes(&r[..3], &t12, &t13))).unwrap();
+    let f = &fin_of(&z, &b14).branch;
+    assert!(f.mark(12).unwrap().recovery && f.lock(12) == Lock::Recovery && f.lock(5) == Lock::Recovery);
+    let t14 = cp(&z, &b14);
+    let b15 = add(&mut z, &b14, Some(votes(&r[..3], &t13, &t14))).unwrap();
+    let f = &fin_of(&z, &b15).branch;
+    assert!(!f.mark(13).unwrap().recovery);
+    assert_eq!((f.lock(12), f.lock(13), f.lock(14)), (Lock::Recovery, Lock::Final, Lock::Open));
+    assert!(f.recovery_after(2) && !f.recovery_after(14));
+}
+
+// ---------------------------------------------------------------- reorgs and the depth rule
+
+#[test]
+fn a_reorg_across_a_finalization_restores_the_state() {
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let b3 = add(&mut z, &b[1], None).unwrap();
+    let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
+    let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();
+    let t4 = cp(&z, &b4);
+    let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();      // 3 final on the main chain
+    assert!(fin_of(&z, &b5).branch.is_final(&t3));
+    // a fork from b4 without (3 -> 4): heavier, still contains the highest final 3 -> allowed; there 3 is only justified
+    let f = grow(&mut z, &b4, 3);                                               // heights 5, 6, 7
+    assert_eq!(z.tip, f[2]);
+    let ft = &fin_of(&z, &z.tip.clone()).branch;
+    assert!(ft.is_justified(&t3) && !ft.is_final(&t3) && ft.highest_final() == s, "the fork's own finality state");
+    // the main chain grows heavier again: back to it, and 3 is final again
+    let more = grow(&mut z, &b5, 3);                                            // heights 6, 7, 8
+    assert_eq!(z.tip, more[2]);
+    assert!(fin_of(&z, &z.tip.clone()).branch.is_final(&t3));
+}
+
+#[test]
+fn the_depth_rule_refuses_a_fork_without_the_final_block_unless_overridden() {
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let build = |allow: bool| {
+        let mut z = chain(&rules(Some(3), json!({})));
+        z.allow_deep_reorg = allow;
+        let b = base(&mut z);
+        let b3 = add(&mut z, &b[1], None).unwrap();
+        let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
+        let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();
+        let t4 = cp(&z, &b4);
+        let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();   // 3 final
+        let fork = grow_by(&mut z, &b[1], 6, &acct(2).address);                 // from the start block: heights 3..8, not main's block 3
+        (z, b5, fork)
+    };
+    let (z, b5, fork) = build(false);
+    assert_eq!(z.tip, b5, "heavier fork without the final block 3: refused");
+    assert!(z.blocks.contains_key(&fork[5]), "its blocks are stored, only not followed");
+    let (z, _, fork) = build(true);
+    assert_eq!(z.tip, fork[5], "--allow-deep-reorg: followed");
+}
+
+#[test]
+fn the_depth_rule_without_v2_finality_refuses_a_fork_below_tip_minus_e() {
+    // no votes at all, so the highest final is the start block. The fork from block 5 is followed block by block (its states are
+    // kept, each block within stateDepth of the tip), then becomes heavier when the tip is at 14: 5 < 14 - E = 6: refused.
+    let build = |allow: bool| {
+        let mut z = chain(&rules(Some(3), json!({})));
+        z.allow_deep_reorg = allow;
+        let b = base(&mut z);
+        let main = grow(&mut z, &b[1], 3);                                     // 3, 4, 5
+        let (mut pm, mut pf) = (main[2].clone(), main[2].clone());
+        for _ in 6..=14 {
+            pm = add(&mut z, &pm, None).unwrap();
+            pf = add_by(&mut z, &pf, None, &acct(2).address).unwrap();         // another miner: different blocks
+        }
+        assert_eq!(z.tip, pm, "equal work: the first one stays");
+        let deep = add_by(&mut z, &pf, None, &acct(2).address).unwrap();       // 15 on the fork: heavier
+        (z, pm, deep)
+    };
+    let (z, pm, _) = build(false);
+    assert_eq!(z.tip, pm, "fork point 5 is below tip 14 - E 8");
+    let (z, _, deep) = build(true);
+    assert_eq!(z.tip, deep, "override");
+    // within E it is allowed: a fork from 10 while the tip is 14
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let main = grow(&mut z, &b[1], 12);                                        // 3..14
+    let mut pf = main[7].clone();                                              // block 10
+    for _ in 11..=15 { pf = add_by(&mut z, &pf, None, &acct(2).address).unwrap(); }
+    assert_eq!(z.tip, pf, "fork point 10 >= 14 - 8");
+}
+
+// ---------------------------------------------------------------- without the key: byte for byte the same
+
+fn snapshot(z: &Chain) -> Value {
+    let d = z.state();
+    json!({ "tip": z.tip, "height": z.height_[&z.tip], "work": z.work[&z.tip], "supply": d.supply, "balance": d.balance, "seq": d.seq,
+        "score": jj_core::chain::all_scores(d, &z.config), "names": d.names.keys().collect::<Vec<_>>(), "blocks": z.blocks.len() })
+}
+
+#[test]
+fn byte_identical_without_the_key_and_old_blocks_valid_after_activation() {
+    // a chain built without the key: probes, empty blocks, a fork, and one block carrying a junk `oylar` field (outside the hash)
+    let mut z0 = chain(&rules(None, json!({})));
+    let b = base(&mut z0);
+    let main = grow(&mut z0, &b[1], 6);
+    let side = grow_by(&mut z0, &main[1], 2, &acct(2).address);
+    let mut junk = block(&z0, &main[5], vec![], None, &miner());
+    junk[RECORDS_FIELD] = json!([{ "tur": "oy", "anything": 1 }]);
+    assert_eq!(block_hash(&junk) == hash_of(&junk), false, "the v2 hash would differ");
+    assert_eq!(block_hash_legacy(&junk), hash_of(&junk), "the old hash ignores the field");
+    z0.add_block(&junk, i64::MAX).expect("without the key the field is ignored, as before");
+    let all: Vec<Value> = { let mut v: Vec<(i64, String)> = z0.blocks.iter().map(|(h, x)| (x.height_field, h.clone())).collect(); v.sort(); v.into_iter().map(|(_, h)| z0.blocks[&h].value.clone()).collect() };
+    let _ = side;
+    for x in &all { if x.get(RECORDS_FIELD).is_none() { assert_eq!(block_hash(x), block_hash_legacy(x), "blocks without records hash as before"); } }
+    let replay = |r: Value, skip_junk: bool| {
+        let mut z = chain(&r);
+        let mut rejected = Vec::new();
+        for x in &all {
+            if skip_junk && x.get(RECORDS_FIELD).is_some() { continue; }
+            if let Err(e) = z.add_block(x, i64::MAX) { rejected.push(e); }
+        }
+        (z, rejected)
+    };
+    let (z1, r1) = replay(rules(None, json!({})), false);
+    assert!(r1.is_empty());
+    assert_eq!(snapshot(&z1), snapshot(&z0), "no key: same tip, same state");
+    let (z4, _) = replay(rules(None, json!({})), true);
+    // key set above the tip: every block without the field behaves as without the key; a block carrying the (unhashed) field
+    // is refused once the rules know finality v2 is coming (no block of the live chain carries it)
+    let (z2, r2) = replay(rules(Some(1000), json!({})), false);
+    assert_eq!(r2, vec!["oylar-height"]);
+    assert_eq!(snapshot(&z2), snapshot(&z4), "key above the tip: same tip, same state");
+    assert!(z1.finality_v2_tip().is_none() && z2.finality_v2_tip().is_none());
+    // activation at a past height (the live-chain rehearsal): old blocks carry no records, so all stay valid; the junk block,
+    // which a v2 node never builds, is the only one refused (its field is now hashed and refused before H)
+    let (z3, r3) = replay(rules(Some(3), json!({})), true);
+    assert!(r3.is_empty(), "every old block without records stays valid: {:?}", r3);
+    assert_eq!(snapshot(&z3), snapshot(&z4), "activated in the past: same tip and state as without the key");
+    let (_, r3j) = replay(rules(Some(3), json!({})), false);
+    assert_eq!(r3j, vec!["hash"], "the junk block (height 9 >= H): from H on its records field is hashed, and its hash ignores it");
+    assert!(z3.finality_v2_tip().is_some(), "v2 data from the start block on");
+}
+
+#[test]
+fn rehearsal_on_old_blocks_then_new_blocks_with_votes_advance() {
+    // the shape of the live-chain rehearsal: blocks made without the key, replayed with finalityV2Height in the past, then new
+    // blocks with votes of members whose keys we hold
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut old = chain(&rules(None, json!({})));
+    let b = base(&mut old);
+    grow(&mut old, &b[1], 4);
+    let mut list: Vec<(i64, Value)> = old.blocks.values().map(|x| (x.height_field, x.value.clone())).collect();
+    list.sort_by_key(|x| x.0);
+    let mut z = chain(&rules(Some(3), json!({})));
+    for (_, x) in &list { z.add_block(x, i64::MAX).expect("old block valid after activation"); }
+    let tip = z.tip.clone();
+    let f = fin_of(&z, &tip);
+    assert_eq!((f.branch.start.height, f.branch.highest_final().height), (2, 2));
+    let (s, t) = (f.branch.start.clone(), cp(&z, &tip));
+    let n1 = add(&mut z, &tip, Some(votes(&r[..3], &s, &t))).unwrap();
+    let t1 = cp(&z, &n1);
+    let n2 = add(&mut z, &n1, Some(votes(&r[..3], &t, &t1))).unwrap();
+    let f = &fin_of(&z, &n2).branch;
+    assert!(f.is_final(&t), "justification and finality advance on the appended blocks");
+}
+
+// ---------------------------------------------------------------- V1 handover
+
+#[test]
+fn v1_handover() {
+    let v1: Vec<Account> = (120..123).map(acct).collect();
+    let list: Vec<String> = v1.iter().map(|a| a.address.clone()).collect();
+    let mut z = chain(&rules(Some(5), json!({ "finalityMembers": list })));
+    let b = base(&mut z);
+    let up = grow(&mut z, &b[1], 5);                                          // 3..7
+    let sigs = |h: &str| Value::Array(v1.iter().map(|a| json!({ "adres": a.address, "imza": a.sign_(format!("kilit|{}", h).as_bytes()) })).collect());
+    assert!(z.finality(&up[0], &sigs(&up[0])), "V1 votes still count below finalityV2Height");
+    assert_eq!(z.finalized_height, 3);
+    assert!(!z.finality(&up[3], &sigs(&up[3])), "from finalityV2Height on V1 votes are ignored");
+    assert_eq!(z.finalized_height, 3);
+    // the V1 final block 3 stays respected after activation: a heavier fork from 2 is not followed (V1 rule), with or without
+    // the v2 override
+    z.allow_deep_reorg = true;
+    let fork = grow_by(&mut z, &b[1], 7, &acct(2).address);
+    assert_eq!(z.tip, up[4]);
+    assert!(z.blocks.contains_key(&fork[6]));
+}
+
+// ---------------------------------------------------------------- pool and candidate
+
+#[test]
+fn pool_and_candidate_blocks() {
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut z = chain(&rules(Some(3), json!({})));
+    let b = base(&mut z);
+    let b3 = add(&mut z, &b[1], None).unwrap();
+    let (s, t) = (cp(&z, &b[1]), cp(&z, &b3));
+    for a in &r[..3] { assert_eq!(z.add_vote(vote(a, &s, &t)), Ok(false)); }
+    assert_eq!(z.add_vote(vote(r[0], &s, &t)), Err("exists"));
+    assert_eq!(z.add_vote(vote(&acct(77), &s, &t)), Err("oy-member"));
+    let ev = Evidence { first: vote(r[3], &s, &t), second: vote(r[3], &s, &Checkpoint::new(3, &"1".repeat(64))) };
+    assert_eq!(z.add_evidence(ev.clone()), Ok(()), "evidence is branch-independent");
+    let blk = z.decode_(&miner(), 50, 0);
+    let recs = blk[RECORDS_FIELD].as_array().unwrap();
+    assert_eq!(recs.len(), 4, "three votes and the evidence");
+    let voters: Vec<&str> = recs[..3].iter().map(|x| x["adres"].as_str().unwrap()).collect();
+    let mut sorted = voters.clone();
+    sorted.sort();
+    assert_eq!(voters, sorted, "deterministic order");
+    assert_eq!(recs[3]["tur"], "kanit");
+    z.add_block(&blk, i64::MAX).expect("the candidate is a valid block");
+    let tip = z.tip.clone();
+    assert!(fin_of(&z, &tip).branch.is_justified(&t) && fin_of(&z, &tip).branch.excluded().contains(&r[3].address));
+    assert!(z.pending_votes.is_empty() && z.pending_evidence.is_empty(), "included records leave the pools");
+    // byte budget: blockMaxBytes / 16; with the smallest allowed block (10 000 bytes) only one vote record fits (625 bytes)
+    let mut zb = chain(&rules(Some(3), json!({ "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16, "blockMaxBytes": 10000 } }] })));
+    let b = base(&mut zb);
+    let b3 = add(&mut zb, &b[1], None).unwrap();
+    let (s, t) = (cp(&zb, &b[1]), cp(&zb, &b3));
+    for a in &r[..3] { zb.add_vote(vote(a, &s, &t)).unwrap(); }
+    let blk = zb.decode_(&miner(), 50, 0);
+    assert_eq!(blk[RECORDS_FIELD].as_array().unwrap().len(), 1, "the budget keeps records from crowding out txs");
+    // without the key: no records field, no pool
+    let mut zn = chain(&rules(None, json!({})));
+    let bn = base(&mut zn);
+    assert_eq!(zn.add_vote(vote(r[0], &cp(&zn, &bn[0]), &cp(&zn, &bn[1]))), Err("v2-off"));
+    assert!(zn.decode_(&miner(), 50, 0).get(RECORDS_FIELD).is_none());
+}
+
+// ---------------------------------------------------------------- partition and merge on two chains
+
+#[test]
+fn partition_and_merge_conflicting_finals_are_detected() {
+    // m1 and m2 vote on both sides of a partition (rule breakers: 2 of 4, more than 1/3); A finalizes a3, B finalizes c3.
+    let m = members();
+    let r: Vec<&Account> = m.iter().collect();
+    let mut a = chain(&rules(Some(3), json!({})));
+    let common = base(&mut a);
+    let mut bz = chain(&rules(Some(3), json!({})));
+    for h in &common { bz.add_block(&a.blocks[h].value.clone(), i64::MAX).unwrap(); }
+    let s = cp(&a, &common[1]);
+    let a3 = add(&mut a, &common[1], None).unwrap();
+    let ta3 = cp(&a, &a3);
+    let a4 = add(&mut a, &a3, Some(votes(&r[..3], &s, &ta3))).unwrap();
+    let ta4 = cp(&a, &a4);
+    let a5 = add(&mut a, &a4, Some(votes(&r[..3], &ta3, &ta4))).unwrap();
+    let c3 = add_by(&mut bz, &common[1], None, &acct(2).address).unwrap();
+    let tc3 = cp(&bz, &c3);
+    let c4 = add_by(&mut bz, &c3, Some(votes(&r[1..4], &s, &tc3)), &acct(2).address).unwrap();
+    let tc4 = cp(&bz, &c4);
+    let c5 = add_by(&mut bz, &c4, Some(votes(&r[1..4], &tc3, &tc4)), &acct(2).address).unwrap();
+    assert!(fin_of(&a, &a5).branch.is_final(&cp(&a, &a3)) && fin_of(&bz, &c5).branch.is_final(&cp(&bz, &c3)));
+    assert!(matches!(a.vote_choice(), Some(Ok(_))), "before the merge each side sees one branch");
+    // merge: A receives B's blocks
+    for h in [&c3, &c4, &c5] { a.add_block(&bz.blocks[h].value.clone(), i64::MAX).unwrap(); }
+    match a.vote_choice() {
+        Some(Err((x, y))) => assert!(fin::conflicting(&a, &x, &y), "CONFLICTING FINALITY detected"),
+        other => panic!("conflicting finals not detected: {:?}", other.map(|r| r.map(|x| x.0))),
+    }
+    // the double votes are evidence, and the evidence enters A's next block
+    let ev = Evidence { first: vote(r[1], &s, &cp(&a, &a3)), second: vote(r[1], &s, &cp(&a, &c3)) };
+    assert_eq!(a.add_evidence(ev), Ok(()));
+    let blk = a.decode_(&miner(), 50, 0);
+    a.add_block(&blk, i64::MAX).unwrap();
+    let tip = a.tip.clone();
+    assert!(fin_of(&a, &tip).branch.excluded().contains(&r[1].address));
+}

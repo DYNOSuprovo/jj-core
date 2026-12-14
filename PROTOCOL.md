@@ -10,7 +10,8 @@ the source; this file is generated from it.
 - **Transactions.** A transaction is a JSON object. Its signature covers the JSON text of the object without the `imza`
   (signature) field: keys, key order and values exactly as written. That is why the field names below cannot change.
 - **Blocks.** The block hash is computed over a separate object with one-letter keys (`y`, `o`, `k`, `n`, `z`, `t`, `d`,
-  `s`, `i`), so block field names do not enter the hash. They are still the storage and exchange format.
+  `s`, `i`, and `v` for the finality records field `oylar` from `finalityV2Height` on), so block field names do not enter
+  the hash. They are still the storage and exchange format.
 - **Names of other networks.** Binding a name from another network signs a text with that network's wallet, so the text is
   fixed too.
 - **Keys.** Mailbox keys and envelope keys are derived with fixed labels.
@@ -32,6 +33,21 @@ Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niye
 | `site` | site announcement |
 | `deneme` | probe result (written by a prober) |
 
+## Finality records
+
+From `finalityV2Height` on a block may carry the field `oylar`: a non-empty array of finality records, hashed whole as key
+`v` of the hash object (after `i`). Before that height a rules file with `finalityV2Height` refuses blocks that carry the field
+(`oylar-height`); without the key the field is outside the hash and ignored, as before. Records are applied every `oy` first,
+then every `kanit`, each in array order. The forms are exact (no other fields; every value a string):
+
+- `{"tur":"oy","adres":<member>,"oy":<vote text>,"imza":<signature of the vote text>}`
+- `{"tur":"kanit","adres":<member>,"oy1":<vote text>,"imza1":..,"oy2":<vote text>,"imza2":..}`
+
+| Name | Meaning |
+|---|---|
+| `oy` | finality vote record (one signed vote) |
+| `kanit` | slashing evidence record (two signed votes of one member) |
+
 ## Probe work kinds
 
 | Name | Meaning |
@@ -49,6 +65,7 @@ Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niye
 | `JJ baglama\nisim: {}\nadres: {}\nzaman: {}` | name-bridge binding text, signed by an external wallet (Ethereum, Solana) |
 | `JJ ag {}` | root hash input of a named network |
 | `kilit\|{}` | finality vote text, signed by a finality member |
+| `kilit2\|{}\|{}\|{}\|{}` | finality v2 vote text (target height, target hash, source height, source hash), signed by a member |
 | `JJ RandomX tohum 0` | RandomX key of the first epoch |
 | `jj posta kutusu` | HMAC label that derives a mailbox key from the seed |
 | `jj-zarf` | HKDF label of the envelope key |
@@ -204,6 +221,8 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `ic` | inner |
 | `icerik` | content |
 | `imza` | signature |
+| `imza1` | signature of the first vote of a kanit record |
+| `imza2` | signature of the second vote of a kanit record |
 | `imzalar` | signatures |
 | `imzalayan` | signer |
 | `imzaTamam` | signature valid |
@@ -294,6 +313,10 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `toplamUcret` | total fees |
 | `trafik` | traffic |
 | `tur` | kind |
+| `oy` | vote text of an oy record |
+| `oy1` | first vote text of a kanit record |
+| `oy2` | second vote text of a kanit record |
+| `oylar` | finality records of a block (oy and kanit), from finalityV2Height on; hashed as v |
 | `tuz` | salt |
 | `txler` | transactions |
 | `ucret` | fee |
@@ -382,6 +405,19 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 
 The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, raising `nameCommitMaxAge` to 1,000,000 from some height X while an older ownership ended with the old grace of 10,081 blocks would allow that: a registration lasts at least 525,600 + grace blocks, which is less than a 1,000,000-block window, so the answer could be wrong. Such a schedule is refused at start.
 
-Rules added later (finality) add their parameters to this table.
+Finality v2 (rules key `finalityV2Height`; see CONSENSUS-FIXES section 4 for the reasons). When the key is set, the rules are
+refused unless `finalityV2Height` >= 2, `finalityEpochBlocks` > `stateDepth`, `finalityInactivityBlocks` >= `finalityEpochBlocks`,
+`finalitySpanEpochs` >= 2 at every height, and `finalityEpochBlocks` and `finalitySpanEpochs` do not change after
+`finalityV2Height` - 1.
+
+| Name | Default | Unit | Range | Active from | Why this default |
+|---|---|---|---|---|---|
+| `finalityEpochBlocks` | 720 | blocks | 2 to 1000000 | `finalityV2Height` | E: about 12 hours; member sets change per epoch; also the RECOVERY threshold and the depth limit without finality. |
+| `finalityInactivityBlocks` | 1440 | blocks | 2 to 1000000 | `finalityV2Height` | L = 2E: a member silent for two epochs leaves at the next snapshot. |
+| `finalitySpanEpochs` | 3 | epochs | 1 to 1000 (at least 2 with the key) | `finalityV2Height` | K: a normal link spans up to two epochs; after a permanent loss finality returns within about K epochs. |
+| `finalityChangeBps` | 2500 | basis points of the set size | 0 to 10000 | `finalityV2Height` | delta = max(min, n/4): at most delta members join AND at most delta leave per epoch (up to 2 delta changes). |
+| `finalityChangeMin` | 1 | members | 0 to 1000 | `finalityV2Height` | delta is at least one, so small sets can still change. |
+| `finalityMinMembers` | 3 | members | 1 to 1000 | `finalityV2Height` | A smaller set counts as empty (no supermajority). |
+| `finalityActivityPerBlock` | 16 | records per block | 0 to 1000 | `finalityV2Height` | Activity votes of candidates per block: about 5.6 KB, far more slots than candidates need. |
 
 Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.

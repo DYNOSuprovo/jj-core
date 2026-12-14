@@ -3,6 +3,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use crate::finality::{self as fin, BlockTree};
 use crate::randomx::{work_value, Light};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -281,6 +282,8 @@ impl Config {
             params_error: params_of(k).1,
         }
     }
+    /// finality v2 is on for a block at `height` (finalityV2Height set and reached)
+    pub fn v2_on(&self, height: i64) -> bool { self.finality_v2_height.map(|h| height >= h).unwrap_or(false) }
     /// Value of a parameter for a block at `height`: from the last schedule entry at or below the height that sets it, otherwise the default.
     pub fn param(&self, name: &str, height: i64) -> i64 {
         self.params.iter().rev().filter(|(h, _)| *h <= height).find_map(|(_, m)| m.get(name).and_then(|v| v.as_i64()))
@@ -313,6 +316,14 @@ impl Config {
             if f < 2 { return Err(format!("finalityV2Height {} must be at least 2", f)); }
             let depth = self.state_depth.unwrap_or(300);
             if let Some(e) = all("finalityEpochBlocks").into_iter().find(|e| *e <= depth) { return Err(format!("params: finalityEpochBlocks {} must be above stateDepth {}", e, depth)); }
+            // epochs are numbered floor(h / E) from the start block on: E (and K, which decides which epoch sets are kept) cannot
+            // change after activation
+            for name in ["finalityEpochBlocks", "finalitySpanEpochs"] {
+                let base = self.param(name, f - 1);
+                if self.params.iter().any(|(h, m)| *h > f - 1 && m.get(name).map(|v| v.as_i64() != Some(base)).unwrap_or(false)) {
+                    return Err(format!("params: {} cannot change after finalityV2Height - 1", name));
+                }
+            }
             for h in std::iter::once(0).chain(self.params.iter().map(|(h, _)| *h)) {
                 if self.param("finalitySpanEpochs", h) < 2 { return Err(format!("params: finalitySpanEpochs must be at least 2 (height {}): a normal link spans up to two epochs", h)); }
                 if self.param("finalityInactivityBlocks", h) < self.param("finalityEpochBlocks", h) { return Err(format!("params: finalityInactivityBlocks must be at least finalityEpochBlocks (height {})", h)); }
@@ -384,6 +395,10 @@ pub struct State {
     /// name commitments by (sender, hash); only filled from config.name_commit_height on. Supply = sum of balances + sum of locked deposits.
     /// Keyed by sender too: the hash covers the sender, so another sender's copy of a hash can never be revealed and must not block the owner's commitment.
     pub commits: BTreeMap<(String, String), Commit>,
+    /// finality v2 data of this block's branch (`finality::ChainFinality`): Some from the start block (finalityV2Height - 1) on,
+    /// None before it and whenever finalityV2Height is not set. Kept here so that it is cloned per block like the rest of the
+    /// state, follows reorgs and is pruned with the state by `prune_tree`.
+    pub finality: Option<Rc<fin::ChainFinality>>,
 }
 impl State {
     pub fn empty() -> State {
@@ -564,12 +579,14 @@ pub fn end_block(d: &mut State, config: &Config) {
         m.retain(|_, columns| { columns.retain(|q, _| probers.contains(q.as_str())); !columns.is_empty() });
     }
 }
-/// strict block form (from `strictBlockHeight`): only the fields the block hash covers, with exact types
-fn strict_block_ok(b: &Value, timed: bool) -> bool {
+/// strict block form (from `strictBlockHeight`): only the fields the block hash covers, with exact types. `records`: finality v2
+/// is on at the block's height, so the records field (`oylar`, hashed as `v`) is allowed too, as an array.
+fn strict_block_ok(b: &Value, timed: bool, records: bool) -> bool {
     const UNTIMED: [&str; 8] = ["hash", "yukseklik", "onceki", "kazan", "zorluk", "txler", "odeme", "nonce"];
     let o = match b.as_object() { Some(o) => o, None => return false };
-    let allowed = |k: &str| UNTIMED.contains(&k) || (timed && (k == "zaman" || k == "is"));
+    let allowed = |k: &str| UNTIMED.contains(&k) || (timed && (k == "zaman" || k == "is")) || (records && k == fin::RECORDS_FIELD);
     o.keys().all(|k| allowed(k))
+        && b.get(fin::RECORDS_FIELD).map(|v| v.is_array()).unwrap_or(true)
         && b["zorluk"].as_i64().is_some()
         && b["nonce"].as_u64().is_some()
         && b["kazan"].is_string()
@@ -769,9 +786,12 @@ pub fn compute_payouts(d: &State, config: &Config, height_field: i64, miner: &st
     payouts_sorted(d, config, height_field, miner, fees).into_iter().collect()
 }
 
-/// The hashed text of a block: JSON.stringify({ y, o, k, n, z, t: signatures, d: payouts, s: time, i: work }); missing fields are not written.
-/// Without `with_nonce`, `n` is not written (in the RandomX blob the nonce sits separately).
-fn hash_preimage(b: &Value, with_nonce: bool) -> String {
+/// The hashed text of a block: JSON.stringify({ y, o, k, n, z, t: signatures, d: payouts, s: time, i: work, v: records }); missing
+/// fields are not written. Without `with_nonce`, `n` is not written (in the RandomX blob the nonce sits separately). `records`:
+/// write `v`, the finality records field (`oylar`) as it stands, when the block has one. Blocks without that field hash exactly as
+/// before; `Chain::add_block` hashes with records only where finality v2 is on (elsewhere the field stays outside the hash, as
+/// before).
+fn hash_preimage(b: &Value, with_nonce: bool, records: bool) -> String {
     let mut m = Map::new();
     let mut put = |name: &str, source: &str| { if let Some(v) = b.get(source) { m.insert(name.to_string(), v.clone()); } };
     put("y", "yukseklik"); put("o", "onceki"); put("k", "kazan");
@@ -782,19 +802,27 @@ fn hash_preimage(b: &Value, with_nonce: bool) -> String {
     if let Some(v) = b.get("odeme") { m.insert("d".into(), v.clone()); }
     if let Some(v) = b.get("zaman") { m.insert("s".into(), v.clone()); }
     if let Some(v) = b.get("is") { m.insert("i".into(), v.clone()); }
+    if records { if let Some(v) = b.get(fin::RECORDS_FIELD) { m.insert("v".into(), v.clone()); } }
     Value::Object(m).to_string()
 }
 /// Block hash (the block's identity): sha256(hash preimage, nonce included)
+/// A block with a records field (finality v2) is hashed with it; any other block exactly as before.
 pub fn block_hash(b: &Value) -> String {
-    sha(&hash_preimage(b, true))
+    sha(&hash_preimage(b, true, true))
+}
+/// The block hash as it was before finality v2: a records field, if any, is not covered (used where v2 is off)
+pub fn block_hash_legacy(b: &Value) -> String {
+    sha(&hash_preimage(b, true, false))
 }
 /// Blob mined with RandomX (76 bytes): "JJRX" · version (1 byte) · 2 zero bytes · sha256(hash preimage without nonce) (32 bytes) ·
 /// nonce (4 bytes, little-endian, at byte 39) · 33 zero bytes. xmrig mines this blob as is.
-pub fn rx_blob(b: &Value, v2: bool, nonce: u32) -> [u8; RX_BLOB_SIZE] {
+pub fn rx_blob(b: &Value, v2: bool, nonce: u32) -> [u8; RX_BLOB_SIZE] { rx_blob_with(b, v2, nonce, true) }
+/// `rx_blob` with the records field covered or not (see `hash_preimage`)
+pub fn rx_blob_with(b: &Value, v2: bool, nonce: u32, records: bool) -> [u8; RX_BLOB_SIZE] {
     let mut v = [0u8; RX_BLOB_SIZE];
     v[..4].copy_from_slice(b"JJRX");
     v[4] = if v2 { 2 } else { 1 };
-    v[7..39].copy_from_slice(&Sha256::digest(hash_preimage(b, false).as_bytes()));
+    v[7..39].copy_from_slice(&Sha256::digest(hash_preimage(b, false, records).as_bytes()));
     v[RX_NONCE_OFFSET..RX_NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
     v
 }
@@ -843,6 +871,28 @@ pub struct Chain {
     queue: Option<(String, usize, State)>,
     /// built RandomX machines (at most two keys: the current and the previous one); 256 MB each
     rx: RefCell<Vec<([u8; 32], bool, Light)>>,
+    /// operator override of the finality v2 depth rule (`--allow-deep-reorg`, off by default): switch to any heavier chain
+    pub allow_deep_reorg: bool,
+    /// finality v2 records waiting to enter a block (`add_vote`, `add_evidence`); checked against the tip when added and again
+    /// when a block is built
+    pub pending_votes: Vec<fin::Vote>,
+    pub pending_evidence: Vec<fin::Evidence>,
+}
+/// at most this many votes / evidence records wait in the pools (a node's memory bound; more are refused with "pool-full")
+pub const VOTE_POOL: usize = 20_000;
+pub const EVIDENCE_POOL: usize = 1_000;
+/// A block being checked by `add_block`, before it joins the maps: the finality module sees it as a child of its parent.
+struct WithBlock<'a> { z: &'a Chain, hash: &'a str, prev: &'a str, height: i64 }
+impl BlockTree for WithBlock<'_> {
+    fn parent(&self, h: &str) -> Option<&str> { if h == self.hash { Some(self.prev) } else { self.z.parent(h) } }
+    fn height(&self, h: &str) -> Option<i64> { if h == self.hash { Some(self.height) } else { self.z.height(h) } }
+    fn key(&self, h: &str) -> Option<&str> { if h == self.hash { Some(self.hash) } else { self.z.key(h) } }
+}
+/// The chain as the finality module sees it: every known block (and the root) with its parent and height.
+impl BlockTree for Chain {
+    fn parent(&self, h: &str) -> Option<&str> { self.blocks.get(h).map(|b| b.prev.as_str()) }
+    fn height(&self, h: &str) -> Option<i64> { self.height_.get(h).copied() }
+    fn key(&self, h: &str) -> Option<&str> { self.height_.get_key_value(h).map(|(k, _)| k.as_str()) }
 }
 fn txs(b: &Value) -> &[Value] {
     b.get("txler").and_then(|t| t.as_array()).map(|v| v.as_slice()).unwrap_or(&[])
@@ -858,7 +908,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()) };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, pending_votes: Vec::new(), pending_evidence: Vec::new() };
         z.states.insert(root.clone(), Rc::new(State::empty()));
         z.height_.insert(root.clone(), 0);
         z.work.insert(root, 0.0);
@@ -894,12 +944,18 @@ impl Chain {
     pub fn add_block(&mut self, b: &Value, now_: i64) -> Result<(), &'static str> {
         let hash = text(b.get("hash")).ok_or("hash")?.to_string();
         if self.blocks.contains_key(&hash) { return Err("exists"); }
-        if block_hash(b) != hash { return Err("hash"); }
+        // finality v2 on at this height: the records field is part of the block (hashed, allowed in the strict form). Off (and
+        // always without finalityV2Height): the hash, the RandomX blob and the strict form are exactly the old ones.
+        let v2_here = full(b.get("yukseklik")).map(|h| self.config.v2_on(h)).unwrap_or(false);
+        if (if v2_here { block_hash(b) } else { block_hash_legacy(b) }) != hash { return Err("hash"); }
         let height_field = full(b.get("yukseklik")).ok_or("height")?;
         if self.config.block_limit_height.map(|h| height_field >= h).unwrap_or(false)
             && (txs(b).len() as i64 > self.config.param("blockMaxTxs", height_field) || b.to_string().len() as i64 > self.config.param("blockMaxBytes", height_field)) { return Err("too-large"); }
         let timed = self.timed(height_field);
-        if self.config.strict_block_height.map(|h| height_field >= h).unwrap_or(false) && !strict_block_ok(b, timed) { return Err("format"); }
+        if self.config.strict_block_height.map(|h| height_field >= h).unwrap_or(false) && !strict_block_ok(b, timed, v2_here) { return Err("format"); }
+        // with finalityV2Height set, records before it are refused (without the key the field is ignored, as before)
+        if self.config.finality_v2_height.is_some() && !v2_here && b.get(fin::RECORDS_FIELD).is_some() { return Err("oylar-height"); }
+        let records = match b.get(fin::RECORDS_FIELD) { Some(v) if v2_here => Some(fin::parse_records(v)?), _ => None };
         if !timed {
             if b.get("zaman").is_some() || b.get("is").is_some() { return Err("rules"); }
             let z = b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
@@ -919,7 +975,7 @@ impl Chain {
                 let nonce = match full(b.get("nonce")) { Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32, _ => return Err("rules") };
                 let key = self.rx_key(&prev, height_field).ok_or("unknown-parent")?;
                 let v2 = self.config.randomx_version == 2;
-                if !rx_enough(&self.rx_value(&key, &rx_blob(b, v2, nonce), v2), i) { return Err("bad-pow"); }
+                if !rx_enough(&self.rx_value(&key, &rx_blob_with(b, v2, nonce, v2_here), v2), i) { return Err("bad-pow"); }
             } else if !work_enough(&hash, i) { return Err("bad-pow"); }
             time_ = Some(z);
             work = Some(i);
@@ -942,15 +998,114 @@ impl Chain {
         for (a, m) in &correct { *d.balance.entry(a.clone()).or_insert(0) += m; printing += m; }
         d.supply += printing - fees;
         if name_commit_on(&d, &self.config) { name_commit_block_end(&mut d, self.config.param("nameCommitMaxAge", height_field)); }
+        let finality = self.finality_after(&before, &d, &hash, &prev, height_field, records)?;
+        d.finality = finality;
         let total_work = self.work[&prev] + if timed { work.unwrap() as f64 } else { 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) };
         self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
         self.states.insert(hash.clone(), Rc::new(d));
         self.height_.insert(hash.clone(), height_field);
         self.work.insert(hash.clone(), total_work);
         self.state_order.push_back((height_field, hash.clone()));
-        if total_work > self.work[&self.tip] && self.is_finalized(&hash) { self.switch_tip(&hash); }
+        if total_work > self.work[&self.tip] && self.is_finalized(&hash) && self.v2_switch_allowed(&hash) { self.switch_tip(&hash); }
         self.prune_tree();
         Ok(())
+    }
+
+    // ---- finality v2 (`finality` module); everything here is inert without finalityV2Height
+    /// The finality data of a new block (state `d`, parent state `before`): None without finalityV2Height and below the start
+    /// block; the start block's data at height finalityV2Height - 1; otherwise the parent's data extended with the block's
+    /// records (`ChainFinality::extend`: `BranchState::extend_with` and the epoch sets). Err: a record breaks a rule.
+    fn finality_after(&self, before: &State, d: &State, hash: &str, prev: &str, height: i64, records: Option<(Vec<fin::Vote>, Vec<fin::Evidence>)>) -> Result<Option<Rc<fin::ChainFinality>>, &'static str> {
+        let start = match self.config.finality_v2_height { Some(h) => h - 1, None => return Ok(None) };
+        if height < start { return Ok(None); }
+        if height == start { return Ok(Some(Rc::new(fin::ChainFinality::start(fin::Checkpoint::new(height, hash), fin::candidates(d, &self.config))))); }
+        let parent = before.finality.as_ref().ok_or("v2-state")?;
+        let (votes, evidence) = records.unwrap_or_default();
+        let tree = WithBlock { z: self, hash, prev, height };
+        let rules = fin::Rules::at(&self.config, height);
+        let next = parent.extend(&tree, &fin::Checkpoint::new(height, hash), &votes, &evidence, &rules, &fin::candidates(before, &self.config), &fin::candidates(d, &self.config))?;
+        Ok(Some(Rc::new(next)))
+    }
+    /// The depth rule (`finality::reorg_allowed`) for switching the tip to `hash`. Always true without finalityV2Height, while the
+    /// tip is below the start block, and when the block simply extends the tip.
+    fn v2_switch_allowed(&self, hash: &str) -> bool {
+        if self.config.finality_v2_height.is_none() || self.blocks[hash].prev == self.tip { return true; }
+        let current = match self.states.get(&self.tip).and_then(|d| d.finality.clone()) { Some(f) => f, None => return true };
+        if self.states[hash].finality.is_none() { return self.allow_deep_reorg; }
+        let rules = fin::Rules::at(&self.config, self.height_[&self.tip]);
+        fin::reorg_allowed(self, &current.branch, &fin::Checkpoint::new(self.height_[hash], hash), &rules, self.allow_deep_reorg)
+    }
+    /// finality v2 data of a block (None if the block is unknown, its state pruned, or v2 not active there)
+    pub fn finality_v2(&self, hash: &str) -> Option<&fin::ChainFinality> { self.states.get(hash).and_then(|d| d.finality.as_deref()) }
+    /// finality v2 data of the tip
+    pub fn finality_v2_tip(&self) -> Option<&fin::ChainFinality> { self.finality_v2(&self.tip) }
+    /// leaf blocks whose state is kept (candidates for the honest fork choice)
+    pub fn leaves(&self) -> Vec<String> {
+        let parents: HashSet<&str> = self.states.keys().filter_map(|h| self.blocks.get(h)).map(|b| b.prev.as_str()).collect();
+        let mut l: Vec<String> = self.states.keys().filter(|h| self.blocks.contains_key(*h) && !parents.contains(h.as_str())).cloned().collect();
+        l.sort();
+        l
+    }
+    /// The honest fork choice (`finality::honest_fork_choice`) over the kept leaves: Ok((tip to vote for, source)), or
+    /// Err((a, b)) when two conflicting finals are known (CONFLICTING FINALITY). None without v2 data.
+    #[allow(clippy::type_complexity)]
+    pub fn vote_choice(&self) -> Option<Result<(String, fin::Checkpoint), (fin::Checkpoint, fin::Checkpoint)>> {
+        let leaves: Vec<String> = self.leaves().into_iter().filter(|h| self.finality_v2(h).is_some()).collect();
+        if leaves.is_empty() { return None; }
+        let input: Vec<(fin::Checkpoint, &fin::BranchState)> = leaves.iter().map(|h| (fin::Checkpoint::new(self.height_[h], h), &self.finality_v2(h).unwrap().branch)).collect();
+        let work = |c: &fin::Checkpoint| self.work.get(&c.hash).copied().unwrap_or(0.0);
+        Some(fin::honest_fork_choice(self, &input, &work).map(|(i, j)| (leaves[i].clone(), j)))
+    }
+    /// Adds a vote to the pool, checked against the tip (`ChainFinality::check_vote`). Ok(true): an activity record.
+    pub fn add_vote(&mut self, v: fin::Vote) -> Result<bool, &'static str> {
+        let height = self.height_[&self.tip] + 1;
+        if !self.config.v2_on(height) { return Err("v2-off"); }
+        let f = self.finality_v2_tip().ok_or("v2-off")?;
+        if self.pending_votes.contains(&v) { return Err("exists"); }
+        if self.pending_votes.len() >= VOTE_POOL { return Err("pool-full"); }
+        let activity = f.check_vote(self, &v, &fin::Rules::at(&self.config, height), &fin::candidates(self.state(), &self.config))?;
+        self.pending_votes.push(v);
+        Ok(activity)
+    }
+    /// Adds evidence to the pool, checked against the tip (`ChainFinality::check_evidence`).
+    pub fn add_evidence(&mut self, e: fin::Evidence) -> Result<(), &'static str> {
+        let height = self.height_[&self.tip] + 1;
+        if !self.config.v2_on(height) { return Err("v2-off"); }
+        let f = self.finality_v2_tip().ok_or("v2-off")?;
+        if self.pending_evidence.contains(&e) { return Err("exists"); }
+        if self.pending_evidence.len() >= EVIDENCE_POOL { return Err("pool-full"); }
+        f.check_evidence(self, &e, &fin::Rules::at(&self.config, height))?;
+        self.pending_evidence.push(e);
+        Ok(())
+    }
+    /// Pool upkeep (relay policy, not a rule): drops votes that can no longer enter the tip's branch (target at or below its
+    /// highest final, or the voter already has a record at that height there) and evidence of identities already excluded there.
+    pub fn prune_pools(&mut self) {
+        let f = match self.finality_v2_tip() { Some(f) => f.branch.clone(), None => return };
+        let hf = f.highest_final().height;
+        self.pending_votes.retain(|v| v.link.target.height > hf && !f.has_voted(&v.voter, v.link.target.height));
+        self.pending_evidence.retain(|e| !f.excluded().contains(e.voter()));
+    }
+    /// The records field for the next block on the tip: the pools in a fixed order (votes sorted, then evidence sorted by voter),
+    /// what `ChainFinality::select` keeps (valid on the tip, per-block activity limit), cut to a byte budget of blockMaxBytes / 16
+    /// (62 500 bytes at 1 MB: about 170 vote records, enough for every member of a large set each block; txs keep the rest).
+    fn records_for_next(&self, height: i64) -> Vec<Value> {
+        let f = match self.finality_v2_tip() { Some(f) if self.config.v2_on(height) => f, _ => return Vec::new() };
+        let mut votes = self.pending_votes.clone();
+        votes.sort();
+        let mut evidence = self.pending_evidence.clone();
+        evidence.sort_by(|a, b| (a.voter(), a.first.text(), a.second.text()).cmp(&(b.voter(), b.first.text(), b.second.text())));
+        let (v, e) = f.select(self, &votes, &evidence, &fin::Rules::at(&self.config, height), &fin::candidates(self.state(), &self.config));
+        let budget = (self.config.param("blockMaxBytes", height) / 16).max(0) as usize;
+        let mut used = 0usize;
+        let mut out = Vec::new();
+        for r in v.iter().map(fin::vote_record).chain(e.iter().map(fin::evidence_record)) {
+            let n = r.to_string().len() + 1;
+            if used + n > budget { continue; }
+            used += n;
+            out.push(r);
+        }
+        out
     }
 
     /// States behind old blocks are not kept: the chain cannot go back below the highest finalized block anyway;
@@ -981,6 +1136,9 @@ impl Chain {
         match &self.finality_tip { None => true, Some(k) => self.is_ancestor(k, h) }
     }
     fn switch_tip(&mut self, h: &str) {
+        if self.config.finality_v2_height.is_some() { self.switch_tip_inner(h); self.prune_pools(); } else { self.switch_tip_inner(h); }
+    }
+    fn switch_tip_inner(&mut self, h: &str) {
         let (prev, entered): (String, HashSet<String>) = { let block_ref = &self.blocks[h]; (block_ref.prev.clone(), txs(&block_ref.value).iter().map(signing_key_of).collect()) };
         if prev == self.tip {                         // common case: the chain grew by one block
             self.tip = h.to_string();
@@ -998,6 +1156,9 @@ impl Chain {
     }
     /// Block finality: a block is finalized once more than two thirds of the members have signed. `sigs`: [{ adres, imza }]
     pub fn finality(&mut self, h: &str, sigs: &Value) -> bool {
+        // handover: with finalityV2Height = H set, V1 votes count only for blocks below H (an earlier V1 final stays respected
+        // through `is_finalized`); from H on, finality is v2's. Without the key nothing changes.
+        if let Some(v2) = self.config.finality_v2_height { if self.height_.get(h).map(|y| *y >= v2).unwrap_or(true) { return false; } }
         let my_hash = format!("kilit|{}", h);
         let mut valid: HashSet<&str> = HashSet::new();
         for x in sigs.as_array().map(|v| v.as_slice()).unwrap_or(&[]) {
@@ -1114,6 +1275,8 @@ impl Chain {
         b.insert("txler".into(), Value::Array(picked));
         b.insert("odeme".into(), Value::Object(payouts));
         b.insert("nonce".into(), 0.into());
+        let records = self.records_for_next(height_field);
+        if !records.is_empty() { b.insert(fin::RECORDS_FIELD.into(), Value::Array(records)); }
         let mut work = None;
         if self.timed(height_field) {
             let i = self.next_work(&self.tip) as i64;
@@ -1197,6 +1360,7 @@ fn hash_template(b: &Value) -> (String, String) {
     let mut last_ = format!(",\"z\":{},\"t\":{},\"d\":{}", b["zorluk"], Value::Array(sigs), b["odeme"]);
     if let Some(v) = b.get("zaman") { last_.push_str(&format!(",\"s\":{}", v)); }
     if let Some(v) = b.get("is") { last_.push_str(&format!(",\"i\":{}", v)); }
+    if let Some(v) = b.get(fin::RECORDS_FIELD) { last_.push_str(&format!(",\"v\":{}", v)); }
     last_.push('}');
     (pre, last_)
 }
