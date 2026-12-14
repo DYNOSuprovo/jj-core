@@ -158,10 +158,6 @@ pub fn options(a: Vec<String>) -> HashMap<String, String> {
 fn lower_hex(s: &str, height: usize) -> bool {
     s.len() == height && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
-/// the form JavaScript gives a value when it is appended to a string (only when building an identity key)
-fn js_text(v: &Value) -> String {
-    match v { Value::String(s) => s.clone(), Value::Null => "undefined".into(), x => x.to_string() }
-}
 /// a small random number generator (only for picking peers and the starting nonce; not for security)
 struct Rng(u64);
 impl Rng {
@@ -386,7 +382,30 @@ fn diff_trace(theirs: &Value, our: &Value) -> String {
     let x = |v: &Value| u64::from_str_radix(v[1].as_str().unwrap_or("0"), 16).unwrap_or(0);
     format!("{}|{:016x}", theirs[0].as_i64().unwrap_or(0) - our[0].as_i64().unwrap_or(0), x(theirs) ^ x(our))
 }
-fn envelope_key(tag: &str, content: &str) -> String { format!("{}|{}", tag, content.chars().take(48).collect::<String>()) }
+/// X25519 SubjectPublicKeyInfo prefix of an envelope's ephemeral key (`gecici`), as the wallet writes it
+const SPKI_X: &str = "302a300506032b656e032100";
+const ENVELOPE_FIELDS: [&str; 4] = ["gecici", "iv", "etiket", "icerik"];
+/// A mail or message envelope arriving now must be in the one form wallets write, so the same envelope cannot be stored again
+/// under another spelling: an object with no fields other than gecici, iv, etiket, icerik; icerik present; every field that is
+/// present, other than icerik, a lower-case hex string of its exact size (gecici the X25519 SPKI prefix + 32 bytes, iv 12 bytes,
+/// etiket 16 bytes); icerik a non-empty string. The node cannot open envelopes, so a field may be missing (it is then simply not openable).
+fn envelope_canonical(z: &Value) -> bool {
+    let o = match z.as_object() { Some(o) => o, None => return false };
+    if o.keys().any(|k| !ENVELOPE_FIELDS.contains(&k.as_str())) { return false; }
+    let text = |name: &str| o.get(name).map(|v| v.as_str());
+    // icerik is covered by the stamp (its hash), so another spelling of it is another stamped record; its encoding is left to the
+    // client (wallets write hex, the prober base64). Only the unstamped fields must be canonical.
+    match text("icerik") { Some(Some(i)) if !i.is_empty() => {} _ => return false }
+    let sized = |name: &str, n: usize| match text(name) { None => true, Some(Some(x)) => lower_hex(x, n), Some(None) => false };
+    sized("iv", 24) && sized("etiket", 32) && match text("gecici") { None => true, Some(Some(g)) => g.len() == 88 && g.starts_with(SPKI_X) && lower_hex(g, 88), Some(None) => false }
+}
+/// Identity ("seen" key) of a stored mail or message: a hash of the tag and the WHOLE envelope (its four fields in a fixed order),
+/// so a copy that only shares a prefix with a real envelope is another record and cannot hide it. Records loaded from disk that
+/// were stored before the canonical-form rule get their key the same way from whatever their fields hold.
+fn envelope_key(tag: &str, z: &Value) -> String {
+    let fields: Map<String, Value> = ENVELOPE_FIELDS.iter().filter_map(|k| z.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+    sha(&format!("{}|{}", tag, Value::Object(fields)))
+}
 /// Fingerprint of a record set: [count, XOR of the ids]. Order does not matter; the same records on two nodes give the same value.
 fn mail_trace(whom: &[u64], bucketed: bool) -> Value {
     let trace = |l: &[u64]| json!([l.len(), format!("{:016x}", l.iter().fold(0u64, |x, k| x ^ k))]);
@@ -614,10 +633,20 @@ impl Node {
     // ---- files: stored by the hash of their content
     fn file_path(&self, hash_: &str) -> Option<PathBuf> { self.data.as_ref().map(|v| v.join("dosya").join(hash_)) }
     fn file_exists(&self, hash_: &str) -> bool { match self.file_path(hash_) { Some(y) => y.exists(), None => self.memory_files.contains_key(hash_) } }
-    fn read_file(&self, hash_: &str) -> Option<Vec<u8>> { match self.file_path(hash_) { Some(y) => std::fs::read(y).ok(), None => self.memory_files.get(hash_).cloned() } }
+    /// The stored bytes, only if they still hash to `hash_`: a file changed on disk after it was stored (disk fault, local tampering)
+    /// is never served under a hash it does not have. The mismatch is logged once per file; a correct copy written by put_file replaces it.
+    fn read_file(&self, hash_: &str) -> Option<Vec<u8>> {
+        let inner = match self.file_path(hash_) { Some(y) => std::fs::read(y).ok(), None => self.memory_files.get(hash_).cloned() }?;
+        if file_hash(&inner) == hash_ { return Some(inner); }
+        static LOGGED: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+        let mut logged = LOGGED.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+        if logged.len() > 10_000 { logged.clear(); }
+        if logged.insert(hash_.to_string()) { self.write_(&format!("stored file does not match its hash, not served: {}", hash_)); }
+        None
+    }
     fn put_file(&mut self, content: &[u8]) -> String {
         let hash_ = file_hash(content);
-        if !self.file_exists(&hash_) { match self.file_path(&hash_) { Some(y) => { let _ = std::fs::write(y, content); } None => { self.memory_files.insert(hash_.clone(), content.to_vec()); } } }
+        if !self.file_exists(&hash_) || self.read_file(&hash_).is_none() { match self.file_path(&hash_) { Some(y) => { let _ = std::fs::write(y, content); } None => { self.memory_files.insert(hash_.clone(), content.to_vec()); } } }
         hash_
     }
     fn used(&self) -> HashSet<String> { self.sites.values().flat_map(|s| s.files.iter().map(|d| d.hash_.clone())).collect() }
@@ -709,8 +738,9 @@ impl Node {
             if !stamp_ok(&format!("mail|{}|{}", tag, sha(content)), stamp.as_ref(), MAIL_BITS) { return Err("stamp"); }
             if self.mail_bytes > MAIL_BYTE_LIMIT { return Err("full"); }
         }
+        if !from_disk && !envelope_canonical(envelope) { return Err("invalid"); }
         if !from_disk && sender.is_some() && local_time() - time_ >= MONTH { return Err("expired"); }      // expired mail must not come back from a peer
-        let identity = format!("{}|{}|{}", tag, js_text(&envelope["iv"]), content.chars().take(32).collect::<String>());
+        let identity = envelope_key(tag, envelope);
         let who = short_id(&identity);
         if !self.mail_seen.insert(identity) { return Err("exists"); }
         let l = self.mails.entry(tag.to_string()).or_default();
@@ -1078,8 +1108,8 @@ impl Node {
             }
             // ---- message relay: stores the encrypted envelope by its tag, serves it on request. Cannot read its content or who sent it.
             (true, "/envelope") => {
-                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= 20_000 => (e.to_string(), i), _ => return error("invalid") };
-                let env_key = envelope_key(&tag, content);
+                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= 20_000 && envelope_canonical(&b["zarf"]) => (e.to_string(), i), _ => return error("invalid") };
+                let env_key = envelope_key(&tag, &b["zarf"]);
                 if self.envelope_seen.contains(&env_key) { return ok_(); }                   // same envelope: stored once, propagated once
                 // an envelope from a peer carries the time it was first seen (so the one-week lifetime does not restart as it passes from node to node)
                 let now_ = local_time();
@@ -1269,10 +1299,12 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
     let _ = b.set_write_timeout(Some(Duration::from_secs(if public { 10 } else { 60 })));
     let who = if public { b.peer_addr().ok().map(|a| public_key_of(&a.ip())) } else { None };
     let started = std::time::Instant::now(); let skip_ = |t: &std::time::Instant| public && t.elapsed() > Duration::from_secs(20);      // on the public port, a connection writing slowly is dropped after 20 seconds
+    const HEADER_LIMIT: usize = 16384;      // the whole header block, its closing blank line included
     let (mut buffer, mut read_bytes) = (Vec::<u8>::new(), [0u8; 16384]);
     let start_end = loop {
-        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") { break i; }
-        if buffer.len() > 16384 || skip_(&started) { return; }
+        if let Some(i) = buffer.windows(4).position(|w| w == b"\r\n\r\n") { if i + 4 > HEADER_LIMIT { return; } break i; }
+        // no end of the header block within the limit: it cannot end inside the limit any more
+        if buffer.len() >= HEADER_LIMIT || skip_(&started) { return; }
         match b.read(&mut read_bytes) { Ok(0) | Err(_) => return, Ok(n) => buffer.extend_from_slice(&read_bytes[..n]) }
     };
     let start = String::from_utf8_lossy(&buffer[..start_end]).to_string();
@@ -1280,7 +1312,9 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
     let (method, path_) = (first_.next().unwrap_or("").to_string(), first_.next().unwrap_or("").to_string());
     let header = |name: &str| start.lines().find_map(|l| { let (a, value) = l.split_once(':')?; if a.eq_ignore_ascii_case(name) { Some(value.trim().to_string()) } else { None } });
     let height: usize = header("content-length").and_then(|x| x.parse().ok()).unwrap_or(0);
-    let limit = if path_ == "/file" || path_ == "/site" { 9 * 1024 * 1024 } else if path_ == "/mail" { 600 * 1024 } else if path_ == "/tx" { 8192 } else { 256 * 1024 };
+    // the body limit is chosen by the path without its query string (request() routes "/tx?x" to /tx as well)
+    let route = path_.split('?').next().unwrap_or("");
+    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" { 8192 } else { 256 * 1024 };
     // A browser page must never reach the faucet: browsers send Origin (and usually Referer) with a cross-site POST, even one
     // that needs no preflight (text/plain). Tools and tests call it without those headers.
     let from_browser = header("origin").is_some() || header("referer").is_some();
@@ -1454,7 +1488,7 @@ pub fn run(o: HashMap<String, String>) {
                 let time_ = x["t"].as_i64().unwrap_or(0);
                 if now_ - time_ >= WEEK { continue; }
                 let tag = x["e"].as_str().unwrap_or("").to_string();
-                let env_key = envelope_key(&tag, x["z"]["icerik"].as_str().unwrap_or(""));
+                let env_key = envelope_key(&tag, &x["z"]);
                 let who = short_id(&env_key);
                 if !d.envelope_seen.insert(env_key) { continue; }                    // if the same envelope is in the file twice, one is kept
                 d.envelopes.entry(tag).or_default().push(EnvelopeRecord { envelope: x["z"].clone(), time_, stamp: x.get("d").cloned(), who });

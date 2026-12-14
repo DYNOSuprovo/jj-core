@@ -201,12 +201,10 @@ fn read_address_never_panics_and_round_trips() {
     }
 }
 
-/// BIP-173 / BIP-350: the data part may only use the 32 charset characters (ASCII). read_address lower-cases the input with full
-/// Unicode rules first, so U+212A KELVIN SIGN (an upper-case letter whose lower case is ASCII 'k') passes in an upper-case address:
-/// "JJ1...\u{212A}..." decodes to the same account as "jj1...k...". Same account (no fund loss), but a non-ASCII string is accepted
-/// as a valid address (look-alike / canonical-form problem for anything that compares or stores address text).
+/// BIP-173 / BIP-350: the data part may only use the 32 charset characters (ASCII). U+212A KELVIN SIGN is an upper-case letter whose
+/// Unicode lower case is ASCII 'k'; with full Unicode case folding "JJ1...\u{212A}..." would decode to the same account as "jj1...k...".
+/// Was a known defect (#36): read_address now accepts printable ASCII only and folds case with ASCII rules.
 #[test]
-#[ignore = "known defect: read_address accepts the Kelvin sign U+212A (lower-cases to 'k') in an upper-case jj1 address"]
 fn read_address_rejects_non_ascii_kelvin_sign() {
     let (raw, j) = (0u8..=255).map(|n| { let raw = account_from_seed([n; 32]).address; let j = write_address(&raw).unwrap(); (raw, j) })
         .find(|(_, j)| j[3..].contains('k')).expect("an address with a 'k' in its data part");

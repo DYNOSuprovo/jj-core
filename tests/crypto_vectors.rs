@@ -161,10 +161,9 @@ fn zero_secret_envelope_key() -> [u8; 32] {
 }
 
 /// RFC 7748 section 6.1: a party MAY check for the all-zero shared secret and abort.
-/// seal_envelope / open_envelope do not: an envelope sealed to a low-order mailbox key is encrypted under
-/// HKDF(0^32), which anyone can compute, and open_envelope accepts a low-order ephemeral key.
+/// seal_envelope / open_envelope did not: an envelope sealed to a low-order mailbox key was encrypted under
+/// HKDF(0^32), which anyone can compute, and open_envelope accepted a low-order ephemeral key. Was a known defect (#4).
 #[test]
-#[ignore = "finding: seal_envelope/open_envelope do not refuse an all-zero X25519 shared secret (RFC 7748 6.1)"]
 fn envelope_refuses_low_order_keys() {
     let low = low_order_publics();
     assert!(!low.is_empty());
