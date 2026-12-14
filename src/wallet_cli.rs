@@ -7,7 +7,7 @@
 //! SECRET RULE: the password and the words are never written on the command line; the password is asked (hidden in the terminal) or piped in.
 use crate::client::{get_json, request, send_to};
 use crate::wallet::*;
-use crate::services::{is_address, read_address, write_address, base64_encode, verify_mailbox_manifest, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
+use crate::services::{is_address, read_address, write_address, base64_encode, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
 use crate::chain::{name_price, min_name_deposit, sha, Config, UNIT, MIN_FEE};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -129,10 +129,20 @@ fn sender_name(node_: &str, address: &str, memory: &mut HashMap<String, String>)
     name
 }
 /// the recipient's encrypted mailbox (public key)
-fn recipient_mailbox(node_: &str, recipient: &str) -> Outcome<String> {
-    let b = get_json(&format!("{}/mailbox-of/{}", node_, recipient));
-    let mailbox = b.as_ref().filter(|b| verify_mailbox_manifest(b).map(|(owner, _)| owner == recipient).unwrap_or(false)).and_then(|b| serde_json::from_str::<Value>(b["govde"].as_str()?).ok()).and_then(|g| g["kutu"].as_str().map(String::from));
-    mailbox.ok_or_else(|| "the recipient has no mailbox yet (registering a name or reading mail / messages once is enough)".to_string())
+/// the recipient's mailbox as its signed manifest announces it (key and capabilities)
+fn recipient_mailbox(node_: &str, recipient: &str) -> Outcome<RecipientBox> {
+    get_json(&format!("{}/mailbox-of/{}", node_, recipient)).and_then(|b| RecipientBox::from_manifest(&b, recipient))
+        .ok_or_else(|| "the recipient has no mailbox yet (registering a name or reading mail / messages once is enough)".to_string())
+}
+/// Every mail for this account: the daily and constant tags of each held epoch key, and the constant tag of the old mailbox key.
+fn read_mail(node_: &str, ring: &EpochKeyring, old: &(x25519_dalek::StaticSecret, String)) -> Outcome<Vec<MailItem>> {
+    let mut opened = Vec::new();
+    let mut tags: Vec<(String, x25519_dalek::StaticSecret)> = ring.tags_to_read(now_(), 30).into_iter().filter_map(|(tag, e)| ring.secret(e).map(|s| (tag, s))).collect();
+    tags.push((mail_tag(&old.1), old.0.clone()));
+    for (tag, secret) in tags {
+        for x in get_json(&format!("{}/mail/{}", node_, tag)).ok_or_else(|| format!("cannot reach the node: {}", node_))?.as_array().cloned().unwrap_or_default() { if let Some(m) = open_mail(&x["zarf"], &secret) { opened.push(m); } }
+    }
+    Ok(opened)
 }
 
 /// shows the 24 words in four columns
@@ -323,11 +333,14 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         Ok((t, h))
     };
     // announces our own encrypted mailbox on the network if it is not announced yet
-    let prepare_mailbox = |t: &[u8], h: &Account| -> (x25519_dalek::StaticSecret, String) {
-        let (secret, open_) = derive_mailbox(t, h.no);
-        let var = get_json(&format!("{}/mailbox-of/{}", node_, h.address)).and_then(|b| serde_json::from_str::<Value>(b["govde"].as_str()?).ok()).map(|g| g["kutu"].as_str() == Some(open_.as_str())).unwrap_or(false);
-        if !var { let manifest = mailbox_manifest(h, &open_, now_()); let stamp = prepare_stamp(&format!("kutu|{}", sha(&manifest.to_string())), MAILBOX_BITS); send_to(&format!("{}/mailbox-of", node_), &json!({ "beyan": manifest, "damga": stamp })); }
-        (secret, open_)
+    // announces our current epoch mailbox (with its capabilities) if it is not announced yet; returns the epoch keys still within
+    // retention and the old mailbox key (both derived from the seed, see the honest note in wallet.rs)
+    let prepare_mailbox = |t: &[u8], h: &Account| -> (EpochKeyring, (x25519_dalek::StaticSecret, String)) {
+        let ring = EpochKeyring::from_seed(t, h.no, now_(), EPOCH_MS, KEY_RETENTION_MS);
+        let current = ring.current(now_()).map(|c| c.2).expect("the current epoch key is always derived");
+        let up_to_date = get_json(&format!("{}/mailbox-of/{}", node_, h.address)).and_then(|b| RecipientBox::from_manifest(&b, &h.address)).map(|r| r.mailbox == current && OWN_CAPS.iter().all(|c| r.caps.iter().any(|x| x == c))).unwrap_or(false);
+        if !up_to_date { let manifest = mailbox_manifest_caps(h, &current, now_(), &OWN_CAPS); let stamp = prepare_stamp(&format!("kutu|{}", sha(&manifest.to_string())), MAILBOX_BITS); send_to(&format!("{}/mailbox-of", node_), &json!({ "beyan": manifest, "damga": stamp })); }
+        (ring, derive_mailbox(t, h.no))
     };
 
     match command.as_str() {
@@ -505,28 +518,33 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             if remaining.get(1).is_none() || text.is_empty() { return Err(if mail { "usage: mail-send <name or jj1... address> \"<subject>\" \"<text>\"".into() } else { "usage: msg-send <name or jj1... address> \"<message>\"".into() }); }
             read_keystore()?;
             let recipient = find_address(&remaining[1], &node_)?;
-            let mailbox = recipient_mailbox(&node_, &recipient)?;
+            let to = recipient_mailbox(&node_, &recipient)?;
+            let mailbox = to.mailbox.clone();
             let (_, h) = unlock(&mut input)?;
-            // padding: off by default until the clients are migrated (older wallets cannot open it); --pad 1 turns it on
-            let padding = if mail { Padding::mail() } else { Padding::message() };      // a message envelope has a lower node limit
-            let pad = PADDING_DEFAULT_ON || matches!(pick.get("pad").map(|v| v.as_str()), Some("1") | Some("on"));
-            let envelope = write_mail_padded(&h, &mailbox, &subject, &text, now_(), if pad { Some(&padding) } else { None }).ok_or("the recipient's mailbox is broken")?;
+            // padding: always when the recipient announces "pad1"; otherwise off by default until the clients are migrated (older
+            // wallets cannot open it), --pad 1 turns it on
+            let kind = if mail { Padding::mail() } else { Padding::message() };      // a message envelope has a lower node limit
+            let padding = to.padding(kind, PADDING_DEFAULT_ON || matches!(pick.get("pad").map(|v| v.as_str()), Some("1") | Some("on")));
+            let envelope = write_mail_padded(&h, &mailbox, &subject, &text, now_(), padding.as_ref()).ok_or("the recipient's mailbox is broken")?;
             let content = envelope["icerik"].as_str().unwrap_or("");
             // work stamp: a short computation against spam
-            let r = if mail { let tag = mail_tag(&mailbox); send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("mail|{}|{}", tag, sha(content)), MAIL_BITS) })) }
+            let r = if mail { let tag = to.mail_tag(today()); send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("mail|{}|{}", tag, sha(content)), MAIL_BITS) })) }
                     else { let tag = message_tag(&mailbox, today()); send_to(&format!("{}/envelope", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("zarf|{}|{}", tag, sha(content)), MESSAGE_BITS) })) };
             match r { Some(v) if v["tamam"] == true => println!("{} -> {}", if mail { "mail delivered" } else { "message sent" }, short(&recipient)), Some(v) => return Err(format!("node rejected the {}: {}", if mail { "mail" } else { "message" }, v["hata"])), None => return Err(unreachable_()) }
         }
         "msg-read" | "mail-read" => {
             let mail = command == "mail-read";
             let (t, h) = unlock(&mut input)?;
-            let (secret, open_) = prepare_mailbox(&t, &h);
+            let (ring, old) = prepare_mailbox(&t, &h);
             let mut opened: Vec<MailItem> = Vec::new();
             if mail {
-                for x in get_json(&format!("{}/mail/{}", node_, mail_tag(&open_))).ok_or_else(unreachable_)?.as_array().cloned().unwrap_or_default() { if let Some(m) = open_mail(&x["zarf"], &secret) { opened.push(m); } }
+                opened = read_mail(&node_, &ring, &old)?;
             } else {
-                for g in (today() - 7..=today()).rev() {            // the last week's messages
-                    for z in get_json(&format!("{}/envelope/{}", node_, message_tag(&open_, g))).ok_or_else(unreachable_)?.as_array().cloned().unwrap_or_default() { if let Some(m) = open_mail(&z, &secret) { opened.push(m); } }
+                let keys: Vec<x25519_dalek::StaticSecret> = ring.secrets().into_iter().map(|(_, s)| s).chain([old.0.clone()]).collect();
+                for g in (today() - 7..=today()).rev() {            // the last week's messages, under each key still held
+                    for secret in &keys {
+                        for z in get_json(&format!("{}/envelope/{}", node_, message_tag(&mailbox_public_of(secret), g))).ok_or_else(unreachable_)?.as_array().cloned().unwrap_or_default() { if let Some(m) = open_mail(&z, secret) { opened.push(m); } }
+                    }
                 }
             }
             opened.sort_by_key(|m| m.time_);
@@ -557,8 +575,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 }
                 "mail-oku" => {
                     let (t, h) = unlock(&mut input)?;
-                    let (secret, open_) = prepare_mailbox(&t, &h);
-                    let mut opened: Vec<MailItem> = get_json(&format!("{}/mail/{}", node_, mail_tag(&open_))).ok_or_else(unreachable_)?.as_array().cloned().unwrap_or_default().iter().filter_map(|x| open_mail(&x["zarf"], &secret)).collect();
+                    let (ring, old) = prepare_mailbox(&t, &h);
+                    let mut opened: Vec<MailItem> = read_mail(&node_, &ring, &old)?;
                     opened.sort_by_key(|m| -m.time_);
                     let mut memory = HashMap::new();
                     let list: Vec<Value> = opened.iter().map(|m| json!({ "kimden": m.sender, "kimdenJj": write_address(&m.sender), "kimdenAd": sender_name(&node_, &m.sender, &mut memory), "konu": m.subject, "metin": m.text, "zaman": m.time_, "imzaTamam": m.sig_ok })).collect();
@@ -569,10 +587,11 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                     if to.is_empty() || text.is_empty() { return Err("recipient and text required".into()); }
                     read_keystore()?;
                     let recipient = find_address(&to, &node_)?;
-                    let mailbox = recipient_mailbox(&node_, &recipient)?;
+                    let to = recipient_mailbox(&node_, &recipient)?;
                     let (_, h) = unlock(&mut input)?;
-                    let envelope = write_mail(&h, &mailbox, &subject, &text, now_()).ok_or("the recipient's mailbox is broken")?;
-                    let tag = mail_tag(&mailbox);
+                    let padding = to.padding(Padding::mail(), PADDING_DEFAULT_ON);
+                    let envelope = write_mail_padded(&h, &to.mailbox, &subject, &text, now_(), padding.as_ref()).ok_or("the recipient's mailbox is broken")?;
+                    let tag = to.mail_tag(today());
                     let stamp = prepare_stamp(&format!("mail|{}|{}", tag, sha(envelope["icerik"].as_str().unwrap_or(""))), MAIL_BITS);
                     match send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": stamp })) { Some(v) if v["tamam"] == true => json!({ "tamam": true, "alici": recipient }), Some(v) => return Err(format!("node rejected the mail: {}", v["hata"])), None => return Err(unreachable_()) }
                 }

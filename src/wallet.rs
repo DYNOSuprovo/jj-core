@@ -286,6 +286,134 @@ pub fn mailbox_manifest(h: &Account, mailbox_public: &str, version: i64) -> Valu
     let body = json!({ "tur": "kutu", "sahip": h.address, "kutu": mailbox_public, "surum": version }).to_string();
     json!({ "imza": h.sign_(body.as_bytes()), "govde": body })
 }
+// ---------------------------------------------------------------- epoch mailbox keys and daily mail tags (design gap 3b, step 1)
+// The old mailbox key ("jj posta kutusu" label) never changes, so a stolen device key opens every mail ever sent to it, and its
+// mail tag is the same forever. A mailbox now has one key per epoch, derived from the seed with a NEW label, announced in the
+// mailbox manifest (`kutu` holds the current epoch key; `caps` says "epoch1" and "pad1"). The old key and its tag keep working:
+// the reader always also reads mail_tag(old key) with the old secret, and senders to a manifest without `caps` behave as before.
+//
+// HONEST NOTE: the epoch keys come from the seed, so a wallet restored from its 24 words re-derives every past epoch key and
+// opens old mail. There is NO forward secrecy against a seed leak. What epochs give: a device that keeps only epoch keys (not the
+// seed) and deletes an epoch key after its retention period no longer holds what opens that epoch's mail, so a leak of the
+// device's keys exposes at most the epochs still held (current and previous). Real forward secrecy needs one-time prekeys,
+// which is a later step. The daily tag is derived from the public epoch key, so anyone who reads the manifest can compute it:
+// it only stops one tag from naming the same mailbox for its whole life; a tag no outsider can link is a later step too.
+//
+// Epoch length, 30 days (EPOCH_MS; a wallet setting, not consensus: senders take the key from the manifest and never compute an
+// epoch). Why 30 days: nodes keep mail for 30 days, so at most two epoch keys are live at a time and a reader polls at most two;
+// a new epoch costs one stamped manifest that every node stores and relays, so shorter epochs multiply that load and the time
+// senders spend on a stale manifest; and a leaked device key exposes at most one epoch plus the retention period (about 60
+// days of mail) instead of the mailbox's whole life.
+pub const DAY_MS: i64 = 86_400_000;
+pub const EPOCH_MS: i64 = 30 * DAY_MS;
+/// How long an epoch key is kept after its epoch ends (wallet setting). 30 days = the nodes' mail lifetime: by then every mail
+/// sealed to that key has expired from the nodes, even one sent from a stale manifest at the very end of the epoch.
+pub const KEY_RETENTION_MS: i64 = 30 * DAY_MS;
+/// Capabilities a mailbox manifest can announce in `caps`: epoch keys and daily mail tags; padding format 1.
+pub const CAP_EPOCH: &str = "epoch1";
+pub const CAP_PAD: &str = "pad1";
+/// what this wallet supports and announces
+pub const OWN_CAPS: [&str; 2] = [CAP_EPOCH, CAP_PAD];
+const EPOCH_LABEL: &[u8] = b"jj mailbox epoch";
+
+pub fn epoch_of(time_ms: i64, epoch_ms: i64) -> i64 { time_ms.div_euclid(epoch_ms.max(1)) }
+/// the mailbox key of one epoch: HMAC-SHA512("jj mailbox epoch", seed || "<account>|<epoch>")[..32]; same seed, same keys
+pub fn derive_epoch_mailbox(seed: &[u8], no: u32, epoch: i64) -> (StaticSecret, String) {
+    let g: [u8; 32] = hmac512(EPOCH_LABEL, &[seed, format!("{}|{}", no, epoch).as_bytes()])[..32].try_into().unwrap();
+    let secret = StaticSecret::from(g);
+    let public = mailbox_public_of(&secret);
+    (secret, public)
+}
+/// daily mail tag of an epoch mailbox (day = UNIX days); the older constant tag is mail_tag
+pub fn mail_tag_day(mailbox_public: &str, day: i64) -> String {
+    sha(&format!("jj-mail-day|{}|{}", mailbox_public, day))[..24].to_string()
+}
+/// mailbox manifest with capabilities: { govde: { tur, sahip, kutu, surum, caps }, imza }. Without caps it is mailbox_manifest.
+pub fn mailbox_manifest_caps(h: &Account, mailbox_public: &str, version: i64, caps: &[&str]) -> Value {
+    let body = json!({ "tur": "kutu", "sahip": h.address, "kutu": mailbox_public, "surum": version, "caps": caps }).to_string();
+    json!({ "imza": h.sign_(body.as_bytes()), "govde": body })
+}
+
+/// A recipient's mailbox as its manifest announces it: the key to seal to and what it supports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipientBox { pub mailbox: String, pub caps: Vec<String> }
+impl RecipientBox {
+    /// from a /mailbox-of answer; None unless it verifies and is signed by `owner`
+    pub fn from_manifest(manifest: &Value, owner: &str) -> Option<Self> {
+        let (signer, _) = crate::services::verify_mailbox_manifest(manifest).ok()?;
+        if signer != owner { return None; }
+        let g: Value = serde_json::from_str(manifest["govde"].as_str()?).ok()?;
+        Some(RecipientBox { mailbox: g["kutu"].as_str()?.to_string(), caps: crate::services::mailbox_caps(manifest) })
+    }
+    pub fn epochs(&self) -> bool { self.caps.iter().any(|c| c == CAP_EPOCH) }
+    pub fn pads(&self) -> bool { self.caps.iter().any(|c| c == CAP_PAD) }
+    /// the tag a mail to this mailbox goes under on `day`: daily for an epoch mailbox, the constant older tag otherwise
+    pub fn mail_tag(&self, day: i64) -> String { if self.epochs() { mail_tag_day(&self.mailbox, day) } else { mail_tag(&self.mailbox) } }
+    /// Padding for a mail or message to this mailbox: always when the recipient announces "pad1", whatever the local default;
+    /// otherwise only if the sender turned it on (`local`). `kind` is Padding::mail() or Padding::message().
+    pub fn padding(&self, kind: Padding, local: bool) -> Option<Padding> { if self.pads() || local { Some(kind) } else { None } }
+}
+
+/// The epoch keys a device holds (the "device copy"): epoch -> secret. Built from the seed for the epochs still within
+/// retention; an epoch key is deleted by `retire` once its mail has been fetched and the retention period has passed. Only a
+/// seed restore (derive_epoch_mailbox) brings it back (see the honest note above). A caller that stores it must encrypt it.
+#[derive(Clone, Debug)]
+pub struct EpochKeyring { pub no: u32, pub epoch_ms: i64, pub retention_ms: i64, keys: std::collections::BTreeMap<i64, [u8; 32]>, pub fetched_until: i64 }
+impl EpochKeyring {
+    pub fn empty(no: u32, epoch_ms: i64, retention_ms: i64) -> Self { EpochKeyring { no, epoch_ms: epoch_ms.max(1), retention_ms: retention_ms.max(0), keys: Default::default(), fetched_until: i64::MIN } }
+    /// the keys a device needs at `now`: the current epoch and every earlier one whose retention has not passed
+    pub fn from_seed(seed: &[u8], no: u32, now: i64, epoch_ms: i64, retention_ms: i64) -> Self {
+        let mut k = Self::empty(no, epoch_ms, retention_ms);
+        let current = epoch_of(now, k.epoch_ms);
+        let mut e = current;
+        while e == current || k.epoch_end(e) + k.retention_ms > now { k.add_from_seed(seed, e); e -= 1; }
+        k
+    }
+    pub fn add_from_seed(&mut self, seed: &[u8], epoch: i64) {
+        let g: [u8; 32] = hmac512(EPOCH_LABEL, &[seed, format!("{}|{}", self.no, epoch).as_bytes()])[..32].try_into().unwrap();
+        self.keys.insert(epoch, g);
+    }
+    pub fn epoch_start(&self, e: i64) -> i64 { e * self.epoch_ms }
+    pub fn epoch_end(&self, e: i64) -> i64 { (e + 1) * self.epoch_ms }
+    pub fn epochs(&self) -> Vec<i64> { self.keys.keys().copied().collect() }
+    pub fn secret(&self, epoch: i64) -> Option<StaticSecret> { self.keys.get(&epoch).map(|g| StaticSecret::from(*g)) }
+    pub fn public(&self, epoch: i64) -> Option<String> { self.secret(epoch).map(|s| mailbox_public_of(&s)) }
+    /// the current epoch's (secret, public), derived on the spot if it is not held yet requires the seed: None then
+    pub fn current(&self, now: i64) -> Option<(i64, StaticSecret, String)> {
+        let e = epoch_of(now, self.epoch_ms);
+        self.secret(e).map(|s| { let p = mailbox_public_of(&s); (e, s, p) })
+    }
+    /// The tags to read at `now` with the key of each held epoch: the daily tags of the days the key can have been used and the
+    /// nodes still keep (from the day before the epoch started, through its retention, within the last `keep_days` days), and the
+    /// constant older tag (an older sender files every mail there). (tag, epoch)
+    pub fn tags_to_read(&self, now: i64, keep_days: i64) -> Vec<(String, i64)> {
+        let today = now.div_euclid(DAY_MS);
+        let mut out = Vec::new();
+        for (&e, _) in &self.keys {
+            let public = self.public(e).unwrap();
+            let first = (self.epoch_start(e).div_euclid(DAY_MS) - 1).max(today - keep_days);
+            let last = (self.epoch_end(e) + self.retention_ms).div_euclid(DAY_MS).min(today);
+            for day in first..=last { out.push((mail_tag_day(&public, day), e)); }
+            out.push((mail_tag(&public), e));
+        }
+        out
+    }
+    /// opens a mail with whichever held key fits
+    pub fn open_mail(&self, envelope: &Value) -> Option<MailItem> { self.keys.values().find_map(|g| open_mail(envelope, &StaticSecret::from(*g))) }
+    /// every held key's secret (for messages and other readers)
+    pub fn secrets(&self) -> Vec<(i64, StaticSecret)> { self.keys.iter().map(|(&e, g)| (e, StaticSecret::from(*g))).collect() }
+    /// all mail up to `now` has been fetched
+    pub fn mark_fetched(&mut self, now: i64) { self.fetched_until = self.fetched_until.max(now); }
+    /// Deletes the keys of epochs that ended more than `retention_ms` ago, once mail was fetched after that point. The current
+    /// epoch's key is never deleted. Returns the deleted epochs.
+    pub fn retire(&mut self, now: i64) -> Vec<i64> {
+        let current = epoch_of(now, self.epoch_ms);
+        let gone: Vec<i64> = self.keys.keys().copied().filter(|&e| e < current && self.epoch_end(e) + self.retention_ms <= now && self.fetched_until >= self.epoch_end(e) + self.retention_ms).collect();
+        for e in &gone { self.keys.remove(e); }
+        gone
+    }
+}
+
 /// Site manifest: the file list signed by the owner ({ govde, imza }); files are given as (path, content)
 pub fn site_manifest(h: &Account, files: &[(String, Vec<u8>)], version: i64) -> Value {
     let list: Map<String, Value> = files.iter().map(|(path_, inner)| (path_.clone(), json!({ "ozet": file_hash(inner), "boy": inner.len(), "tur": content_type(path_) }))).collect();
