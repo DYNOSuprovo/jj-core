@@ -45,6 +45,8 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("jj posta kutusu", "HMAC label that derives a mailbox key from the seed"),
     ("jj-zarf", "HKDF label of the envelope key"),
     ("jj-mail|{}", "mail tag input"),
+    ("jj mailbox epoch", "HMAC label that derives an epoch mailbox key from the seed (input: <account>|<epoch>)"),
+    ("jj-mail-day|{}|{}", "daily mail tag input of an epoch mailbox (mailbox key, UNIX day)"),
     ("jj-mesaj|{}|{}", "message tag input"),
 ];
 
@@ -171,6 +173,7 @@ pub const DATA_FIELDS: &[(&str, &str)] = &[
     ("kova", "bucket"),
     ("kural", "rules"),
     ("kutu", "mailbox"),
+    ("caps", "capabilities a mailbox manifest announces: \"epoch1\" epoch keys and daily mail tags, \"pad1\" padding format 1 (optional)"),
     ("mailEtiketi", "mail tag"),
     ("maili", "the mail"),
     ("mailler", "mails"),

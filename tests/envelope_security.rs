@@ -371,6 +371,8 @@ fn senders_long_term_keys_cannot_open_what_they_sent() {
 /// so whoever learns the mailbox key (stolen words or device) opens EVERY old envelope ever sent to that mailbox.
 /// The sender side is fine (fresh ephemeral key per envelope, see above). When periodic mailbox keys or a ratchet
 /// are added, this test must be turned around (old envelopes must stay closed) and renamed.
+/// Epoch keys (tests/epoch_mailbox.rs, DESIGN-GAPS 3b step 1) narrow this for a leak of a DEVICE's epoch keys only; the old
+/// key below and every epoch key still come from the 24 words, so a leaked seed opens everything, as stated here.
 #[test]
 fn known_limit_no_recipient_forward_secrecy_leaked_mailbox_key_opens_all_old_envelopes() {
     let b = person(2);
@@ -400,6 +402,8 @@ fn known_limit_no_recipient_forward_secrecy_leaked_mailbox_key_opens_all_old_env
 /// mail a mailbox gets and when. The message tag rotates every day (sha("jj-mesaj|" + mailbox + "|" + day)).
 /// Both are computed from the PUBLIC mailbox key, and mailbox manifests are public (/mailboxes), so an observer can map
 /// every tag back to its owner's address (mail always, messages for any day it computes).
+/// Epoch mailboxes (caps "epoch1") file mail under a daily tag (mail_tag_day, tests/epoch_mailbox.rs) instead; this constant
+/// tag stays for the old key and for older senders, and the daily tag is still computable from the public manifest.
 #[test]
 fn known_limit_mail_tag_is_constant_per_mailbox_while_message_tag_changes_daily() {
     let (a, b, c) = (person(1), person(2), person(3));

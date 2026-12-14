@@ -70,6 +70,8 @@ then every `kanit`, each in array order. The forms are exact (no other fields; e
 | `jj posta kutusu` | HMAC label that derives a mailbox key from the seed |
 | `jj-zarf` | HKDF label of the envelope key |
 | `jj-mail\|{}` | mail tag input |
+| `jj mailbox epoch` | HMAC label that derives an epoch mailbox key from the seed (input: `<account>\|<epoch>`) |
+| `jj-mail-day\|{}\|{}` | daily mail tag input of an epoch mailbox (mailbox key, UNIX day) |
 | `jj-mesaj\|{}\|{}` | message tag input |
 
 ## Work-stamp inputs
@@ -96,6 +98,35 @@ version is the first byte of the encrypted plaintext, so only the recipient sees
 padding byte and text that is not UTF-8; it does not check the bucket. Bucket sizes and the envelope limits are wallet and
 node settings (`wallet::Padding`, node `--mail-envelope-max` / `--message-envelope-max`), not consensus parameters:
 envelopes never enter the chain. A wallet older than format 1 cannot open a padded envelope.
+
+## Epoch mailboxes and capabilities
+
+A mailbox manifest body may carry `caps`: a list of at most 8 short names (1-16 lower-case letters or digits). An older manifest
+without it still verifies, and an older node stores and relays a manifest with it unchanged (the field is inside the signed body).
+
+| Capability | Meaning for a sender |
+|---|---|
+| `epoch1` | `kutu` is the current epoch key; file mail under the daily tag `jj-mail-day\|<kutu>\|<day>` (day = UNIX ms / 86,400,000) |
+| `pad1` | the recipient opens padding format 1: pad, whatever the sender's local default |
+
+Without `caps` the sender seals to `kutu` with the constant tag `jj-mail|<kutu>` and pads only if its own default says so.
+Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
+
+- **Epoch key.** HMAC-SHA512 with the label `jj mailbox epoch` over the seed and `<account>|<epoch>`, first 32 bytes as an
+  X25519 key; epoch = UNIX ms / 30 days. The epoch length is a wallet setting (`EPOCH_MS`): senders take the key from the
+  manifest and never compute an epoch. 30 days because nodes keep mail 30 days, so at most two epoch keys are live and a reader
+  polls at most two; each epoch costs one stamped manifest on every node; and a leaked device key exposes at most one epoch
+  plus the retention period.
+- **Reader.** The wallet announces the current epoch key at the start of each epoch. It reads the daily tags of each held epoch
+  key over the days the nodes still keep, plus the constant tag of each epoch key (older senders), plus the constant tag of the
+  old `jj posta kutusu` key with the old key. Old mailboxes and old tags keep working.
+- **Deleting old keys.** A device holding epoch keys deletes an epoch's key once the epoch ended more than the retention period
+  ago (`KEY_RETENTION_MS`, 30 days, a wallet setting) and its mail was fetched after that point.
+- **Honest note.** The epoch keys are derived from the seed. A wallet restored from its 24 words re-derives every past epoch
+  key and opens old mail that nodes or anyone else kept. So there is NO forward secrecy against a seed leak, only against a
+  leak of the epoch keys a device holds. The daily tag is derived from the public epoch key, so anyone who reads the manifest
+  can compute it; it only stops one tag from naming a mailbox for its whole life. Real forward secrecy (one-time prekeys) and
+  tags no outsider can link are later steps.
 
 ## Wallet gateway (used by published pages)
 
@@ -285,6 +316,7 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `kova` | bucket |
 | `kural` | rules |
 | `kutu` | mailbox |
+| `caps` | capabilities a mailbox manifest announces: "epoch1" epoch keys and daily mail tags, "pad1" padding format 1 (optional) |
 | `mailEtiketi` | mail tag |
 | `maili` | the mail |
 | `mailler` | mails |
