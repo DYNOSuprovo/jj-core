@@ -149,18 +149,32 @@ fn is_peer_address(u: &str) -> bool {
 pub const CLOCK_MAX_CORRECTION: i64 = 600_000;
 const CLOCK_WARN_EVERY: Duration = Duration::from_secs(600);
 /// This node's correction to its own clock, from its peers' clocks (GET /time).
-/// The correction is the median of the peers' offsets, capped at `cap`, so peers that lie about the time (even most of them) move
-/// this node's clock by at most `cap`. A median beyond the cap means that the local clock, or most peers, are off by more than the
-/// cap: the node then keeps the capped correction, stops producing blocks (a block stamped from a clock that far off is refused
-/// as time-ahead by honest nodes, or holds the chain's time back) and warns in /status (`clockWarning`) and in the log until a
-/// measurement falls within the cap again. Blocks from others are still checked and taken as before.
+/// The correction is the median of the peers' offsets together with this node's own clock (offset 0), as before, capped at
+/// `cap`: peers that lie about the time (even most of them) move this node's clock by at most `cap`, and within the cap the
+/// correction is exactly the old one. Only when at least STOP_MIN_PEERS peers answered and the median is still beyond the cap
+/// (so most of them agree that this clock is off by more than the cap) does the node stop producing blocks, and warn in /status
+/// (`clockWarning`) and in the log until a measurement falls within the cap again. With 0 or 1 answers it only applies the
+/// capped correction and keeps producing: one peer (or none) is no reason to stop. Syncing, polling and taking blocks from
+/// others never depend on this.
 #[derive(Debug, Clone)]
 pub struct ClockGuard { pub cap: i64, pub diff: i64, pub needed: Option<i64>, warned: Option<Instant> }
 impl ClockGuard {
+    /// fewest peer answers in a measurement that can stop block production
+    pub const STOP_MIN_PEERS: usize = 2;
     pub fn new(cap: i64) -> Self { ClockGuard { cap: cap.max(0), diff: 0, needed: None, warned: None } }
     /// a correction kept from an earlier run (saat.json), capped; no warning (the next measurement decides)
     pub fn restore(&mut self, diff: i64) { self.diff = diff.clamp(-self.cap, self.cap); }
-    /// median of the peers' offsets (ms); None without any answer
+    /// One measurement from the peers' offsets (ms): (median of the offsets and this node's own 0, number of peer answers).
+    /// None without any answer.
+    pub fn measure(peer_offsets: &[f64]) -> Option<(i64, usize)> {
+        let answers: Vec<f64> = peer_offsets.iter().copied().filter(|x| x.is_finite()).collect();
+        if answers.is_empty() { return None; }
+        let n = answers.len();
+        let mut all = answers;
+        all.push(0.0);
+        Some((Self::median(&all)?, n))
+    }
+    /// plain median (ms); None for an empty list
     pub fn median(offsets: &[f64]) -> Option<i64> {
         let mut f: Vec<f64> = offsets.iter().copied().filter(|x| x.is_finite()).collect();
         if f.is_empty() { return None; }
@@ -169,11 +183,11 @@ impl ClockGuard {
         let m = if n % 2 == 1 { f[n / 2] } else { (f[n / 2 - 1] + f[n / 2]) / 2.0 };
         Some(m.round().clamp(i64::MIN as f64 / 2.0, i64::MAX as f64 / 2.0) as i64)
     }
-    /// Takes a measurement (the median offset `needed`). Returns a log line when the clock goes out of bounds, while it stays out
-    /// (every 10 min), and when it is back within the cap.
-    pub fn apply(&mut self, needed: i64) -> Option<String> {
+    /// Takes a measurement (the median `needed` from `answers` peers). Returns a log line when production stops, while it stays
+    /// stopped (every 10 min), and when it resumes.
+    pub fn apply(&mut self, needed: i64, answers: usize) -> Option<String> {
         self.diff = needed.clamp(-self.cap, self.cap);
-        if needed.abs() <= self.cap {
+        if needed.abs() <= self.cap || answers < Self::STOP_MIN_PEERS {
             self.warned = None;
             return self.needed.take().map(|_| format!("CLOCK OK AGAIN: correction {} ms is within the {} ms cap; block production resumes", needed, self.cap));
         }
@@ -310,7 +324,7 @@ enum Event {
     Sig { hash_: String, address: String, sig: String, sender: Option<String> },
     Query { what: Query, response: mpsc::Sender<bool> },
     FileEntry(Vec<u8>),
-    Clock(i64),
+    Clock(i64, usize),
     /// name bridge: verified bind record (signature and name owner checked in the calling thread)
     Bind { log: Value, owner: String, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
     /// name bridge: the name's owner changed (or it expired, or it is gone), the bind is dropped
@@ -1589,17 +1603,17 @@ pub fn run(o: HashMap<String, String>) {
     let clock_file = data.as_ref().map(|v| v.join("saat.json"));
     let mut clock = ClockGuard::new(if o.contains_key("clock-max-correction") { number("clock-max-correction", 0).max(0).saturating_mul(1000) } else { CLOCK_MAX_CORRECTION });
     clock.restore(clock_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["fark"].as_f64()).map(|x| x as i64).unwrap_or(0));
-    // the median offset of the peers that answered (None if none did)
-    let clock_measure = move |peers: &[String]| -> Option<i64> {
+    // (median of the peers' offsets and our own 0, number of answers); None if no peer answered
+    let clock_measure = move |peers: &[String]| -> Option<(i64, usize)> {
         let local = || local_time() + clock_offset;
         let mut f: Vec<f64> = Vec::new();
         for e in peers { let t0 = local(); if let Some(s) = get_json(&format!("{}/time", e), 3000).and_then(|r| r["saat"].as_f64()) { f.push(s - (t0 + local()) as f64 / 2.0); } }
-        ClockGuard::median(&f)
+        ClockGuard::measure(&f)
     };
     // takes a measurement: applies it (capped), logs a warning or the recovery, and keeps the applied correction on disk
-    let take_clock = |clock: &mut ClockGuard, y: i64, file: &Option<PathBuf>, name: &str| {
+    let take_clock = |clock: &mut ClockGuard, (y, answers): (i64, usize), file: &Option<PathBuf>, name: &str| {
         let before = clock.diff;
-        if let Some(m) = clock.apply(y) { println!("{} {} {}", clock_text(), name, m); }
+        if let Some(m) = clock.apply(y, answers) { println!("{} {} {}", clock_text(), name, m); }
         if (clock.diff - before).abs() > 2000 { if let Some(f) = file { let _ = std::fs::write(f, json!({ "fark": clock.diff }).to_string()); } }
     };
     let mut clock_ok = peers.is_empty() || clock_file.as_ref().map(|d| d.exists()).unwrap_or(false);
@@ -1791,7 +1805,7 @@ pub fn run(o: HashMap<String, String>) {
         }
         let (main3, peers3) = (main_.clone(), common_peers.clone());
         let first_measure = clock_ok;
-        std::thread::spawn(move || { let mut measured = first_measure; loop { std::thread::sleep(Duration::from_secs(if measured { 20 } else { 1 })); let l = peers3.lock().unwrap().clone(); if l.is_empty() { continue; } if let Some(y) = clock_measure(&l) { measured = true; let _ = main3.send(Event::Clock(y)); } } });
+        std::thread::spawn(move || { let mut measured = first_measure; loop { std::thread::sleep(Duration::from_secs(if measured { 20 } else { 1 })); let l = peers3.lock().unwrap().clone(); if l.is_empty() { continue; } if let Some(y) = clock_measure(&l) { measured = true; let _ = main3.send(Event::Clock(y.0, y.1)); } } });
         // fill in missing pages and mailboxes from peers: a node that joined late or was down catches up this way
         let (main4, peers4, interval, rpc4) = (main_.clone(), common_peers.clone(), number("peer-interval", 20).max(1) as u64, bridge.clone());
         std::thread::spawn(move || {
@@ -1991,8 +2005,8 @@ pub fn run(o: HashMap<String, String>) {
             }
             Ok(Event::MiningJob { reward, response }) => { let _ = response.send(d.mining_job(&reward)); }
             Ok(Event::MiningResult { no, nonce, response }) => { let _ = response.send(d.mining_result(no, nonce)); }
-            Ok(Event::Clock(y)) => {
-                take_clock(&mut d.clock, y, &clock_file, &d.name);
+            Ok(Event::Clock(y, answers)) => {
+                take_clock(&mut d.clock, (y, answers), &clock_file, &d.name);
                 clock_ok = true;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
