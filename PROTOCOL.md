@@ -380,6 +380,25 @@ From `strictBlockHeight` on, a block contains only the fields the block hash cov
 bodies, which their signatures cover). The measured bytes are therefore all hashed or signed content: a copy inflated with
 extra fields is rejected by the strict form before its size matters.
 
+## Timestamp games and the node clock
+
+No consensus rule changes here; this records what the time rules allow (measured by `tests/time_games.rs`, a model of 3000
+blocks with a fixed hash rate; work relative to the equilibrium).
+
+| Game | Untimed rule | Timed, before `timeHeight` (2 h ahead) | Timed, from `timeHeight` (3 min ahead) |
+|---|---|---|---|
+| Push time ahead (any share of blocks) | impossible (no time field) | work falls once to 0.050, overshoots to at most 2.25, back to 1.00; chain clock up to 2 h ahead; the 2 h gained once | work dips once to 0.853, at most 1.015, back to 1.00; chain clock at most 3 min ahead; the 3 min gained once |
+| Parent + 1 ms (share p) | impossible | p <= 0.5: work at most 1.053; p = 0.75: 1.186; p = 0.9: 2.091 then a dip to 0.881; never faster than the target | same as before `timeHeight` |
+| Every miner at parent + 1 ms | impossible | work grows without bound, the chain stalls until one honest block | same |
+
+The difficulty window is a sliding 20 blocks and its span is newest minus oldest, clamped to 1/4..4 times 20 min, so a
+timestamp can only shift the span by the future limit; "later than the parent" keeps time from going back.
+
+**Node clock.** A node corrects its clock by the median of its peers' offsets (`GET /time`), at most ±10 min
+(`--clock-max-correction <seconds>`, a node setting). If the median is beyond the cap, the node applies the capped value,
+stops producing blocks (own mining and the miner endpoint), and warns in the log and in `/status` under `clockWarning`
+(`needed`, `cap`, `applied`, `producing`) until a measurement is within the cap again. The key is absent while the clock is fine.
+
 ## Parameters
 
 Tunable consensus values come from the rules file. Each value has a default, which is what applies when the file sets nothing. A schedule changes values from a height on:

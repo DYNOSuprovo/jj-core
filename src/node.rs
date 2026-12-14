@@ -4,6 +4,7 @@
 //! NOT INCLUDED: the old "fake ledger" endpoints and the cheating node kind (used only in tests).
 //! Usage: node --port 7803 --data <dir> --peers http://127.0.0.1:7801,... [--name name] [--reward <address>] [--mine 0] [--difficulty 16] [--rate 3000]
 //!        [--faucet 1] (test faucet POST /pay, off by default) [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
+//!        [--clock-max-correction s] (largest clock correction taken from peers, default 600; beyond it the node stops producing blocks)
 //!        [--allow-deep-reorg] (finality v2: lifts the depth rule, see README; off by default, an operator decision only)
 //!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block)
 //!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
@@ -139,6 +140,53 @@ type Peers = Arc<Mutex<Vec<String>>>;
 /// can this be a peer address: http://host:port, no path
 fn is_peer_address(u: &str) -> bool {
     match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false), None => false }
+}
+
+// ---------------------------------------------------------------- network clock
+/// Default largest correction this node takes from its peers' clocks: 10 min. A node setting (--clock-max-correction <seconds>),
+/// not a consensus parameter: it only decides how far this node trusts its peers over its own clock; blocks are judged by the same
+/// rules whatever it is.
+pub const CLOCK_MAX_CORRECTION: i64 = 600_000;
+const CLOCK_WARN_EVERY: Duration = Duration::from_secs(600);
+/// This node's correction to its own clock, from its peers' clocks (GET /time).
+/// The correction is the median of the peers' offsets, capped at `cap`, so peers that lie about the time (even most of them) move
+/// this node's clock by at most `cap`. A median beyond the cap means that the local clock, or most peers, are off by more than the
+/// cap: the node then keeps the capped correction, stops producing blocks (a block stamped from a clock that far off is refused
+/// as time-ahead by honest nodes, or holds the chain's time back) and warns in /status (`clockWarning`) and in the log until a
+/// measurement falls within the cap again. Blocks from others are still checked and taken as before.
+#[derive(Debug, Clone)]
+pub struct ClockGuard { pub cap: i64, pub diff: i64, pub needed: Option<i64>, warned: Option<Instant> }
+impl ClockGuard {
+    pub fn new(cap: i64) -> Self { ClockGuard { cap: cap.max(0), diff: 0, needed: None, warned: None } }
+    /// a correction kept from an earlier run (saat.json), capped; no warning (the next measurement decides)
+    pub fn restore(&mut self, diff: i64) { self.diff = diff.clamp(-self.cap, self.cap); }
+    /// median of the peers' offsets (ms); None without any answer
+    pub fn median(offsets: &[f64]) -> Option<i64> {
+        let mut f: Vec<f64> = offsets.iter().copied().filter(|x| x.is_finite()).collect();
+        if f.is_empty() { return None; }
+        f.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = f.len();
+        let m = if n % 2 == 1 { f[n / 2] } else { (f[n / 2 - 1] + f[n / 2]) / 2.0 };
+        Some(m.round().clamp(i64::MIN as f64 / 2.0, i64::MAX as f64 / 2.0) as i64)
+    }
+    /// Takes a measurement (the median offset `needed`). Returns a log line when the clock goes out of bounds, while it stays out
+    /// (every 10 min), and when it is back within the cap.
+    pub fn apply(&mut self, needed: i64) -> Option<String> {
+        self.diff = needed.clamp(-self.cap, self.cap);
+        if needed.abs() <= self.cap {
+            self.warned = None;
+            return self.needed.take().map(|_| format!("CLOCK OK AGAIN: correction {} ms is within the {} ms cap; block production resumes", needed, self.cap));
+        }
+        self.needed = Some(needed);
+        if self.warned.map(|w| w.elapsed() < CLOCK_WARN_EVERY).unwrap_or(false) { return None; }
+        self.warned = Some(Instant::now());
+        Some(format!("CLOCK WARNING: the peers' clocks differ from this machine's clock by {} ms, more than the {} ms cap; this node does not produce blocks until the clock is fixed (correct the system clock, or check the peers)", needed, self.cap))
+    }
+    pub fn may_produce(&self) -> bool { self.needed.is_none() }
+    /// the /status `clockWarning` object; None while the clock is within the cap (then /status has no such key)
+    pub fn warning(&self) -> Option<Value> {
+        self.needed.map(|n| json!({ "needed": n, "cap": self.cap, "applied": self.diff, "producing": false }))
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -425,7 +473,7 @@ struct Node {
     z: Chain, name: String, self_addr: String, port: u16, peers: Peers, candidates: Peers, rules: Value, difficulty: i64,
     data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
     sigs: HashMap<String, Vec<(String, String)>>, sig_order: VecDeque<String>, signed_by_me: HashMap<i64, String>,
-    clock_diff: i64, clock_offset: i64, mined: u64,
+    clock: ClockGuard, clock_offset: i64, mined: u64,
     envelopes: HashMap<String, Vec<EnvelopeRecord>>, envelope_seen: HashSet<String>,
     mailboxes: BTreeMap<String, MailboxRecord>, mails: HashMap<String, Vec<MailRecord>>, mail_seen: HashSet<String>, mail_bytes: usize,
     sites: BTreeMap<String, SiteRecord>, memory_files: HashMap<String, Vec<u8>>, pending_files: HashMap<String, (usize, i64, Option<String>)>, site_request: u64, file_hold: i64,
@@ -458,7 +506,7 @@ fn object(fields: Vec<(&str, Option<Value>)>) -> Value {
 }
 impl Node {
     fn local(&self) -> i64 { local_time() + self.clock_offset }
-    fn now_(&self) -> i64 { self.local() + self.clock_diff }
+    fn now_(&self) -> i64 { self.local() + self.clock.diff }
     fn write_(&self, m: &str) { println!("{} {} {}", clock_text(), self.name, m); }
     fn file_(&self, name: &str) -> Option<PathBuf> { self.data.as_ref().map(|v| v.join(name)) }
     fn add(&self, name: &str, line_: &Value) {
@@ -713,7 +761,7 @@ impl Node {
     /// Current job for this reward address. Renewed when the tip or the pending txs change, or after 20 s (so the block time does not go stale).
     fn mining_job(&mut self, reward: &str) -> Option<Value> {
         let height = self.height() + 1;
-        if !self.z.rx_on(height) || self.halted.is_some() { return None; }
+        if !self.z.rx_on(height) || self.halted.is_some() || !self.clock.may_produce() { return None; }
         if let Some((no, queue, t)) = self.mining_last.get(reward) {
             if let Some((_, tip, work)) = self.mining_jobs.get(no) { if *tip == self.z.tip && *queue == self.z.pending.len() && t.elapsed() < Duration::from_secs(20) { return Some(work.clone()); } }
         }
@@ -731,6 +779,7 @@ impl Node {
         Some(json)
     }
     fn mining_result(&mut self, no: u64, nonce: u32) -> Result<(), String> {
+        if !self.clock.may_produce() { return Err("Clock beyond the correction cap".into()); }
         let mut b = match self.mining_jobs.get(&no) { None => return Err("Unknown job".into()), Some((_, tip, _)) if *tip != self.z.tip => return Err("Block expired".into()), Some((candidate, _, _)) => candidate.clone() };
         b["nonce"] = nonce.into();
         let h = block_hash(&b);
@@ -1106,9 +1155,10 @@ impl Node {
                     "zarf": self.envelope_count(), "kutu": 0, "bekleyen": self.z.pending.len(), "kilit": self.finality_on, "kilitYuksekligi": self.z.finalized_height, "uye": self.members(&self.z.tip).contains(&self.identity.address),
                     "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
                     "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
-                    "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock_diff,
+                    "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock.diff,
                     "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
+                if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
                 j(200, st)
             }
             (_, "/chain") => { let mut l: Vec<&Value> = self.z.path_(&self.z.tip).iter().map(|h| &self.z.blocks[h].value).collect(); l.reverse(); j(200, json!(l)) }
@@ -1535,20 +1585,25 @@ pub fn run(o: HashMap<String, String>) {
     }
     if o.contains_key("exit-with-parent") { std::thread::spawn(|| { let mut t = [0u8; 256]; let mut g = std::io::stdin(); while let Ok(n) = g.read(&mut t) { if n == 0 { break; } } std::process::exit(0); }); }
 
-    // network clock: median of the differences to the peers' clocks; the last known correction is kept on disk
+    // network clock: median of the differences to the peers' clocks, capped (ClockGuard); the last applied correction is kept on disk
     let clock_file = data.as_ref().map(|v| v.join("saat.json"));
-    let mut clock_diff: i64 = clock_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["fark"].as_f64()).map(|x| x as i64).unwrap_or(0);
+    let mut clock = ClockGuard::new(if o.contains_key("clock-max-correction") { number("clock-max-correction", 0).max(0).saturating_mul(1000) } else { CLOCK_MAX_CORRECTION });
+    clock.restore(clock_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v["fark"].as_f64()).map(|x| x as i64).unwrap_or(0));
+    // the median offset of the peers that answered (None if none did)
     let clock_measure = move |peers: &[String]| -> Option<i64> {
         let local = || local_time() + clock_offset;
-        let mut f: Vec<f64> = vec![0.0];
+        let mut f: Vec<f64> = Vec::new();
         for e in peers { let t0 = local(); if let Some(s) = get_json(&format!("{}/time", e), 3000).and_then(|r| r["saat"].as_f64()) { f.push(s - (t0 + local()) as f64 / 2.0); } }
-        if f.len() == 1 && !peers.is_empty() { return None; }
-        f.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let m = if f.len() % 2 == 1 { f[(f.len() - 1) / 2] } else { (f[f.len() / 2 - 1] + f[f.len() / 2]) / 2.0 };
-        Some((m.round() as i64).clamp(-4_200_000, 4_200_000))
+        ClockGuard::median(&f)
+    };
+    // takes a measurement: applies it (capped), logs a warning or the recovery, and keeps the applied correction on disk
+    let take_clock = |clock: &mut ClockGuard, y: i64, file: &Option<PathBuf>, name: &str| {
+        let before = clock.diff;
+        if let Some(m) = clock.apply(y) { println!("{} {} {}", clock_text(), name, m); }
+        if (clock.diff - before).abs() > 2000 { if let Some(f) = file { let _ = std::fs::write(f, json!({ "fark": clock.diff }).to_string()); } }
     };
     let mut clock_ok = peers.is_empty() || clock_file.as_ref().map(|d| d.exists()).unwrap_or(false);
-    if let Some(y) = clock_measure(&peers) { clock_ok = true; if (y - clock_diff).abs() > 2000 { if let Some(f) = &clock_file { let _ = std::fs::write(f, json!({ "fark": y }).to_string()); } } clock_diff = y; }
+    if let Some(y) = clock_measure(&peers) { clock_ok = true; take_clock(&mut clock, y, &clock_file, &name); }
 
     // network name (--network <name>): separates a test network from the main network. On a new chain it is written into the rules; if the rules came from disk or a peer and their network
     // does not match the requested one, the node does NOT START. Without a name, whatever the rules say applies (the main network has no name).
@@ -1604,7 +1659,7 @@ pub fn run(o: HashMap<String, String>) {
     let gateway_key = hex::encode(crate::services::random32());
     if let Some(v) = &data { let _ = std::fs::write(v.join("kapi-anahtari.txt"), &gateway_key); }
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data, finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
-        sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock_diff, clock_offset, mined: 0,
+        sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
         own_votes: Vec::new(), vote_log_ok: Ok(()), halted: None, seen_votes: HashMap::new(), warned_no_finality: false };
@@ -1937,8 +1992,7 @@ pub fn run(o: HashMap<String, String>) {
             Ok(Event::MiningJob { reward, response }) => { let _ = response.send(d.mining_job(&reward)); }
             Ok(Event::MiningResult { no, nonce, response }) => { let _ = response.send(d.mining_result(no, nonce)); }
             Ok(Event::Clock(y)) => {
-                if (y - d.clock_diff).abs() > 2000 { if let Some(f) = &clock_file { let _ = std::fs::write(f, json!({ "fark": y }).to_string()); } }
-                d.clock_diff = y;
+                take_clock(&mut d.clock, y, &clock_file, &d.name);
                 clock_ok = true;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1954,7 +2008,8 @@ pub fn run(o: HashMap<String, String>) {
             d.mail_bytes = d.mails.values().flat_map(|l| l.iter()).map(|x| x.envelope["icerik"].as_str().map(|s| s.len()).unwrap_or(0)).sum();
         }
         // a node whose clock has not been measured against peers does not timestamp blocks: a future-stamped block from a skewed node disturbs the difficulty (waits at most 10 s)
-        if !mine || d.halted.is_some() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
+        // a clock beyond the correction cap (ClockGuard) stops block production until it is fixed
+        if !mine || d.halted.is_some() || !d.clock.may_produce() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
         // mining: in small slices; the candidate is renewed when the tip or the pending txs change
         let passed = last_tick.elapsed().as_millis() as u64;
         last_tick = Instant::now();
