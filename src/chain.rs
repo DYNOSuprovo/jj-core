@@ -52,6 +52,22 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     ("nameDepositBps", 1000, 0, 10_000),
     ("nameCommitsPerSender", 20, 1, 1000),
     ("nameGraceBlocks", 10_080, 0, 1_000_000),
+    // Finality v2 (`finality` module, version 4; read only from finalityV2Height on, which is not wired yet).
+    // finalityEpochBlocks E: the member set changes per epoch of E blocks, computed from the state at the snapshot height (e-1)*E.
+    // finalityChangeBps / finalityChangeMin: per epoch at most delta = max(min, floor(n * bps / 10000)) members join and at most
+    // delta leave (n = size of the previous epoch's set). finalityInactivityBlocks L: members with no `oy` record in the L blocks
+    // ending at a snapshot leave at that snapshot. finalitySpanEpochs K: a link must reach 2/3 in every epoch it spans; beyond K
+    // epochs only its target epoch's set counts (recovery path). When finalityV2Height is set, `check_params` requires
+    // E > stateDepth, L >= E and K >= 2 at every height.
+    // finalityActivityPerBlock N: the most activity records (votes of candidates that are not members) one block may carry.
+    // finalityMinMembers: a member set smaller than this counts as empty (no supermajority at all).
+    ("finalityEpochBlocks", 720, 2, 1_000_000),
+    ("finalityChangeBps", 2500, 0, 10_000),
+    ("finalityChangeMin", 1, 0, 1000),
+    ("finalitySpanEpochs", 3, 1, 1000),
+    ("finalityActivityPerBlock", 16, 0, 1000),
+    ("finalityInactivityBlocks", 1440, 2, 1_000_000),
+    ("finalityMinMembers", 3, 1, 1000),
 ];
 const SAFE: f64 = 9_007_199_254_740_991.0;
 const SPKI: &str = "302a300506032b6570032100";
@@ -186,6 +202,9 @@ pub struct Config {
     /// from this height on a block has exactly the fields the block hash covers, with exact types (integer `zorluk`,
     /// array `txler`, string `kazan`, integer `nonce`): nothing outside the hash can be changed by whoever relays it
     pub strict_block_height: Option<i64>,
+    /// finality version 4 (`finality` module) from this height on; the start block is the block at this height - 1. Not wired
+    /// yet: only `check_params` reads it.
+    pub finality_v2_height: Option<i64>,
     /// parameter schedule (rules `params`: [{ height, values: { name: value } }]), sorted by height; see PARAMS
     pub params: Vec<(i64, Map<String, Value>)>,
     /// first problem found in the shape of `params` while loading (reported by `check_params`; such rules are refused)
@@ -257,6 +276,7 @@ impl Config {
             name_commit_height: height("nameCommitHeight"),
             block_limit_height: height("blockLimitHeight"),
             strict_block_height: height("strictBlockHeight"),
+            finality_v2_height: height("finalityV2Height"),
             params: params_of(k).0,
             params_error: params_of(k).1,
         }
@@ -286,6 +306,18 @@ impl Config {
         let all = |name: &'static str| -> Vec<i64> { std::iter::once(PARAMS.iter().find(|p| p.0 == name).unwrap().1).chain(self.params.iter().filter_map(|(_, m)| m.get(name).and_then(|v| v.as_i64()))).collect() };
         let (n_max, g_min) = (all("nameCommitMaxAge").into_iter().max().unwrap(), all("nameGraceBlocks").into_iter().min().unwrap());
         if n_max >= g_min { return Err(format!("params: every nameCommitMaxAge (largest {}) must be below every nameGraceBlocks (smallest {})", n_max, g_min)); }
+        // finality v2: a running node switches only to forks whose blocks it still has states for, which reach stateDepth blocks
+        // below its tip (see the finality module); every epoch must be longer, so that two branches a node can switch between
+        // share the snapshot blocks of the epochs they count with. The start block (height - 1) must be a real block.
+        if let Some(f) = self.finality_v2_height {
+            if f < 2 { return Err(format!("finalityV2Height {} must be at least 2", f)); }
+            let depth = self.state_depth.unwrap_or(300);
+            if let Some(e) = all("finalityEpochBlocks").into_iter().find(|e| *e <= depth) { return Err(format!("params: finalityEpochBlocks {} must be above stateDepth {}", e, depth)); }
+            for h in std::iter::once(0).chain(self.params.iter().map(|(h, _)| *h)) {
+                if self.param("finalitySpanEpochs", h) < 2 { return Err(format!("params: finalitySpanEpochs must be at least 2 (height {}): a normal link spans up to two epochs", h)); }
+                if self.param("finalityInactivityBlocks", h) < self.param("finalityEpochBlocks", h) { return Err(format!("params: finalityInactivityBlocks must be at least finalityEpochBlocks (height {})", h)); }
+            }
+        }
         // per-prober columns need a start value below THRESHOLD: before `scoreHeight` it is 0.7, and the probers that have not
         // reported a node would alone count it as a member (see `scores`)
         if let Some(p) = self.prober_set_height {

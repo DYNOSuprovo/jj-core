@@ -11,3 +11,4 @@ pub mod wire;
 pub mod bridge;
 pub mod randomx;
 pub mod chain;
+pub mod finality;
