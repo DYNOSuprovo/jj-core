@@ -873,6 +873,9 @@ pub struct Chain {
     rx: RefCell<Vec<([u8; 32], bool, Light)>>,
     /// operator override of the finality v2 depth rule (`--allow-deep-reorg`, off by default): switch to any heavier chain
     pub allow_deep_reorg: bool,
+    /// TESTS ONLY: the tip rule before review #47 (most work, limited by the depth rule) instead of `v2_choice`, to show that it
+    /// stalls finality. Never set by the node.
+    pub old_tip_rule: bool,
     /// finality v2 records waiting to enter a block (`add_vote`, `add_evidence`); checked against the tip when added and again
     /// when a block is built
     pub pending_votes: Vec<fin::Vote>,
@@ -881,6 +884,7 @@ pub struct Chain {
 /// at most this many votes / evidence records wait in the pools (a node's memory bound; more are refused with "pool-full")
 pub const VOTE_POOL: usize = 20_000;
 pub const EVIDENCE_POOL: usize = 1_000;
+fn d_has_finality(d: &State) -> bool { d.finality.is_some() }
 /// A block being checked by `add_block`, before it joins the maps: the finality module sees it as a child of its parent.
 struct WithBlock<'a> { z: &'a Chain, hash: &'a str, prev: &'a str, height: i64 }
 impl BlockTree for WithBlock<'_> {
@@ -908,7 +912,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, pending_votes: Vec::new(), pending_evidence: Vec::new() };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new() };
         z.states.insert(root.clone(), Rc::new(State::empty()));
         z.height_.insert(root.clone(), 0);
         z.work.insert(root, 0.0);
@@ -1006,9 +1010,20 @@ impl Chain {
         self.height_.insert(hash.clone(), height_field);
         self.work.insert(hash.clone(), total_work);
         self.state_order.push_back((height_field, hash.clone()));
-        if total_work > self.work[&self.tip] && self.is_finalized(&hash) && self.v2_switch_allowed(&hash) { self.switch_tip(&hash); }
+        if self.config.finality_v2_height.is_some() && !self.old_tip_rule && (d_has_finality(&self.states[&hash]) || d_has_finality(&self.states[&self.tip])) {
+            self.v2_retip(&hash, total_work);
+        } else if total_work > self.work[&self.tip] && self.is_finalized(&hash) && self.v2_switch_allowed(&hash) { self.switch_tip(&hash); }
         self.prune_tree();
         Ok(())
+    }
+    /// The tip from finality v2 on: the one fork choice `v2_choice` (also the vote choice and so the base of the next block).
+    /// While the tip itself is still below the start block, the chosen branch must also be heavier (the old rule's condition),
+    /// so the hand-over to v2 cannot jump to a lighter branch.
+    fn v2_retip(&mut self, hash: &str, total_work: f64) {
+        let chosen = match self.v2_choice() { Some(Ok((tip, _))) => tip, _ => return };     // conflicting finals: keep the tip
+        if chosen == self.tip { return; }
+        if !d_has_finality(&self.states[&self.tip]) && !(total_work > self.work[&self.tip] && chosen == hash) { return; }
+        self.switch_tip(&chosen);
     }
 
     // ---- finality v2 (`finality` module); everything here is inert without finalityV2Height
@@ -1046,15 +1061,29 @@ impl Chain {
         l.sort();
         l
     }
-    /// The honest fork choice (`finality::honest_fork_choice`) over the kept leaves: Ok((tip to vote for, source)), or
-    /// Err((a, b)) when two conflicting finals are known (CONFLICTING FINALITY). None without v2 data.
+    /// The vote choice: `v2_choice` (the same function that sets the tip).
     #[allow(clippy::type_complexity)]
-    pub fn vote_choice(&self) -> Option<Result<(String, fin::Checkpoint), (fin::Checkpoint, fin::Checkpoint)>> {
-        let leaves: Vec<String> = self.leaves().into_iter().filter(|h| self.finality_v2(h).is_some()).collect();
+    pub fn vote_choice(&self) -> Option<Result<(String, fin::Checkpoint), (fin::Checkpoint, fin::Checkpoint)>> { self.v2_choice() }
+    /// THE fork choice from finalityV2Height on (one function for the tip, so for the base of the next block, and for votes):
+    /// `finality::honest_fork_choice` over the kept leaves that have v2 data, that keep the V1 final block (`is_finalized`) and
+    /// that the depth rule allows from the current tip (`v2_switch_allowed`; the tip itself always takes part):
+    /// 1. the branches containing the highest final block;
+    /// 2. among them, those whose OWN state has the highest justified block justified;
+    /// 3. among those, the most total work.
+    /// Ok((tip, source)), or Err((a, b)) when two conflicting finals are known (CONFLICTING FINALITY). None without v2 data.
+    /// Side effect, by design: votes of more than 2/3 of the members can make a branch with LESS work the tip, when only that
+    /// branch has the highest justified block justified. A finality layer ranks justification above work; work decides only
+    /// between branches equal in finality.
+    #[allow(clippy::type_complexity)]
+    pub fn v2_choice(&self) -> Option<Result<(String, fin::Checkpoint), (fin::Checkpoint, fin::Checkpoint)>> {
+        if self.config.finality_v2_height.is_none() { return None; }
+        let mut leaves: Vec<String> = self.leaves().into_iter().filter(|h| self.finality_v2(h).is_some()).collect();
+        if self.finality_v2(&self.tip).is_some() && !leaves.contains(&self.tip) { leaves.push(self.tip.clone()); }
         if leaves.is_empty() { return None; }
         let input: Vec<(fin::Checkpoint, &fin::BranchState)> = leaves.iter().map(|h| (fin::Checkpoint::new(self.height_[h], h), &self.finality_v2(h).unwrap().branch)).collect();
         let work = |c: &fin::Checkpoint| self.work.get(&c.hash).copied().unwrap_or(0.0);
-        Some(fin::honest_fork_choice(self, &input, &work).map(|(i, j)| (leaves[i].clone(), j)))
+        let eligible = |i: usize| leaves[i] == self.tip || (self.is_finalized(&leaves[i]) && self.v2_switch_allowed(&leaves[i]));
+        Some(fin::honest_fork_choice_among(self, &input, &work, &eligible).map(|(i, j)| (leaves[i].clone(), j)))
     }
     /// Adds a vote to the pool, checked against the tip (`ChainFinality::check_vote`). Ok(true): an activity record.
     pub fn add_vote(&mut self, v: fin::Vote) -> Result<bool, &'static str> {

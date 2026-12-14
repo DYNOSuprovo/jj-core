@@ -907,10 +907,18 @@ pub fn reorg_allowed<T: BlockTree + ?Sized>(tree: &T, current: &BranchState, can
 ///   from J would not count on it.
 #[allow(clippy::type_complexity)]
 pub fn honest_fork_choice<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Checkpoint, &BranchState)], work: &dyn Fn(&Checkpoint) -> f64) -> Result<(usize, Checkpoint), (Checkpoint, Checkpoint)> {
+    honest_fork_choice_among(tree, leaves, work, &|_| true)
+}
+/// `honest_fork_choice` where only the leaves for which `eligible(i)` holds can be chosen (a node's depth rule, its V1 final);
+/// conflicting finals are still looked for among ALL leaves. This is the one fork choice of a node: tip, next block, votes.
+#[allow(clippy::type_complexity)]
+pub fn honest_fork_choice_among<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Checkpoint, &BranchState)], work: &dyn Fn(&Checkpoint) -> f64, eligible: &dyn Fn(usize) -> bool) -> Result<(usize, Checkpoint), (Checkpoint, Checkpoint)> {
     let better = |a: &Checkpoint, b: &Checkpoint| a.height.cmp(&b.height).then(b.hash.cmp(&a.hash));
-    let fin = leaves.iter().map(|(_, s)| s.highest_final()).max_by(|a, b| better(a, b)).expect("at least one leaf");
-    if let Some((_, s)) = leaves.iter().find(|(_, s)| conflicting(tree, &fin, &s.highest_final())) { return Err((fin, s.highest_final())); }
-    let cands: Vec<usize> = (0..leaves.len()).filter(|i| tree.is_ancestor_or_self(&fin, &leaves[*i].0)).collect();
+    let top = leaves.iter().map(|(_, s)| s.highest_final()).max_by(|a, b| better(a, b)).expect("at least one leaf");
+    if let Some((_, s)) = leaves.iter().find(|(_, s)| conflicting(tree, &top, &s.highest_final())) { return Err((top, s.highest_final())); }
+    let ok: Vec<usize> = (0..leaves.len()).filter(|i| eligible(*i)).collect();
+    let fin = ok.iter().map(|i| leaves[*i].1.highest_final()).max_by(|a, b| better(a, b)).ok_or_else(|| (top.clone(), top.clone()))?;
+    let cands: Vec<usize> = ok.into_iter().filter(|i| tree.is_ancestor_or_self(&fin, &leaves[*i].0)).collect();
     let j = cands.iter().map(|i| leaves[*i].1.highest_justified()).max_by(|a, b| better(a, b)).unwrap();
     let tip = cands.into_iter().filter(|i| leaves[*i].1.at(&leaves[*i].1.justified, &j))
         .max_by(|a, b| work(&leaves[*a].0).total_cmp(&work(&leaves[*b].0)).then(leaves[*b].0.hash.cmp(&leaves[*a].0.hash))).unwrap();

@@ -233,6 +233,9 @@ fn a_recovery_final_is_visible_through_the_chain_api() {
 
 #[test]
 fn a_reorg_across_a_finalization_restores_the_state() {
+    // Main: 3 final, 4 justified (votes in b4 and b5). Fork F from b4 carries the same (3 -> 4) votes (so it is equal in
+    // finality) and is heavier: the tip moves to F, whose own state has 3 final. Then main finalizes 4 ((4 -> 5) in b6): main
+    // has the higher final and the higher justified block, the tip moves back, and the state is main's again.
     let m = members();
     let r: Vec<&Account> = m.iter().collect();
     let mut z = chain(&rules(Some(3), json!({})));
@@ -241,24 +244,27 @@ fn a_reorg_across_a_finalization_restores_the_state() {
     let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
     let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();
     let t4 = cp(&z, &b4);
-    let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();      // 3 final on the main chain
+    let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();
     assert!(fin_of(&z, &b5).branch.is_final(&t3));
-    // a fork from b4 without (3 -> 4): heavier, still contains the highest final 3 -> allowed; there 3 is only justified
-    let f = grow(&mut z, &b4, 3);                                               // heights 5, 6, 7
-    assert_eq!(z.tip, f[2]);
-    let ft = &fin_of(&z, &z.tip.clone()).branch;
-    assert!(ft.is_justified(&t3) && !ft.is_final(&t3) && ft.highest_final() == s, "the fork's own finality state");
-    // the main chain grows heavier again: back to it, and 3 is final again
-    let more = grow(&mut z, &b5, 3);                                            // heights 6, 7, 8
-    assert_eq!(z.tip, more[2]);
-    assert!(fin_of(&z, &z.tip.clone()).branch.is_final(&t3));
+    let f5 = add_by(&mut z, &b4, Some(votes(&r[..3], &t3, &t4)), &acct(2).address).unwrap();
+    let f = grow_by(&mut z, &f5, 2, &acct(2).address);                                    // heights 6, 7
+    assert_eq!(z.tip, f[1], "equal in finality, heavier: the fork");
+    let ft = &fin_of(&z, &f[1]).branch;
+    assert!(ft.is_final(&t3) && ft.is_justified(&t4) && !ft.is_final(&t4));
+    let t5 = cp(&z, &b5);
+    let b6 = add(&mut z, &b5, Some(votes(&r[..3], &t4, &t5))).unwrap();                    // 4 final on main, lighter than F
+    assert_eq!(z.tip, b6, "the higher final wins over work: back to main");
+    let mt = &fin_of(&z, &b6).branch;
+    assert!(mt.is_final(&t4) && mt.highest_final() == t4, "main's own state again");
 }
 
 #[test]
-fn the_depth_rule_refuses_a_fork_without_the_final_block_unless_overridden() {
+fn a_fork_without_the_final_block_is_never_the_tip() {
+    // 3 is final on main; a heavier fork from the start block does not contain it: never chosen, with or without
+    // --allow-deep-reorg (the override lifts the depth rule only, not the fork choice's "contains the highest final")
     let m = members();
     let r: Vec<&Account> = m.iter().collect();
-    let build = |allow: bool| {
+    for allow in [false, true] {
         let mut z = chain(&rules(Some(3), json!({})));
         z.allow_deep_reorg = allow;
         let b = base(&mut z);
@@ -266,15 +272,11 @@ fn the_depth_rule_refuses_a_fork_without_the_final_block_unless_overridden() {
         let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
         let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();
         let t4 = cp(&z, &b4);
-        let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();   // 3 final
-        let fork = grow_by(&mut z, &b[1], 6, &acct(2).address);                 // from the start block: heights 3..8, not main's block 3
-        (z, b5, fork)
-    };
-    let (z, b5, fork) = build(false);
-    assert_eq!(z.tip, b5, "heavier fork without the final block 3: refused");
-    assert!(z.blocks.contains_key(&fork[5]), "its blocks are stored, only not followed");
-    let (z, _, fork) = build(true);
-    assert_eq!(z.tip, fork[5], "--allow-deep-reorg: followed");
+        let b5 = add(&mut z, &b4, Some(votes(&r[..3], &t3, &t4))).unwrap();
+        let fork = grow_by(&mut z, &b[1], 6, &acct(2).address);
+        assert_eq!(z.tip, b5, "allow = {}", allow);
+        assert!(z.blocks.contains_key(&fork[5]), "its blocks are stored, only not followed");
+    }
 }
 
 #[test]
@@ -483,6 +485,59 @@ fn partition_and_merge_conflicting_finals_are_detected() {
     assert_eq!(a.add_evidence(ev), Ok(()));
     let blk = a.decode_(&miner(), 50, 0);
     a.add_block(&blk, i64::MAX).unwrap();
-    let tip = a.tip.clone();
-    assert!(fin_of(&a, &tip).branch.excluded().contains(&r[1].address));
+    assert!(fin_of(&a, &hash_of(&blk)).branch.excluded().contains(&r[1].address));
+    // with conflicting finals known the fork choice gives no tip: the chain keeps its tip (the node halts, part 4)
+    assert_eq!(a.tip, a5);
+}
+
+// ---------------------------------------------------------------- review #47: the tip follows the finality fork choice
+
+/// One round of an honest network: every member votes for `vote_choice` (honest_vote: one vote per target height, no
+/// surround of its own votes) into the pool, then one block is built on the tip (`decode_`) and added.
+fn honest_round(z: &mut Chain, m: &[Account], own: &mut [Vec<Link>]) {
+    if let Some(Ok((tip, j))) = z.vote_choice() {
+        let t = cp(z, &tip);
+        for (a, log) in m.iter().zip(own.iter_mut()) {
+            if let Some(l) = fin::honest_vote(log, &t, &j) {
+                log.push(l.clone());
+                let v = Vote { voter: a.address.clone(), sig: a.sign_(l.text().as_bytes()), link: l };
+                let _ = z.add_vote(v);
+            }
+        }
+    }
+    let blk = z.decode_(&miner(), 50, 0);
+    z.add_block(&blk, i64::MAX).expect("own block");
+}
+
+/// "A heavier branch that does not see the justified block." b3 is justified on branch X (the votes are in b4). Branch Y
+/// forks from b3 without those votes and is heavier (y4, y5). Honest members vote on X's tip (the only branch whose own
+/// state has b3 justified); a vote can only enter descendants of its target.
+/// - old tip rule (most work): the tip, and so every new block, is on Y; the votes for X never enter a block, and X does not
+///   grow. Finality stalls at the start block.
+/// - v2 fork choice: the tip is X's (justification before work); the votes enter, finality advances every round.
+#[test]
+fn a_heavier_branch_that_does_not_see_the_justified_block() {
+    let m = members();
+    let run = |old_rule: bool| {
+        let r: Vec<&Account> = m.iter().collect();
+        let mut z = chain(&rules(Some(3), json!({})));
+        z.old_tip_rule = old_rule;
+        let b = base(&mut z);
+        let b3 = add(&mut z, &b[1], None).unwrap();
+        let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
+        let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();              // X: b3 justified here
+        let y = grow_by(&mut z, &b3, 2, &acct(2).address);                                // Y: heavier, without the votes
+        assert!(z.work[&y[1]] > z.work[&b4]);
+        let mut own: Vec<Vec<Link>> = m.iter().map(|_| vec![vote(r[0], &s, &t3).link]).collect();   // members 0..2 voted (2 -> 3)
+        own[3].clear();
+        for _ in 0..6 { honest_round(&mut z, &m, &mut own); }
+        let tip = z.tip.clone();
+        (fin_of(&z, &tip).branch.highest_final().height, z.is_ancestor(&b4, &tip), z.is_ancestor(&y[1], &tip))
+    };
+    let (old_final, old_on_x, old_on_y) = run(true);
+    println!("old tip rule: highest final {}, tip on X {}, on Y {}", old_final, old_on_x, old_on_y);
+    assert!(old_on_y && !old_on_x && old_final == 2, "RED: with the tip chosen by work, finality stalls at the start block");
+    let (new_final, new_on_x, _) = run(false);
+    println!("v2 fork choice: highest final {}, tip on X {}", new_final, new_on_x);
+    assert!(new_on_x && new_final >= 8, "GREEN: the tip follows the justified branch and finality keeps advancing");
 }
