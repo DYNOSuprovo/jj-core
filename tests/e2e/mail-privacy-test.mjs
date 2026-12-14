@@ -209,9 +209,9 @@ try {
   const rv = [await post(u(P) + '/mail', { etiket: tagB, zarf: reCased, damga: gStamp }), await post(u(P) + '/mail', { etiket: tagB, zarf: junkIv, damga: gStamp })];
   const sameContent = ((await get(u(P) + '/mail/' + tagB)) || []).filter((x) => x.zarf?.icerik === genuine.zarf.icerik && (x.zarf?.iv === reCased.iv || x.zarf?.iv === junkIv.iv)).length;
   const rb4 = rc('b', 'mail-read'), shownTimes = shownMail(rb4.output).filter((m) => m.subject === SECRET.subject).length;
-  knownDefect('the same stamped mail with a re-spelled iv is not stored again (one stamp, one stored copy)', reCased.iv !== genuine.zarf.iv && sameContent > 0,
+  check('#12 the same stamped mail with a re-spelled iv is not stored again (one stamp, one stored copy)', reCased.iv !== genuine.zarf.iv && sameContent === 0,
     `replies ${JSON.stringify(rv.map((r) => r.tamam ?? r.hata))}; re-spelled copies stored on P: ${sameContent}; b sees the mail ${shownTimes} times`);
-  knownDefect('b does not see the same mail twice after a re-cased iv replay', reCased.iv !== genuine.zarf.iv && shownTimes > 1, `shown ${shownTimes} times`);
+  check('#12 b does not see the same mail twice after a re-cased iv replay', rb4.code === 0 && shownTimes === 1, `shown ${shownTimes} times`);
 
   // ---------------------------------------------------------------- 6. mailbox announcement cannot be replaced (identity of the mailbox)
   console.log('6) mailbox announcement: other signer, older version');

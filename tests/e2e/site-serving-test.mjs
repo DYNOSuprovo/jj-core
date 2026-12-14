@@ -213,8 +213,7 @@ try {
   const t1 = await gw('/tamper.txt', HA), t2 = await req(PORT, '/s/alpha1.jj/tamper.txt'), t3 = await req(PORT, '/file/' + hT);
   const servedTampered = [t1, t2, t3].some((r) => r.code === 200 && !r.buf.equals(A['tamper.txt']));
   check('setup: the published file is stored on disk under its hash', onDisk, tPath);
-  knownDefect('a stored file whose bytes no longer match the hash in the signed list is not served (gateway, /s/, /file/)', !servedTampered,
-    'serve_site and /file/<hash> read dosya/<hash> and send it without re-hashing; x-jj-hash then names a hash the body does not have', [t1, t2, t3].map((r) => `${r.code} ${sha(r.buf) === hT}`).join(' '));
+  check('#14 a stored file whose bytes no longer match the hash in the signed list is not served (gateway, /s/, /file/)', onDisk && !servedTampered, [t1, t2, t3].map((r) => `${r.code} ${sha(r.buf) === hT}`).join(' '));
   if (onDisk) writeFileSync(tPath, A['tamper.txt']);
 
   console.log('content type from the signed list: header injection');

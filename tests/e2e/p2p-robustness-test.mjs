@@ -170,12 +170,10 @@ try {
   const getOver = await raw(N1, headOnly('GET', '/status', 256 * 1024 + 1));
   check('GET with a 256 KB + 1 Content-Length -> 400 "too-large"', getOver.code === 400 && getOver.json?.hata === 'too-large', JSON.stringify([getOver.code, getOver.json]));
   const viaQuery = await raw(N1, request('POST', '/tx?via=query', padded(8193)));
-  knownDefect('the 8 KB /tx limit also holds with a query string (POST /tx?via=query, 8193 bytes -> "too-large")', viaQuery.json?.hata === 'too-large',
-    'connection() picks the body limit by comparing the raw path INCLUDING "?..." with "/tx", so "/tx?x" gets the 256 KB default while request() still routes it to /tx', JSON.stringify([viaQuery.code, viaQuery.json]));
+  check('#33 the 8 KB /tx limit also holds with a query string (POST /tx?via=query, 8193 bytes -> "too-large")', viaQuery.json?.hata === 'too-large', JSON.stringify([viaQuery.code, viaQuery.json]));
   const [h16, h16p, h40] = [await raw(N1, headerBlock(16384)), await raw(N1, headerBlock(16385)), await raw(N1, headerBlock(40000))];
   check('a header block of exactly 16384 bytes is accepted (GET /tip -> 200)', h16.code === 200, JSON.stringify(h16));
-  knownDefect('a header block of 16385 bytes is refused (connection closed, no reply)', h16p.bytes === 0,
-    'connection() checks the 16 KB limit only before each 16 KB read, so any header block that ends within the second read (up to ~32 KB) is accepted', `reply ${h16p.code}`);
+  check('#34 a header block of 16385 bytes is refused (connection closed, no reply)', h16p.bytes === 0 && !h16p.timedOut, `reply ${h16p.code} ${JSON.stringify(h16p)}`);
   check('a 40000-byte header block is refused: the node closes the connection without a reply', h40.bytes === 0 && !h40.timedOut, JSON.stringify(h40));
   const broken = [['/tx', '{"tx":'], ['/mail', 'not json'], ['/block', '{"blok":{"a":1,}}'], ['/peer', Buffer.from([0x7b, 0x22, 0xff, 0xfe, 0x22, 0x3a, 0x31, 0x7d])], ['/envelope', '{"etiket":"00"'], ['/bind', '{']];
   const rb = await Promise.all(broken.map(([p, b]) => raw(N1, request('POST', p, b))));
@@ -213,13 +211,11 @@ try {
   const count = async (t, z) => ((await get(u(N1) + '/mail/' + t)) || []).filter((x) => x.zarf?.icerik === z.icerik).length;
   check('F223 the same mail twice: both answered ok, stored once', d1.every((r) => r.tamam) && (await count(tagD, m1.zarf)) === 1, JSON.stringify(d1));
   const d2 = await post(u(N1) + '/mail', m2);
-  knownDefect('a DIFFERENT mail that only shares tag, iv and the first 32 content characters is stored too', (await count(tagD, m2.zarf)) === 1,
-    'put_mail identifies a mail by tag|iv|first 32 chars of icerik (reconciliation uses short_id of the same key): a copy with the real prefix and a garbage tail, sent first, makes the real mail "exists" on that node, and reconciliation never fetches it', `reply ${JSON.stringify(d2)}`);
+  check('#35 a DIFFERENT mail that only shares tag, iv and the first 32 content characters is stored too', d2.tamam === true && (await count(tagD, m2.zarf)) === 1 && (await count(tagD, m1.zarf)) === 1, `reply ${JSON.stringify(d2)}`);
   const tagF = hex(12), prefix48 = hex(24), z1 = { etiket: tagF, zarf: { icerik: prefix48 + hex(10) } }, z2 = { etiket: tagF, zarf: { icerik: prefix48 + hex(10) } };
   await post(u(N1) + '/envelope', z1); await post(u(N1) + '/envelope', z2);
   const storedF = (await get(u(N1) + '/envelope/' + tagF)) || [];
-  knownDefect('a DIFFERENT message that only shares the tag and the first 48 content characters is stored too', storedF.some((x) => x.icerik === z2.zarf.icerik),
-    'envelope_key = tag|first 48 chars of icerik: the second message is answered ok but silently dropped as already seen (and not propagated)', `stored ${storedF.length}`);
+  check('#35 a DIFFERENT message that only shares the tag and the first 48 content characters is stored too', storedF.some((x) => x.icerik === z2.zarf.icerik) && storedF.some((x) => x.icerik === z1.zarf.icerik), `stored ${storedF.length}`);
 
   const [ri, rs] = await Promise.all([idle, stalled]);
   check(`an idle connection is closed after the read timeout without a reply (${ri.ms} ms)`, ri.bytes === 0 && !ri.timedOut && ri.ms >= 8000 && ri.ms < 15000, JSON.stringify(ri));

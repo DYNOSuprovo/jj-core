@@ -108,6 +108,11 @@ pub fn account(seed: &[u8], no: u32) -> Account {
 }
 
 // ---------------------------------------------------------------- keystore: the 24 words encrypted with a password; addresses in clear
+/// scrypt cost written by write_keystore (and by the original JavaScript wallet). open_keystore takes the cost from the file,
+/// so it refuses anything above these: a hostile keystore could otherwise ask for gigabytes of memory or hours of work.
+pub const KEYSTORE_SCRYPT_N: u64 = 32768;
+pub const KEYSTORE_SCRYPT_R: u64 = 8;
+pub const KEYSTORE_SCRYPT_P: u64 = 1;
 fn keystore_key(password: &str, salt: &[u8], n: u64, r: u32, p: u32) -> Result<[u8; 32], &'static str> {
     if n < 2 || !n.is_power_of_two() { return Err("keystore is broken"); }
     let config = scrypt::Params::new(n.trailing_zeros() as u8, r, p, 32).map_err(|_| "keystore is broken")?;
@@ -120,18 +125,20 @@ pub fn write_keystore(mnemonic: &str, password: &str, count_: u32) -> Result<Val
     to_bytes_(mnemonic)?;
     let r = random32();
     let (salt, iv) = (&r[..16], &r[16..28]);
-    let cipher = Aes256Gcm::new_from_slice(&keystore_key(password, salt, 32768, 8, 1)?).map_err(|_| "cipher")?;
+    let cipher = Aes256Gcm::new_from_slice(&keystore_key(password, salt, KEYSTORE_SCRYPT_N, KEYSTORE_SCRYPT_R as u32, KEYSTORE_SCRYPT_P as u32)?).map_err(|_| "cipher")?;
     let c = cipher.encrypt(Nonce::from_slice(iv), mnemonic.as_bytes()).map_err(|_| "cipher")?;
     let (data, tag) = c.split_at(c.len() - 16);
     let t = seed(mnemonic, "");
-    Ok(json!({ "surum": 1, "ag": "JJ", "yol": "m/44'/19018'/N'/0'/0'", "kdf": { "ad": "scrypt", "N": 32768, "r": 8, "p": 1, "tuz": hex::encode(salt) },
+    Ok(json!({ "surum": 1, "ag": "JJ", "yol": "m/44'/19018'/N'/0'/0'", "kdf": { "ad": "scrypt", "N": KEYSTORE_SCRYPT_N, "r": KEYSTORE_SCRYPT_R, "p": KEYSTORE_SCRYPT_P, "tuz": hex::encode(salt) },
         "sifre": { "ad": "aes-256-gcm", "iv": hex::encode(iv), "veri": hex::encode(data), "etiket": hex::encode(tag) }, "adresler": (0..count_).map(|i| account(&t, i).address).collect::<Vec<_>>() }))
 }
 /// -> the 24 words; error if the password is wrong
 pub fn open_keystore(keystore: &Value, password: &str) -> Result<String, &'static str> {
     let b = |v: &Value| v.as_str().and_then(|x| hex::decode(x).ok()).ok_or("keystore is broken");
     let k = &keystore["kdf"];
-    let key = keystore_key(password, &b(&k["tuz"])?, k["N"].as_u64().ok_or("keystore is broken")?, k["r"].as_u64().ok_or("keystore is broken")? as u32, k["p"].as_u64().ok_or("keystore is broken")? as u32)?;
+    let (n, r, p) = (k["N"].as_u64().ok_or("keystore is broken")?, k["r"].as_u64().ok_or("keystore is broken")?, k["p"].as_u64().ok_or("keystore is broken")?);
+    if n > KEYSTORE_SCRYPT_N || r > KEYSTORE_SCRYPT_R || p > KEYSTORE_SCRYPT_P { return Err("keystore scrypt cost is above what the wallet writes (N 32768, r 8, p 1)"); }
+    let key = keystore_key(password, &b(&k["tuz"])?, n, r as u32, p as u32)?;
     let (iv, mut data) = (b(&keystore["sifre"]["iv"])?, b(&keystore["sifre"]["veri"])?);
     data.extend(b(&keystore["sifre"]["etiket"])?);
     if iv.len() != 12 { return Err("keystore is broken"); }
@@ -144,12 +151,28 @@ pub fn open_keystore(keystore: &Value, password: &str) -> Result<String, &'stati
 pub fn derive_mailbox(seed: &[u8], no: u32) -> (StaticSecret, String) {
     let g: [u8; 32] = hmac512(b"jj posta kutusu", &[seed, no.to_string().as_bytes()])[..32].try_into().unwrap();
     let secret = StaticSecret::from(g);
-    let open_ = format!("{}{}", SPKI_X, hex::encode(MailboxPublic::from(&secret).as_bytes()));
+    let open_ = mailbox_public_of(&secret);
     (secret, open_)
 }
 fn decode_mailbox_public(h: &str) -> Option<MailboxPublic> {
     let b: [u8; 32] = hex::decode(h.strip_prefix(SPKI_X)?).ok()?.try_into().ok()?;
     Some(MailboxPublic::from(b))
+}
+/// Lower-case hex only (what every wallet writes): one envelope has exactly one spelling, so a node or a reader that tells
+/// records apart by their text cannot be fed a re-spelled copy of the same envelope.
+fn canonical_hex(h: &str) -> Option<Vec<u8>> {
+    if h.len() % 2 != 0 || !h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) { return None; }
+    hex::decode(h).ok()
+}
+/// The envelope's fields in their only accepted form: gecici = X25519 SPKI prefix + 32 bytes, iv 12 bytes, etiket exactly 16 bytes
+/// (the icerik/etiket boundary is fixed), icerik any length; all lower-case hex. None if any field is missing or not in that form.
+fn envelope_fields(z: &Value) -> Option<(MailboxPublic, [u8; 12], Vec<u8>, [u8; 16])> {
+    let field = |name: &str| z[name].as_str().and_then(canonical_hex);
+    let g = z["gecici"].as_str()?;
+    let key: [u8; 32] = canonical_hex(g.strip_prefix(SPKI_X)?)?.try_into().ok()?;
+    let iv: [u8; 12] = field("iv")?.try_into().ok()?;
+    let tag: [u8; 16] = field("etiket")?.try_into().ok()?;
+    Some((MailboxPublic::from(key), iv, field("icerik")?, tag))
 }
 fn envelope_key(common: &[u8]) -> [u8; 32] {
     let mut o = [0u8; 32];
@@ -157,21 +180,28 @@ fn envelope_key(common: &[u8]) -> [u8; 32] {
     o
 }
 /// Encrypts text to the recipient's mailbox: { gecici, iv, etiket, icerik }. Only the mailbox owner can open it.
+/// Refuses a low-order mailbox key (RFC 7748 section 6.1): its shared secret is all zero and the envelope key would be public.
 pub fn seal_envelope(text: &str, mailbox_public: &str) -> Option<Value> {
     let (r1, r2) = (random32(), random32());
     let temporary = StaticSecret::from(r1);
     let common = temporary.diffie_hellman(&decode_mailbox_public(mailbox_public)?);
+    if !common.was_contributory() { return None; }
     let c = Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.encrypt(Nonce::from_slice(&r2[..12]), text.as_bytes()).ok()?;
     let (content, tag) = c.split_at(c.len() - 16);
     Some(json!({ "gecici": format!("{}{}", SPKI_X, hex::encode(MailboxPublic::from(&temporary).as_bytes())), "iv": hex::encode(&r2[..12]), "etiket": hex::encode(tag), "icerik": hex::encode(content) }))
 }
+/// Opens an envelope written by seal_envelope (or by the original JavaScript wallet: same format). Every field must be in its
+/// canonical form (envelope_fields) and the ephemeral key must not be of low order (all-zero shared secret).
 pub fn open_envelope(z: &Value, secret: &StaticSecret) -> Option<String> {
-    let b = |name: &str| z[name].as_str().and_then(|x| hex::decode(x).ok());
-    let common = secret.diffie_hellman(&decode_mailbox_public(z["gecici"].as_str()?)?);
-    let (iv, mut data) = (b("iv")?, b("icerik")?);
-    data.extend(b("etiket")?);
-    if iv.len() != 12 { return None; }
+    let (ephemeral, iv, mut data, tag) = envelope_fields(z)?;
+    let common = secret.diffie_hellman(&ephemeral);
+    if !common.was_contributory() { return None; }
+    data.extend_from_slice(&tag);
     String::from_utf8(Aes256Gcm::new_from_slice(&envelope_key(common.as_bytes())).ok()?.decrypt(Nonce::from_slice(&iv), data.as_ref()).ok()?).ok()
+}
+/// the 88-character public form of a mailbox secret (what derive_mailbox returns as its second value)
+pub fn mailbox_public_of(secret: &StaticSecret) -> String {
+    format!("{}{}", SPKI_X, hex::encode(MailboxPublic::from(secret).as_bytes()))
 }
 pub fn mail_tag(mailbox_public: &str) -> String {
     sha(&format!("jj-mail|{}", mailbox_public))[..24].to_string()
@@ -190,19 +220,30 @@ pub fn site_manifest(h: &Account, files: &[(String, Vec<u8>)], version: i64) -> 
     let body = json!({ "tur": "site", "sahip": h.address, "surum": version, "dosyalar": list }).to_string();
     json!({ "imza": h.sign_(body.as_bytes()), "govde": body })
 }
-/// Mail or message: carries the sender's signature inside; the node can read neither the content nor the sender
+/// Mail or message: carries the sender's signature inside; the node can read neither the content nor the sender.
+/// The signed inner record names the recipient's mailbox (`kime`), so a recipient cannot re-seal a signed mail to a third party
+/// and have it shown there as addressed to them ("surreptitious forwarding").
 pub fn write_mail(h: &Account, mailbox_public: &str, subject: &str, text: &str, time_: i64) -> Option<Value> {
-    let inner = json!({ "kimden": h.address, "konu": subject, "metin": text, "zaman": time_ }).to_string();
+    let to = format!("{}{}", SPKI_X, hex::encode(decode_mailbox_public(mailbox_public)?.as_bytes()));      // canonical form, as the recipient computes it
+    let inner = json!({ "kimden": h.address, "kime": to, "konu": subject, "metin": text, "zaman": time_ }).to_string();
     seal_envelope(&json!({ "ic": inner, "imza": h.sign_(inner.as_bytes()) }).to_string(), mailbox_public)
 }
-pub struct MailItem { pub sender: String, pub subject: String, pub text: String, pub time_: i64, pub sig_ok: bool }
+/// An opened mail or message.
+///   sig_ok : the sender's signature over the inner record holds, and the record does not name another recipient
+///   to_me  : the signed record names the opener's own mailbox. False for the older format without `kime` (written by older
+///            wallets): those still open and their signature still counts, but nothing proves they were addressed to this mailbox.
+pub struct MailItem { pub sender: String, pub subject: String, pub text: String, pub time_: i64, pub sig_ok: bool, pub to_me: bool }
 pub fn open_mail(envelope: &Value, secret: &StaticSecret) -> Option<MailItem> {
     let p: Value = serde_json::from_str(&open_envelope(envelope, secret)?).ok()?;
     let inner = p["ic"].as_str()?;
     let g: Value = serde_json::from_str(inner).ok()?;
     let sender = g["kimden"].as_str().unwrap_or("").to_string();
-    let sig_ok = is_address(&sender) && sig_valid(&sender, p["imza"].as_str().unwrap_or(""), inner.as_bytes());
-    Some(MailItem { sender, subject: g["konu"].as_str().unwrap_or("").to_string(), text: g["metin"].as_str().unwrap_or("").to_string(), time_: g["zaman"].as_i64().unwrap_or(0), sig_ok })
+    let signed = is_address(&sender) && sig_valid(&sender, p["imza"].as_str().unwrap_or(""), inner.as_bytes());
+    let (to_me, other_recipient) = match g.get("kime") {
+        None => (false, false),                                        // older format: recipient not named
+        Some(k) => { let me = k.as_str() == Some(mailbox_public_of(secret).as_str()); (me, !me) }
+    };
+    Some(MailItem { sender, subject: g["konu"].as_str().unwrap_or("").to_string(), text: g["metin"].as_str().unwrap_or("").to_string(), time_: g["zaman"].as_i64().unwrap_or(0), sig_ok: signed && !other_recipient, to_me: signed && to_me })
 }
 
 // ---------------------------------------------------------------- work stamp and transactions
