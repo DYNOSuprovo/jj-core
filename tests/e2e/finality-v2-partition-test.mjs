@@ -1,6 +1,7 @@
 // Finality v2 under partitions (ports 7743-7749): four member nodes A B C D (7743-7746) and three relay nodes X Y Z (7747-7749)
-// that do not mine and are not probed. Direct link A-B; X joins {A,B} and C, Y joins C and D, Z joins {A,B} and D. Discovery is
-// off (a long interval), so killing relays cuts the network:
+// that do not mine and are not probed. Direct link A-B; X joins {A,B} and C, Y joins C and D, Z joins {A,B} and D. Every node runs
+// with --discovery 0, so its peer list stays exactly --peers (the first discovery round would otherwise copy the relays' peer
+// lists within a second and connect the members directly), and killing relays cuts the network:
 //   2/2  {A,B} | {C,D}: kill X and Z (Y keeps C-D)          3/1  {A,B,C} | {D}: kill Y and Z (X keeps A,B-C)
 // Small test-chain values: E = 40, L = 40, K = 2, stateDepth 30, finalityV2Height 20, one block per second; partitions last
 // well under E blocks. Scenarios:
@@ -40,7 +41,7 @@ const start = (port) => {
   const relay = !MEMBERS.includes(port);
   const args = ['--port', String(port), '--name', 'p' + port, '--peers', PEERS[port].map(D).join(','), '--difficulty', '12', '--rate', '3000', '--prober', proberAddress,
     '--data', join(temp, 'd' + port), '--block-time', '1', '--finality-v2-height', String(H), '--finality-epoch-blocks', String(E),
-    '--finality-inactivity-blocks', String(E), '--finality-span-epochs', '2', '--state-depth', '30', '--discovery-interval', '100000'];
+    '--finality-inactivity-blocks', String(E), '--finality-span-epochs', '2', '--state-depth', '30', '--discovery', '0'];
   if (relay) args.push('--mine', '0'); else args.push('--reward', rewards.get(port));
   const p = spawn(NODE, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   p.stdout.on('data', (d) => outputs.set(port, (outputs.get(port) || '') + d)); p.stderr.on('data', (d) => outputs.set(port, (outputs.get(port) || '') + d));
@@ -50,6 +51,15 @@ const stop = async (ports) => { for (const p of ports) { processes.get(p)?.kill(
 const status = (ports) => Promise.all(ports.map((p) => get(D(p) + '/status')));
 const fin = (s) => s?.finalityV2?.final?.height ?? -1;
 const voteLog = (port) => { const f = join(temp, 'd' + port, 'oy-kaydi.jsonl'); return existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l).oy) : []; };
+/** precondition of a cut: no member of `a` lists a member of `b` as a peer (and back), and their tips diverge within seconds */
+const cutIsReal = async (name, a, b) => {
+  const lists = await Promise.all([...a, ...b].map((p) => get(D(p) + '/peers')));
+  const crossing = [...a, ...b].map((p, i) => [p, (lists[i] || []).filter((u) => (a.includes(p) ? b : a).map(D).includes(u))]).filter(([, l]) => l.length);
+  check(`${name}: precondition, no member lists a member of the other side as a peer`, lists.every(Boolean) && crossing.length === 0, JSON.stringify(crossing));
+  const apart = await until(async () => { const [x, y] = await Promise.all([get(D(a[0]) + '/tip'), get(D(b[0]) + '/tip')]); return !!(x && y && x.tepe !== y.tepe); }, 10);
+  check(`${name}: precondition, the two sides' tips diverge within 10 s`, apart);
+  return crossing.length === 0 && apart;
+};
 const parseVote = (text) => { const [, ht, t, hs, s] = text.split('|'); return { ht: +ht, t, hs: +hs, s }; };
 
 try {
@@ -62,8 +72,9 @@ try {
 
   // ---- 1. a 2/2 partition shorter than E
   await stop([X, Z]);
+  if (!await cutIsReal('2/2', [A, B], [C, Dd])) throw new Error('the 2/2 partition did not form; the partition checks would be meaningless');
   const cut = await status(MEMBERS), f0 = Math.max(...cut.map(fin)), h0 = cut.map((s) => s?.yukseklik ?? 0);
-  await sleep(22_000);
+  await sleep(18_000);
   const during = await status(MEMBERS);
   check(`2/2: blocks keep flowing on both sides (heights ${h0} -> ${during.map((s) => s?.yukseklik)})`, during.every((s, i) => (s?.yukseklik ?? 0) >= h0[i] + 8));
   check(`2/2: no side finalizes (final before ${f0}, during ${during.map(fin)})`, during.every((s) => fin(s) <= f0 + 1));
@@ -75,8 +86,9 @@ try {
 
   // ---- 2. a 3/1 partition
   await stop([Y, Z]);
+  if (!await cutIsReal('3/1', [A, B, C], [Dd])) throw new Error('the 3/1 partition did not form; the partition checks would be meaningless');
   const cut3 = await status(MEMBERS), f3 = Math.max(...cut3.map(fin));
-  await sleep(18_000);
+  await sleep(15_000);
   const during3 = await status(MEMBERS);
   check(`3/1: the side of three keeps finalizing (final ${f3} -> ${during3.slice(0, 3).map(fin)})`, during3.slice(0, 3).every((s) => fin(s) >= f3 + 5));
   check(`3/1: D alone does not (final ${fin(during3[3])})`, fin(during3[3]) <= f3 + 1);
