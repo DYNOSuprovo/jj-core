@@ -203,7 +203,10 @@ fn tag_must_be_exactly_16_bytes() {
 #[test]
 fn envelope_fields_must_be_canonical_lower_case_hex() {
     let b = person(2);
-    let z = wallet::seal_envelope("canonical", &b.mailbox).unwrap();
+    // a field made only of digits has no upper-case form; seal until every field has a letter (an unpadded short body is
+    // 18 hex characters, all digits about once in 5,000)
+    let z = (0..64).map(|_| wallet::seal_envelope("canonical", &b.mailbox).unwrap())
+        .find(|z| ["iv", "etiket", "icerik"].iter().all(|n| field(z, n).to_uppercase() != field(z, n))).unwrap();
     for name in ["iv", "etiket", "icerik"] {
         let upper = with(&z, name, json!(field(&z, name).to_uppercase()));
         assert_eq!(wallet::open_envelope(&upper, &b.secret), None, "upper-case {name} still opened");
