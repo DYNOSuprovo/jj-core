@@ -8,6 +8,7 @@ consensus rules, the node, the wallet and the end-to-end tests.
 
 - **Experimental.** There is no public network. A private chain run by the author exists and its history is intended to
   continue as the main network, which is why the data formats are frozen. It has only ever run on private machines.
+- A public test network is being prepared: [`docs/TESTNET.md`](docs/TESTNET.md). It does not run yet.
 - The code runs on Windows and Linux.
 - Some field names are Turkish, because the project started in Turkish and existing data
   is signed over those names. Each one is listed with its meaning in [`src/wire.rs`](src/wire.rs) and
