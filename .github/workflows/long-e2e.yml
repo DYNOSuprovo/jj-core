@@ -41,25 +41,19 @@ jobs:
         run: |
           set -euo pipefail
           tests="sim_sweep_large sim_bonded_sweep_large sim_sweep_span_rule_off"
-          cargo test --release --test finality_sim -- --ignored --exact --nocapture $tests 2>&1 | tee sweeps.log
+          # a failing sweep names the seed of a possible finality break; logs are public, so the output stays on the runner
+          cargo test --release --test finality_sim -- --ignored --exact --nocapture $tests > "$RUNNER_TEMP/sweeps.log" 2>&1 || { echo "::error::a simulator sweep failed. Run it privately on this commit; see docs/LONG-RUNS.md."; exit 1; }
           # a renamed test would be skipped in silence: all three must have run
-          grep -q "^test result: ok. 3 passed" sweeps.log || { echo "::error::expected 3 sweep tests to pass; was one renamed?"; exit 1; }
+          grep -q "^test result: ok. 3 passed" "$RUNNER_TEMP/sweeps.log" || { echo "::error::expected 3 sweep tests to pass; was one renamed?"; exit 1; }
 
       - name: Summary
         if: always()
         shell: bash
         run: |
           { echo "### Simulator sweeps"; echo '```'
-            grep -E "sweep: |span rule off: |^test result|panicked" sweeps.log || echo "no result lines, see the log"
+            grep -E "^test result" "$RUNNER_TEMP/sweeps.log" || echo "failed or not run"
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4.6.2
-        if: always()
-        with:
-          name: simulator-sweeps-log
-          path: sweeps.log
-          if-no-files-found: ignore
-          retention-days: 30
 
   long-partition:
     runs-on: ubuntu-24.04
@@ -91,21 +85,13 @@ jobs:
       - name: Partition longer than E (local nodes only, no outside network)
         shell: bash
         run: |
-          set -o pipefail
-          node tests/e2e/finality-v2-long-partition-test.mjs 2>&1 | tee long-partition.log
+          # on failure the test prints node logs; they stay on the runner (public logs), only the check names are shown
+          node tests/e2e/finality-v2-long-partition-test.mjs > "$RUNNER_TEMP/long-partition.log" 2>&1 || { echo "::error::the long partition test failed. Reproduce it privately; see docs/LONG-RUNS.md."; exit 1; }
 
       - name: Summary
         if: always()
         shell: bash
         run: |
           { echo "### Partition longer than E"; echo '```'
-            grep -E "^  (ok|FAIL) |^[0-9]+ ok, " long-partition.log || echo "no result lines, see the log"
+            grep -E "^[0-9]+ ok, " "$RUNNER_TEMP/long-partition.log" || echo "failed or not run"
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@v4.6.2
-        if: always()
-        with:
-          name: long-partition-log
-          path: long-partition.log
-          if-no-files-found: ignore
-          retention-days: 30

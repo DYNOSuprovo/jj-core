@@ -88,7 +88,13 @@ jobs:
           [[ "$MINUTES" =~ ^[0-9]{1,2}$ ]] && (( 10#$MINUTES >= 1 && 10#$MINUTES <= 40 )) || { echo "::error::minutes must be 1 to 40"; exit 1; }
           mkdir -p "fuzz/corpus/$TARGET"
           echo "corpus before: $(find "fuzz/corpus/$TARGET" -type f | wc -l) inputs"
-          cargo +nightly fuzz run "$TARGET" -- -max_total_time=$(( 10#$MINUTES * 60 )) -timeout=60 -rss_limit_mb=2048 -print_final_stats=1
+          # logs of a public repository are public, and libFuzzer prints the crashing input: its output stays on the runner, and the
+          # job only says that the target failed. Reproduce privately (docs/LONG-RUNS.md).
+          if ! cargo +nightly fuzz run "$TARGET" -- -max_total_time=$(( 10#$MINUTES * 60 )) -timeout=60 -rss_limit_mb=2048 -print_final_stats=1 > "$RUNNER_TEMP/fuzz.log" 2>&1; then
+            echo "::error::$TARGET failed (a crash, a hang or the memory limit). Reproduce it privately; see docs/LONG-RUNS.md."
+            exit 1
+          fi
+          grep -E "^stat::(number_of_executed_units|average_exec_per_sec)" "$RUNNER_TEMP/fuzz.log" || true
 
       - name: Summary
         if: ${{ !cancelled() }}
@@ -106,12 +112,3 @@ jobs:
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Upload crash inputs
-        if: failure()
-        uses: actions/upload-artifact@v4.6.2
-        with:
-          name: fuzz-crash-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
-          if-no-files-found: ignore
-          retention-days: 90
