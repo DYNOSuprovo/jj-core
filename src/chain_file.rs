@@ -1,0 +1,182 @@
+//! Files that must be whole after a crash: the chain file (replaced when another chain is adopted, checked at every start), and the stored
+//! CONFLICTING FINALITY halt.
+//! A new version is written beside the old one, fsynced, and renamed over it, so the name always leads to one complete version.
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+fn beside(path: &Path) -> PathBuf { let mut n = path.file_name().unwrap_or_default().to_os_string(); n.push(".new"); path.with_file_name(n) }
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> io::Result<()> { File::open(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?.sync_all() }
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) -> io::Result<()> { Ok(()) }
+
+/// The next version of a file, not in force until `commit`. Dropped without it: removed.
+pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf }
+impl NewFile {
+    pub fn create(path: &Path) -> io::Result<NewFile> {
+        let next = beside(path);
+        Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next })
+    }
+    pub fn line(&mut self, v: &Value) -> io::Result<()> { writeln!(self.out.as_mut().expect("not committed"), "{}", v) }
+    /// everything on disk; the old version is still the one in force
+    pub fn finish(&mut self) -> io::Result<()> { let o = self.out.as_mut().expect("not committed"); o.flush()?; o.get_ref().sync_all() }
+    /// puts the new version in force in one step
+    pub fn commit(mut self) -> io::Result<()> {
+        self.finish()?;
+        self.out = None;                                                      // closed before the rename (Windows)
+        fs::rename(&self.next, &self.path)?;
+        sync_dir(&self.path)
+    }
+}
+impl Drop for NewFile { fn drop(&mut self) { if self.out.take().is_some() { let _ = fs::remove_file(&self.next); } } }
+
+// ---------------------------------------------------------------- the chain file at start
+
+/// how many cut-off ends are kept beside the chain file (the oldest go first)
+pub const TORN_KEPT: usize = 5;
+/// What `check` found, and did, when the node may start
+#[derive(Clone, Debug, PartialEq)]
+pub enum Checked {
+    Fine,
+    /// the last block was whole, only its line end was missing: added
+    Ended,
+    /// the last line was not whole (the process or the machine stopped while it was written): cut off at `offset`, its bytes are in `kept`
+    Cut { offset: u64, bytes: usize, kept: PathBuf },
+}
+/// Damage that the node must not pass over: where it is, and what is wrong. The file is as it was.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Damage { pub path: PathBuf, pub line: usize, pub offset: u64, pub why: String }
+impl std::fmt::Display for Damage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CHAIN FILE DAMAGED: {} at byte {} (line {}): {}. The blocks before it are whole; everything after it would be lost without a word. To go on: jjnet repair-chain --data \"{}\" (keeps the part before the damage, puts the damaged file aside under another name, deletes nothing; the missing blocks come back from peers), or restore a backup",
+            self.path.display(), self.offset, self.line, self.why, self.path.parent().unwrap_or(Path::new(".")).display())
+    }
+}
+/// (line number from 1, offset, what is wrong) of the first bad line, whether another line follows it, and whether the last line has its end
+type Scan = (Option<(usize, u64, String)>, bool, bool);
+fn scan(path: &Path) -> io::Result<Scan> {
+    let mut f = BufReader::new(File::open(path)?);
+    let (mut offset, mut n, mut line, mut bad, mut ended): (u64, usize, Vec<u8>, Option<(usize, u64, String)>, bool) = (0, 0, Vec::new(), None, true);
+    loop {
+        line.clear();
+        let len = f.read_until(b'\n', &mut line)?;
+        if len == 0 { return Ok((bad, false, ended)); }
+        n += 1;
+        ended = line.ends_with(b"\n");
+        if line.iter().any(|c| !c.is_ascii_whitespace()) {
+            if bad.is_some() { return Ok((bad, true, ended)); }
+            let why = match std::str::from_utf8(&line) {
+                Err(e) => Some(format!("a byte that is not UTF-8 at byte {}", offset + e.valid_up_to() as u64)),
+                Ok(t) => match serde_json::from_str::<Value>(t) { Ok(Value::Object(_)) => None, Ok(_) => Some("a line that is not a block".into()), Err(e) => Some(format!("a line that is not whole JSON ({})", e)) },
+            };
+            if let Some(w) = why { bad = Some((n, offset, w)); }
+        }
+        offset += len as u64;
+    }
+}
+/// a name beside `path` that is not taken: path.<what>, path.<what>-2, ...
+fn free_name(path: &Path, what: &str) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    (1..).map(|i| path.with_file_name(if i == 1 { format!("{}.{}", name, what) } else { format!("{}.{}-{}", name, what, i) })).find(|p| !p.exists()).unwrap()
+}
+/// Before the chain file is read: removes a new version that never came into force, then looks at every line. Damage in the LAST line is what a crash
+/// leaves: it is cut off and its bytes are kept. Damage anywhere else is an error, and nothing is changed.
+pub fn check(path: &Path) -> Result<Checked, Damage> {
+    let io_error = |e: io::Error| Damage { path: path.to_path_buf(), line: 0, offset: 0, why: format!("it cannot be read or repaired ({})", e) };
+    match fs::remove_file(beside(path)) { Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_error(e)), _ => {} }
+    if !path.exists() { return Ok(Checked::Fine); }
+    let (bad, more, ended) = scan(path).map_err(io_error)?;
+    match bad {
+        Some((line, offset, why)) if more => Err(Damage { path: path.to_path_buf(), line, offset, why }),
+        Some((_, offset, _)) => (|| {
+            let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+            let mut torn = Vec::new();
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_to_end(&mut torn)?;
+            let kept = free_name(path, &format!("torn-{}", offset));
+            let mut k = File::create(&kept)?;
+            k.write_all(&torn)?;
+            k.sync_all()?;
+            f.set_len(offset)?;                                               // only now: the bytes are safe
+            f.sync_all()?;
+            forget_old_ends(path, &kept);
+            Ok(Checked::Cut { offset, bytes: torn.len(), kept })
+        })().map_err(io_error),
+        None if !ended => (|| { let mut f = OpenOptions::new().append(true).open(path)?; f.write_all(b"\n")?; f.sync_all()?; Ok(Checked::Ended) })().map_err(io_error),
+        None => Ok(Checked::Fine),
+    }
+}
+fn forget_old_ends(path: &Path, newest: &Path) {
+    let start = format!("{}.torn-", path.file_name().unwrap_or_default().to_string_lossy());
+    let mut l: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))).into_iter().flatten().flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&start) && e.path() != newest)
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+    l.sort();
+    for (_, p) in l.iter().take((l.len() + 1).saturating_sub(TORN_KEPT)) { let _ = fs::remove_file(p); }
+}
+/// `jjnet repair-chain`: the part before the first damage becomes the chain file, the damaged file stays beside it under another name. The chain
+/// file's own name leads to a whole file at every moment. Returns what was done.
+pub fn recover(path: &Path) -> Result<String, String> {
+    let fail = |e: io::Error| format!("{}: {}", path.display(), e);
+    let (bad, _, _) = scan(path).map_err(fail)?;
+    let Some((line, offset, why)) = bad else { return Ok(format!("{} is not damaged, nothing was changed", path.display())) };
+    let aside = free_name(path, "damaged");
+    // a second name for the same file where the file system can do that, a copy otherwise
+    if fs::hard_link(path, &aside).is_err() { fs::copy(path, &aside).and_then(|_| File::open(&aside)?.sync_all()).map_err(fail)?; }
+    (|| {
+        let mut new = NewFile::create(path)?;
+        io::copy(&mut File::open(path)?.take(offset), new.out.as_mut().expect("just created"))?;
+        new.commit()
+    })().map_err(fail)?;
+    Ok(format!("{}: {} at byte {}. Lines 1 to {} are kept; the damaged file is now {}. Start the node again: it fetches the missing blocks from its peers", path.display(), why, offset, line - 1, aside.display()))
+}
+
+// ---------------------------------------------------------------- the stored halt (data directory, finality-halt.json)
+
+/// A verified CONFLICTING FINALITY halt. It stays in force over restarts until the operator decides with --finality-checkpoint; after that the
+/// file keeps the decision, so that the other branch does not halt the node again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Halt { pub reason: String, pub fork: i64, pub time: i64, pub resolved: Option<String> }
+/// What the node does with a stored halt
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stored {
+    None,
+    /// still halted, for this reason
+    Halted(String),
+    /// decided: only chains with this block are followed
+    Resolved(String),
+}
+impl Halt {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut f = NewFile::create(path)?;
+        f.line(&json!({ "reason": self.reason, "fork": self.fork, "time": self.time, "resolved": self.resolved }))?;
+        f.commit()
+    }
+    fn parse(text: &str) -> Option<Halt> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let resolved = match &v["resolved"] { Value::Null => None, x => Some(x.as_str()?.to_string()) };
+        Some(Halt { reason: v["reason"].as_str()?.into(), fork: v["fork"].as_i64()?, time: v["time"].as_i64()?, resolved })
+    }
+    /// Ok(None): no halt stored. Err: there is a file that cannot be read; the node must stay halted.
+    pub fn load(path: &Path) -> Result<Option<Halt>, String> {
+        match fs::read_to_string(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{} cannot be read: {}", path.display(), e)),
+            Ok(t) => Halt::parse(&t).map(Some).ok_or_else(|| format!("{} is broken", path.display())),
+        }
+    }
+    /// The state of a stored halt on the loaded chain. `checkpoint`: --finality-checkpoint. `on_chain`: the height of a block on the chain of
+    /// our tip (None: not there). A checkpoint decides only if it lies above the fork, because both branches contain every block below.
+    pub fn state(&self, checkpoint: Option<&str>, on_chain: impl Fn(&str) -> Option<i64>) -> Stored {
+        if let Some(c) = checkpoint {
+            return match on_chain(c) {
+                Some(h) if h > self.fork => Stored::Resolved(c.to_string()),
+                Some(h) => Stored::Halted(format!("{} (the checkpoint at height {} does not decide: the branches fork at {}; name a block above it)", self.reason, h, self.fork)),
+                None => Stored::Halted(format!("{} (the checkpoint block is not on this node's chain yet)", self.reason)),
+            };
+        }
+        match &self.resolved { Some(c) => Stored::Resolved(c.clone()), None => Stored::Halted(self.reason.clone()) }
+    }
+}

@@ -762,7 +762,10 @@ is S counts from H.
 | `finalityMinMembers` | 3 | members | 1 to 1000 | `finalityV2Height` | A smaller set counts as empty (no supermajority). |
 | `finalityActivityPerBlock` | 16 | records per block | 0 to 1000 | `finalityV2Height` | Activity votes of candidates per block: about 7.5 KB, far more slots than candidates need. |
 
-**Conflicting finals** (`finality::judge_conflict`; node behaviour, not a block validity rule). A node that has verified two branches with
+**Conflicting finals** (`finality::resolve_conflicts`; node behaviour, not a block validity rule). **A node never revisits a final older than W;
+conflicts within W are judged by the halt rule.** W = 2E, the time evidence has to reach a bond. A final is older than W when the block that
+decided it lies more than W blocks below the node's tip, or is older than W block times by the node's clock. A branch that forks below such a
+final is refused (`settled`), block by block and as a whole, with a warning and without a halt. Within W a node that has verified two branches with
 conflicting finals judges each by its lowest final above the fork, and by nothing after it:
 
 | ours | the other | the node |
@@ -774,7 +777,20 @@ conflicting finals judges each by its lowest final above the fork, and by nothin
 
 An ignored branch is remembered by the block that decided its lowest final above the fork (at most 1000, in memory). Blocks on it are
 refused with `ignored-branch` before any validation and are neither passed on nor served, and a peer from which the node fetched one is
-removed until a restart. Evidence (at most one per voter) from both branches' blocks is submitted in every case.
+removed until a restart. Evidence (at most one per voter) from both branches' blocks is submitted in every case that is judged. A refused branch is
+not read, so its blocks give no evidence; votes the node saw before, or gets by `POST /vote`, still do.
+
+Within W the judgement does not depend on when a node looks. At W it does: clocks, tips and the moment a node sees the branch differ, so of two
+honest nodes one can halt (`finalityV2.halted`, CONFLICTING FINALITY in the log) and the other refuse the branch (a warning, `finalityV2.unverifiedFinals`).
+The price of the limit: two sides that both finalized through RECOVERY and meet later than W stay split, with a warning. `--finality-checkpoint` is the
+way around the limit. A halt is stored in `finality-halt.json` and stays in force over restarts until the checkpoint is on the node's chain, above the fork.
+
+**Deep resync** (`src/resync.rs`; only with finality v2). Started by a peer's claimed final that this node cannot verify, or by a `--finality-checkpoint`
+that is not stored. Only over Noise; peers of `--peers` first, then chosen, then announced ones. `GET /blocks/<hash>` gives a run of blocks from that one
+downward, highest first: at most 500 blocks and about 4 MB, at least one. Limits per attempt: 20,000 blocks, 256 MB, 2 hours (ten times that for a checkpoint).
+After an attempt without a result the identity is asked again after 10 minutes, doubled each time, at most a day. Order: links and heights, then form, time,
+required work and proof of work of all blocks, then the state at the fork (the node's own stored blocks replayed) and full validation, then the claim. Refused if
+the fork, or the node's own highest final, is older than W, unless a checkpoint orders it.
 
 Bonded membership (rules key `bondHeight`; see "Bonded membership" above). When the key is set, the rules are refused unless
 `finalityV2Height` <= `bondHeight` and, from `bondHeight` on, `bondUnbondBlocks` >= 4 x `finalityEpochBlocks` and

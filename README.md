@@ -66,7 +66,8 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   slashing evidence (`POST /vote`, `/evidence`). `/status` has a `finalityV2` part; `/confirmed` reports the highest "kilit"
   block, and `/confirmed?h=<height>` the lock mark of one block (`open`, `kilit` or `recovery`). On CONFLICTING FINALITY the
   node stops mining and signing and says so in its log and `/status`; the operator picks the chain to follow and restarts with
-  `--finality-checkpoint <a block hash on it>`.
+  `--finality-checkpoint <a block hash on it, above the fork>`. The halt is stored in `finality-halt.json` and stays in force over restarts until
+  such a block is on the node's chain; the decision is stored there too, so the option is needed only once.
 - Switching a running network to finality v2: pick a block S that is already on the chain and will not be reorganized, and at which the
   nodes that should be members are scored (`puan.mesaj` at least 0.6, 3 or more of them). Give every operator a `rules.json` with
   `"finalityV2Start": { "height": S, "hash": "<hash of block S>" }`, and a FUTURE
@@ -120,14 +121,22 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   block E below the tip, unless it contains that final block, has a higher final, and none of its finals above ours is
   RECOVERY. Use the flag only as a deliberate operator decision, for example to follow a
   chain chosen after a CONFLICTING FINALITY halt; it applies to that node only and is not a consensus rule.
-- **A running node does not load a fork deeper than `stateDepth`** (300 blocks by default, always less than E): sync stops there and
-  older states are gone. So after a longer partition the side that did not finalize does NOT follow the other side on its own,
-  although the depth rule would allow it, and two sides that both finalized (through RECOVERY) stay split without a
-  CONFLICTING FINALITY halt; `--allow-deep-reorg` and `--finality-checkpoint` do not load the missing blocks either. What a node does is
-  warn, when a peer claims a final block that conflicts with its own, or one above it while its own final stands still: in the log and in
-  `/status` (`peerWarnings`, and `finalityV2.unverifiedFinals` with the peer's address and identity). A claim is not proof, and it
-  stops nothing. Find out from operators you trust which chain is right. To follow the other one, stop the node, move `zincir.jsonl` out
-  of the data directory (keep everything else, above all `kimlik.json` and `oy-kaydi.jsonl`) and start it with `--peers` on that chain.
+- **After a long partition.** Block by block a node follows forks down to `stateDepth` (300 blocks by default). When a peer claims a final block that
+  conflicts with the node's own, or one above it while its own final stands still, the node warns, naming the peer (log, `/status` `peerWarnings`
+  and `finalityV2.unverifiedFinals`). A claim is not proof and stops nothing. It then loads that peer's chain as a whole beside its work (a
+  deep resync, `DEEP RESYNC` in the log, `finalityV2.resync` in `/status`), only over the encrypted channel, one at a time. Meanwhile it mines,
+  votes, syncs and serves as always; it needs memory for a second copy of the chain, and about the processor time of a restart. If everything verifies,
+  the usual rules decide: the node follows the other chain (and replaces its chain file in one step), ignores it, or stops with CONFLICTING
+  FINALITY. A peer whose chain or claim does not verify is dropped.
+- **The limit W.** A node never revisits a final older than W (2 epochs, about a day); conflicts within W are judged by the rule above. A branch that
+  forks below an older final is refused with a warning, without a halt, and a node whose own last final is older than W does not follow another chain
+  by itself. So two sides that both finalized (through RECOVERY) and meet again later than W stay split, with a warning. Near the limit one node may halt
+  and another only warn, because their clocks and the moment they see the branch differ. In all these cases find out from operators you trust which chain is
+  right, and restart the nodes on the other one with `--finality-checkpoint <a block hash on the right chain, above the fork>`: the node then loads
+  that chain from a peer that has it, also when it is older than W, and keeps the decision.
+- **Chain file.** A last line that was cut off by a crash is removed at the next start, with a warning, and kept beside the file as
+  `zincir.jsonl.torn-<offset>`. Damage anywhere else stops the start, naming the place; `jjnet repair-chain --data <dir>` keeps the part before it and puts the
+  damaged file aside. A data directory with a chain but without `rules.json` does not start either.
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
   Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's
   own `/bridge` page), and a page of another origin cannot read `/status` and `/confirmed`. A tool that sends such a header must leave it

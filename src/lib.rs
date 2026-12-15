@@ -20,4 +20,6 @@ pub mod finality;
 pub mod votelog;
 pub mod final_claims;
 pub mod early_sigs;
+pub mod resync;
+pub mod chain_file;
 pub mod bond;
