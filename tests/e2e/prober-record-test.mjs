@@ -59,7 +59,9 @@ try {
   const reached = await until(async () => ((await get(u(A) + '/status'))?.yukseklik ?? 0) >= H + 60, 300);
   check(`the chain goes on 60 blocks above H = ${H}`, reached);
   prober.kill();
-  await sleep(6000);          // what waits in the queues enters a block
+  // what waits in the queues enters a block: three more blocks, however long they take
+  const stopped = (await get(u(A) + '/status'))?.yukseklik ?? 0;
+  await until(async () => ((await get(u(A) + '/status'))?.yukseklik ?? 0) >= stopped + 3, 60);
   const chain = await get(u(A) + '/chain') ?? [];
   const txs = chain.flatMap((b) => b.txler.filter((t) => t.gon === address).map((t) => ({ height: b.yukseklik, t })));
   const single = txs.filter((x) => x.t.tur === 'deneme'), records = txs.filter((x) => x.t.tur === 'denemeler');
