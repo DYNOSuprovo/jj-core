@@ -1,0 +1,21 @@
+# Once a day, as the node's user; the node goes on meanwhile
+[Unit]
+Description=Backup of the JJ test network node
+
+[Service]
+Type=oneshot
+User=jj-testnet
+Group=jj-testnet
+ExecStart=/opt/jj-testnet/bin/backup.sh
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/backups/jj-testnet
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+LogNamespace=jj-testnet

@@ -1,0 +1,32 @@
+# Settings of one machine of the test network. Copy to /etc/jj-testnet/node.conf (setup.sh does it) and fill in. No secrets belong here.
+# KEY=VALUE, no quotes, no spaces around "=", no comments behind a value. After a change: sudo systemctl restart jj-testnet
+
+# node: a node with an open port (seed or finality member). prober: only a prober, no node, no open port except SSH
+ROLE=node
+
+# Name and rules of the network, both from the announcement. Compare the hash in two places
+NETWORK=
+RULES_HASH=
+
+# node only. Name in its own log and status; the address other nodes use: a public IPv4 address or a host name; the one open port
+NODE_NAME=
+PUBLIC_HOST=
+PUBLIC_PORT=7821
+# Nodes of other machines, comma-separated: http://host:port. Best with the identity in front (address=, `adres` in its /status):
+# <identity>@http://host:port. Empty on the very first node
+PEERS=
+# More addresses to try when there are too few peers. They are NOT in the rules file: changing a key there would split the network
+SEEDS=
+# Mining: threads (0: none) and at most this many hashes per second in total. One thread keeps one processor busy
+MINING_THREADS=1
+MINING_RATE=3000
+
+# prober only: the public addresses of all nodes to test, comma-separated, and the seconds between two rounds. Every result is a
+# transaction in every node's memory and on every disk (docs/TESTNET.md, "What a server needs"). 300 until finality v2 is active, so that a
+# dead node stops counting after 25 minutes; 900 after that
+PROBE_NODES=
+PROBE_INTERVAL=300
+
+# The port of SSH on this machine, and from where it may be reached: addresses or networks, comma-separated. Empty: from everywhere
+SSH_PORT=22
+SSH_FROM=
