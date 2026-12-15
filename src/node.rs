@@ -798,8 +798,18 @@ impl Node {
         self.vote_log.quarantine().map_or(Value::Null, |(why, height)| json!({ "identity": self.identity.address, "why": why, "waitsForJustified": height }))
     }
     fn vote_warning(&self) -> Value {
+        if !self.finality_on { return "this node does not vote: --finality 0".into(); }
+        if self.halted.is_some() { return "this node does not vote: halted after conflicting finals".into(); }
+        if self.vote_log.is_broken() { return format!("this node does not vote: {}", self.vote_log.text()).into(); }
         if self.catching_up { return "no finality votes until the chain has a recent block".into(); }
-        if !self.vote_quarantine() { return Value::Null; }
+        if !self.vote_quarantine() {
+            let f = match self.z.finality_v2_tip() { Some(f) => f, None => return self.z.config.finality_v2_height.map_or(Value::Null, |h| format!("finality v2 starts at height {}", h).into()) };
+            let rules = fin::Rules::at(&self.z.config, self.height() + 1);
+            let set = f.epoch_set_for(&self.z, &fin::Checkpoint::new(self.height(), &self.z.tip), &rules);
+            let (me, out) = (&self.identity.address, f.branch.excluded());
+            let candidate = fin::candidates(self.z.state(), &self.z.config).contains(me) && !out.contains(me);
+            return crate::votelog::no_count_reason(set.contains(me), candidate, set.len(), rules.min_members).map_or(Value::Null, |x| x.into());
+        }
         if self.vote_log.is_waiting() { return match self.sync_gate.peers() { 0 => "no peer has answered yet".into(), 1 => "only one peer has answered; waiting up to 10 minutes for a second".into(), _ => Value::Null }; }
         if self.vote_log.text().contains(crate::votelog::SINGLE_PEER) { crate::votelog::SINGLE_PEER.into() } else { Value::Null }
     }

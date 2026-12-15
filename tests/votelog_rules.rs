@@ -227,3 +227,25 @@ fn strangers_cannot_push_out_the_votes_of_voters_that_matter() {
     m.add(&vote("member_new", link(1, 2)), &only);
     assert!(m.of("member7").count() == 1 && m.of("member_new").count() == 1 && m.of("member8").count() == 0);
 }
+
+/// Planned restart of every member, first to switch finality on at a future height, then while voting: nobody is quarantined.
+#[test]
+fn a_planned_restart_of_all_members_quarantines_nobody() {
+    for i in 0..4 {
+        let d = Dir::new(&format!("planned{}", i));
+        // the identity is made under rules without v2 (the node does not open its vote log there); at tip 60 the rules get H = 75
+        mark_new_identity(&d, ME).unwrap();
+        let (mut l, say) = VoteLog::open(Some(&d), ME, "0", false);
+        assert!(say.is_empty() && l.may_vote_from(0));
+        for t in 75..=90 { assert_eq!(l.at_tip(t, true, 40), AtTip::Go); assert!(l.append(&[link(t - 1, t)])); }
+        // all stopped for a long time, so the chain did not go on: nothing to do with the old tip, votes from the next block
+        let (mut l, say) = VoteLog::open(Some(&d), ME, "0", false);
+        assert_eq!((say.len(), l.at_tip(90, false, 40), l.at_tip(91, true, 40)), (0, AtTip::CatchingUp, AtTip::Go));
+        assert!(l.may_vote_from(89) && l.quarantine().is_none());
+    }
+    // identities from a version without the marker: quarantined, but nothing is withheld if H is more than 2E + 1 above the tip at the restart
+    let d = Dir::new("planned-old");
+    let mut l = open(&d);
+    l.synced(60, 0, 40, false);
+    assert!(l.may_vote_from(141) && !l.may_vote_from(140), "H - 1 = 141 is the first source");
+}

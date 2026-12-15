@@ -129,6 +129,19 @@ pub struct VoteLog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AtTip { Go, CatchingUp, Restored(String) }
 
+/// Why no vote of this node counts although nothing is withheld (for /status): the epoch set at the tip is too small to justify
+/// anything, or the node is not in it. `set`: its size; `min`: `finalityMinMembers`. None: the node is a member of a set that counts.
+pub fn no_count_reason(member: bool, candidate: bool, set: usize, min: usize) -> Option<String> {
+    let me = match (member, candidate) {
+        (true, _) => "",
+        (false, true) => "this node is a candidate, not in the epoch set: its votes are activity records and do not count yet",
+        (false, false) => "this node does not vote: it is neither in the epoch set nor a candidate (probe score below 0.6, no locked bond once bonds are required, or excluded)",
+    };
+    if set >= min { return if me.is_empty() { None } else { Some(me.into()) }; }
+    let small = format!("finality cannot advance: the epoch set has {} members, finalityMinMembers is {}; it changes only at an epoch's start (the first set is the candidates at the start block)", set, min);
+    Some(if me.is_empty() { small } else { format!("{}; {}", small, me) })
+}
+
 fn next_hash(hash: &str, l: &Link) -> String { sha(&format!("{}|{}", hash, l.text())) }
 /// replaces a file through a temporary one, both fsynced
 fn replace(path: &Path, text: &str) -> std::io::Result<()> {

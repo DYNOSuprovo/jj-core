@@ -67,14 +67,16 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   withholds every finality vote (also the activity votes of a candidate) until it is safe: it syncs, asks its peers for its own
   votes (`GET /votes-of?voter=<address>`), and votes again only from a justified block more than 2E (`finalityEpochBlocks`)
   above everything it has seen. That is 2E blocks or more, about a day with the default values; a quiet member leaves the set for
-  inactivity meanwhile and comes back by voting. `/status` (`finalityV2.voteLog`, `voteQuarantine`) and the log say so.
+  inactivity meanwhile and comes back by voting. `/status` (`finalityV2.voteLog`, `voteQuarantine`) and the log say so;
+  `voteWarning` names every other reason why a node's votes do not count (not a candidate, epoch set too small, halted).
   - It notices by `vote-log-marker.json`, which is written after every vote and is never in a backup. Do not copy that file. A
     disk image or a copy of the whole directory carries it along: delete the marker after restoring one. If you forget, the node
     still notices when the chain is more than 2E above the tip noted in the marker; a younger image looks like a log that simply
     went on. A node that was only switched off for longer than 2E is quarantined too; it had left the set for inactivity anyway.
   - An identity made by the node itself starts with an empty marker and votes at once. Any other identity without a marker is
-    quarantined, also a node updated from a version without it: update at least 2E blocks before `finalityV2Height`, and stay
-    connected to a peer, then nothing is withheld.
+    quarantined, also a node updated from a version without it: start it with
+    `finalityV2Height` in its rules at least 2E + 2 blocks before that height, with peers connected, then nothing is withheld. With
+    a closer height ALL such members would be quarantined together and finality could not start without `--finality-vote-now`.
   - It waits for the answers of two peers; with only one it goes on after 10 minutes, with a warning in `/status` (`voteWarning`).
   - Not covered: a forgotten vote that is in no block here and that no answering peer has, on a fork more than 2E above
     everything seen.
