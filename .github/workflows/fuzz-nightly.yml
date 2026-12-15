@@ -1,0 +1,117 @@
+# Coverage-guided fuzzing of every target in fuzz/, every night (docs/LONG-RUNS.md).
+# Estimated runner minutes per run: about 250 (10 targets, each 20 minutes of fuzzing and about 5 of setup), about 55 minutes of wall
+# time with 5 jobs at once. Limit per job: 60 minutes.
+name: Fuzz nightly
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Fuzzing time per target, in minutes (1 to 40)"
+        default: "20"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_FUZZ_VERSION: "0.13.2"
+
+jobs:
+  # the matrix is read from fuzz/fuzz_targets, so a new target is fuzzed without a change here
+  targets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - id: list
+        shell: bash
+        run: |
+          set -euo pipefail
+          list=$(basename -s .rs fuzz/fuzz_targets/*.rs | jq -R . | jq -cs .)
+          echo "$list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.list) }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Nightly Rust
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustc +nightly --version
+
+      - id: tool
+        uses: actions/cache@v4.2.0
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ env.CARGO_FUZZ_VERSION }}
+
+      - name: cargo-fuzz
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo +nightly install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      # caches cannot be overwritten: every run saves under its own key and the next one restores the newest
+      - name: Restore the corpus
+        uses: actions/cache/restore@v4.2.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Build
+        run: cargo +nightly fuzz build "$TARGET"
+
+      - name: Fuzz (a crash, a hang over 60 s or more than 2 GB of memory fails the job)
+        shell: bash
+        env:
+          MINUTES: ${{ inputs.minutes || '20' }}
+        run: |
+          set -euo pipefail
+          [[ "$MINUTES" =~ ^[0-9]{1,2}$ ]] && (( 10#$MINUTES >= 1 && 10#$MINUTES <= 40 )) || { echo "::error::minutes must be 1 to 40"; exit 1; }
+          mkdir -p "fuzz/corpus/$TARGET"
+          echo "corpus before: $(find "fuzz/corpus/$TARGET" -type f | wc -l) inputs"
+          cargo +nightly fuzz run "$TARGET" -- -max_total_time=$(( 10#$MINUTES * 60 )) -timeout=60 -rss_limit_mb=2048 -print_final_stats=1
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p "fuzz/corpus/$TARGET" "fuzz/artifacts/$TARGET"
+          corpus=$(find "fuzz/corpus/$TARGET" -type f | wc -l)
+          crashes=$(find "fuzz/artifacts/$TARGET" -type f | wc -l)
+          echo "**$TARGET**: $crashes crash inputs, corpus $corpus inputs" >> "$GITHUB_STEP_SUMMARY"
+
+      # also after a crash: the inputs found so far stay useful
+      - name: Save the corpus
+        if: ${{ !cancelled() && hashFiles(format('fuzz/corpus/{0}/**', matrix.target)) != '' }}
+        uses: actions/cache/save@v4.2.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 90

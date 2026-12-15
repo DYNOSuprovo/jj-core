@@ -99,6 +99,11 @@ node tests/e2e/node-test.mjs        # and the other suites in tests/e2e
   `kural.json` or `rules.json`. Without it, those checks are reported as skipped.
 - The bridge suites can also query real networks with `--live`.
 
+### Long runs
+
+Fuzzing, mutation testing and the long finality checks run on a schedule on GitHub Actions: see
+[`docs/LONG-RUNS.md`](docs/LONG-RUNS.md) for the times, how to start one and where the results are.
+
 ## License
 
 Apache License 2.0, see [`LICENSE`](LICENSE). RandomX in `third_party/RandomX` is by tevador and others and keeps its own

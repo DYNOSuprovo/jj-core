@@ -1,0 +1,111 @@
+# Long finality checks, every night (docs/LONG-RUNS.md): the large simulator sweeps and a partition longer than one epoch on real nodes.
+# Estimated runner minutes per run: about 15 to 20 (sweeps about 5, partition e2e about 12, builds included). Job limits: 45 and 40.
+name: Long e2e
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: long-e2e
+  cancel-in-progress: false
+
+jobs:
+  simulator-sweeps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      # the cache written by ci.yml on main (same path and key); read only
+      - uses: actions/cache/restore@v4.2.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'build.rs') }}
+
+      - name: Ignored sweeps of tests/finality_sim.rs, by name
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests="sim_sweep_large sim_bonded_sweep_large sim_sweep_span_rule_off"
+          cargo test --release --test finality_sim -- --ignored --exact --nocapture $tests 2>&1 | tee sweeps.log
+          # a renamed test would be skipped in silence: all three must have run
+          grep -q "^test result: ok. 3 passed" sweeps.log || { echo "::error::expected 3 sweep tests to pass; was one renamed?"; exit 1; }
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Simulator sweeps"; echo '```'
+            grep -E "sweep: |span rule off: |^test result|panicked" sweeps.log || echo "no result lines, see the log"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4.6.2
+        if: always()
+        with:
+          name: simulator-sweeps-log
+          path: sweeps.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+  long-partition:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - uses: actions/setup-node@v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - uses: actions/cache/restore@v4.2.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'build.rs') }}
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Partition longer than E (local nodes only, no outside network)
+        shell: bash
+        run: |
+          set -o pipefail
+          node tests/e2e/finality-v2-long-partition-test.mjs 2>&1 | tee long-partition.log
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          { echo "### Partition longer than E"; echo '```'
+            grep -E "^  (ok|FAIL) |^[0-9]+ ok, " long-partition.log || echo "no result lines, see the log"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4.6.2
+        if: always()
+        with:
+          name: long-partition-log
+          path: long-partition.log
+          if-no-files-found: ignore
+          retention-days: 30

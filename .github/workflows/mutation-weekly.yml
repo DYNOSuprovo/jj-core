@@ -1,0 +1,142 @@
+# Mutation testing of src/chain.rs and src/finality.rs with the Rust tests, every week (docs/LONG-RUNS.md).
+# cargo-mutants changes one expression at a time and runs the tests; a change no test notices is a "survivor". Survivors are a report, not
+# a failure; the job fails only if the tool or the unchanged tests fail.
+# Estimated runner minutes per run: about 250 (6 shards of about 40 minutes each), about 45 minutes of wall time. Both files have roughly
+# 1700 mutants (an estimate), about 20 hours for all of them, so one run takes 6 of 48 shards; the group (0 to 7) follows the week number
+# and 8 weeks cover everything. Limits per shard: 80 minutes of testing, 100 for the job.
+name: Mutation weekly
+
+on:
+  schedule:
+    - cron: "23 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      group:
+        description: "Group of 6 shards to run, 0 to 7 (empty: this week's)"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-weekly
+  cancel-in-progress: false
+
+env:
+  CARGO_MUTANTS_VERSION: "27.1.0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        shell: bash
+        env:
+          GROUP: ${{ inputs.group }}
+        run: |
+          set -euo pipefail
+          group="${GROUP:-$(( $(date -u +%s) / 604800 % 8 ))}"
+          [[ "$group" =~ ^[0-7]$ ]] || { echo "::error::group must be 0 to 7"; exit 1; }
+          shards=$(seq $(( group * 6 )) $(( group * 6 + 5 )) | jq -cs .)
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "Group $group of 0 to 7: shards $shards of 48" >> "$GITHUB_STEP_SUMMARY"
+
+  mutants:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+      # the release profile as in ci.yml, but quicker to rebuild for every mutant
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - id: tool
+        uses: actions/cache@v4.2.0
+        with:
+          path: ~/.cargo/bin/cargo-mutants
+          key: cargo-mutants-${{ runner.os }}-${{ env.CARGO_MUTANTS_VERSION }}
+
+      - name: cargo-mutants
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-mutants --version "$CARGO_MUTANTS_VERSION" --locked
+
+      - name: Mutants
+        shell: bash
+        run: |
+          code=0
+          timeout --signal=INT --kill-after=60 80m cargo mutants --file src/chain.rs --file src/finality.rs --shard "$SHARD/48" --sharding round-robin \
+            --profile release --timeout-multiplier 3 --minimum-test-timeout 60 --output out || code=$?
+          # 0: all caught, 2: survivors, 3: some mutants timed out, 124 / 137: the shard's time limit
+          case $code in
+            0|2|3) ;;
+            124|137) echo "::warning::shard $SHARD reached its 80 minute limit; its result is incomplete" ;;
+            *) echo "::error::cargo-mutants failed with exit code $code"; exit "$code" ;;
+          esac
+          # at the limit too, the unchanged tests must have passed and some mutants must have been tested
+          tested=$(cat out/mutants.out/{caught,missed,timeout,unviable}.txt 2>/dev/null | wc -l || true)
+          [ "$tested" -gt 0 ] || { echo "::error::no mutant was tested"; exit 1; }
+          [ "$code" -lt 124 ] || echo "incomplete" > out/mutants.out/incomplete.txt
+
+      - uses: actions/upload-artifact@v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: |
+            out/mutants.out/*.txt
+            out/mutants.out/outcomes.json
+            out/mutants.out/diff
+            out/mutants.out/log/baseline.log
+          if-no-files-found: ignore
+          retention-days: 90
+
+  report:
+    needs: mutants
+    if: ${{ !cancelled() && needs.mutants.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          pattern: mutants-shard-*
+          path: shards
+
+      - name: Summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p shards
+          all() { find shards -name "$1.txt" -exec cat {} + | sort; }
+          all missed > survived-mutants.txt
+          n=$(wc -l < survived-mutants.txt)
+          { echo "### Mutation testing of src/chain.rs and src/finality.rs"
+            echo
+            echo "| survived | caught | timed out | did not compile | shards cut short |"
+            echo "|---|---|---|---|---|"
+            echo "| $n | $(all caught | wc -l) | $(all timeout | wc -l) | $(all unviable | wc -l) | $(all incomplete | wc -l) |"
+            echo
+            echo "Survivors (first 200; the whole list is the artifact survived-mutants):"
+            echo '```'
+            sed -n 1,200p survived-mutants.txt
+            echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: survived-mutants
+          path: survived-mutants.txt
+          retention-days: 90

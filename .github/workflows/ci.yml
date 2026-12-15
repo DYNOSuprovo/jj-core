@@ -41,7 +41,7 @@ jobs:
 
       - name: Known defects (expected to fail until fixed; does not fail the build)
         continue-on-error: true
-        run: cargo test --release --no-fail-fast -- --ignored
+        run: cargo test --release --no-fail-fast -- --ignored --skip sweep
 
       - name: End-to-end suites (local nodes only, no outside network)
         run: |
