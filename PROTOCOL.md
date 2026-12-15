@@ -495,6 +495,11 @@ Rules keys that are not consensus parameters:
 |---|---|
 | `p2pEncryption` | default node-to-node transport mode (`off`, `prefer`, `require`); written as `require` by a new network |
 
+`minFee` (100000 units, 0.001 JJ, if the key is missing) is a minimum for the sender, and wallets read it from a node's `/rules`.
+That answer is not proven, so a wallet should not sign any fee it names. The wallet in this repository pays up to 10 times the standard
+minimum (`wallet_cli::FEE_CAP`, 1000000 units, 0.01 JJ) without asking. Above that the user has to accept the fee. This is a wallet
+setting, not a consensus rule: a network may set a higher `minFee`.
+
 ### Where a node's rules come from
 
 The rules decide what is valid, so **they reach a node through a release or through a file the operator puts in place, never

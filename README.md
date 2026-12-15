@@ -22,6 +22,7 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | `src/chain.rs` | Consensus rules: transactions, blocks, rewards, difficulty, RandomX proof of work, finality. |
 | `src/node.rs` | The node: storage, sync, block and tx relay, finality votes, mining, sites, mail, names, HTTP API, site gateway. |
 | `src/wallet.rs`, `src/wallet_cli.rs` | Keystore (24 words, scrypt + AES-256-GCM), key derivation, encrypted envelopes, the wallet commands. |
+| `src/hidden_input.rs` | Turns the terminal echo off while a secret is typed. |
 | `src/services.rs` | Sites, mailboxes, files, work stamps. |
 | `src/bridge.rs` | Reads names on other networks (ENS, Base, Kaia, Unstoppable Domains, Solana Name Service) that their owners bound to JJ. |
 | `src/prober.rs` | Probes nodes for the services they claim to provide and writes the results to the chain. |
@@ -139,7 +140,17 @@ jjnet help
 ```
 
 The keystore is kept in `JJ/cuzdan.json` under the user's home folder, or under `JJ_DATA` if that is set. The password and
-the 24 words are never accepted on the command line.
+the 24 words are never accepted on the command line. They are not shown while you type them at a terminal; if a terminal cannot hide
+them, the wallet says so first.
+
+**Fees.** `send`, `name-register` (its commitment), `name-transfer`, `bond`, `unbond` and payments requested by a page pay a network
+fee. The wallet reads the minimum from its node, and a dishonest node could name any amount. So the wallet pays up to 0.01 JJ (10 times
+the standard minimum) without asking. Above that it shows the fee and pays only if you type `yes`. Without a terminal it refuses and
+sends nothing, unless `--fee <JJ>` covers the amount. `--fee` works with all these commands. A `--fee` below the minimum is raised to
+the minimum with a note, and above 0.01 JJ only after the same question.
+
+**Remote nodes.** With `--node http://<another machine>` the wallet warns on stderr: over plain HTTP the node's answers, including the
+fee, can be read and changed on the way. Prefer a node on the same computer, or an encrypted tunnel.
 
 ## Tests
 
