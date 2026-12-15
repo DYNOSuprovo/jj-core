@@ -244,6 +244,27 @@ mod tests {
         fn mailbox(n: i64) -> Value { json!({ "t": "later-kind", "n": n }) }
     }
 
+    /// The same for messages (`zarflar.jsonl`), whose file is cleaned at every start that finds something to take out.
+    #[test]
+    fn a_wrong_clock_takes_no_message_out_of_the_file() {
+        let d = Dir::new("clock-messages");
+        let file = d.0.join("zarflar.jsonl");
+        let text = || std::fs::read_to_string(&file).unwrap();
+        let line = |n: u64, age: i64| format!("{}\n", json!({ "e": TAGS[0], "z": envelope(n, 50), "t": local_time() - age, "d": n }));
+        let (long_gone, of_this_week, fresh) = (line(1, 30 * DAY), line(2, 9 * DAY), line(3, DAY));
+        std::fs::write(&file, format!("{long_gone}{of_this_week}{fresh}")).unwrap();
+        let start = |age: i64| { let mut n = d.node(age); n.load_envelopes(); n };
+        let mut n = start(5 * DAY);                                           // the chain says it is 5 days earlier: 25, 4 and -4 days old
+        assert_eq!(text(), format!("{of_this_week}{fresh}"), "only what has expired by both clocks is gone");
+        let served: Value = serde_json::from_slice(&n.request("GET", &format!("/envelope/{}", TAGS[0]), b"").body).unwrap();
+        assert_eq!((n.envelope_count(), served.as_array().unwrap().len(), n.envelope_seen.len()), (1, 1, 1), "expired by this computer's clock: in the file, but not served");
+        std::fs::hard_link(&file, d.0.join("second-name")).unwrap();
+        start(5 * DAY).add("zarflar.jsonl", &json!({ "e": "x" }));
+        assert!(std::fs::read_to_string(d.0.join("second-name")).unwrap().ends_with("{\"e\":\"x\"}\n"), "nothing to take out: the file is not written again");
+        assert_eq!(start(0).envelope_count(), 1);
+        assert_eq!(text(), fresh, "once the chain is there the rest goes");
+    }
+
     /// Two nodes' worth of rewriting for nothing: the second start finds nothing to do, and a little waste is left alone.
     #[test]
     fn it_rewrites_only_when_it_is_worth_it() {

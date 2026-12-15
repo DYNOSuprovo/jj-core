@@ -1303,14 +1303,22 @@ impl Node {
         }
         Ok(())
     }
-    /// Reads the message envelopes (`zarflar.jsonl`) back from disk and drops the expired ones from the file.
+    /// Whether mail or a message from `time_` may leave its file: expired after `life` ms by this computer's clock and by the newest block's time too.
+    /// A clock that is far ahead hides records, but must not delete them. Without a block time nothing may go.
+    fn expired_for_good(&self, time_: i64, life: i64) -> bool {
+        self.z.blocks.get(&self.z.tip).and_then(|b| b.time_).unwrap_or(0).min(local_time()).saturating_sub(time_) >= life
+    }
+    /// Reads the message envelopes (`zarflar.jsonl`) back from disk and drops the expired ones from the file (`expired_for_good`).
     fn load_envelopes(&mut self) {
         let text = self.stored_records("zarflar.jsonl");
         let (now_, mut remaining) = (local_time(), String::new());
         for line_ in text.lines() {
             let x: Value = match serde_json::from_str(line_) { Ok(x) => x, Err(_) => continue };
             let time_ = x["t"].as_i64().unwrap_or(0);
-            if now_.saturating_sub(time_) >= WEEK { continue; }
+            if now_.saturating_sub(time_) >= WEEK {
+                if !self.expired_for_good(time_, WEEK) { remaining.push_str(line_); remaining.push('\n'); }
+                continue;
+            }
             let tag = x["e"].as_str().unwrap_or("").to_string();
             let env_key = envelope_key(&tag, &x["z"]);
             let who = short_id(&env_key);
@@ -1330,8 +1338,6 @@ impl Node {
     /// Reads the service records (`hizmet.jsonl`) back from disk, and takes out of the file what is no longer needed, if that is worth it (service_file.rs).
     fn load_services(&mut self, text: &str) {
         let now_ = local_time();
-        // Mail leaves the file only if it has expired by the newest block's time too: a clock that is far ahead hides mail, but must not delete it.
-        let sure = self.z.blocks.get(&self.z.tip).and_then(|b| b.time_).unwrap_or(0).min(now_);
         let mut cleaning = service_file::Cleaning::default();
         let field = |manifest: &Value, name: &str| manifest["govde"].as_str().and_then(|g| serde_json::from_str::<Value>(g).ok()).and_then(|g| g[name].as_str().map(String::from)).unwrap_or_default();
         let mut ahead: BTreeMap<u64, (String, usize)> = BTreeMap::new();          // mail stored with a time in the future (earlier versions took it as sent): id -> tag, line
@@ -1359,7 +1365,7 @@ impl Node {
                     let identity = envelope_key(tag, &k["zarf"]);
                     if cleaning.is_gone(n, &identity) { continue; }
                     let (who, expired) = (short_id(&identity), now_.saturating_sub(time_) >= MONTH);
-                    let for_good = expired && sure.saturating_sub(time_) >= MONTH;
+                    let for_good = expired && self.expired_for_good(time_, MONTH);
                     if ahead.contains_key(&who) {          // the same mail again, with the corrected time written below at an earlier start: that one counts
                         if time_ > now_ { continue; }
                         let first = ahead.remove(&who).map(|(_, n)| n);
@@ -3219,17 +3225,17 @@ mod tests {
         let linked = |name: &str, text: &str| { std::fs::write(dir.join(name), text).unwrap(); std::fs::hard_link(dir.join(name), dir.join(format!("{name}.old"))).unwrap(); };
         let (mut d, m, b) = node_with_members(4);
         d.data = Some(dir.clone());
-        let expired = format!("{}\n", json!({ "e": "a", "z": {}, "t": 1 }));
-        linked("zarflar.jsonl", &expired);
+        let twice = format!("{0}\n{0}\n", envelope_line(1));
+        linked("zarflar.jsonl", &twice);
         linked("kilit.json", "earlier");
         d.load_envelopes();
-        assert_eq!(std::fs::read_to_string(dir.join("zarflar.jsonl")).unwrap(), "", "the expired envelope is gone from the file");
+        assert_eq!(std::fs::read_to_string(dir.join("zarflar.jsonl")).unwrap(), twice[..twice.len() / 2], "the envelope that was there twice is there once");
         let h = b["hash"].as_str().unwrap().to_string();
         assert_eq!(d.block_arrived(&b, None, false), None);
         for x in &m { post(&mut d, "/finality", sig_body(x, &h)); }
         assert!(std::fs::read_to_string(dir.join("kilit.json")).unwrap().contains(&h));
         let old = ["zarflar.jsonl.old", "kilit.json.old"].map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
-        assert_eq!(old, [expired, "earlier".to_string()]);
+        assert_eq!(old, [twice, "earlier".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// loads both record files of `dir`: (envelopes, mails, node)

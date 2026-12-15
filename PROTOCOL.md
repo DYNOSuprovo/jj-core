@@ -744,6 +744,7 @@ Node behaviour only; no consensus effect.
 - **Expired mail** is remembered by its identity for good. The stamp of a mail has no time in it, so a copy sent again later, by a peer or anyone
   else, would otherwise count as new. `hizmet.jsonl` keeps the whole mail until it has expired by the node's clock and by the time of its newest
   block, and after the next cleaning only the identity. On a chain without block times expired mail stays in the file.
+  Expired messages leave `zarflar.jsonl` at a start under the same two conditions, and no identity is kept.
 
 ## Balance of one address
 
