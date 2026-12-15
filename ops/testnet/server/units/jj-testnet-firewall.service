@@ -1,0 +1,16 @@
+# Loads /etc/jj-testnet/firewall.nft at boot. Enabled only by `setup.sh firewall-keep`, after a login under the new rules worked
+[Unit]
+Description=Firewall of the JJ test network machine
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/jj-testnet/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/jj-testnet/firewall.nft
+
+[Install]
+WantedBy=multi-user.target

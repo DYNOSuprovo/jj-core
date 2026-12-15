@@ -1,0 +1,47 @@
+# Installed by setup.sh when ROLE=prober. One prober per machine, with a key of its own
+[Unit]
+Description=JJ test network prober
+After=network-online.target time-sync.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=jj-testnet
+Group=jj-testnet
+EnvironmentFile=/etc/jj-testnet/node.conf
+ExecStart=/opt/jj-testnet/current/jjnet prober --nodes ${PROBE_NODES} --key /var/lib/jj-testnet/deneyici.json --interval ${PROBE_INTERVAL}
+Restart=always
+RestartSec=10
+MemoryMax=512M
+TasksMax=64
+LimitCORE=0
+UMask=0077
+StateDirectory=jj-testnet
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+LogNamespace=jj-testnet
+
+[Install]
+WantedBy=multi-user.target

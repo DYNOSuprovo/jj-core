@@ -1,0 +1,268 @@
+# The public test network: runbook
+
+For the maintainer and the people who run its machines. **It does not run yet.** This file and [`ops/testnet`](../ops/testnet) are the
+preparation. For people who only want to take part: [`TESTNET-JOIN.md`](TESTNET-JOIN.md).
+
+- Its coins have no value, now or later. The network can be reset at any time; then everything on it is gone.
+- It is a network of its own, with its own name. Nothing of it can be used on another network, and nothing is carried over.
+- Every rule is active from block 1, except finality v2 and bonds. Finality v2 comes when at least 5 members are scored, bonds after that.
+- Each node and each prober gets a machine that does nothing else. `setup.sh` refuses a machine on which something else listens.
+
+| File in `ops/testnet` | For |
+|---|---|
+| `rules.mjs` | makes the rules file, checks it with the real program, later adds finality v2 and bonds. The reason for every value is in it |
+| `server/node.conf.example` | the settings of one machine |
+| `server/setup.sh` | user, directories, services, firewall |
+| `server/update.sh`, `restore.sh`, `drill.sh` | update with a way back, restore a backup, cut a node off for a drill |
+| `server/backup.sh`, `server/units/` | the daily backup and the systemd units |
+| `watch.py` | table and alarms from `/status`; also the health check on the server |
+
+The scripts that change a machine print every command, can be run again, and have `--dry-run`, which needs no root. The node, the prober, the
+backup and the health check run as the user `jj-testnet`, without a shell or any privilege.
+
+## What one server can show, and what it cannot
+
+| Machines | Shows | Does not show |
+|---|---|---|
+| 1 node | the rules load, blocks are mined, others can join and sync, the public port holds, restart, backup, update | any finality: the program needs 3 scored members. No partition, no loss of a machine. If it is off, the network is off |
+| 1 node + 2 or 3 probers | scores, the middle of three columns | the same. **With only one prober running, nobody gets a score:** the two silent ones count as 0.5, below the threshold |
+| 3 nodes + probers | finality before v2 | finality with one machine down: all 3 must sign |
+| 5 nodes of 3 operators + probers | finality v2, bonds, one lost member, partitions | that strangers behave like this |
+
+Several nodes on one machine count as several members for the program, but they fail together. Do not count them here. Seeds and probers belong
+on separate machines, better with separate operators and providers. A prober opens no port, so it can run behind a home connection.
+
+**All three probers are run by the project at first. That gives no independence** ([`PROBERS.md`](PROBERS.md)). The announcement must say so.
+
+## Who does what
+
+| Who | Does |
+|---|---|
+| Maintainer | program and hashes, rules file, announcement, steps of finality v2 and bonds, decision to reset |
+| Node operator | one machine: setup, updates within the announced time, backups, answers when called |
+| Prober operator | one machine with one prober key; adds new nodes to its list |
+
+Every operator gives the others a way to be reached that does not depend on the network.
+
+## Phase 1: start
+
+1. **Maintainer: program.** Use a signed release if there is one. There is none yet, so build one commit twice on Ubuntu 24.04 with
+   `scripts/repro-build.sh --commit <hash> --out out` and pass the file and its SHA-256 to the operators by different ways. All machines get
+   the same file. (It needs glibc 2.39: Ubuntu 24.04, Debian 13 or newer.)
+2. **Each machine: prepare.** A new machine with SSH by key only, and nothing else on it. Switch password logins off, install the system's
+   security updates and turn on automatic ones, check that the clock is synchronized. `git clone` the repository there (not a copy from a
+   Windows checkout: its line endings break the scripts). Copy `ops/testnet/server/node.conf.example` to `node.conf` and fill it in.
+   `bash ops/testnet/server/setup.sh check node.conf` says whether the machine fits.
+3. **Prober operators: keys.** With `ROLE=prober`, `sudo bash ops/testnet/server/setup.sh install node.conf --program <jjnet> --sha256 <hash>` makes
+   the key on that machine and shows its address. Write the key file (`/var/lib/jj-testnet/deneyici.json`) down offline. Only the address leaves the machine.
+4. **Maintainer: rules.**
+   ```
+   node ops/testnet/rules.mjs make --network <name> --probers <address>,<address>,<address> --out rules.json
+   node ops/testnet/rules.mjs check rules.json --program <jjnet>
+   ```
+   The second command starts the real program with the file and shows the rules hash that it reports. Publish file and hash in two places that do
+   not depend on each other. From here on the file is not edited: any change of a key without a height splits the network. Addresses of
+   seeds are therefore not in it but in `node.conf`.
+5. **First node.** `NETWORK` and `RULES_HASH` in `node.conf`, `PEERS` empty, `MINING_THREADS=1`. Then, on that machine:
+   ```
+   sudo bash ops/testnet/server/setup.sh --dry-run install node.conf --program <jjnet> --sha256 <hash> --rules rules.json
+   sudo bash ops/testnet/server/setup.sh install node.conf --program <jjnet> --sha256 <hash> --rules rules.json
+   sudo bash ops/testnet/server/setup.sh firewall          # then log in a second time
+   sudo bash ops/testnet/server/setup.sh firewall-keep
+   sudo bash ops/testnet/server/setup.sh start
+   ```
+   The firewall removes itself after 5 minutes if `firewall-keep` does not follow, so a mistake does not lock you out. If the provider has a
+   firewall of its own, open the same two ports there.
+6. **From another machine:** `curl http://<host>:7821/tip` answers; ports 7801 and 7811 do not. `POST /pay` on 7821 answers 403.
+7. **The other nodes,** one after the other. `PEERS` holds the line that `start` printed on the nodes before (`<identity>@http://<host>:<port>`):
+   the identity in front protects the first contact. Then add the new nodes to `PEERS` of the first one. At least two machines of two operators mine.
+8. **Probers.** `PROBE_NODES` lists every node with an open port, the same list on all three. Then `setup.sh firewall`, `firewall-keep`, `start`.
+   A node reaches the threshold after three good rounds, 45 minutes with the default interval.
+9. **Watch** from a machine outside (see "Monitoring") for two days before the announcement.
+10. **Announce:** name, rules hash, addresses with identities, the hash of the program, the link to `TESTNET-JOIN.md`, the two sentences in bold
+    above about probers, that coins are worthless and the network may be reset. In the same change correct the places that say there is no public network: `README.md`,
+    `THREAT_MODEL.md`, `PROTOCOL.md`.
+
+**New nodes of other people:** they can sync and mine without asking. To be scored, and so to become a finality member, a node needs an open port
+and must be in the list of at least two probers. Its operator sends the address; the prober operators change `PROBE_NODES` and restart the
+prober. One prober can have 100 results waiting, about 25 nodes per round. Beyond that the program needs a change first.
+
+## Phase 2: finality v2
+
+Follow [`UPGRADING.md`](UPGRADING.md), "Activating finality v2"; the order matters. When phase 1 has met its criteria and at least 5 members run by at
+least 3 operators are scored:
+
+1. Every known node runs the same release. Compare versions in the table of `watch.py`, and ask each operator for the commit.
+2. `node ops/testnet/rules.mjs pin rules.json --node http://127.0.0.1:7801 --out rules-v2.json` (on a node, or through an SSH tunnel). It takes the newest
+   final block as S and sets H four days ahead. It refuses with fewer than 5 scored members. It lists them: ask who runs each one.
+3. `rules.mjs check`, then publish file and hash as before.
+4. Every operator: `sudo bash ops/testnet/server/update.sh to --rules rules-v2.json --rules-hash <hash>`, one node at a time, all of them more
+   than 1440 blocks (a day) before H. Joining people need the new file too; without it they are on a chain of their own from H on.
+5. A day before H, `watch.py` with all nodes: one rules hash, no node that withholds its votes. If one is missing, publish a file with a later H.
+6. After H: the first voted final, then new finals all the time.
+
+## Phase 3: bonds
+
+After the criteria of phase 2. `node ops/testnet/rules.mjs bonds rules-v2.json --node http://127.0.0.1:7801 --out rules-bonds.json` sets `bondHeight` two days
+ahead and refuses while finality does not work normally. Install as in phase 2. The bond is 10 JJ. Scored nodes receive half of every block
+reward, so a member earns that soon if its rewards go to its own identity (`setup.sh` leaves it so). Each operator, on the server:
+
+```
+sudo -u jj-testnet /opt/jj-testnet/current/jjnet bond --identity /var/lib/jj-testnet/node/kimlik.json
+```
+
+Scores alone still decide for two epochs (a day) after `bondHeight`. After that the bond is needed as soon as three candidates have one, and after 8 epochs
+in any case. Have all members bonded within the first day.
+
+## When it is a success
+
+Proposed values; the maintainer confirms them before the start. Each phase begins with a clean count. Anything that needs a change of the code
+is fixed first, and the count of that phase starts again.
+
+| Phase | Criteria | What it lets the main network do |
+|---|---|---|
+| 1 | 14 days in a row with blocks, no reset. At least 5 nodes of 3 operators, 3 probers. The newest final block never more than 30 blocks back, planned drills aside. One chain. Three people outside the project joined with `TESTNET-JOIN.md` alone. Drills 1 to 4 and 8 passed | shows that a stranger can join, and that updates and restores work |
+| 2 | 30 days with finality v2, each epoch with a normal final (not RECOVERY), planned drills aside; no halt that nobody can explain. Drills 2 to 7 passed. The activation was done by this runbook, without help from its author | the steps for activating finality v2 have been done once on a real network |
+| 3 | 30 days with bonds. At least 5 members of 3 operators bonded. One member left with `unbond` and got its bond back; one new identity bonded and became a member. No honest member was slashed | bonds work in practice. It does **not** show that they are safe on the main network, where coins have to be spread first |
+| All | every fault found is closed or written down with a decision; no open report of a serious weakness; memory and disk grew as calculated below | |
+
+What it can never show: how the network behaves when its coins are worth attacking, an outside audit, a second implementation, probers that are independent.
+
+## Monitoring
+
+```
+python3 ops/testnet/watch.py http://<host>:7821 http://<host>:7821 ...
+```
+
+from any machine with Python 3: a table of all nodes, then the alarms. Exit code 1 means an alarm, 2 that no node answered. On a node the same program
+runs every 5 minutes (`journalctl --namespace=jj-testnet -u jj-testnet-health`) and also looks at disk and memory. If the node does not answer three times
+it is restarted; a node that is still reading its chain is left alone.
+
+**Nobody is told.** There is no outside service here, and a server that is down cannot report itself. Someone has to run the command, or a machine
+outside runs it on a schedule and reacts to the exit code. Decide who looks, and how often, before the start.
+
+| What | Warning | Alarm | First thing to look at |
+|---|---|---|---|
+| No answer | | at once | the machine, then the log |
+| Newest block | 15 min | 30 min | do the miners run? `clockWarning`? |
+| Behind the highest node | 3 blocks | 10 blocks | peers, log |
+| Blocks without a new final | 30 | 360 (half an epoch) | which members are down, do the probers run? |
+| Peers | fewer than 3 | none | firewall, `PEERS` |
+| Clock correction | 5 s | 60 s, or `clockWarning` | `timedatectl` |
+| Free disk | 25 % | 10 % | see "What a server needs" |
+| Memory of the limit | 70 % | 85 % | the same |
+| Message score | below 0.70 | | the prober's log |
+| Versions | more than one | | who has not updated; a peer's version is only its claim |
+| Rules hashes of your nodes | | more than one | wrong only if it was not announced |
+| Same block 6 below the tip | | two chains | partition; compare with other operators |
+| `halted`, RECOVERY, `voteQuarantine`, `ignoredBranches`, `unverifiedFinals`, `diskWarnings` | | any | README.md, UPGRADING.md |
+
+Logs: `journalctl --namespace=jj-testnet -u jj-testnet`. They are kept for at most 30 days or 300 MB and contain addresses of peers.
+
+## Backup, update, restore
+
+- **Backup:** daily, 7 days, in `/var/backups/jj-testnet`, on the same disk. Once a week, and before each phase, copy the newest one away:
+  `ssh <server> 'sudo tar -C /var/backups/jj-testnet -cz <date>' > <date>.tgz`. It holds the node's identity and transport key: store it encrypted. Check it
+  with `scripts/recovery-drill.mjs check <directory>`.
+- **Update:** `update.sh to --program <jjnet> --sha256 <hash>`. It compares the checksum (and the signature, if given), makes a backup, changes, starts,
+  and goes back by itself if the node does not come back right. One node at a time. The system's own updates are separate: after a restart of the machine the node starts by itself.
+- **Back:** `update.sh rollback`. Refused when a rule of the new file is already in force, because the old rules are another chain from there.
+- **Restore:** `restore.sh <backup directory>`. Read UPGRADING.md, "Restoring a member node", first. With a bond, use a new identity instead.
+
+## Faucet
+
+The node has a test faucet, `POST /pay` with `--faucet 1`. **It is not fit for the public, and it stays off.** The services here do not turn it on, and the
+public port refuses `/pay` in any case. What is missing:
+
+- The caller chooses the amount. One request can take everything the node has.
+- No limit per address, per person or per day, and no list of who got what.
+- It pays from the node's identity. That key signs the finality votes and holds the bond.
+- It puts its payments into the queue without the limits that other transactions meet there.
+- Pages cannot use it: it refuses requests from browsers, rightly.
+
+A public faucet would be a separate small program with its own wallet, which it refills by hand: a fixed amount, one payment per address and per
+network range and day, a daily total, a work stamp or another brake, a log, an off switch. Until somebody writes one, people mine (one thread is
+enough) or ask, and the maintainer sends a few JJ with `jjnet send`.
+
+## Reset
+
+**Reasons:** a fault in the consensus rules that needs other rules from block 1; a split nobody can repair; someone with far more hash power
+makes it useless. A full disk or one bad node is no reason.
+
+1. Announce it with date and reason, 7 days ahead if the network still works.
+2. Keep the last state for the record: the rules file and one copy of `zincir.jsonl`.
+3. **New name,** for example the next number. The root of a chain depends only on the name: with the old name, old blocks would fit on the new chain.
+4. `rules.mjs make` and `check` with the new name. Prober keys can stay.
+5. On each node: `sudo systemctl disable --now jj-testnet.service jj-testnet-health.timer jj-testnet-backup.timer`, then
+   `sudo mv /var/lib/jj-testnet/node /var/lib/jj-testnet/node.<old name>` and `sudo mv /etc/jj-testnet/previous /etc/jj-testnet/previous.<old name>` (if it is there).
+   Change `NETWORK`, `RULES_HASH` and `PEERS` in `node.conf`, and continue with phase 1, step 5. Identities are new as well. If the program changes too, remove the link `/opt/jj-testnet/current` first.
+6. Change the list of the probers and restart them. Delete the old directories once nobody needs them.
+
+## Drills
+
+Announce each one, except the first. Write down: start and end (time and height), what the table showed, what was not as described here. One drill at a time,
+and the next only when finals come normally again. Drills 3 to 5 need at least 5 members.
+
+| # | Drill | How | Passed when |
+|---|---|---|---|
+| 1 | Crash | `sudo systemctl kill -s KILL jj-testnet`; then a hard restart of the machine | the node is back by itself with the same identity and catches up |
+| 2 | Restore | `restore.sh` with yesterday's backup on one member | it catches up. With finality v2: the others go on finalizing, `voteQuarantine` ends after about a day, it votes again |
+| 3 | One member lost | stop one node for more than 1440 blocks (a day) | finals go on; with finality v2 it leaves the set and returns by voting after the start. The first server must have its turn |
+| 4 | Partition, short | `drill.sh cut 120` on one node | the others go on. The cut node mines alone or stands still, follows the others within minutes after the end; one chain |
+| 5 | Partition, long (finality v2) | `drill.sh cut 480` on one node: longer than the 300 blocks a node can go back step by step, shorter than a day | it loads the other chain as a whole (`DEEP RESYNC` in its log), no halt |
+| 6 | Upgrade | all nodes to another program, one after the other; `rollback` on one; `update.sh` with a wrong checksum on another | finals go on, the rollback works, the wrong file is refused |
+| 7 | Halt and checkpoint | **not on this network:** it needs members that break the rules, or two long partitions at once. Run `node tests/e2e/finality-v2-resync-test.mjs` on a computer. Then play it with the operators: "your node says HALTED": who compares which block hash, over which channel, who decides, what exactly is typed | each operator finds the steps in THREAT_MODEL.md, "When a node halts", without help, and nobody just restarts |
+| 8 | Probers | stop one prober for a day; then replace one key with `proberSchedule` and a height some days ahead (PROBERS.md) | no score jumps, no member lost |
+
+Two of five members down, or a cut between two and three, stops finality v2: 4 of 5 must vote. It returns after several epochs, marked RECOVERY. Do that at
+most once, as the last drill of phase 2, and never longer than 20 hours: sides that both finalize and meet after about a day stay split.
+For a cut between groups, run `drill.sh cut <minutes> <addresses of the own side>` on every node of the smaller group at the same time. Nodes of other people are not in those lists and are cut off too.
+
+## What a server needs
+
+Measured on 2026-12-15 on a laptop (Core i7-11800H, 8 cores, Ubuntu 26.04 in WSL, low priority): 5 nodes and 3 probers with these rules, but blocks every 3 seconds and
+a new RandomX key every 40 blocks; about 105 blocks and 1,680 transactions. Memory per byte of chain from a second run of one node without RandomX. The rest is calculated, marked "estimate".
+
+| | Measured | For a server |
+|---|---|---|
+| Memory, RandomX | 271 MB with one key, 540 MB from the second key on (block 2,113), 815 MB for a moment at each key change on a node that mines | always |
+| Memory, chain | about 6.3 bytes for each byte of chain. **The whole chain stays in memory** | grows every day, see below |
+| Transaction of a prober | 404 bytes; up to 4 per node, prober and round | the largest part of the chain |
+| Empty block | about 450 bytes | 0.6 MB a day |
+| Mining | 30 hashes per second and thread | one thread keeps one processor fully busy. Nothing in the node lowers its priority on Linux |
+| Processor without mining | about 5 % of one core at 20 times the block rate | small (estimate: 1 to 2 %) |
+| Start | 17 to 33 ms per block: **the node checks every block again** | 25 to 50 s per day of chain; after 90 days 40 to 70 minutes on this laptop, on a small server more (estimate) |
+| Sent | 1.8 kB/s with 4 peers without transactions, plus about 14 times the new bytes of the chain | about 0.2 GB a day with 4 peers; 10 to 50 GB a month with more peers and people who join (estimate) |
+
+Growth with three probers (estimate from the numbers above, without other transactions):
+
+| Interval of the probers | Nodes | Chain per day | Memory per day | Days until 3 GB of memory |
+|---|---|---|---|---|
+| 900 s (default) | 5 | 3 MB | 19 MB | about 115 |
+| 900 s | 10 | 5 MB | 34 MB | about 65 |
+| 300 s | 10 | 15 MB | 92 MB | about 24 |
+| 20 s (the program's own default) | 5 | 105 MB | 660 MB | 3 |
+
+So for one node:
+
+| | Least | Recommended |
+|---|---|---|
+| Processor | 1 x86_64 core with AES, no mining | 2, one of them for mining |
+| Memory | 2 GB (weeks, with a lower `MemoryMax`) | 4 GB, with the limit of 3 GB in the unit |
+| Disk | 15 GB | 40 GB (sites and mail of users also land here: up to 1 GB of mail, sites as many as people pay the stake for) |
+| Traffic | 50 GB a month (estimate) | 200 GB a month, for floods and many new nodes |
+| Network | one public IPv4 address, one open port | the same |
+
+A prober needs far less: its service may use 512 MB (estimate, not measured), no open port.
+
+If the table of `watch.py` shows the memory alarm, the choices are a larger machine, a longer interval, or a reset. The state before that point is a result
+to write down: the main network has the same limits.
+
+## Not tried yet
+
+No script has run as root on a real server. `setup.sh`, `update.sh` (with an undone update and a rollback) and `restore.sh` ran with the real program on a
+pretend system: other paths, and stand-ins for systemd and for changing owners. The firewall rules were loaded in an isolated network namespace, and the node and
+RandomX ran under most of the unit's restrictions. Not tried at all: the complete units, their timers, the separate journal, the firewall's 5-minute undo, the prober
+service, `drill.sh` on a running node, and phases 2 and 3 to their end. Try all of it on the first machine before others use it.
+
+Planned, not here yet: `jjnet setup` with a list of known networks and signed checkpoints for new nodes. Until then people join with the command in `TESTNET-JOIN.md`.

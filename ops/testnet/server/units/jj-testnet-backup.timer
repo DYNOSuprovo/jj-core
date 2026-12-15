@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily backup of the JJ test network node
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+RandomizedDelaySec=30min
+Persistent=yes
+
+[Install]
+WantedBy=timers.target

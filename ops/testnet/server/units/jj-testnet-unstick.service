@@ -1,0 +1,7 @@
+# Started only when the health check got no answer three times. Needs root, because only root may restart a service; it runs nothing else
+[Unit]
+Description=Restart the JJ test network node, which does not answer
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl try-restart jj-testnet.service
