@@ -24,6 +24,10 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 snow = { version = "=0.10.3", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }
 unicode-normalization = "0.1"
 
+# wallet: turns the terminal echo off while a secret is typed (see DEPENDENCIES.md)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 cc = "1"
 

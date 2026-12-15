@@ -41,3 +41,15 @@ needed, and what is known about its review status. Versions are pinned in `Cargo
 - **Alternative considered:** rustls (TLS 1.3, mutual authentication with self-signed Ed25519 certificates and a pinning
   verifier). There is an audit report in its repository, but it is much heavier (X.509, `ring` or `aws-lc-rs`). Not chosen;
   see the design note.
+
+## libc `0.2` (0.2.191 in Cargo.lock), Unix only
+
+- **License:** MIT OR Apache-2.0.
+- **Repository:** https://github.com/rust-lang/libc.
+- **Why:** the wallet turns the terminal echo off while a password or the 24 words are typed, and restores it when a signal ends the
+  program. The standard library has no call for either.
+- **Used for:** `src/hidden_input.rs` only: `tcgetattr`, `tcsetattr`, `sigaction`, `signal`, `raise`. Tests also use it to open a
+  pseudo-terminal.
+- **Crates this brings into the build:** none. It was already in Cargo.lock through other crates. It is not pinned with `=`, because
+  those crates share the same version.
+- **Review status:** declarations of the system's C library, maintained by the Rust project. We know of no formal audit.
