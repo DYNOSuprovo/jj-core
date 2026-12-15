@@ -5,6 +5,7 @@
 //! Usage: node --port 7803 --data <dir> --peers http://127.0.0.1:7801,... [--name name] [--reward <address>] [--mine 0] [--difficulty 16] [--rate 3000]
 //!        [--faucet 1] (test faucet POST /pay, off by default) [--finality 0] [--finality-min n] [--block-time s] [--fee-height h] [--prober address] [--score-height h] [--clock-offset ms]
 //!        [--clock-max-correction s] (largest clock correction taken from peers, default 600; beyond it the node stops producing blocks)
+//!        --difficulty: for a new chain, which gets it written into its rules, and for rules without the key `difficulty`
 //!        [--allow-deep-reorg] (finality v2: lifts the depth rule, see README; off by default, an operator decision only)
 //!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block; the halt and
 //!        this decision are kept in finality-halt.json)
@@ -33,7 +34,7 @@ use crate::finality as fin;
 use crate::votelog::{AtTip, Sync, SyncGate, VoteLog, VoteMemory};
 use crate::peers::{GroupCache, Origin, PeerSet, PeerSettings};
 use crate::headers::Id;
-use crate::chain::{name_end, name_taken, block_hash, block_hash_legacy, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
+use crate::chain::{name_end, name_taken, block_hash, block_hash_legacy, find_work, full, height_of, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -276,6 +277,7 @@ mod balance;
 mod peer_http;
 pub use peer_http::read_rules;
 mod resync_run;
+mod service_file;
 mod totals;
 use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain, rules_to_compare};
 
@@ -449,7 +451,7 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
     let mut heap = vec![b];
     loop {
         let last_ = heap.last().unwrap();
-        let (prev, last_height) = (last_["onceki"].as_str().unwrap_or("").to_string(), last_["yukseklik"].as_i64().unwrap_or(-1));
+        let (prev, last_height) = (last_["onceki"].as_str().unwrap_or("").to_string(), height_of(last_).unwrap_or(-1));
         if ask(&main_, Query::StateKnown(prev.clone())) { break; }
         let drop_it = |m: &Arc<AtomicBool>| m.store(false, Ordering::SeqCst);
         // our chain has the entry checkpoint and this one leaves it below: nothing of it could be taken
@@ -459,7 +461,7 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
         if !lower_hex(&prev, 64) || heap.len() > 5_000_000 || (from_public && started.elapsed() > Duration::from_secs(600)) { drop_it(&busy); return; }
         match peer_json(&format!("{}/block/{}", peer, prev), 3000) {
             // the hash with a finality records field (v2) or without it (as before); add_block decides which one the height needs
-            Some(x) if x["hash"].as_str() == Some(prev.as_str()) && (crate::chain::block_hash(&x) == prev || block_hash_legacy(&x) == prev) && x["yukseklik"].as_i64() == Some(last_height - 1) => heap.push(x),
+            Some(x) if x["hash"].as_str() == Some(prev.as_str()) && (crate::chain::block_hash(&x) == prev || block_hash_legacy(&x) == prev) && height_of(&x) == Some(last_height - 1) => heap.push(x),
             _ => { drop_it(&busy); return; }
         }
     }
@@ -739,8 +741,8 @@ impl Node {
     /// None: accepted
     /// Whether the proof of work of a block from the public port will be computed with RandomX (yes if the cheap pre-checks passed)
     fn rx_needed(&self, b: &Value) -> bool {
-        let (y, o, h) = match (b["yukseklik"].as_i64(), b["onceki"].as_str(), b["hash"].as_str()) { (Some(y), Some(o), Some(h)) => (y, o, h), _ => return false };
-        self.z.rx_on(y) && self.z.states.contains_key(o) && !self.z.is_ignored(o) && !self.z.blocks.contains_key(h) && b["is"].as_f64() == Some(self.z.next_work(o))
+        let (y, o, h) = match (height_of(b), b["onceki"].as_str(), b["hash"].as_str()) { (Some(y), Some(o), Some(h)) => (y, o, h), _ => return false };
+        self.z.rx_on(y) && self.z.states.contains_key(o) && !self.z.is_ignored(o) && !self.z.blocks.contains_key(h) && full(b.get("is")).map(|i| i as f64) == Some(self.z.next_work(o))
     }
     /// Who gets a RandomX computation: an address that sent fake proof of work is penalized for 10 minutes (no more computing for it);
     /// an address that has brought a valid block before never waits; unknown addresses share 20 computations per 10 seconds.
@@ -770,7 +772,7 @@ impl Node {
             Some(tz) => { let duration = self.z.config.block_time.unwrap_or(crate::chain::BLOCK_TIME).max(1.0); tip_height + (((self.now_() - tz).max(0) as f64 / duration) * 10.0) as i64 + 1000 }
             None => tip_height + 2_000_000,
         };
-        if b["yukseklik"].as_i64().map(|y| y > ceiling).unwrap_or(false) { return Some("height".into()); }
+        if height_of(b).map(|y| y > ceiling).unwrap_or(false) { return Some("height".into()); }
         let result = self.chain_add(b);
         if let Some(k) = rx_from { match &result { Ok(()) => self.rx_result(k, true), Err("bad-pow") => self.rx_result(k, false), _ => {} } }
         match result {
@@ -780,7 +782,7 @@ impl Node {
                 self.report_ignored();
                 // a block of an ignored branch is not passed on
                 if propagate && !b["hash"].as_str().map_or(false, |h| self.z.is_ignored(h)) { self.broadcast("/block", json!({ "blok": b }), sender); }
-                if let Some(h) = b["hash"].as_str() { let h = h.to_string(); self.judge_early(&h); self.finality_check(&h); self.finality_sign(&h, b["yukseklik"].as_i64().unwrap_or(0)); }
+                if let Some(h) = b["hash"].as_str() { let h = h.to_string(); self.judge_early(&h); self.finality_check(&h); self.finality_sign(&h, height_of(b).unwrap_or(0)); }
                 if let Some(r) = b.get(fin::RECORDS_FIELD) { if let Ok((votes, _)) = fin::parse_records(r) { for v in votes { self.vote_seen(&v); } } }
                 self.v2_sign();
                 None
@@ -877,7 +879,7 @@ impl Node {
         if self.z.config.finality_v2_height.is_none() { return; }
         let Some(Ok((votes, _))) = b.get(fin::RECORDS_FIELD).map(fin::parse_records) else { return };
         if votes.is_empty() { return; }
-        let height = b["yukseklik"].as_i64().unwrap_or(0);
+        let height = height_of(b).unwrap_or(0);
         self.loaded_votes.own.extend(votes.iter().filter(|v| v.voter == self.identity.address).map(|v| v.link.clone()));
         self.loaded_votes.recent.entry(height).or_default().extend(votes);
         // twice what is needed in the end, in case the tip is lower then
@@ -1300,14 +1302,22 @@ impl Node {
         }
         Ok(())
     }
-    /// Reads the message envelopes (`zarflar.jsonl`) back from disk and drops the expired ones from the file.
+    /// Whether mail or a message from `time_` may leave its file: expired after `life` ms by this computer's clock and by the newest block's time too.
+    /// A clock that is far ahead hides records, but must not delete them. Without a block time nothing may go.
+    fn expired_for_good(&self, time_: i64, life: i64) -> bool {
+        self.z.blocks.get(&self.z.tip).and_then(|b| b.time_()).unwrap_or(0).min(local_time()).saturating_sub(time_) >= life
+    }
+    /// Reads the message envelopes (`zarflar.jsonl`) back from disk and drops the expired ones from the file (`expired_for_good`).
     fn load_envelopes(&mut self) {
         let text = self.stored_records("zarflar.jsonl");
         let (now_, mut remaining) = (local_time(), String::new());
         for line_ in text.lines() {
             let x: Value = match serde_json::from_str(line_) { Ok(x) => x, Err(_) => continue };
             let time_ = x["t"].as_i64().unwrap_or(0);
-            if now_.saturating_sub(time_) >= WEEK { continue; }
+            if now_.saturating_sub(time_) >= WEEK {
+                if !self.expired_for_good(time_, WEEK) { remaining.push_str(line_); remaining.push('\n'); }
+                continue;
+            }
             let tag = x["e"].as_str().unwrap_or("").to_string();
             let env_key = envelope_key(&tag, &x["z"]);
             let who = short_id(&env_key);
@@ -1324,29 +1334,41 @@ impl Node {
         for m in say { self.write_(&m); }
         text
     }
-    /// Reads the service records (`hizmet.jsonl`) back from disk.
+    /// Reads the service records (`hizmet.jsonl`) back from disk, and takes out of the file what is no longer needed, if that is worth it (service_file.rs).
     fn load_services(&mut self, text: &str) {
         let now_ = local_time();
-        let mut ahead: BTreeMap<u64, String> = BTreeMap::new();          // mail stored with a time in the future (earlier versions took it as sent): id -> tag
-        for line_ in text.lines() {
+        let mut cleaning = service_file::Cleaning::default();
+        let field = |manifest: &Value, name: &str| manifest["govde"].as_str().and_then(|g| serde_json::from_str::<Value>(g).ok()).and_then(|g| g[name].as_str().map(String::from)).unwrap_or_default();
+        let mut ahead: BTreeMap<u64, (String, usize)> = BTreeMap::new();          // mail stored with a time in the future (earlier versions took it as sent): id -> tag, line
+        for (n, line_) in text.lines().enumerate() {
             let k: Value = match serde_json::from_str(line_) { Ok(k) => k, Err(_) => continue };
             match k["t"].as_str() {
-                Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); self.put_file(&inner); } let _ = self.put_site(&k["beyan"], None, true); }
-                Some("kutu") => { let _ = self.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); }
-                Some("bag") => { let _ = self.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); }
-                Some("bag-sil") if k.get("kayit").is_some() => { let _ = self.tomb_put(&k["kayit"], None, true); }          // signed (shared) tombstone
+                Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); self.put_file(&inner); } let r = self.put_site(&k["beyan"], None, true); cleaning.newest(n, "site", &field(&k["beyan"], "sahip"), r.map(|_| ())); }
+                Some("kutu") => { let r = self.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); cleaning.newest(n, "kutu", &field(&k["beyan"], "sahip"), r); }
+                Some("bag") => { let r = self.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); cleaning.newest(n, "bag", k["kayit"]["isim"].as_str().unwrap_or(""), r); }
+                Some("bag-sil") if k.get("kayit").is_some() => {           // signed (shared) tombstone
+                    let (name_, by) = (k["kayit"]["isim"].as_str().unwrap_or(""), k["kayit"]["adres"].as_str().and_then(crate::services::read_address));
+                    let r = self.tomb_put(&k["kayit"], None, true);
+                    cleaning.newest(n, "bag-sil", &by.map_or(name_.to_string(), |a| tomb_key_jj(name_, &a)), r);
+                    if !self.binds.contains_key(name_) { cleaning.removed("bag", name_); }
+                }
                 Some("bag-sil") => {           // local tombstone (automatic drop): the removal time (older files have none: the removed record's time is used)
                     let name_ = k["isim"].as_str().unwrap_or("").to_string();
                     let removed = self.binds.remove(&name_).map(|b| b.time_);
+                    cleaning.removed("bag", &name_);
+                    cleaning.removal(n, &name_);
                     if let Some(t) = k["zaman"].as_i64().into_iter().chain(removed).max() { let e = self.bind_tombs.entry(name_).or_insert(t); *e = (*e).max(t); }
                 }
                 Some("mail") => {
                     let (tag, time_) = (k["e"].as_str().unwrap_or(""), k["zaman"].as_i64().unwrap_or(0));
                     let identity = envelope_key(tag, &k["zarf"]);
+                    if cleaning.is_gone(n, &identity) { continue; }
                     let (who, expired) = (short_id(&identity), now_.saturating_sub(time_) >= MONTH);
+                    let for_good = expired && self.expired_for_good(time_, MONTH);
                     if ahead.contains_key(&who) {          // the same mail again, with the corrected time written below at an earlier start: that one counts
                         if time_ > now_ { continue; }
-                        ahead.remove(&who);
+                        let first = ahead.remove(&who).map(|(_, n)| n);
+                        if for_good { cleaning.expired(&[first.unwrap_or(n), n], &identity); }
                         if let Some(l) = self.mails.get_mut(tag) {
                             if expired { l.retain(|x| x.who != who); self.mail_bytes = self.mail_bytes.saturating_sub(k["zarf"]["icerik"].as_str().map(|i| i.len()).unwrap_or(0)); }
                             for x in l.iter_mut().filter(|x| x.who == who) { x.time_ = time_; }
@@ -1354,14 +1376,25 @@ impl Node {
                         }
                         continue;
                     }
-                    if expired { self.mail_seen.insert(identity); continue; }          // not taken back from a peer either
-                    if self.put_mail(tag, &k["zarf"], time_, None, true, k.get("d").cloned()).is_ok() && time_ > now_ { ahead.insert(who, tag.to_string()); }
+                    if expired {          // not taken back from a peer either
+                        if self.mail_seen.insert(identity.clone()) && for_good { cleaning.expired(&[n], &identity); }
+                        continue;
+                    }
+                    if self.put_mail(tag, &k["zarf"], time_, None, true, k.get("d").cloned()).is_ok() && time_ > now_ { ahead.insert(who, (tag.to_string(), n)); }
+                }
+                Some("mail-gone") => {
+                    let ids: Vec<String> = k["ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter(|x| lower_hex(x, 64)).map(String::from).collect();
+                    cleaning.known(&ids);
+                    self.mail_seen.extend(ids);
                 }
                 _ => {}
             }
         }
+        if let Some((new, lines)) = cleaning.cleaned(text, &self.bind_tombs) {
+            if self.replace_file("hizmet.jsonl", &new) { self.write_(&format!("hizmet.jsonl: {} lines that are no longer needed taken out, {} KB before, {} KB now", lines, text.len() / 1024, new.len() / 1024)); }
+        }
         // put_mail gave them the time of this start; written down, so their month does not start again at the next one
-        for (who, tag) in ahead {
+        for (who, (tag, _)) in ahead {
             if let Some(x) = self.mails.get(&tag).and_then(|l| l.iter().find(|x| x.who == who)) { self.add("hizmet.jsonl", &mail_record(&tag, x)); }
         }
     }
@@ -1672,8 +1705,8 @@ impl Node {
             }
             (true, "/pay") => {          // faucet for testing: the node sends from the JJ it mined itself. Off unless the node runs with --faucet 1.
                 if !self.faucet { return j(403, json!({ "hata": "closed" })); }
-                let fee = match b["ucret"].as_i64().filter(|&u| u != 0) { Some(u) => u, None if self.rules.get("feeHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0 => self.rules.get("minFee").and_then(|v| v.as_i64()).unwrap_or(MIN_FEE), None => 0 };
-                let tx = self.signed_tx(vec![("tur", json!("para")), ("gon", json!(self.identity.address)), ("al", b["al"].clone()), ("miktar", b["miktar"].clone()), ("ucret", json!(fee)), ("sira", json!(self.seq(&self.identity.address)))]);
+                let fee = match full(b.get("ucret")).filter(|&u| u != 0) { Some(u) => u, None if self.rules.get("feeHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0 => self.rules.get("minFee").and_then(|v| v.as_i64()).unwrap_or(MIN_FEE), None => 0 };
+                let tx = self.signed_tx(vec![("tur", json!("para")), ("gon", json!(self.identity.address)), ("al", b["al"].clone()), ("miktar", full(b.get("miktar")).map_or(b["miktar"].clone(), Value::from)), ("ucret", json!(fee)), ("sira", json!(self.seq(&self.identity.address)))]);
                 let r = self.z.add_tx(&tx);
                 if r.is_none() { self.broadcast("/tx", json!({ "tx": tx }), None); }
                 j(200, json!({ "sonuc": r }))
@@ -1991,6 +2024,24 @@ fn serve_noise(mut b: TcpStream, main_: &mpsc::Sender<Event>, public: bool, cloc
 /// Reads one HTTP request from `b` and writes the response. Returns true, having written nothing, when the request is a
 /// node-to-node /p2p upgrade the caller must take over (only with `allow_upgrade`).
 #[allow(clippy::too_many_arguments)]
+/// The largest body of a request that has no limit of its own, so also the largest block that can be pushed (`POST /block`). A larger valid block
+/// still arrives: the node fetches it when it sees the peer's tip.
+const BODY: usize = 256 * 1024;
+/// What the log says about a pushed block over the limit: at most one line in 10 minutes, with the number of those in between
+#[derive(Default)]
+struct BigBlocks { said: Option<Instant>, silent: u64 }
+impl BigBlocks {
+    fn note(&mut self, bytes: usize, limit: usize, now: Instant) -> Option<String> {
+        if self.said.map_or(false, |t| now.duration_since(t) < Duration::from_secs(600)) { self.silent += 1; return None; }
+        self.said = Some(now);
+        let more = std::mem::take(&mut self.silent);
+        Some(format!("BLOCK TOO LARGE TO BE PUSHED: refused a POST /block of {} bytes, the limit is {}{}. A valid block is still fetched from the peer's chain", bytes, limit, if more > 0 { format!(" ({} more since the last line)", more) } else { String::new() }))
+    }
+}
+fn big_block(bytes: usize, limit: usize) -> Option<String> {
+    static SEEN: Mutex<BigBlocks> = Mutex::new(BigBlocks { said: None, silent: 0 });
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).note(bytes, limit, Instant::now())
+}
 fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>, plain_net: bool, allow_upgrade: bool) -> bool {
     let started = std::time::Instant::now(); let skip_ = |t: &std::time::Instant| public && t.elapsed() > Duration::from_secs(20);      // on the public port, a connection writing slowly is dropped after 20 seconds
     const HEADER_LIMIT: usize = 16384;      // the whole header block, its closing blank line included
@@ -2017,10 +2068,10 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
             None => { let _ = b.write_all(b"HTTP/1.1 503 Status\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: 18\r\nconnection: close\r\n\r\n{\"hata\":\"opening\"}"); return false; }
         }
     }
-    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" { TX_BODY } else if route == "/vote" || route == "/evidence" { 8192 } else { 256 * 1024 };
+    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" { TX_BODY } else if route == "/vote" || route == "/evidence" { 8192 } else { BODY };
     // the gateway has its own rule (a site's own page), and the public port serves anyone
     let refused = !gateway && !public && page_refused(&method, route, header("host").as_deref(), header("origin").as_deref(), header("referer").as_deref());
-    let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if refused { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset, "version": crate::version::PROGRAM })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
+    let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if refused { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset, "version": crate::version::PROGRAM })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { if let Some(m) = (method == "POST" && route == "/block").then(|| big_block(height, limit)).flatten() { println!("{} {}", clock_text(), m); } error("too-large") } else {
         let mut body = buffer[start_end + 4..].to_vec();
         while body.len() < height { if skip_(&started) { return false; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return false, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
         let result = if method == "POST" && route == "/tx" && !tx_body_ok(&body) { Some(error("too-large")) }
@@ -2074,7 +2125,6 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     if let Some(a) = o.get("address").filter(|a| is_peer_address(a)) { let _ = OWN_HOST.set(host_of(&a["http://".len()..]).to_ascii_lowercase()); }
     let finality_height = Arc::new(AtomicI64::new(0));
     let tip_height = Arc::new(AtomicI64::new(0));
-    let difficulty = number("difficulty", 16);
     let data: Option<PathBuf> = o.get("data").map(PathBuf::from);
     // `--discovery 0` (tests only): the peer list stays exactly --peers (no announcements, no peers learned from /peers, no anchors,
     // no seeds), so an e2e test can cut a network by stopping relay nodes
@@ -2192,7 +2242,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             Start::Bare => { rules = crate::rules::bare(); source = "legacy default, no rules file"; }
             Start::Create => {
                 save = true; source = "new chain, from the options";
-                rules = json!({ "timedHeight": 1, "blockTime": (o["block-time"].parse::<f64>().unwrap_or(60.0) * 1000.0).round() as i64, "window": 20, "initialWork": 2f64.powi(difficulty as i32) as i64, "scoreHeight": 1 });
+                rules = json!({ "timedHeight": 1, "blockTime": (o["block-time"].parse::<f64>().unwrap_or(60.0) * 1000.0).round() as i64, "window": 20, "difficulty": number("difficulty", 16), "initialWork": 2f64.powi(number("difficulty", 16) as i32) as i64, "scoreHeight": 1 });
                 if number("fee-height", 0) != 0 { rules["feeHeight"] = number("fee-height", 0).into(); }
                 rules["p2pEncryption"] = "require".into();          // a network created by this binary never falls back to plain node-to-node HTTP (p2p.rs)
                 if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); }       // the network name is written into the new chain's rules (below: the root is bound to it)
@@ -2222,6 +2272,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     }
     let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); crate::own_console::exit(3); } }
+    let difficulty = match Config::start_difficulty(&rules, o.contains_key("difficulty").then(|| number("difficulty", 16))) { Ok(d) => d, Err(e) => refuse(format!("{} DIFFICULTY MISMATCH: {}; leave --difficulty out", name, e)) };
     let mut config = Config::from_rules(&rules, difficulty);
     if let Some(d) = o.get("prober") { config.probers.insert(0, d.clone()); }
     if rules.get("finalityMembers").is_some() { println!("{} {} WARNING: finalityMembers in rules.json has no effect (finality members come from probe scores)", clock_text(), name); }
@@ -2323,7 +2374,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             let taken = store.loading(offset, line_, || match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) });
             if let Err(why) = taken { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_of(p)), d.height()); aside.note(&b, why, b["onceki"].as_str().and_then(|p| d.z.work_of(p)), d.z.own_work(&b)); }
             else { d.totals.borrow_mut().follow(&d.z, Some(&b)); d.note_votes(&b); }
-            d.file_high = d.file_high.max(b["yukseklik"].as_i64().unwrap_or(0));
+            d.file_high = d.file_high.max(height_of(&b).unwrap_or(0));
             if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
                 finality_loaded = true;
                 for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); }
@@ -2429,7 +2480,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 for e in list {
                     // an answer is both: the votes and the tip (a peer without /votes-of does not count)
                     match peer_json(&format!("{}/votes-of?voter={}", e, me), 3000) { Some(Value::Array(held)) => votes.extend(held.into_iter().take(64)), _ => continue }
-                    if let Some(t) = peer_json(&format!("{}/tip", e), 3000) { if let (Some(h), Some(y)) = (t["tepe"].as_str(), t["yukseklik"].as_i64()) { tips.push((e.clone(), h.to_string(), y)); } }
+                    if let Some(t) = peer_json(&format!("{}/tip", e), 3000) { if let (Some(h), Some(y)) = (t["tepe"].as_str(), height_of(&t)) { tips.push((e.clone(), h.to_string(), y)); } }
                 }
                 if main2.send(Event::VoteSync { tips, votes }).is_err() { return; }
             });
@@ -2774,7 +2825,28 @@ mod tests {
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
             vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
     }
-    fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
+    #[test]
+    fn a_pushed_block_over_the_limit_is_named_in_the_log_once_in_ten_minutes() {
+        let (mut b, t) = (BigBlocks::default(), Instant::now());
+        let first = b.note(300_000, BODY, t).unwrap();
+        assert!(first.contains("300000 bytes") && first.contains("the limit is 262144") && !first.contains("more since"), "{first}");
+        for s in 1..600 { assert_eq!(b.note(300_000, BODY, t + Duration::from_secs(s)), None); }
+        assert!(b.note(400_000, BODY, t + Duration::from_secs(600)).unwrap().contains("(599 more since the last line)"));
+    }
+    /// The height and the work of a block are read as validation reads them, also in another spelling (valid below strictBlockHeight)
+    #[test]
+    fn a_height_in_another_spelling_meets_the_same_limits() {
+        let mut d = test_node(mpsc::channel().0);
+        let rules = json!({ "timedHeight": 1, "initialWork": 1, "randomxHeight": 1, "randomxInitialWork": 1 });
+        d.z = Chain::new_(Config::from_rules(&rules, 1));
+        let (b, _) = d.z.candidate(&d.reward, 10, local_time());
+        let with = |h: Value, i: Value| { let mut b = b.clone(); b["yukseklik"] = h; b["is"] = i; b["hash"] = json!("a".repeat(64)); b };
+        for b in [with(json!(1), json!(1)), with(json!(1.0), json!(1)), with(json!(1), json!(1.0))] { assert!(d.rx_needed(&b), "{b}: its proof of work costs a RandomX computation"); }
+        for h in [json!(9_000_000), json!(9_000_000.0)] { assert_eq!(d.block_arrived_inner(&with(h, json!(1)), None, false, false, false).as_deref(), Some("height"), "above any plausible height"); }
+        // the same as without the limit only for a block that the chain looks at
+        assert_ne!(d.block_arrived_inner(&with(json!(1.0), json!(1)), None, false, false, false).as_deref(), Some("height"));
+    }
+    pub(super) fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
 
     // ---- finality signatures (POST /finality and peers' /finality-votes both end in add_sig)
     /// a node whose chain starts with these members (message score 1), and the first block, not added yet
@@ -3118,14 +3190,14 @@ mod tests {
             let (b, value) = (&z.blocks[h], z.block(h).unwrap());
             let miner = value["kazan"].as_str().unwrap_or("").to_string();
             let txs = value["txler"].as_array().unwrap();
-            printed += value["odeme"].as_object().map(|o| o.values().filter_map(|v| v.as_f64()).sum::<f64>()).unwrap_or(0.0);
+            printed += value["odeme"].as_object().map(|o| o.values().filter_map(|v| full(Some(v))).sum::<i64>() as f64).unwrap_or(0.0);
             let g = b.time_().map(|z| z.div_euclid(86_400_000));
             if let Some(g) = g { day.entry(g).or_insert([0; 4])[0] += 1; }
             if let Some(z) = b.time_() { if times.len() <= 100 { times.push(z); } }
             for t in txs {
                 let tr = t["tur"].as_str().unwrap_or("?");
                 *kind.entry(tr.to_string()).or_insert(0) += 1;
-                if tr == "para" || tr == "devir" || tr == "isim-niyet" { fee += t["ucret"].as_i64().unwrap_or(0); }
+                if tr == "para" || tr == "devir" || tr == "isim-niyet" { fee += full(t.get("ucret")).unwrap_or(0); }
                 if tr == "isim" { burned += t["isim"].as_str().filter(|i| !i.is_empty()).map(crate::chain::name_price).unwrap_or(0); }
                 if let Some(g) = g { let k = day.entry(g).or_insert([0; 4]); if tr == "deneme" { k[2] += 1; } else if tr == "para" || tr == "isim" || tr == "devir" { k[1] += 1; } if tr == "isim" { k[3] += 1; } }
             }
@@ -3191,17 +3263,17 @@ mod tests {
         let linked = |name: &str, text: &str| { std::fs::write(dir.join(name), text).unwrap(); std::fs::hard_link(dir.join(name), dir.join(format!("{name}.old"))).unwrap(); };
         let (mut d, m, b) = node_with_members(4);
         d.data = Some(dir.clone());
-        let expired = format!("{}\n", json!({ "e": "a", "z": {}, "t": 1 }));
-        linked("zarflar.jsonl", &expired);
+        let twice = format!("{0}\n{0}\n", envelope_line(1));
+        linked("zarflar.jsonl", &twice);
         linked("kilit.json", "earlier");
         d.load_envelopes();
-        assert_eq!(std::fs::read_to_string(dir.join("zarflar.jsonl")).unwrap(), "", "the expired envelope is gone from the file");
+        assert_eq!(std::fs::read_to_string(dir.join("zarflar.jsonl")).unwrap(), twice[..twice.len() / 2], "the envelope that was there twice is there once");
         let h = b["hash"].as_str().unwrap().to_string();
         assert_eq!(d.block_arrived(&b, None, false), None);
         for x in &m { post(&mut d, "/finality", sig_body(x, &h)); }
         assert!(std::fs::read_to_string(dir.join("kilit.json")).unwrap().contains(&h));
         let old = ["zarflar.jsonl.old", "kilit.json.old"].map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
-        assert_eq!(old, [expired, "earlier".to_string()]);
+        assert_eq!(old, [twice, "earlier".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// loads both record files of `dir`: (envelopes, mails, node)

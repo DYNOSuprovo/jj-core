@@ -75,10 +75,11 @@ fn seq_replay_and_gap_rejected() {
     // the same tx twice inside one block
     let t1 = transfer_tx_(&a, &b.address, UNIT, 0, 1, None);
     assert_eq!(z.add_block(&block_on(&z, &tip, &b.address, vec![t1.clone(), t1.clone()]), i64::MAX), Err("tx-seq"));
-    // a non-integer or text sequence number does not match
-    for s in [json!("1"), json!(1.5), json!(-1), Value::Null] {
+    // a non-integer or text sequence number does not match; the queue refuses a number that is no plain integer before that (number_forms.rs)
+    for (s, why) in [(json!("1"), "seq"), (json!(1.5), "format"), (json!(-1), "seq"), (Value::Null, "seq")] {
         let odd = signed(&a, vec![("tur", json!("para")), ("gon", json!(a.address)), ("al", json!(b.address)), ("miktar", json!(UNIT)), ("ucret", json!(0)), ("sira", s.clone())]);
-        assert_eq!(z.add_tx(&odd), Some("seq"), "sira {s}");
+        assert_eq!(z.add_tx(&odd), Some(why), "sira {s}");
+        assert_eq!(z.add_block(&block_on(&z, &tip, &b.address, vec![odd]), i64::MAX), Err("tx-seq"), "sira {s}");
     }
     // the next correct number is still accepted, and the balance moved exactly once per mined tx
     assert_eq!(z.add_tx(&t1), None);
@@ -133,7 +134,8 @@ fn amount_plus_fee_overflow_cannot_mint() {
     assert_eq!(z.add_block(&block_on(&z, &tip, &m.address, vec![huge]), i64::MAX), Err("tx-balance"));
     // values just beyond the safe range are not numbers for the chain at all
     let wrap = para(&a, &b.address, json!(i64::MAX), json!(2), 0);
-    assert_eq!(z.add_tx(&wrap), Some("amount"));
+    assert_eq!(z.add_tx(&wrap), Some("format"));
+    assert_eq!(z.add_block(&block_on(&z, &tip, &m.address, vec![wrap]), i64::MAX), Err("tx-amount"));
     let wrap2 = para(&a, &b.address, json!(5 * UNIT - MIN_FEE + 1), json!(MIN_FEE), 0);
     assert_eq!(z.add_tx(&wrap2), Some("balance"), "one unit above the balance");
     assert_eq!((z.state().supply, bal(&z, &a), bal(&z, &b)), (supply, 5 * UNIT, 0));

@@ -106,10 +106,25 @@ pub fn reward(height_field: i64) -> f64 {
     let y = height_field / HALVING;
     if y >= 4 { QUEUE } else { (5 * UNIT) as f64 / 2f64.powi(y as i32) }
 }
-/// equivalent of Number.isSafeInteger
-fn full(v: Option<&Value>) -> Option<i64> {
+/// The one way to read a number of a block or transaction: its value, if that is a whole number of at most 2^53 - 1 (Number.isSafeInteger),
+/// however it is written (below `strictBlockHeight` `5.0` is valid too). `as_i64` would not see such a number (tests/number_fields.rs).
+pub fn full(v: Option<&Value>) -> Option<i64> {
     let x = v?.as_f64()?;
     if x.fract() == 0.0 && x.abs() <= SAFE { Some(x as i64) } else { None }
+}
+/// the height a block states (`full`)
+pub fn height_of(b: &Value) -> Option<i64> { full(b.get("yukseklik")) }
+/// Is every number in `v`, at any depth, written as a plain integer between -(2^53 - 1) and 2^53 - 1?
+/// What is left of the spelling after reading is enough: serde_json keeps a number as an integer only if its text was digits with at most a minus
+/// sign and it fits into i64 or u64. Everything with a point or an exponent, `-0`, and every larger integer became a double, which `as_i64`
+/// does not give. Leading zeros and a plus sign are no JSON. Integers above i64 are not given either, the rest above 2^53 - 1 fails the range.
+pub fn plain_numbers(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.as_i64().map_or(false, |x| (-(SAFE as i64)..=SAFE as i64).contains(&x)),
+        Value::Array(l) => l.iter().all(plain_numbers),
+        Value::Object(o) => o.values().all(plain_numbers),
+        _ => true,
+    }
 }
 fn text(v: Option<&Value>) -> Option<&str> {
     v.and_then(|x| x.as_str())
@@ -229,7 +244,8 @@ pub struct Config {
     /// from this height on a block may hold at most blockMaxTxs txs and blockMaxBytes bytes of encoded JSON (whole block)
     pub block_limit_height: Option<i64>,
     /// from this height on a block has exactly the fields the block hash covers, with exact types (integer `zorluk`,
-    /// array `txler`, string `kazan`, integer `nonce`): nothing outside the hash can be changed by whoever relays it
+    /// array `txler`, string `kazan`, integer `nonce`) and only plain integers as numbers (`plain_numbers`): nothing outside the hash can be
+    /// changed by whoever relays it
     pub strict_block_height: Option<i64>,
     /// finality version 4 (`finality` module) from this height H on
     pub finality_v2_height: Option<i64>,
@@ -241,8 +257,8 @@ pub struct Config {
     pub bond_height: Option<i64>,
     /// parameter schedule (rules `params`: [{ height, values: { name: value } }]), sorted by height; see PARAMS
     pub params: Vec<(i64, Map<String, Value>)>,
-    /// first problem found in the shape of `params` while loading (reported by `check_params`; such rules are refused)
-    pub params_error: Option<String>,
+    /// first malformed value found while loading (`shape_error`, `params_of`); reported by `check_params`: such rules are refused
+    pub rules_error: Option<String>,
 }
 /// Reads the `params` schedule. Every entry must be an object with an integer `height` >= 0 and a non-empty object
 /// `values`; two entries may not share a height (which one wins would depend on file order). Anything else is reported as
@@ -270,13 +286,56 @@ fn params_of(k: &Value) -> (Vec<(i64, Map<String, Value>)>, Option<String>) {
     out.sort_by_key(|(h, _)| *h);
     (out, error)
 }
+/// The numbers of a rules file besides `params`: key, smallest and largest value. Heights: 0 is "never".
+const INTEGERS: &[(&str, i64, i64)] = &[
+    ("networkSigHeight", 0, MAX), ("timedHeight", 0, MAX), ("timeHeight", 0, MAX), ("scoreHeight", 0, MAX), ("feeHeight", 0, MAX), ("transferHeight", 0, MAX), ("nameCommitHeight", 0, MAX),
+    ("proberSetHeight", 0, MAX), ("proberRecordHeight", 0, MAX), ("blockLimitHeight", 0, MAX), ("strictBlockHeight", 0, MAX), ("finalityV2Height", 0, MAX), ("bondHeight", 0, MAX), ("randomxHeight", 0, MAX),
+    // above 52 no block could state the first required work, 2^difficulty
+    ("difficulty", 0, 52), ("initialWork", 1, MAX), ("randomxInitialWork", 1, MAX), ("blockTime", 1, MAX), ("window", 1, 1_000_000), ("futureLimit", 0, MAX), ("minFee", 0, MAX),
+    ("randomxVersion", 1, 2), ("randomxEpoch", 0, MAX), ("randomxLag", 0, MAX), ("stateDepth", 0, MAX), ("finalityMin", 0, MAX),
+];
+const MAX: i64 = SAFE as i64;
+/// The first value of a rules file that is not what its key needs. Such a value used to count as absent, so a typo could leave a rule off without
+/// a word. `null` is absent; unknown keys are allowed. `params` has `params_of`, `finalityV2Start` its own message in `check_params`.
+fn shape_error(k: &Value) -> Option<String> {
+    let there = |name: &str| k.get(name).filter(|v| !v.is_null());
+    let no = |name: &str, want: String, v: &Value| { let t = v.to_string(); Some(format!("rules: {} must be {}, not {}", name, want, if t.chars().count() > 80 { t.chars().take(80).collect::<String>() + "..." } else { t })) };
+    for (name, lo, hi) in INTEGERS {
+        if let Some(v) = there(name) { if !v.as_i64().map_or(false, |x| (*lo..=*hi).contains(&x)) { return no(name, format!("an integer from {} to {}", lo, hi), v); } }
+    }
+    let list = |v: &Value, ok: &dyn Fn(&str) -> bool| v.as_array().map_or(false, |l| l.iter().all(|x| x.as_str().map_or(false, |s| ok(s))));
+    let key = |s: &str| is_address(s) && s.starts_with(SPKI);
+    const KEYS: &str = "a list of addresses (88 lower-case hexadecimal characters, beginning with 302a300506032b6570032100)";
+    if let Some(v) = there("network").filter(|v| !v.is_string()) { return no("network", "a text".into(), v); }
+    if let Some(v) = there("probers").filter(|v| !list(v, &key)) { return no("probers", KEYS.into(), v); }
+    if let Some(v) = there("seeds").filter(|v| !list(v, &|_| true)) { return no("seeds", "a list of texts".into(), v); }
+    if let Some(v) = there("proberSchedule") {
+        let Some(l) = v.as_array() else { return no("proberSchedule", "a list".into(), v) };
+        let mut seen = HashSet::new();
+        for (i, e) in l.iter().enumerate() {
+            let height = e.get("height").and_then(|h| h.as_i64()).filter(|h| (0..=MAX).contains(h));
+            match height {
+                Some(h) if e.as_object().map_or(false, |o| o.len() == 2) && e.get("probers").map_or(false, |p| list(p, &key)) => if !seen.insert(h) { return Some(format!("rules: proberSchedule has two entries at height {}", h)); },
+                _ => return no(&format!("proberSchedule entry {}", i), format!("{{\"height\": <integer >= 0>, \"probers\": <{}>}} and nothing else", KEYS), e),
+            }
+        }
+    }
+    None
+}
 
 impl Config {
-    /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none".
+    /// The start difficulty: the rules key `difficulty`, otherwise what the command line says, otherwise 16. Err: the two contradict each other.
+    pub fn start_difficulty(k: &Value, given: Option<i64>) -> Result<i64, String> {
+        match (k.get("difficulty").and_then(|v| v.as_i64()), given) {
+            (Some(r), Some(g)) if r != g => Err(format!("the rules say difficulty {}, the command line {}", r, g)),
+            (r, g) => Ok(r.or(g).unwrap_or(16)),
+        }
+    }
+    /// From the rules file. Heights of 0 count as unset, because JavaScript treats 0 as "none". `difficulty` is for rules without that key.
     pub fn from_rules(k: &Value, difficulty: i64) -> Config {
         let height = |name: &str| k.get(name).and_then(|v| v.as_i64()).filter(|&v| v != 0);
         Config {
-            difficulty,
+            difficulty: k.get("difficulty").and_then(|v| v.as_i64()).unwrap_or(difficulty),
             probers: k.get("probers").and_then(|v| v.as_array()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             timed_height: height("timedHeight"),
             block_time: k.get("blockTime").and_then(|v| v.as_f64()),
@@ -318,7 +377,7 @@ impl Config {
             }),
             bond_height: height("bondHeight"),
             params: params_of(k).0,
-            params_error: params_of(k).1,
+            rules_error: shape_error(k).or(params_of(k).1),
         }
     }
     /// height and hash of the start checkpoint on the chain with root `root`
@@ -338,7 +397,7 @@ impl Config {
     /// or nameGraceBlocks <= nameCommitMaxAge at any height, or a largest nameCommitMaxAge (default and every entry) not below the smallest
     /// nameGraceBlocks (default and every entry). The last rule is what keeps `name_free_at` complete (see there) across schedule changes.
     pub fn check_params(&self) -> Result<(), String> {
-        if let Some(e) = &self.params_error { return Err(e.clone()); }
+        if let Some(e) = &self.rules_error { return Err(e.clone()); }
         for (h, m) in &self.params {
             if *h < 0 { return Err("params: every entry needs a non-negative integer height".into()); }
             for (name, v) in m {
@@ -700,7 +759,8 @@ fn drop_columns(d: &mut State, l: &[(String, String, String)]) {
         if c.is_empty() { m.remove(node); }
     }
 }
-/// strict block form (from `strictBlockHeight`): only the fields the block hash covers, with exact types. `records`: finality v2
+/// strict block form (from `strictBlockHeight`): only the fields the block hash covers, with exact types, and plain integers for all numbers
+/// (a walk over the block that allocates nothing, after the size check and before signatures and proof of work). `records`: finality v2
 /// is on at the block's height, so the records field (`oylar`, hashed as `v`) is allowed too, as an array.
 fn strict_block_ok(b: &Value, timed: bool, records: bool) -> bool {
     const UNTIMED: [&str; 8] = ["hash", "yukseklik", "onceki", "kazan", "zorluk", "txler", "odeme", "nonce"];
@@ -713,6 +773,7 @@ fn strict_block_ok(b: &Value, timed: bool, records: bool) -> bool {
         && b["kazan"].is_string()
         && b["txler"].is_array()
         && b["odeme"].is_object()
+        && plain_numbers(b)
 }
 pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static str> {
     let t = match t.as_object() { Some(t) => t, None => return Some("sig") };
@@ -1673,7 +1734,7 @@ impl Chain {
         let mut list: Vec<Value> = old.iter().rev().flat_map(|x| self.block(x).map_or_else(Vec::new, |b| txs(&b).to_vec())).collect();   // txs left on the abandoned fork go back to the queue, lowest block first, so that a sender's sequence numbers stay in order
         let input: HashSet<String> = new_.iter().flat_map(|x| self.block(x).map_or_else(Vec::new, |b| txs(&b).iter().map(signing_key_of).collect())).collect();
         list.append(&mut self.pending);
-        list.retain(|t| !input.contains(&signing_key_of(t)));
+        list.retain(|t| !input.contains(&signing_key_of(t)) && plain_numbers(t));          // as in `add_tx`
         self.tip = h.to_string();
         self.pending = list;
     }
@@ -1700,7 +1761,9 @@ impl Chain {
         true
     }
     /// Adds a tx to the queue. None if ok, otherwise the error name. The queue state is kept while the tip does not change.
+    /// Only plain integers (`plain_numbers`), at every height: a node's own rule below `strictBlockHeight`, where a block may still carry others.
     pub fn add_tx(&mut self, t: &Value) -> Option<&'static str> {
+        if !plain_numbers(t) { return Some("format"); }
         self.check_queue();
         let (_, height, d) = self.queue.as_mut().unwrap();
         let r = apply_tx(d, t, &self.config);
@@ -1816,7 +1879,7 @@ impl Chain {
         let (mut picked, mut fees) = (Vec::new(), 0i64);
         for t in fee_order(&self.pending) {
             if picked.len() >= limit_tx { break; }
-            if apply_tx(&mut d, t, &self.config).is_none() { fees += tx_fee(t); picked.push(t.clone()); }
+            if plain_numbers(t) && apply_tx(&mut d, t, &self.config).is_none() { fees += tx_fee(t); picked.push(t.clone()); }
         }
         let payouts: Map<String, Value> = payouts_sorted(self.state(), &self.config, height_field, miner, fees).into_iter().map(|(k, v)| (k, Value::from(v))).collect();
         let mut b = Map::new();

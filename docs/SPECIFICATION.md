@@ -64,7 +64,14 @@ valid or invalid is. Where a block breaks several rules, the order of the checks
 ### 2.1 Integers
 
 An *integer field* holds a whole number with an absolute value of at most 2^53 - 1 (9,007,199,254,740,991). The state uses signed 64-bit integers; no valid
-chain reaches their limits. Writers write integers in plain decimal: no fraction, no exponent, no plus sign, no leading zero. See 17 for other spellings.
+chain reaches their limits.
+
+A **plain integer** is a JSON number written as digits with at most a minus sign before them: no point, no exponent, not `-0`, and in the range above. (JSON itself has neither leading zeros nor a plus sign.) **Writers write
+plain integers only.**
+
+- **From `strictBlockHeight` on** a block is invalid if any number in it, at any depth and in its transactions too, is no plain integer (3.5).
+- **Below that height** the value counts, not the spelling: `5`, `5.0` and `5e0` are all 5 in an integer field, and a number above 2^53 - 1 is in none. But the spelling is part of what is hashed and signed, in the
+  compact form of 2.2: `5` stays `5`, `5.0` and `5e0` become `5.0`. No known program has ever written such a number; a chain could still hold one.
 
 ### 2.2 JSON and its compact form
 
@@ -73,7 +80,10 @@ read and written again:
 
 - no white space outside strings;
 - the keys of an object in the order in which they arrived. If a key occurs twice, the last value counts and stands at the place of the first;
-- integers from -2^63 to 2^64 - 1 that arrived without fraction and exponent in plain decimal;
+- a number that arrived without fraction and exponent, is not `-0` and lies between -2^63 and 2^64 - 1: the same digits;
+- every other number is a double: the nearest one to the decimal value, ties to even. A number too large for a double is refused. It is written with the fewest digits that give the same double back (of several, the nearest to it), always with
+  a point or an exponent: for absolute values from 1e-5 up to below 1e16, and for zero, as a decimal fraction with at least one digit behind the point (`1000.0`, `0.00001`, `-0.0`), otherwise as `d.ddde+16` or `de-7`, with the sign of
+  the exponent always there. Reading it again gives the same double and the same text;
 - in strings `"` as `\"`, `\` as `\\`, U+0008 `\b`, U+0009 `\t`, U+000A `\n`, U+000C `\f`, U+000D `\r`, every other character below U+0020 as `\u00` and two lower-case hexadecimal digits.
   Everything else as UTF-8 itself: `/`, U+007F, U+2028 and non-ASCII characters are not escaped.
 
@@ -174,7 +184,8 @@ transactions and at most `blockMaxBytes` bytes (12), with the values of its own 
 From `strictBlockHeight` on a block is valid only if (`format`)
 
 - it has no other fields than those of 3.2, `zaman` and `is` only from `timedHeight` on, `oylar` only from H on;
-- `zorluk` is an integer, `nonce` an integer from 0 to 2^64 - 1, `kazan` a string, `txler` an array, `odeme` an object, and `oylar`, if there, an array.
+- `zorluk` is an integer, `nonce` an integer of at least 0, `kazan` a string, `txler` an array, `odeme` an object, and `oylar`, if there, an array;
+- every number anywhere in the block, also inside the transactions and in fields that no rule reads, is a plain integer (2.1).
 
 Below that height: additional fields are ignored and not hashed; a missing `kazan` counts as the string `undefined`; a missing `txler`, or one that is no array, counts as empty.
 
@@ -204,7 +215,8 @@ A block is checked in this order. The state before is the state of the parent, w
 ### 4.1 SHA-256
 
 **Below `timedHeight`** (always, without that key): `zorluk` is at least the network's difficulty D, and the hash begins with at least `zorluk` zero bits. Work of the block:
-2^`zorluk`. D is an option of the program (`--difficulty`, 16 if it is not given). **It is not in the rules file**, so the rules hash does not cover it.
+2^`zorluk`. D is the rules key `difficulty`. If a rules file does not have it, D is an option of the program (`--difficulty`, 16 if that is not given either); **then the rules hash does not cover it**, and every node of the network has to be given
+the same value. If `zorluk` is not a whole number (possible only below `strictBlockHeight`), the number of zero bits is compared with it rounded down, and the work is still 2^`zorluk`, computed as a double.
 
 **From `timedHeight` on, below `randomxHeight`**: the hash, read as a 256-bit big-endian number, times `is` is below 2^256. Work of the block: `is`.
 
@@ -220,7 +232,7 @@ The second rule depends on the moment. A block that is refused for it can be val
 ### 4.3 RandomX
 
 From `randomxHeight` on, if `timedHeight` is reached too. The algorithm is RandomX with the standard parameters (`third_party/RandomX`, its `doc/specs.md`). `randomxVersion` 2 selects the
-second version of the algorithm (`doc/design_v2.md`, the library's flag `RANDOMX_FLAG_V2`); every other value and an absent key mean version 1.
+second version of the algorithm (`doc/design_v2.md`, the library's flag `RANDOMX_FLAG_V2`); 1 and an absent key mean version 1.
 
 **Input**, 76 bytes:
 
@@ -470,13 +482,13 @@ unless it was paid already. **Vectors:** `payouts.json`.
 
 ### 9.1 Reading it
 
-`rules.json` is a JSON object. A key ending in `Height` switches a rule on from that height on; absent, `null` and 0 mean never, a negative value always. A value of another type than the table says counts as absent, and an unknown key is
-ignored, with two exceptions that refuse the file: anything wrong in `params` or in `finalityV2Start`. (Both still change the rules hash, and nodes with different rules part; see PROTOCOL.md, "Rules file".)
+`rules.json` is a JSON object. A key ending in `Height` switches a rule on from that height on; absent, `null` and 0 mean never. `null` counts as absent for every key. **A file with a known key whose value is not what 9.2 says (another type, `5.0` or `"5"` for an
+integer, a value out of its range) is refused.** An unknown key is ignored; it still changes the rules hash, and nodes with different rules part (PROTOCOL.md, "Rules file"). Integers are plain integers (2.1), from 0 on if the table says nothing else.
 
 `params` is a list of entries `{ "height": <integer of at least 0>, "values": { "<name>": <integer>, ... } }`: exactly these two keys, at least one value, no two entries with the same height, only names and ranges of section 12. The value of a
 parameter at height h is that of the entry with the largest height <= h that names it, otherwise the default.
 
-`proberSchedule` is a list of entries `{ "height": <integer>, "probers": [<address>, ...] }`. An entry of another form is skipped. Of two with the same height the later one in the file counts. A list of probers may be empty.
+`proberSchedule` is a list of entries `{ "height": <integer of at least 0>, "probers": [<address>, ...] }`: exactly these two keys, no two entries with the same height. A list of probers may be empty.
 
 ### 9.2 Keys
 
@@ -484,17 +496,18 @@ parameter at height h is that of the entry with the largest height <= h that nam
 |---|---|---|---|
 | `network` | string | no name; so does the empty string | root (3.1), `ag` (5.2). The program takes 1 to 32 characters `a-z 0-9 -` |
 | `networkSigHeight` | height | never | on a named network every transaction needs `ag` |
+| `difficulty` | integer, 0 to 52 | an option of the program | D (4.1), and the first required work if `initialWork` is absent (4.4). It has no height, so all nodes of a network need it at once |
 | `timedHeight` | height | never | `zaman`, `is`, required work instead of `zorluk` |
 | `timeHeight` | height | never | the limit for times ahead of the clock is `futureLimit` instead of 2 hours. (Not `timedHeight`.) |
 | `futureLimit` | integer, ms | 180,000 | see `timeHeight` |
-| `blockTime` | number, **ms** | 60,000 | T in 4.4. (The option `--block-time` of a new network is in seconds.) |
-| `window` | integer | 20 | N in 4.4 |
-| `initialWork` | number | 2^D | 4.4 |
+| `blockTime` | integer from 1, **ms** | 60,000 | T in 4.4. (The option `--block-time` of a new network is in seconds.) |
+| `window` | integer from 1 to 1,000,000 | 20 | N in 4.4 |
+| `initialWork` | integer from 1 | 2^D | 4.4. If it is there, D has no part in the first required work; the two need not agree |
 | `randomxHeight` | height | never | RandomX; works only together with `timedHeight` |
 | `randomxVersion` | 1 or 2 | 1 | 4.3 |
-| `randomxEpoch` | integer | 2048 | P in 4.3; 0 counts as absent, a negative value as 1 |
-| `randomxLag` | integer | 64 | G in 4.3; a negative value counts as 0 |
-| `randomxInitialWork` | number | 1000 | 4.4 |
+| `randomxEpoch` | integer | 2048 | P in 4.3; 0 counts as absent |
+| `randomxLag` | integer | 64 | G in 4.3 |
+| `randomxInitialWork` | integer from 1 | 1000 | 4.4. Independent of D and `initialWork`: a RandomX hash costs far more than a SHA-256 |
 | `feeHeight` | height | never | the strict rules for transactions: fields, size, fees, stamp |
 | `minFee` | integer, units | 100,000 | least fee |
 | `transferHeight` | height | never | `devir` |
@@ -529,7 +542,7 @@ A rules file is refused, at any height and not only at the present one, unless:
 - with `proberRecordHeight`: `proberSetHeight` <= `proberRecordHeight`; and, at that height and at every later change of `params`, of `proberSchedule` or by `blockLimitHeight`, if `blockLimitHeight` is in force there: number of probers
   * (2 * `proberNodesMax` + 2000) <= floor(`blockMaxBytes` / 4).
 
-`strictBlockHeight` at or below H is needed because RandomX covers the value of the nonce and the hash its spelling. Without the strict form one proof of work has several block hashes, and the hash decides who may join a member set (10.3).
+`strictBlockHeight` at or below H is needed because RandomX covers the value of the nonce and the hash its spelling (`5` or `5.0`). Without the strict form one proof of work has several block hashes, and the hash decides who may join a member set (10.3).
 
 ## 10. Finality v2: records, sets, finals
 
@@ -808,6 +821,11 @@ HTTP with JSON bodies, between nodes inside the encrypted transport of PROTOCOL.
 | `POST /finality` `{ "ozet", "adres", "imza" }` | a vote of section 15 |
 | `POST /vote`, `POST /evidence` | an `oy` or a `kanit` record of 10.1 |
 
+**A pushed block has a limit of its own:** a node reads a `POST /block` body of at most 262,144 bytes (256 KB), however large `blockMaxBytes` is. A larger valid block is refused there (`too-large`, HTTP 400) and arrives only when the other node sees the
+new tip and fetches it, so it spreads more slowly. Miners who want their blocks to spread fast stay below that.
+
+**Transactions with numbers that are no plain integers** (2.1) are not taken into a node's queue (`format`) and not put into the blocks it builds, at any height. Below `strictBlockHeight` a block that holds one is still valid.
+
 A `POST` between nodes also carries `kimden`, the sender's own address `http://<host>:<port>`. A node that gets a block with an unknown parent asks the sender for the parents, one by one, down to a block whose state it has, checks their hashes on the way, and
 then adds them from below. All of this is node behaviour and can change without a change of the rules.
 
@@ -815,8 +833,5 @@ then adds them from below. All of this is node behaviour and can change without 
 
 ## 17. Not specified
 
-- **Numbers in another spelling.** The reference implementation accepts some integer fields that are written with a fraction or an exponent (`5.0`, `5e0`) and writes them with a fraction in the compact form (`5.0`). No known program writes
-  such numbers. This document does not define how they are read: **writers must use plain decimal**, and an implementation that meets another spelling should stop and report it instead of guessing. The same holds for `zorluk` that is not a whole
-  number below `strictBlockHeight`.
 - **RandomX itself** is defined by its library and that library's documents.
 - **Values that no chain can have**, such as amounts near 2^63.

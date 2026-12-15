@@ -6,7 +6,8 @@ license = "Apache-2.0"
 description = "JJ network core: consensus rules, node and wallet"
 
 [dependencies]
-serde_json = { version = "1", features = ["preserve_order"] }
+# float_roundtrip: a number that was read and written is read as the same value by the next node. Signatures and hashes depend on it
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 ed25519-dalek = "2"
 hex = "0.4"

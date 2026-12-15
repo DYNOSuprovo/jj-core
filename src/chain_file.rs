@@ -262,7 +262,7 @@ impl Refused {
         let settled = why == "settled" || why == "ignored-branch" || why == "checkpoint" || (why == "unknown-parent" && b["onceki"].as_str().map_or(false, |p| self.aside.contains(p)));
         if settled { if let Some(h) = b["hash"].as_str() { self.aside.insert(h.to_string()); } }
         // the parent says where a block belongs; its own height may be the damaged part
-        if !settled && why != "exists" { self.odd.push((line, why, parent.map(|h| h + 1).or(b["yukseklik"].as_i64()).unwrap_or(tip + 1))); }
+        if !settled && why != "exists" { self.odd.push((line, why, parent.map(|h| h + 1).or(crate::chain::height_of(b)).unwrap_or(tip + 1))); }
     }
     /// after the last line: one warning, or nothing
     pub fn warning(&self, tip: i64) -> Option<String> {

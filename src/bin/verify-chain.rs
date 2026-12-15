@@ -1,5 +1,6 @@
 //! Verifies a chain file (zincir.jsonl) from start to end and writes the resulting state as JSON.
-//! Usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty=16] [--finality-v2-height H [--finality-v2-start S]]
+//! Usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty] [--finality-v2-height H [--finality-v2-start S]]
+//! difficulty: only for rules without the key `difficulty` (16 if neither says it).
 //! `--finality-v2-height H` is a rehearsal: it sets `finalityV2Height` = H in the rules before loading (H may lie in the past), and
 //! `finalityV2Start` to the file's block at height S (default H - 1; of several blocks at S, the one of the chain without finality v2),
 //! and `strictBlockHeight` to H unless it is already lower, so every existing block is checked with finality v2 on from H; the output then has a `finalityV2` part (start block, the first
@@ -32,8 +33,8 @@ fn main() {
         h
     });
     if a.len() < 4 { eprintln!("usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty]"); std::process::exit(2); }
-    let difficulty: i64 = a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16);
     let mut rules: Value = serde_json::from_str(&std::fs::read_to_string(&a[2]).expect("could not read rules")).expect("rules are broken");
+    let difficulty = Config::start_difficulty(&rules, a.get(4).and_then(|x| x.parse().ok())).unwrap_or_else(|e| { eprintln!("rules invalid: {}", e); std::process::exit(2) });
     if let Some(h) = rehearsal {
         rules["finalityV2Height"] = h.into();
         if !rules["strictBlockHeight"].as_i64().map_or(false, |s| s != 0 && s <= h) { rules["strictBlockHeight"] = h.into(); }          // check_params needs it

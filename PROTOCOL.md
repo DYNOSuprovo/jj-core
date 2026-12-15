@@ -30,7 +30,7 @@ agree on to talk to each other, without effect on which blocks are valid).
 ## Record kinds
 
 Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `denemeler`, `uye-ol`, `uye-cik`) and service record kinds
-(`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`).
+(`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`, `mail-gone`).
 
 | Name | Meaning |
 |---|---|
@@ -275,7 +275,7 @@ Node.
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
 | `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
 | `kimlik.json` | node identity key |
-| `hizmet.jsonl` | sites, mailboxes, mail, binds |
+| `hizmet.jsonl` | sites, mailboxes, mail, binds. A start takes out what is no longer needed, if that is worth it (`src/node/service_file.rs`); lines of an unknown kind stay. `{ t: "mail-gone", ids }` holds the identities of expired mail: SHA-256 of `<tag>\|<envelope>`, the envelope as JSON with only `gecici`, `iv`, `etiket`, `icerik`, in this order, in hex |
 | `zarflar.jsonl` | message envelopes |
 | `saat.json` | clock correction |
 | `dosya` | site files (directory) |
@@ -557,7 +557,7 @@ A node starts with, in this order:
 3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
 
 Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
-(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A data directory that has a chain but no
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A `rules.json` with a malformed value does not start (`RULES INVALID`, with the key and what it needs). A data directory that has a chain but no
 `rules.json` does not start either, whatever a peer serves, unless `--rules-hash` is given.
 
 **Canonical form and hash.** The canonical form is the rules object as compact JSON (specification, 2.2): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is
@@ -665,6 +665,10 @@ Node behaviour only; no consensus effect.
   a record past its lifetime is refused (`expired`). Without `kimden` the node sets the time itself. The time is not part of what makes
   two copies the same record (tag and envelope are), so nodes may hold different times for one mail. A mail in `hizmet.jsonl` with a
   future time gets the time of the first start that finds it, as a second line for the same mail; the corrected line counts.
+- **Expired mail** is remembered by its identity for good. The stamp of a mail has no time in it, so a copy sent again later, by a peer or anyone
+  else, would otherwise count as new. `hizmet.jsonl` keeps the whole mail until it has expired by the node's clock and by the time of its newest
+  block, and after the next cleaning only the identity. On a chain without block times expired mail stays in the file.
+  Expired messages leave `zarflar.jsonl` at a start under the same two conditions, and no identity is kept.
 
 ## Balance of one address
 
@@ -759,6 +763,9 @@ Transport only; no consensus effect (`src/p2p.rs`).
 - **`/status` `p2p`.** `{ mode, encrypted, plain, refused }`: counts of encrypted requests, plain fallbacks and refusals.
 
 ## Block size
+
+**Blocks above 256 KB are not pushed** (node). A node reads at most 262,144 bytes of a `POST /block`, whatever `blockMaxBytes` says. It refuses a larger one (`too-large`) and fetches the block when it sees the peer's new tip, so such a block spreads more
+slowly. The log says so at most once in 10 minutes: `BLOCK TOO LARGE TO BE PUSHED`, with the size and the number of further ones. An operator who raises `blockMaxBytes` or `blockMaxTxs`, or sees this line often, should know that the limit does not follow them.
 
 Consensus: [specification](docs/SPECIFICATION.md), 2.2 (compact form), 3.4 (what is measured) and 3.5 (strict form).
 

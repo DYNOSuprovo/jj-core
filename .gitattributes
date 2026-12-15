@@ -1,0 +1,2 @@
+# test vectors are compared byte for byte, on Windows too
+tests/vectors/** text eol=lf

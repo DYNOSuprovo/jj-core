@@ -20,6 +20,7 @@ const RULES = (network, probers, initialWork) => ({
   network,                        // the root of the chain. A reset needs a NEW name: two networks with one name share their root
   networkSigHeight: 1,            // every transaction names the network, so none can be replayed on another one
   p2pEncryption: 'require',       // no plain HTTP between nodes
+  difficulty: 16,                 // only written into blocks here, because every block has a time; in the file so that no node can have another one
   timedHeight: 1,                 // timestamps and difficulty adjustment
   blockTime: 60000,               // 60 s, as there: finality epochs, name years and bonds are counted in blocks, so another value would test other times
   window: 20,                     // blocks the difficulty looks back, as there

@@ -10,7 +10,7 @@ All keys are throwaway keys with seeds that anybody can compute (`spec/keys.json
 | File in `spec/` | Content | Section |
 |---|---|---|
 | `keys.json` | names, seeds and addresses used in the other files | |
-| `json.json` | compact form of JSON texts, and texts that are refused | 2.2 |
+| `json.json` | compact form of JSON texts, which numbers are plain integers, and texts that are refused | 2.1, 2.2 |
 | `signatures.json` | edge cases of ed25519 and of the address form | 2.5, 2.6 |
 | `transactions.json` | signed text, signature and whole text for every kind of transaction | 2.3, 5 |
 | `tx-checks.json` | single transactions against a small state, with the name of the error | 5 |

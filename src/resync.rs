@@ -73,7 +73,7 @@ fn lie<T>(why: impl Into<String>) -> Result<T, Fail> { Err(Fail::Lie(why.into())
 fn later<T>(why: impl Into<String>) -> Result<T, Fail> { Err(Fail::Later(why.into())) }
 fn too_old<T>(why: impl Into<String>) -> Result<T, Fail> { Err(Fail::TooOld(why.into())) }
 fn hash_of(b: &Value) -> &str { b["hash"].as_str().unwrap_or("") }
-fn height_of(b: &Value) -> i64 { b["yukseklik"].as_i64().unwrap_or(-1) }
+fn height_of(b: &Value) -> i64 { crate::chain::height_of(b).unwrap_or(-1) }
 
 /// One attempt. `now`: the network clock (ms). `keep`: called with every block of the new chain from the root on, lowest first, as it is
 /// verified (the node writes the new chain file with it); false stops the attempt. `stop`: set from outside to end it.

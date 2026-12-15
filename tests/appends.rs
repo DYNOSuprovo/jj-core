@@ -63,6 +63,22 @@ fn a_half_line_found_later_is_said_even_if_the_failure_was_known() {
     assert_eq!((a.add("f", &mut d, "{\"new\":3}"), d.text(), d.cuts), (None, "{\"new\":1}\n{\"new\":2}\n{\"new\":3}\n", 0));
 }
 
+/// A new version of a file that could not be written costs no lines: the earlier version has them all. A line that is lost after that is something new.
+#[test]
+fn a_version_that_could_not_be_written_is_not_a_missing_line() {
+    let (mut a, mut d) = (Appends::default(), Disk::new(8));
+    assert!(a.whole("f", &Err(full())).unwrap().contains("The earlier version of the file stays in force"));
+    assert_eq!(a.warnings(), ["cannot write f: no space left"]);
+    assert_eq!(a.add("f", &mut d, "{\"n\":1}").unwrap(), "f can be written again");
+    assert!(a.warnings().is_empty());
+    a.whole("f", &Err(full()));
+    let said = a.add("f", &mut d, "{\"n\":2}").expect("the first lost line is said");
+    assert!(said.contains("is not stored"), "{said}");
+    assert_eq!(a.warnings(), ["cannot write f: no space left; 1 lines not stored"]);
+    d.room = 1000;
+    assert!(a.add("f", &mut d, "{\"n\":3}").unwrap().contains("1 lines are missing"));
+}
+
 #[test]
 fn what_waits_is_written_first_in_order_and_in_portions() {
     let (mut a, mut q, mut d) = (Appends::default(), Waiting::default(), Disk::new(6));
