@@ -1009,10 +1009,53 @@ fn chain_randomx(version: i64) -> Value {
 // ---------------------------------------------------------------- files
 fn keys() -> Value { json!({ "about": "Throwaway keys of these files: seed = sha256(\"JJ TEST SEED \" + name). Never use them for anything else. In the states of the chain files `@name` stands for the address; `@node-<n>` is 302a300506032b6570032100 followed by sha256(\"JJ TEST NODE <n>\"), an address without a known key.",
     "keys": NAMES.iter().map(|n| json!({ "name": n, "seed": hex::encode(seed(n)), "address": addr(n) })).collect::<Vec<_>>() }) }
+/// rules files that are accepted, and that stop the start of a node
+fn rules_files() -> Value {
+    let hash = fake_hash(1);
+    let p = |values: Value| json!([{ "height": 0, "values": values }]);
+    let keys = |l: &[&str]| l.iter().map(|n| addr(n)).collect::<Vec<_>>();
+    let v2 = |extra: Value| merged(json!({ "strictBlockHeight": 2000, "finalityV2Height": 2000, "finalityV2Start": { "height": 1999, "hash": hash } }), extra);
+    let records = |extra: Value| merged(json!({ "scoreHeight": 1, "proberSetHeight": 5, "proberRecordHeight": 9 }), extra);
+    let list: Vec<(&str, Value, bool)> = vec![
+        ("nothing", json!({}), true), ("an unknown key", json!({ "somethingElse": [1] }), true), ("null counts as absent", json!({ "feeHeight": null, "probers": null }), true), ("height 0 is never", json!({ "feeHeight": 0 }), true),
+        ("a height as text", json!({ "feeHeight": "5" }), false), ("a height with a point", json!({ "feeHeight": 5.0 }), false), ("a negative height", json!({ "feeHeight": -1 }), false),
+        ("the largest height, 2^53 - 1", json!({ "feeHeight": 9_007_199_254_740_991i64 }), true), ("2^53", json!({ "feeHeight": 9_007_199_254_740_992i64 }), false),
+        ("difficulty 52", json!({ "difficulty": 52 }), true), ("difficulty 53", json!({ "difficulty": 53 }), false), ("window 0", json!({ "window": 0 }), false), ("blockTime 0", json!({ "blockTime": 0 }), false), ("initialWork 0", json!({ "initialWork": 0 }), false),
+        ("randomxVersion 2", json!({ "randomxVersion": 2 }), true), ("randomxVersion 3", json!({ "randomxVersion": 3 }), false), ("a network name that is no text", json!({ "network": 5 }), false),
+        ("probers", json!({ "probers": keys(&["prober-1", "prober-2"]) }), true), ("probers as text", json!({ "probers": addr("prober-1") }), false), ("a prober in capital digits", json!({ "probers": [addr("prober-1").to_uppercase()] }), false),
+        ("a prober with another prefix", json!({ "probers": ["0".repeat(88)] }), false), ("seeds", json!({ "seeds": ["http://192.0.2.1:7801"] }), true), ("a seed that is no text", json!({ "seeds": [1] }), false),
+        ("a schedule of probers", json!({ "proberSchedule": [{ "height": 9, "probers": [] }, { "height": 5, "probers": keys(&["prober-1"]) }] }), true), ("two entries at one height", json!({ "proberSchedule": [{ "height": 5, "probers": [] }, { "height": 5, "probers": [] }] }), false),
+        ("an entry with a third field", json!({ "proberSchedule": [{ "height": 5, "probers": [], "note": "x" }] }), false),
+        ("parameters", json!({ "params": p(json!({ "blockMaxTxs": 5 })) }), true), ("parameters that are no list", json!({ "params": {} }), false), ("an unknown parameter", json!({ "params": p(json!({ "blockMaxTx": 5 })) }), false),
+        ("a parameter above its range", json!({ "params": p(json!({ "blockMaxTxs": 100_001 })) }), false), ("a parameter with a point", json!({ "params": p(json!({ "blockMaxTxs": 5.0 })) }), false), ("an entry without values", json!({ "params": p(json!({})) }), false),
+        ("two entries of parameters at one height", json!({ "params": [{ "height": 5, "values": { "blockMaxTxs": 5 } }, { "height": 5, "values": { "blockMaxBytes": 20_000 } }] }), false),
+        ("nameCommitMinAge equal to nameCommitMaxAge", json!({ "params": p(json!({ "nameCommitMinAge": 10, "nameCommitMaxAge": 10 })) }), false),
+        ("a grace that is no longer than nameCommitMaxAge", json!({ "params": p(json!({ "nameGraceBlocks": 1440 })) }), false),
+        ("a long nameCommitMaxAge at one height, a short grace only later", json!({ "params": [{ "height": 5, "values": { "nameCommitMaxAge": 5000 } }, { "height": 9, "values": { "nameCommitMaxAge": 100, "nameGraceBlocks": 4000 } }] }), false),
+        ("votes every 2 blocks", json!({ "params": p(json!({ "finalityCheckpointEvery": 2 })) }), false),
+        ("finality v2", v2(json!({})), true), ("the strict form later than finality v2", v2(json!({ "strictBlockHeight": 2001 })), false), ("no strict form", v2(json!({ "strictBlockHeight": null })), false),
+        ("no start checkpoint", v2(json!({ "finalityV2Start": null })), false), ("a start checkpoint at finalityV2Height", v2(json!({ "finalityV2Start": { "height": 2000, "hash": hash } })), false), ("a start checkpoint at height 0", v2(json!({ "finalityV2Start": { "height": 0, "hash": "0" } })), false),
+        ("a start hash in capital digits", v2(json!({ "finalityV2Start": { "height": 1999, "hash": hash.to_uppercase() } })), false), ("a start checkpoint without finality v2", json!({ "finalityV2Start": { "height": 5, "hash": hash } }), false),
+        ("finality v2 from block 1", json!({ "strictBlockHeight": 1, "finalityV2Height": 1 }), true), ("the same with a start checkpoint", json!({ "strictBlockHeight": 1, "finalityV2Height": 1, "finalityV2Start": { "height": 1, "hash": hash } }), false),
+        ("an epoch as long as stateDepth", v2(json!({ "stateDepth": 720 })), false), ("an epoch one block longer", v2(json!({ "stateDepth": 719 })), true),
+        ("another epoch length from finalityV2Height on", v2(json!({ "params": [{ "height": 2000, "values": { "finalityEpochBlocks": 800 } }] })), false), ("another epoch length from the block before it on", v2(json!({ "params": [{ "height": 1999, "values": { "finalityEpochBlocks": 800 } }] })), true),
+        ("finalitySpanEpochs 1", v2(json!({ "params": p(json!({ "finalitySpanEpochs": 1 })) })), false), ("finalityInactivityBlocks below an epoch", v2(json!({ "params": p(json!({ "finalityInactivityBlocks": 719 })) })), false),
+        ("bonds", v2(json!({ "bondHeight": 2000 })), true), ("bonds before finality v2", v2(json!({ "bondHeight": 1999 })), false), ("bonds without finality v2", json!({ "bondHeight": 5 }), false),
+        ("bonds that return before 4 epochs are over", v2(json!({ "bondHeight": 2000, "params": p(json!({ "bondUnbondBlocks": 2879 })) })), false), ("bondGraceEpochs above bondGraceMax", v2(json!({ "bondHeight": 2000, "params": p(json!({ "bondGraceEpochs": 9, "bondGraceMax": 8 })) })), false),
+        ("one score per prober before scores start at 0.5", json!({ "scoreHeight": 6, "proberSetHeight": 5 }), false), ("at the same height", json!({ "scoreHeight": 5, "proberSetHeight": 5 }), true),
+        ("records", records(json!({})), true), ("records before one score per prober", records(json!({ "proberSetHeight": 10 })), false), ("records of all probers in a quarter of a block", records(json!({ "blockLimitHeight": 1, "probers": keys(&["prober-1", "prober-2"]), "params": p(json!({ "blockMaxBytes": 50_000 })) })), false),
+        ("the same without a block limit", records(json!({ "probers": keys(&["prober-1", "prober-2"]), "params": p(json!({ "blockMaxBytes": 50_000 })) })), true),
+    ];
+    json!({ "about": "Rules files. `accepted` false: a node with this file does not start. The message is the one of this program, not part of the rules.", "cases": list.into_iter().map(|(what, rules, accepted)| {
+        let r = Config::from_rules(&rules, 16).check_params();
+        assert_eq!(r.is_ok(), accepted, "{}: {:?}", what, r);
+        json!({ "what": what, "rules": rules, "accepted": accepted, "message": r.err() })
+    }).collect::<Vec<_>>() })
+}
 fn parameters() -> Value { json!({ "about": "Each row of `params`: name, default, smallest and largest value.", "params": PARAMS.iter().map(|(n, d, lo, hi)| json!([n, d, lo, hi])).collect::<Vec<_>>() }) }
 fn all() -> Vec<(&'static str, Value)> {
     vec![("keys", keys()), ("json", json_text()), ("signatures", signatures()), ("transactions", transactions()), ("tx-checks", tx_checks()), ("names", names()), ("block-hash", block_hashes()), ("randomx", randomx()), ("difficulty", difficulty()),
-        ("scores", score_updates()), ("payouts", payouts()), ("prober-records", prober_records()), ("finality", finality()), ("bonds", bonds()), ("parameters", parameters()),
+        ("scores", score_updates()), ("payouts", payouts()), ("prober-records", prober_records()), ("finality", finality()), ("bonds", bonds()), ("parameters", parameters()), ("rules", rules_files()),
         ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-mixed-1", mixed(10, 170).0), ("chain-mixed-2", mixed(22, 170).0), ("chain-records", chain_records()), ("chain-halt", chain_halt()), ("chain-ignored", chain_ignored()), ("chain-late", chain_late()), ("chain-surround", chain_surround()), ("chain-numbers", chain_numbers()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
 }
 fn dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/spec") }
