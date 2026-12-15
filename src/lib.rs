@@ -15,4 +15,5 @@ pub mod bridge;
 pub mod randomx;
 pub mod chain;
 pub mod finality;
+pub mod votelog;
 pub mod bond;

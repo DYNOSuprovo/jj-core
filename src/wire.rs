@@ -267,6 +267,7 @@ pub const DATA_FILES: &[(&str, &str)] = &[
     ("cuzdan.json", "keystore"), ("cuzdan-parola-unutuldu.json", "old keystore kept after a restore"), ("deneyici.json", "prober key"),
     ("bekci.json", "supervisor config"), ("bekci.txt", "supervisor log"), ("kazici.txt", "mining node log"), ("zincir", "default data directory of the node"),
     ("oy-kaydi.jsonl", "finality v2 vote log: every vote the node signed, fsynced before it is sent"),
+    ("vote-log-marker.json", "count and hash of the vote log this node wrote last ({ address, count, hash, seen, state, why, floor }); never in a backup"),
     ("noise-key.json", "node-to-node transport: the node's Noise static key ({ secret })"),
     ("peer-ids.json", "node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact)"),
 ];

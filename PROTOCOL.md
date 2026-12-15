@@ -52,12 +52,36 @@ with one (`kanit-root`); a block carrying either is invalid. A node also refuses
 root. Finality v2 has not been active on any live network, so the earlier text without the root is not accepted anywhere and
 there is no transition.
 
+`GET /votes-of?voter=<address>` returns the `oy` records a node holds for one voter, highest target first, at most 64. A node that
+lost its vote log, or starts from a backup of it, reads its own votes back this way and from the blocks. It signs nothing until it
+has a justified source above B + 2E, where B is the highest of: its stored blocks after the sync, the peers' tips (one whose blocks
+nobody delivers counts at most 2E above the stored blocks), and the targets of its own votes found. A vote with its source at or above
+another's target is neither a double nor a surrounding vote with it. This is a rule of the node, not of consensus (`src/votelog.rs`). B
+is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`.
+
 | Name | Meaning |
 |---|---|
 | `oy` | finality vote record (one signed vote) |
 | `kanit` | slashing evidence record (two signed votes of one member) |
 
 ## Bonded membership
+
+Before `bondHeight` is set, a network should run at least 5 members, run by at least 3 operators. This is a readiness gate, not a
+consensus rule. The reason: a member restored without its newest votes is silent for at least 2E blocks (see `votes-of` above), and a set
+needs more than 2/3 of its votes and at least `finalityMinMembers` (3) members. Measured with the finality rules (L = 2E; silent
+until a block more than 2E above the restore is justified):
+
+| Members | Restored at once | Finality |
+|---|---|---|
+| 3 | 1 | stops for good |
+| 4 | 1 | goes on; the member votes again after 2E + 2 blocks |
+| 4 | 2 | stops for good |
+| 5 | 1 | goes on; votes again after 2E + 2 blocks |
+| 5 or 6 | 2 | stalls, returns through RECOVERY; they vote again after about 3.2 to 4.1 E |
+| 7 | 2 | goes on; votes again after 2E + 2 blocks |
+
+"Stops for good" concerns finality only: blocks go on, and it ends when an operator steps in (README, "Restoring a node").
+
 
 From `bondHeight` on (needs `finalityV2Height` at or below it) finality members put up a bond. Without the key nothing below applies.
 
@@ -212,6 +236,7 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `zincir.jsonl` | chain |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
+| `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
 | `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
 | `kimlik.json` | node identity key |
