@@ -169,7 +169,7 @@ fn report(name: &str, o: &Outcome) {
     println!("{}: conflicts {:?}, slashable {}, worst {} of {} ({})", name, o.conflicts, o.slashable.len(), o.worst.0, o.worst.1, o.worst.2);
 }
 /// version 4 with a given E; delta = max(1, n/4)
-fn v4(e: i64) -> Rules { Rules { first: 0, epoch_blocks: e, inactivity_blocks: 2 * e.min(BIG), min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
+fn v4(e: i64) -> Rules { Rules { first: 0, epoch_blocks: e, every: 1, inactivity_blocks: 2 * e.min(BIG), min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
 /// the span rule off: only the endpoint epochs' sets (the design before K1)
 fn endpoints(e: i64) -> Rules { with(e, Checks { span: false, ..Checks::ALL }) }
 /// the stall rule off (no RECOVERY marks), and with it the span rule off too
@@ -905,7 +905,7 @@ mod sim {
         }
     }
     /// version 4 with E, L = 2E, K = 3, delta = max(1, n/4), at least 3 members
-    pub fn rules(e: i64) -> Rules { Rules { first: 0, epoch_blocks: e, inactivity_blocks: 2 * e, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
+    pub fn rules(e: i64) -> Rules { Rules { first: 0, epoch_blocks: e, every: 1, inactivity_blocks: 2 * e, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
 
     struct Blk { hash: String, parent: Option<usize>, height: i64, wanted: MemberSet }
     #[derive(Clone, Copy, PartialEq)]
@@ -1161,7 +1161,15 @@ mod sim {
         fn knows(&self, i: usize, b: usize) -> bool { self.nodes[i].known.get(b).copied().unwrap_or(false) }
 
         // ---- votes
-        fn cast(&mut self, who: usize, link: Link, release: Option<i64>) {
+        /// the checkpoint a vote on block `b` targets (`Rules::vote_height`); a block below H stands for itself
+        fn target(&self, b: usize) -> usize {
+            match self.r.vote_height(self.blocks[b].height) { Some(h) => self.by_hash[self.tree.ancestor_at(&self.blocks[b].hash, h).unwrap()], None => b }
+        }
+        fn cast(&mut self, who: usize, mut link: Link, release: Option<i64>) {
+            if self.r.every > 1 { if let Some(b) = self.by_hash.get(&link.target.hash).copied() {
+                link.target = self.cp(self.target(b));                  // other heights are no votes at all
+                if link.source.height >= link.target.height { return; }
+            } }
             let a = &self.accts[who];
             let v = Vote { voter: a.address.clone(), sig: a.sign_(link.text().as_bytes()), link };
             let idx = self.votes.len();
@@ -1241,7 +1249,7 @@ mod sim {
             if self.blocks[b].height < self.r.first { return; }
             let mut own = self.nodes[i].own.clone();
             own.extend(self.logs.get(&(i, side)).cloned().unwrap_or_default());
-            if let Some(l) = honest_vote("0", &own, &self.cp(b), &self.states[b].highest_justified()) {
+            if let Some(l) = honest_vote("0", &own, &self.cp(self.target(b)), &self.states[b].highest_justified()) {
                 self.logs.entry((i, side)).or_default().push(l.clone());
                 self.cast(i, l, None);
             }
@@ -1336,6 +1344,7 @@ mod sim {
         fn honest_act(&mut self, i: usize) {
             if self.nodes[i].halted { return; }
             let (tip, j) = match self.choose(i) { Some(x) => x, None => return };
+            let tip = self.target(tip);
             let th = self.blocks[tip].height;
             if self.muted(th) || th < self.r.first { return; }          // votes target blocks from H on
             // members vote; so do candidates that are not members yet (their records count as activity only)
@@ -1424,7 +1433,7 @@ mod sim {
                     if pst.has_voted(&v.voter, t.height) { continue; }
                     if self.tree.ancestor_at(&self.blocks[parent].hash, t.height) != Some(t.hash.as_str()) { continue; }
                     if s.height < 0 || self.tree.ancestor_at(&t.hash, s.height) != Some(s.hash.as_str()) { continue; }
-                    if withhold && (half.contains(&v.voter) || (skip_final && t.height == s.height + 1)) { continue; }
+                    if withhold && (half.contains(&v.voter) || (skip_final && t.height == s.height + self.r.every)) { continue; }
                     cand.push(v.clone());
                 }
             }
@@ -1670,6 +1679,8 @@ mod sim {
             let top = (0..self.blocks.len()).max_by_key(|b| self.blocks[*b].height).unwrap();
             self.epoch_set_at(self.by_hash[self.tree.ancestor_at(&self.blocks[top].hash, height).unwrap()], height).contains(&self.addrs[i])
         }
+        /// every block with the events of its branch state, and every vote, as text (`sim_digest`)
+        pub fn everything(&self) -> String { format!("{:?}{:?}", self.states.iter().map(|x| (&x.tip, x.highest_justified(), x.finals(), x.marks())).collect::<Vec<_>>(), self.votes) }
         pub fn addr(&self, i: usize) -> String { self.addrs[i].clone() }
     }
 
@@ -2273,5 +2284,53 @@ fn quarantine_on_small_networks() {
             assert_eq!((back.is_none(), rec), (stops, recovery), "{} members, {} quarantined at {}", n, quiet, at);
             if stops { assert!(fin <= at, "finality stopped"); } else { assert!(fin > 180, "finality goes on"); }
         }
+    }
+}
+
+// ---------------------------------------------------------------- comparing two versions of the rules
+/// Prints one hash over everything that happened in the runs of the existing setups: every block with its finality events, every vote and
+/// the report. Two versions of the rules that print the same line behaved the same.
+#[test]
+#[ignore]
+fn sim_digest() {
+    use sim::Scenario::*;
+    let mut all = String::new();
+    for seed in 1..=60u64 {
+        for s in [sim::random_setup(seed), sim::bonded_setup(seed)] { let (x, r) = sim::run_sim(s); all = sha(&format!("{}{}{:?}", all, x.everything(), r)); }
+    }
+    println!("DIGEST random and bonded, 60 seeds each: {}", all);
+    for sc in [DoubleVote, SilentMinority, ForkInStall, ForkInStallWithinW, LaterRecovery] { for seed in 1..=6u64 {
+        let mut s = sim::Setup::base("digest", seed);
+        s.conflict = Some(sc);
+        (s.honest, s.byz, s.ticks) = (10, 3, 600);
+        let (x, r) = sim::run_sim(s);
+        all = sha(&format!("{}{}{:?}", all, x.everything(), r));
+    } }
+    println!("DIGEST with the conflict scenarios: {}", all);
+}
+
+/// Information only: the random setups with votes at every C-th block. This is NOT a validation of C > 1 (no attack here is made for it).
+/// Epochs, partitions and run lengths grow with C, so that an epoch has at least 8 checkpoints.
+#[test]
+#[ignore]
+fn sim_checkpoint_votes() {
+    for every in [1i64, 2, 5, 10, 20] {
+        let (mut pre, mut conflicts, mut recovered, mut lag) = (0, 0, 0, Vec::new());
+        for seed in 1..=100u64 {
+            let mut s = sim::random_setup(seed);
+            let e = s.rules.epoch_blocks.max(8 * every) / every * every;
+            let grow = |x: i64| x * e / s.rules.epoch_blocks;
+            (s.ticks, s.max_partition) = (grow(s.ticks), grow(s.max_partition));
+            s.rules = Rules { every, ..sim::rules(e) };
+            let r = sim::run(s);
+            check_safe(&format!("C {} seed {}", every, seed), &r);
+            if r.precondition { pre += 1; }
+            conflicts += r.conflicts;
+            if r.recovery { recovered += 1; }
+            lag.extend(r.finality_over_time.iter().zip(&r.height_over_time).skip(r.height_over_time.len() / 4).map(|((_, f), (_, h))| h - f));
+        }
+        lag.sort();
+        println!("CHECKPOINTS C {:2}: precondition {}, conflicting pairs {} (all explained), runs with RECOVERY {}, blocks not yet final: median {}, 90% {}, worst {}",
+            every, pre, conflicts, recovered, lag[lag.len() / 2], lag[lag.len() * 9 / 10], lag[lag.len() - 1]);
     }
 }

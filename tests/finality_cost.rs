@@ -35,7 +35,7 @@ fn worst_case(n: usize, e: i64) -> Measure {
     let hash = |i: i64| sha(&format!("cost-{}", i));
     tree.add(&hash(0), None, 0);
     for i in 1..=e { tree.add(&hash(i), Some(&hash(i - 1)), i); }
-    let rules = Rules { first: 0, epoch_blocks: e.max(2) + 1, inactivity_blocks: 2 * e + 2, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL };
+    let rules = Rules { first: 0, epoch_blocks: e.max(2) + 1, every: 1, inactivity_blocks: 2 * e + 2, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL };
     // the votes, signed before timing
     let recs: Vec<Vec<Vote>> = (0..=e).map(|i| if i < 2 { vec![] } else {
         let l = Link::new("0", Checkpoint::new(0, &hash(0)), Checkpoint::new(i - 1, &hash(i - 1)));
