@@ -218,7 +218,7 @@ with more new nodes needs several blocks for its first round. The lists hold at 
 the largest records of all allowed probers together are at most a quarter of `blockMaxBytes`. `strictBlockHeight` is not needed: the records are signed as a whole.
 
 **Relay** (node behaviour, not a block validity rule). A record is taken into the queue also when the queue is full, and nothing pushes it out. Per prober only one can wait,
-because a second one cannot enter the same block. A node reads `POST /tx` bodies of up to 48 KB for it. Records that a reorg takes out of several blocks all stay in the queue.
+because a second one cannot enter the same block. A node reads `POST /tx` bodies of up to 48 KB for it; for any other transaction the limit stays 8 KB. Records that a reorg takes out of several blocks all stay in the queue.
 
 `GET /probe-list/<address>` (main and public port) tells a prober what it needs for its next record:
 

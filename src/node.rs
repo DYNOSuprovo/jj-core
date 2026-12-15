@@ -54,6 +54,9 @@ fn site_suspended() -> &'static Mutex<HashMap<String, (i64, bool, bool, i64)>> {
 const QUEUE_PER_SENDER: usize = 100;
 /// most bytes of a `POST /tx` body: the largest prober record that any rules allow (`proberNodesMax` 20,000: 42,000 bytes) and the fields around it
 const TX_BODY: usize = 48 * 1024;
+/// any other transaction has at most this much; a larger body that is no prober record goes no further than its connection's thread
+const TX_BODY_OTHER: usize = 8192;
+fn tx_body_ok(body: &[u8]) -> bool { body.len() <= TX_BODY_OTHER || serde_json::from_slice::<Value>(body).map_or(false, |v| crate::probes::is_record(&v["tx"])) }
 const ENVELOPE_LIMIT: usize = 200_000;
 // Largest encrypted body (icerik) taken for a mail and for a message, in characters (wallets write hex: two per byte).
 // Node settings (--mail-envelope-max / --message-envelope-max, in bytes), not consensus: envelopes never enter the chain, the
@@ -2022,7 +2025,8 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if refused { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset, "version": crate::version::PROGRAM })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
         let mut body = buffer[start_end + 4..].to_vec();
         while body.len() < height { if skip_(&started) { return false; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return false, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
-        let result = if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
+        let result = if method == "POST" && route == "/tx" && !tx_body_ok(&body) { Some(error("too-large")) }
+            else if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
             else if method == "POST" && path_ == "/unbind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_unbind(&main_, &bridge, &v["bag_sil"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "POST" && path_ == "/bind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_bind(&main_, &bridge, &v["bag"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "GET" && path_.split('?').next() == Some("/metrics") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../metrics-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
@@ -3271,6 +3275,13 @@ mod tests {
             let (code_, _, reached) = http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &body);
             assert_eq!((code_, reached), (200, 1), "{}", port);
             assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &" ".repeat(TX_BODY + 1)).0, 400, "{}", port);
+            // the larger body is for prober records only
+            let other = |n: usize| { let empty = json!({ "tx": { "tur": "para", "x": "" } }).to_string().len(); json!({ "tx": { "tur": "para", "x": "a".repeat(n - empty) } }).to_string() };
+            for route in ["/tx", "/tx?x=1"] {
+                let (code_, _, reached) = http(port, "POST", route, &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER + 1));
+                if port == "main" || route == "/tx" { assert_eq!((code_, reached), (400, 0), "{} {}", port, route); }
+            }
+            assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER)).2, 1, "{}", port);
         }
     }
     const POSTS: [&str; 18] = ["/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
