@@ -18,4 +18,5 @@ pub mod chain;
 pub mod finality;
 pub mod votelog;
 pub mod final_claims;
+pub mod early_sigs;
 pub mod bond;

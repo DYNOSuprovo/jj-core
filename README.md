@@ -127,6 +127,10 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   stops nothing. Find out from operators you trust which chain is right. To follow the other one, stop the node, move `zincir.jsonl` out
   of the data directory (keep everything else, above all `kimlik.json` and `oy-kaydi.jsonl`) and start it with `--peers` on that chain.
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
+  Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's
+  own `/bridge` page), and a page of another origin cannot read `/status` and `/confirmed`. A tool that sends such a header must leave it
+  out. Behind a proxy or tunnel with its own host name, give that name in `--address`, or pass `Host: 127.0.0.1:<port>` on, or `/status` and
+  `/confirmed` answer 403. See "Web pages and the main port" in [PROTOCOL.md](PROTOCOL.md).
 - For the other options, see the header of [`src/node.rs`](src/node.rs).
 
 ## Wallet
