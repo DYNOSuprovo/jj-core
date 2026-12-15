@@ -32,14 +32,16 @@ consensus rules, the node, the wallet and the end-to-end tests.
 
 You need:
 
-- Rust (stable; tested with 1.94).
+- Rust through `rustup`, which installs the version pinned in `rust-toolchain.toml`.
 - A C/C++ compiler for RandomX: MSVC on Windows, gcc or clang on Linux.
 
 ```
 cargo build --release
 ```
 
-This builds `target/release/jjnet` (`jjnet.exe` on Windows).
+This builds `target/release/jjnet` (`jjnet.exe` on Windows). `jjnet --version` prints the version and the commit; `/status` has them
+as `version`. Releases and how to check one: [`docs/RELEASING.md`](docs/RELEASING.md). Upgrades, backups, recovery:
+[`docs/UPGRADING.md`](docs/UPGRADING.md).
 
 ## Run a single node
 

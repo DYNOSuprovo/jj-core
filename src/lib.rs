@@ -10,6 +10,7 @@ pub mod p2p;
 pub mod rules;
 pub mod peers;
 pub mod services;
+pub mod version;
 pub mod wire;
 pub mod bridge;
 pub mod randomx;
