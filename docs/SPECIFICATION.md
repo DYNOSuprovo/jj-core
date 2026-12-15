@@ -554,6 +554,7 @@ A rules file is refused, at any height and not only at the present one, unless:
   * (2 * `proberNodesMax` + 2000) <= floor(`blockMaxBytes` / 4).
 
 `strictBlockHeight` at or below H is needed because RandomX covers the value of the nonce and the hash its spelling (`5` or `5.0`). Without the strict form one proof of work has several block hashes, and the hash decides who may join a member set (10.3).
+**Vectors:** `rules.json`.
 
 ## 10. Finality v2: records, sets, finals
 
