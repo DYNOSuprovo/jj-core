@@ -684,6 +684,11 @@ timestamp can only shift the span by the future limit; "later than the parent" k
 stops producing blocks (own mining and the miner endpoint), and warns in the log and in `/status` under `clockWarning`
 (`needed`, `cap`, `applied`, `producing`) until a measurement is within the cap again. The key is absent while the clock is fine.
 
+**Program version.** The answer to `GET /time` also has `version`, the release number (for example `0.1.0`), and `/status` has `version`
+and `peerVersionClaims` (peer URL -> what it said, or null if that is not three numbers with dots). They are for operators. The commit
+and the kind of build are not sent. A peer's version is a claim that
+nobody checks; no rule, no rules hash and no choice of peers depends on it (`src/version.rs`).
+
 ## Parameters
 
 Tunable consensus values come from the rules file. Each value has a default, which is what applies when the file sets nothing. A schedule changes values from a height on:
