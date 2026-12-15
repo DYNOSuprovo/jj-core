@@ -606,9 +606,6 @@ const BLOCKS_AT_ONCE: usize = 500;
 /// a verified CONFLICTING FINALITY halt and the operator's decision about it (chain_file.rs)
 const HALT_FILE: &str = "finality-halt.json";
 fn lock_text(l: crate::finality::Lock) -> &'static str { match l { crate::finality::Lock::Open => "open", crate::finality::Lock::Final => "kilit", crate::finality::Lock::Recovery => "recovery" } }
-fn balance_json(d: &State) -> Value {
-    Value::Object(d.balance.iter().map(|(k, v)| (k.clone(), json!(v))).collect())
-}
 /// { name: value } object; a field without a value (None) is not written (like undefined in JavaScript)
 fn object(fields: Vec<(&str, Option<Value>)>) -> Value {
     Value::Object(fields.into_iter().filter_map(|(k, v)| v.map(|v| (k.to_string(), v))).collect())
@@ -908,7 +905,7 @@ impl Node {
                 s.extend(f.sets.sets.values().flat_map(|m| m.0.iter().cloned()));
             }
             s.extend(fin::candidates(self.z.state(), &self.z.config).0);
-            s.extend(self.z.state().bonds.0.keys().cloned());
+            s.extend(self.z.state().bonds.0.keys().map(String::from));
             self.known_voters = (self.z.tip.clone(), s);
         }
         let known = &self.known_voters.1;
@@ -1468,9 +1465,9 @@ impl Node {
     }
     fn network_status(&self) -> Value {
         let (d, height) = (self.z.state(), self.height());
-        let valid: Vec<(&String, i64)> = d.names.iter().filter(|(_, k)| name_taken(k, &self.z.config, height)).map(|(i, k)| (i, k.expiry)).collect();
+        let valid: Vec<(&str, i64)> = d.names.iter().filter(|(_, k)| name_taken(k, &self.z.config, height)).map(|(i, k)| (i, k.expiry)).collect();
         json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": self.rules.get("blockTime").filter(|v| v.as_f64().unwrap_or(0.0) != 0.0),
-            "dugum": self.members(&self.z.tip).len(), "isimSayisi": valid.len(), "sonIsim": valid.iter().max_by_key(|(_, b)| *b).map(|(i, _)| (*i).clone()), "siteSayisi": self.sites.len(), "zarf": self.envelope_count(), "mail": self.mail_count() })
+            "dugum": self.members(&self.z.tip).len(), "isimSayisi": valid.len(), "sonIsim": valid.iter().max_by_key(|(_, b)| *b).map(|(i, _)| i), "siteSayisi": self.sites.len(), "zarf": self.envelope_count(), "mail": self.mail_count() })
     }
 
     // ---- wallet gateway
@@ -1578,18 +1575,18 @@ impl Node {
                 // lock mark of one block of the tip's chain: open, kilit or recovery
                 let br = &self.z.finality_v2_tip().unwrap().branch;
                 let (kilit, last) = self.confirmed_state();
-                let balance = last.map(|d| balance_json(d));
+                let balance = last.map(|d| d.balance.json());
                 let asked: Option<i64> = query.split('&').find_map(|p| p.strip_prefix("h=")).and_then(|x| x.parse().ok());
                 own_only(j(200, json!({ "yukseklik": kilit, "bakiye": balance, "finalityV2": { "final": br.highest_final().height, "kilit": kilit,
                     "lock": asked.map(|h| lock_text(br.lock(h))), "h": asked } })))
             }
-            (_, "/confirmed") => own_only(j(200, json!({ "yukseklik": self.z.finalized_height, "bakiye": self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|d| balance_json(d)) }))),
+            (_, "/confirmed") => own_only(j(200, json!({ "yukseklik": self.z.finalized_height, "bakiye": self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|d| d.balance.json()) }))),
             (_, "/status") => {
                 let d = self.z.state();
                 let score: Map<String, Value> = crate::chain::all_scores(d, &self.z.config).into_iter().map(|(work, m)| (work, Value::Object(m.into_iter().map(|(a, p)| (a, json!(p))).collect()))).collect();
                 let required = if self.z.timed(height_ + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
                 let final_reward = self.z.finality_tip.as_ref().and_then(|k| self.z.states.get(k)).map(|k| k.balance.get(&self.reward).copied().unwrap_or(0));
-                let mut st = json!({ "ad": self.name, "tur": "rust", "adres": self.identity.address, "tepe": self.z.tip, "yukseklik": height_, "kazdigi": self.mined, "arz": d.supply, "bakiye": balance_json(d), "puan": score,
+                let mut st = json!({ "ad": self.name, "tur": "rust", "adres": self.identity.address, "tepe": self.z.tip, "yukseklik": height_, "kazdigi": self.mined, "arz": d.supply, "bakiye": d.balance.json(), "puan": score,
                     "zarf": self.envelope_count(), "kutu": 0, "bekleyen": self.z.pending.len(), "kilit": self.finality_on, "kilitYuksekligi": self.z.finalized_height, "uye": self.members(&self.z.tip).contains(&self.identity.address),
                     "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
                     "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
@@ -2785,7 +2782,7 @@ mod tests {
         let members: Vec<Identity> = (0..n).map(|_| Identity::new_()).collect();
         let root = d.z.root.clone();
         let mut state = (*d.z.states[&root]).clone();
-        for m in &members { state.score.entry("mesaj".into()).or_default().insert(m.address.clone(), 1.0); }
+        for m in &members { state.score.entry("mesaj").or_default().insert(m.address.clone(), 1.0); }
         d.z.states.insert(root, Arc::new(state));
         let (mut b, work) = d.z.candidate(&d.reward, 200, local_time());
         find_work(&mut b, work, 1, 0, u64::MAX).unwrap();

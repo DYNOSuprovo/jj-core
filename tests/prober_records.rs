@@ -73,7 +73,7 @@ fn config(probers: &[&Account]) -> Config { let c = Config::from_rules(&rules(pr
 fn at(height: i64) -> State { let mut d = State::empty(); d.height = height; d }
 /// every column with the bits of its score
 fn bits(d: &State) -> Vec<(String, String, String, u64)> {
-    d.prober_score.iter().flat_map(|(w, m)| m.iter().flat_map(move |(n, c)| c.iter().map(move |(q, p)| (w.clone(), n.clone(), q.clone(), p.to_bits())))).collect()
+    d.prober_score.iter().flat_map(|(w, m)| m.iter().flat_map(move |(n, c)| c.iter().map(move |(q, p)| (w.to_string(), n.to_string(), q.to_string(), p.to_bits())))).collect()
 }
 fn median_bits(z: &Chain) -> Vec<(String, String, u64)> { all_scores(z.state(), &z.config).into_iter().flat_map(|(w, m)| m.into_iter().map(move |(n, p)| (w.clone(), n, p.to_bits()))).collect() }
 
@@ -636,7 +636,7 @@ fn what_a_record_costs() {
         let names = sorted_nodes(n);
         let mut d = at(9);
         d.seq.insert(p.address.clone(), seq);
-        for m in KINDS { for x in &names { d.prober_score.entry(m.into()).or_default().entry(x.clone()).or_default().extend((1..=3).map(|q| (acct(q).address, 0.9))); } }
+        for m in KINDS { for x in &names { d.prober_score.entry(m).or_default().entry(x.clone()).or_default().extend((1..=3).map(|q| (acct(q).address, 0.9))); } }
         let mut one = d.clone();
         d.height = 10;
         let list = jj_core::probes::ProbeList { first: 9, last: 9, records: 1, only: false, nodes: std::sync::Arc::new(names.iter().map(|x| jj_core::probes::Seen { node: x.as_str().into(), height: 9, record: 1 }).collect()) };

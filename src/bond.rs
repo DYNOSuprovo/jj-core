@@ -9,7 +9,8 @@
 //! snapshot, x*E + 1: S(x+1) was fixed one block earlier, so the identity is a member up to (x+2)*E - 1 = h + 2E - 2. The bond
 //! comes back in block h + `bondUnbondBlocks` >= h + 4E, so it stays locked for at least W after the last height of membership.
 use crate::chain::Config;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::pmap::PMap;
+use std::collections::BTreeSet;
 
 /// The bond of one identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +28,7 @@ pub struct Slash { pub burned: i64, pub reward: i64 }
 
 /// Every bond of a chain state, locked and unbonding, by identity (one per identity).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Bonds(pub BTreeMap<String, Bond>);
+pub struct Bonds(pub PMap<str, Bond>);
 impl Bonds {
     pub fn get(&self, a: &str) -> Option<&Bond> { self.0.get(a) }
     /// the identity has a bond, locked or unbonding: evidence against it can still slash
@@ -35,13 +36,13 @@ impl Bonds {
     /// the identity has a bond and has not asked to leave (nor been slashed)
     pub fn is_locked(&self, a: &str) -> bool { self.0.get(a).map_or(false, |b| b.until.is_none()) }
     /// the identities with a locked bond
-    pub fn locked(&self) -> BTreeSet<String> { self.0.iter().filter(|(_, b)| b.until.is_none()).map(|(a, _)| a.clone()).collect() }
+    pub fn locked(&self) -> BTreeSet<String> { self.0.iter().filter(|(_, b)| b.until.is_none()).map(|(a, _)| a.to_string()).collect() }
     /// the part of the supply held in bonds
     pub fn total(&self) -> i64 { self.0.values().map(|b| b.amount).sum() }
     /// `uye-ol`: locks `amount` for an identity that has no bond
     pub fn bond(&mut self, a: &str, amount: i64, height: i64) -> Result<(), &'static str> {
         if self.holds(a) { return Err("bond-exists"); }
-        self.0.insert(a.to_string(), Bond { amount, since: height, until: None });
+        self.0.insert(a, Bond { amount, since: height, until: None });
         Ok(())
     }
     /// `uye-cik`: starts unbonding. The end is fixed here, so a later change of `bondUnbondBlocks` does not move it.
@@ -64,7 +65,7 @@ impl Bonds {
     }
     /// End of the block at `height`: the bonds whose unbonding ends leave; returns what goes back to which balance.
     pub fn release(&mut self, height: i64) -> Vec<(String, i64)> {
-        let done: Vec<String> = self.0.iter().filter(|(_, b)| b.until.map_or(false, |u| u <= height)).map(|(a, _)| a.clone()).collect();
+        let done: Vec<String> = self.0.iter().filter(|(_, b)| b.until.map_or(false, |u| u <= height)).map(|(a, _)| a.to_string()).collect();
         done.into_iter().map(|a| { let b = self.0.remove(&a).unwrap(); (a, b.amount) }).collect()
     }
 }

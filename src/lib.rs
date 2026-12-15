@@ -12,6 +12,7 @@ pub mod p2p;
 pub mod rules;
 pub mod join;
 pub mod pin;
+pub mod pmap;
 pub mod setup;
 pub mod sshsig;
 pub mod own_console;

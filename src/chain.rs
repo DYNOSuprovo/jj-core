@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::blocks::{Blocks, Memory};
 use crate::bond::{BondRules, BondView, Bonds};
 use crate::finality::{self as fin, BlockTree};
+use crate::pmap::PMap;
 use crate::probes;
 use crate::randomx::{work_value, Light};
 use std::borrow::Cow;
@@ -453,36 +454,52 @@ pub struct Commit {
     pub deposit: i64,
     pub used: bool,
 }
+/// The state after a block. The last `stateDepth` blocks keep theirs, also those on side branches, and the next block on any of them starts from a
+/// copy. What grows is in `PMap`s (see there): a copy costs some pointers, and a block adds only the parts it changed.
+///
+/// Why not one full state and, per block, the old values of what it changed. Measured for 301 states (one payment and 5 paid nodes a block, or 5 payments and
+/// 100 nodes; a block checks signatures for 0.05 ms each on top):
+///
+/// | addresses, nodes | a full copy per block | shared parts | one state and old values |
+/// |---|---|---|---|
+/// | 1,000, 5 | 69 MB, 0.11 ms | 1.8 MB, 0.008 ms | 0.4 MB, 0.002 ms |
+/// | 1,000, 100 | 177 MB, 0.31 ms | 9.3 MB, 0.09 ms | 2.9 MB, 0.02 ms |
+/// | 100,000, 100 | about 8 GB, 26 ms | 43 MB, 0.3 ms | 18 MB, 0.06 ms |
+///
+/// Both do. But the one state would have to be moved whenever a block extends another branch, a transaction in the middle of a block is refused, or somebody asks
+/// for another block's state (finality votes, `/confirmed`, a deep resync that hands states over). Each move takes back every kind of change, in the right
+/// order, and a mistake there splits the network. Here nothing is ever taken back.
 #[derive(Clone, Debug, Default)]
 pub struct State {
-    pub balance: BTreeMap<String, i64>,
-    pub seq: BTreeMap<String, i64>,
-    pub score: BTreeMap<String, BTreeMap<String, f64>>,
+    pub balance: PMap<str, i64>,
+    pub seq: PMap<str, i64>,
+    /// work kind -> node -> score
+    pub score: PMap<str, PMap<str, f64>>,
     pub supply: i64,
-    pub reward_address: BTreeMap<String, String>,
-    pub names: BTreeMap<String, Name>,
+    pub reward_address: PMap<str, String>,
+    pub names: PMap<str, Name>,
     pub height: i64,
     /// from `proberSetHeight` on: one score column per prober, work kind -> node -> prober -> score. Each probe tx updates only the
     /// column of its own prober. `score` then keeps only its work-kind keys (its values are moved here by `begin_block`).
     /// Never read directly: the effective score comes from `scores`.
-    pub prober_score: BTreeMap<String, BTreeMap<String, BTreeMap<String, f64>>>,
+    pub prober_score: PMap<str, PMap<str, PMap<str, f64>>>,
     /// from `proberRecordHeight` on: per prober the nodes its records name by number
-    pub probe_lists: BTreeMap<String, probes::ProbeList>,
+    pub probe_lists: PMap<str, probes::ProbeList>,
     /// name commitments by (sender, hash); only filled from config.name_commit_height on. Supply = sum of balances + sum of locked deposits.
     /// Keyed by sender too: the hash covers the sender, so another sender's copy of a hash can never be revealed and must not block the owner's commitment.
-    pub commits: BTreeMap<(String, String), Commit>,
+    pub commits: PMap<(String, String), Commit>,
     /// bonds of finality members, locked and unbonding; only filled from config.bond_height on.
     /// Supply = sum of balances + locked name deposits + bonds.
     pub bonds: Bonds,
     /// finality v2 data of this block's branch (`finality::ChainFinality`): Some from the start checkpoint on, None before it, on a chain
-    /// without it, and whenever finalityV2Height is not set. It holds the first member set, so the state of the start block need not be kept. Kept here so that it is cloned per block like the rest of the
+    /// without it, and whenever finalityV2Height is not set. It holds the first member set, so the state of the start block need not be kept. Kept here so that it belongs to a block like the rest of the
     /// state, follows reorgs and is pruned with the state by `prune_tree`.
     pub finality: Option<Arc<fin::ChainFinality>>,
 }
 impl State {
     pub fn empty() -> State {
         let mut d = State::default();
-        for (work, _) in SHARE { d.score.insert(work.to_string(), BTreeMap::new()); }
+        for (work, _) in SHARE { d.score.insert(work, PMap::new()); }
         d
     }
 }
@@ -600,7 +617,7 @@ fn prober_set(config: &Config, height: i64) -> std::collections::BTreeSet<&str> 
 ///   A prober that joins through `proberSchedule` starts from the effective score, not the start value (`begin_block`).
 ///   With one prober the median of one value is that value itself: the result is bit for bit the old score.
 pub fn scores(d: &State, config: &Config, work: &str) -> BTreeMap<String, f64> {
-    if !prober_columns(config, d.height) { return d.score.get(work).cloned().unwrap_or_default(); }
+    if !prober_columns(config, d.height) { return d.score.get(work).map(|m| m.iter().map(|(n, p)| (n.to_string(), *p)).collect()).unwrap_or_default(); }
     median_scores(d, config, work, d.height)
 }
 /// the median rule of `scores`, with the prober set and start value of `height`
@@ -610,12 +627,12 @@ fn median_scores(d: &State, config: &Config, work: &str, height: i64) -> BTreeMa
         if !probers.iter().any(|q| columns.contains_key(*q)) { return None; }
         let mut v: Vec<f64> = probers.iter().map(|q| columns.get(*q).copied().unwrap_or(start)).collect();
         v.sort_by(|a, b| a.total_cmp(b));
-        Some((node.clone(), v[(v.len() - 1) / 2]))
+        Some((node.to_string(), v[(v.len() - 1) / 2]))
     }).collect()).unwrap_or_default()
 }
 /// `scores` for every work kind (for APIs and state dumps)
 pub fn all_scores(d: &State, config: &Config) -> BTreeMap<String, BTreeMap<String, f64>> {
-    d.score.keys().map(|work| (work.clone(), scores(d, config, work))).collect()
+    d.score.keys().map(|work| (work.to_string(), scores(d, config, work))).collect()
 }
 /// Start of a block, after `d.height` is set and before its txs: probers that join at this height get a column.
 /// A joining prober's column, for every (work kind, node) that has a column, is the EFFECTIVE score of the previous height (all
@@ -629,24 +646,26 @@ pub fn begin_block(d: &mut State, config: &Config) {
     let now = prober_set(config, d.height);
     if !prober_columns(config, d.height - 1) {
         if now.is_empty() { return; }
-        for (work, m) in d.score.iter_mut() {
-            for (node, p) in std::mem::take(m) {
-                let columns = d.prober_score.entry(work.clone()).or_default().entry(node).or_default();
-                for q in &now { columns.insert(q.to_string(), p); }
+        let old = d.score.clone();
+        for (work, m) in &old {
+            for (node, p) in m {
+                let columns = d.prober_score.entry(work).or_default().entry(node).or_default();
+                for q in &now { columns.insert(*q, *p); }
             }
+            d.score.insert(work, PMap::new());
         }
         return;
     }
     let before = prober_set(config, d.height - 1);
     let joined: Vec<&str> = now.difference(&before).copied().collect();
     if joined.is_empty() { return; }
-    let works: Vec<String> = d.prober_score.keys().cloned().collect();
+    let works: Vec<String> = d.prober_score.keys().map(String::from).collect();
     let seeds: Vec<(String, BTreeMap<String, f64>)> = works.into_iter().map(|w| { let e = median_scores(d, config, &w, d.height - 1); (w, e) }).collect();
     for (work, effective) in seeds {
         let m = d.prober_score.get_mut(&work).unwrap();
         for (node, p) in effective {
             let columns = m.get_mut(&node).unwrap();
-            for q in &joined { columns.insert(q.to_string(), p); }
+            for q in &joined { columns.insert(*q, p); }
         }
     }
 }
@@ -655,14 +674,29 @@ pub fn begin_block(d: &mut State, config: &Config) {
 /// state from growing with every prober that ever existed (a prober that rejoins gets a fresh column from `begin_block`). Nodes are not pruned here otherwise: before `proberRecordHeight` every probed
 /// node stays in the state; growth is (nodes probed) x (work kinds) x (allowed probers), and only allowed probers add entries. From
 /// `proberRecordHeight` on a prober's own records take out the nodes it has given up (`apply_record`).
-/// Deterministic: it depends only on the state, the height and the rules; states are cloned per block, so a reorg replays it.
+/// Deterministic: it depends only on the state, the height and the rules; every block has its own state, so a reorg replays it.
 pub fn end_block(d: &mut State, config: &Config) {
     if !prober_columns(config, d.height) { return; }
     let probers = prober_set(config, d.height);
-    for m in d.prober_score.values_mut() {
-        m.retain(|_, columns| { columns.retain(|q, _| probers.contains(q.as_str())); !columns.is_empty() });
+    let old = columns(d, |_, q| !probers.contains(q));
+    drop_columns(d, &old);
+    d.probe_lists.retain(|q, _| probers.contains(q));
+}
+/// the score columns for which `which(node, prober)` holds, as (work kind, node, prober). Found first and written after, because a place that is only looked at
+/// stays shared with the states before.
+fn columns(d: &State, which: impl Fn(&str, &str) -> bool) -> Vec<(String, String, String)> {
+    let mut l = Vec::new();
+    for (work, m) in &d.prober_score { for (node, c) in m { for q in c.keys() { if which(node, q) { l.push((work.into(), node.into(), q.into())); } } } }
+    l
+}
+/// Takes columns out, and a node that has none left. (A node never has none otherwise: it comes in with a column.)
+fn drop_columns(d: &mut State, l: &[(String, String, String)]) {
+    for (work, node, q) in l {
+        let Some(m) = d.prober_score.get_mut(work) else { continue };
+        let Some(c) = m.get_mut(node) else { continue };
+        c.remove(q);
+        if c.is_empty() { m.remove(node); }
     }
-    d.probe_lists.retain(|q, _| probers.contains(q.as_str()));
 }
 /// strict block form (from `strictBlockHeight`): only the fields the block hash covers, with exact types. `records`: finality v2
 /// is on at the block's height, so the records field (`oylar`, hashed as `v`) is allowed too, as an array.
@@ -763,7 +797,7 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             let key = (from_.clone(), hash);
             if d.commits.contains_key(&key) { return Some("commit-exists"); }
             let oldest_usable = d.height - config.param("nameCommitMaxAge", d.height);
-            let open = d.commits.range((from_.clone(), String::new())..).take_while(|((g, _), _)| *g == from_).filter(|(_, c)| !c.used && c.height >= oldest_usable).count();
+            let open = d.commits.from(&(from_.clone(), String::new())).take_while(|((g, _), _)| *g == from_).filter(|(_, c)| !c.used && c.height >= oldest_usable).count();
             if open as i64 >= config.param("nameCommitsPerSender", d.height) { return Some("too-many-commits"); }
             if *d.balance.get(&from_).unwrap_or(&0) < fee + deposit { return Some("balance"); }
             *d.balance.entry(from_.clone()).or_insert(0) -= fee + deposit;
@@ -810,6 +844,7 @@ fn apply_record(d: &mut State, t: &Map<String, Value>, config: &Config) -> Optio
     if !probers_at(config, d.height).iter().any(|p| p == r.from) { return Some("unauthorized"); }
     if !sig_ok(t, Some(r.from)) { return Some("sig"); }
     if r.seq != *d.seq.get(r.from).unwrap_or(&0) { return Some("seq"); }
+    let from: Arc<str> = r.from.into();
     let mut list = d.probe_lists.get(r.from).cloned().unwrap_or_default();
     if list.last == d.height { return Some("probe-twice"); }
     if r.numbered.len() > list.nodes.len() || list.digest() != r.list || list.nodes.iter().any(|x| r.new.binary_search_by(|n| n.0.cmp(&*x.node)).is_ok()) { return Some("probe-list"); }
@@ -823,22 +858,21 @@ fn apply_record(d: &mut State, t: &Map<String, Value>, config: &Config) -> Optio
     let first_ = start_score(config, d.height);
     for (w, work) in probes::WORKS.into_iter().enumerate() {
         for (node, good) in results.iter().filter_map(|(n, b)| probes::result(*b, w).map(|g| (n, g))) {
-            let columns = d.prober_score.entry(work.to_string()).or_default();
-            if !columns.contains_key(&**node) { columns.insert(node.to_string(), BTreeMap::new()); }
-            count_result(columns.get_mut(&**node).unwrap().entry(r.from.to_string()).or_insert(first_), good);
+            count_result(d.prober_score.entry(work).or_default().entry(node.clone()).or_default().entry(from.clone()).or_insert(first_), good);
         }
     }
     let (idle, rounds) = (config.param("proberNodeIdle", d.height), config.param("proberNodeIdleRounds", d.height));
     let (gone, rest) = (list.give_up(idle, rounds), list.give_up_the_rest(idle, rounds));
-    for m in d.prober_score.values_mut() {
-        for node in &gone { if let Some(c) = m.get_mut(&**node) { c.remove(r.from); if c.is_empty() { m.remove(&**node); } } }
-    }
-    if rest {
+    let old: Vec<(String, String, String)> = if rest {
+        // the nodes just given up are not in the list any more either
         let listed: HashSet<&str> = list.nodes.iter().map(|x| &*x.node).collect();
-        for m in d.prober_score.values_mut() { m.retain(|node, c| { if !listed.contains(node.as_str()) { c.remove(r.from); } !c.is_empty() }); }
-    }
-    d.probe_lists.insert(r.from.to_string(), list);
-    d.seq.insert(r.from.to_string(), r.seq + 1);
+        columns(d, |node, q| q == r.from && !listed.contains(node))
+    } else {
+        gone.iter().flat_map(|node| probes::WORKS.iter().map(|w| (w.to_string(), node.to_string(), r.from.to_string()))).collect()
+    };
+    drop_columns(d, &old);
+    d.probe_lists.insert(from.clone(), list);
+    d.seq.insert(from, r.seq + 1);
     None
 }
 

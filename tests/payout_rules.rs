@@ -176,7 +176,7 @@ fn payout_sum_and_bounds_on_random_tables() {
         // payees are exactly: the miner and the (redirected) qualifying nodes
         let mut want: BTreeSet<String> = BTreeSet::new();
         for (kind, _) in SHARE {
-            for (a, p) in &d.score[kind] { if *p >= THRESHOLD { want.insert(d.reward_address.get(a).filter(|s| !s.is_empty()).unwrap_or(a).clone()); } }
+            for (a, p) in &d.score[kind] { if *p >= THRESHOLD { want.insert(d.reward_address.get(a).filter(|s| !s.is_empty()).map_or(a.to_string(), |s| s.clone())); } }
         }
         want.insert(miner.clone());
         assert_eq!(names.into_iter().cloned().collect::<BTreeSet<_>>(), want, "{ctx}: payee set");

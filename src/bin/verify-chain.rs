@@ -45,7 +45,7 @@ fn main() {
     }
     let mut config = Config::from_rules(&rules, difficulty);
     if let Err(e) = config.check_params() { eprintln!("rules invalid: {}", e); std::process::exit(2); }
-    config.state_depth = Some(1_000_000_000);       // states are never pruned, so forks get verified too
+    config.state_depth = Some(1_000_000_000);       // states are never pruned, so forks get verified too; each costs what its block changed
     let mut z = Chain::new_(config);
     let file_ = std::fs::read_to_string(&a[1]).expect("could not read chain");
     let t0 = Instant::now();
@@ -63,11 +63,11 @@ fn main() {
     }));
     let output = json!({
         "tepe": z.tip, "yukseklik": z.height_[&z.tip], "toplamIs": z.work[&z.tip], "kabul": accept, "ret": ret,
-        "arz": d.supply, "bakiye": d.balance, "sira": d.seq, "odulAdres": d.reward_address, "puan": jj_core::chain::all_scores(d, &z.config),
-        "isimler": d.names.iter().map(|(k, v)| (k.clone(), json!({ "sahip": v.owner, "bitis": v.expiry }))).collect::<BTreeMap<_, _>>(),
+        "arz": d.supply, "bakiye": d.balance.json(), "sira": d.seq.json(), "odulAdres": d.reward_address.json(), "puan": jj_core::chain::all_scores(d, &z.config),
+        "isimler": d.names.iter().map(|(k, v)| (k, json!({ "sahip": v.owner, "bitis": v.expiry }))).collect::<BTreeMap<_, _>>(),
     });
     let mut output = output;
-    if z.config.bond_height.is_some() { output["bonds"] = d.bonds.0.iter().map(|(a, b)| (a.clone(), json!({ "amount": b.amount, "since": b.since, "until": b.until }))).collect::<BTreeMap<_, _>>().into_iter().collect(); }
+    if z.config.bond_height.is_some() { output["bonds"] = d.bonds.0.iter().map(|(a, b)| (a, json!({ "amount": b.amount, "since": b.since, "until": b.until }))).collect::<BTreeMap<_, _>>().into_iter().collect(); }
     if rehearsal.is_some() { output["finalityV2"] = kilit2.unwrap_or(Value::Null); }
     std::fs::write(&a[3], serde_json::to_string(&output).unwrap()).expect("could not write output");
     println!("rust: {} blocks accepted, rejected {:?}, height {}, {} ms", accept, ret, z.height_[&z.tip], ms);

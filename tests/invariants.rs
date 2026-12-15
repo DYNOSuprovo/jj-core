@@ -106,11 +106,11 @@ fn check(z: &Chain, at: &str) {
     assert_eq!(d.supply, sum, "height {}: supply = sum of balances", d.height);
     assert_eq!(d.supply + burned, minted, "height {}: supply + burned = minted", d.height);
     assert!(d.balance.values().all(|&x| x >= 0), "height {}: negative balance", d.height);
-    let state_seq: BTreeMap<String, i64> = d.seq.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.clone(), *v)).collect();
+    let state_seq: BTreeMap<String, i64> = d.seq.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.to_string(), *v)).collect();
     assert_eq!(state_seq, seq, "height {}: seq = number of included txs per sender", d.height);
-    let nonzero = |m: &BTreeMap<String, i64>| m.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.clone(), *v)).collect::<BTreeMap<_, _>>();
-    assert_eq!(nonzero(&d.balance), nonzero(&ledger), "height {}: balances = independent replay", d.height);
-    let names: BTreeMap<String, (String, i64)> = d.names.iter().map(|(k, n)| (k.clone(), (n.owner.clone(), n.expiry))).collect();
+    let balances: BTreeMap<&str, i64> = d.balance.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k, *v)).collect();
+    assert_eq!(balances, ledger.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.as_str(), *v)).collect(), "height {}: balances = independent replay", d.height);
+    let names: BTreeMap<String, (String, i64)> = d.names.iter().map(|(k, n)| (k.to_string(), (n.owner.clone(), n.expiry))).collect();
     assert_eq!(names, owners, "height {}: names = independent replay", d.height);
 }
 
@@ -129,7 +129,7 @@ fn offer_random_txs(z: &mut Chain, users: &[Account], outsiders: &[String], prob
             5 | 6 => name_tx(a, *rng.pick(&NAMES[..]), seq, None),
             7 => {
                 let d = z.state();
-                let mine: Vec<String> = d.names.iter().filter(|(_, n)| n.owner == a.address && n.expiry > d.height).map(|(k, _)| k.clone()).collect();
+                let mine: Vec<String> = d.names.iter().filter(|(_, n)| n.owner == a.address && n.expiry > d.height).map(|(k, _)| k.to_string()).collect();
                 if mine.is_empty() { continue; }
                 let name = rng.pick(&mine).clone();
                 transfer_tx(a, &name, &rng.pick(users).address, MIN_FEE, seq, None)

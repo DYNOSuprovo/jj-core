@@ -35,7 +35,7 @@ fn hex_byte(s: &[u8]) -> Option<u8> {
 fn lower_hex(s: &str) -> bool { s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
 
 /// The nodes of one prober, by number. Only its own records add to it, so no other prober can move or use up its numbers.
-/// It is part of the state: cloned per block, so the names are shared and the list is copied only when it changes.
+/// It is part of the state: every block has its own, so the names are shared and the list is copied only when it changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProbeList {
     /// heights of the prober's first and last record, and how many it has written

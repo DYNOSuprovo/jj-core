@@ -424,7 +424,7 @@ fn a_candidate_without_our_final_is_refused() {
 
 fn snapshot(z: &Chain) -> Value {
     let d = z.state();
-    json!({ "tip": z.tip, "height": z.height_[&z.tip], "work": z.work[&z.tip], "supply": d.supply, "balance": d.balance, "seq": d.seq,
+    json!({ "tip": z.tip, "height": z.height_[&z.tip], "work": z.work[&z.tip], "supply": d.supply, "balance": d.balance.json(), "seq": d.seq.json(),
         "score": jj_core::chain::all_scores(d, &z.config), "names": d.names.keys().collect::<Vec<_>>(), "blocks": z.blocks.len() })
 }
 

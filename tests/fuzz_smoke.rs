@@ -342,7 +342,7 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
     base.height = 10;
     for x in &a { base.balance.insert(x.address.clone(), 1000 * UNIT); }
     base.supply = 4000 * UNIT;
-    base.names.insert("beta".into(), Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
+    base.names.insert("beta", Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
     let plain = Config { difficulty: 1, probers: vec![prober.address.clone()], transfer_height: Some(1), ..Default::default() };
     let strict = Config { fee_height: Some(1), ..plain.clone() };
     let named = Config { network: Some("fuzznet".into()), network_sig_height: Some(1), ..plain.clone() };
