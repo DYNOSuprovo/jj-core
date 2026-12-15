@@ -60,7 +60,10 @@ try {
   check('a name now takes a commitment and a reveal', late.code === 0 && /step 2\/2/.test(late.output), late.output);
   const owner = (await get(u(A) + '/name/before-it'))?.sahip;
   check('the new name arrives, the old one is still there, with the same owner', await until(async () => (await get(u(B) + '/name/after-it'))?.sahip === owner && !!owner, 30), owner);
-  const names = await txs(A, (t) => t.tur === 'isim' || t.tur === 'isim-niyet');
+  // B had it; A can be a block behind
+  const named = () => txs(A, (t) => t.tur === 'isim' || t.tur === 'isim-niyet');
+  await until(async () => (await named()).length >= 3, 20);
+  const names = await named();
   check('in the chain: no commitment below H1, no name without one from H1 on', names.length === 3 && names.every(({ height: h, t }) => h < H1 ? t.tur === 'isim' && !('tuz' in t) : t.tur === 'isim-niyet' || 'tuz' in t), JSON.stringify(names.map((x) => [x.height, x.t.tur])));
   await upgrade(C, wave1);
   check('the late node gets the file, leaves its own blocks and follows the others', await until(async () => (await status(C)) !== null, 30) && await same(ALL, 90), JSON.stringify((await Promise.all(ALL.map(status))).map((s) => [s?.yukseklik, s?.tepe?.slice(0, 8)])));
