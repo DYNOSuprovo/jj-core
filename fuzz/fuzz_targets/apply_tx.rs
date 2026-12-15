@@ -1,25 +1,26 @@
 // apply_tx (transaction rules). Input byte 0: bit 0 = fee rule off/on, bit 1 = raw JSON / edit of a valid signed tx; byte 1 picks the template.
 // Invariants: a tx applies only if it equals a valid template (any change to the signed body breaks the signature); after it applies,
-// supply == sum of balances, no negative balance, and the same tx cannot apply again ("seq").
+// supply == sum of balances + the fee held for the block's miner, no negative balance, and the same tx cannot apply again ("seq").
 #![no_main]
 use jj_core::chain::{apply_tx, Config, Name, State, MIN_FEE, UNIT};
 use jj_core::wallet::{account_from_seed, name_tx, transfer_tx, transfer_tx_};
 use libfuzzer_sys::fuzz_target;
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::cell::OnceCell;
 #[path = "../common.rs"]
 mod common;
 
 struct Setup { base: State, configs: [Config; 2], txs: Vec<Value> }
+// State holds an Rc (finality), so the setup is per thread and leaked once instead of a static
 fn setup() -> &'static Setup {
-    static G: OnceLock<Setup> = OnceLock::new();
-    G.get_or_init(|| {
+    thread_local!(static G: OnceCell<&'static Setup> = const { OnceCell::new() });
+    G.with(|g| *g.get_or_init(|| Box::leak(Box::new({
         let a: Vec<_> = (1..=4u8).map(|i| account_from_seed([i; 32])).collect();
         let mut base = State::empty();
         base.height = 10;
         for x in &a { base.balance.insert(x.address.clone(), 1000 * UNIT); }
         base.supply = 4000 * UNIT;
-        base.names.insert("beta".into(), Name { owner: a[1].address.clone(), expiry: 1_000_000 });
+        base.names.insert("beta".into(), Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
         let plain = Config { difficulty: 1, probers: vec![a[3].address.clone()], transfer_height: Some(1), ..Default::default() };
         let strict = Config { fee_height: Some(1), ..plain.clone() };
         let txs = vec![
@@ -29,7 +30,7 @@ fn setup() -> &'static Setup {
             a[3].signed(vec![("tur", json!("deneme")), ("gon", json!(a[3].address)), ("dugum", json!(a[1].address)), ("is", json!("mesaj")), ("basari", json!(true)), ("sira", json!(0))]),
         ];
         Setup { base, configs: [plain, strict], txs }
-    })
+    }))))
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -41,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
     let mut d = s.base.clone();
     if apply_tx(&mut d, &m, cfg).is_none() {
         assert_eq!(&m, t, "a changed tx was applied");
-        assert!(common::sum_ok(&d));
+        assert!(common::sum_ok_with_fee(&d, &m));
         assert_eq!(apply_tx(&mut d, &m, cfg), Some("seq"));
     }
 });

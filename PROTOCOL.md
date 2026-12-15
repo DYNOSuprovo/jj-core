@@ -528,6 +528,11 @@ Node settings only; no consensus effect (`src/peers.rs`).
 - A found peer that has not answered for 10 min (`--peer-drop <s>`) is dropped.
 - **Warnings.** `/status` has `peerWarnings` (absent when empty), and the log has `PEER WARNING`, when no new block has arrived
   for `--stall-warn <s>` (default: 30 block times, at least 10 min), or when 2 or more outgoing peers are all in one group.
+- **Finals claimed by peers** (`src/final_claims.rs`; only with finality v2 active at the tip). `/tip` then also has `final`:
+  `{ height, hash }`, the node's highest final. A peer whose claim conflicts with this node's highest final, or stays above it while this
+  node's final has not moved for 5 block times (at least 2 min), is named in `peerWarnings`, in the log (at most once an hour per
+  peer and kind) and in `/status` `finalityV2.unverifiedFinals` (`peer`, `identity`, `height`, `hash`, `kind`, `since`). A claim is not
+  proof: it never halts the node or changes its tip or votes.
 - `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no seeds, no announcements.
 
 ## Node-to-node transport (Noise)
@@ -644,9 +649,41 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, raising `nameCommitMaxAge` to 1,000,000 from some height X while an older ownership ended with the old grace of 10,081 blocks would allow that: a registration lasts at least 525,600 + grace blocks, which is less than a 1,000,000-block window, so the answer could be wrong. Such a schedule is refused at start.
 
 Finality v2 (rules key `finalityV2Height`; see CONSENSUS-FIXES section 4 for the reasons). When the key is set, the rules are
-refused unless `finalityV2Height` >= 2, `finalityEpochBlocks` > `stateDepth`, `finalityInactivityBlocks` >= `finalityEpochBlocks`,
+refused unless the start checkpoint is given as below, `strictBlockHeight` is set at or below `finalityV2Height`, `finalityEpochBlocks` > `stateDepth`, `finalityInactivityBlocks` >= `finalityEpochBlocks`,
 `finalitySpanEpochs` >= 2 at every height, and `finalityEpochBlocks` and `finalitySpanEpochs` do not change after
 `finalityV2Height` - 1.
+
+**Start checkpoint S.** With H = `finalityV2Height` > 1 the rules need `finalityV2Start`: `{ "height": S, "hash": <64 lower-case hex> }` with
+1 <= S < H, exactly these two fields. From H on a block whose chain does not contain that block is invalid (`v2-start`); below H such a
+chain is valid but a node with these rules never takes it as its tip. With H = 1 the key must be absent: S is the network's root, height
+0 (source hash `0` in a vote on the unnamed network). S is justified and final without votes; the blocks between S and H become final
+only under a voted final. A vote's target must be at or above H (`oy-target`); its source is S or a justified block at or above H.
+
+A node warns in its log and in `/status` `finalityV2.startWarning` (from the moment S is loaded) when the state of S has fewer than
+`finalityMinMembers` members, with the number, and always when H is 1.
+
+**Epochs** count from H. The member set of an epoch comes from the state of its snapshot block:
+
+| Epoch | Heights | Snapshot |
+|---|---|---|
+| 0 | H to H + E - 1 | S |
+| 1 | H + E to H + 2E - 1 | S |
+| e >= 2 | H + eE to H + (e + 1)E - 1 | H + (e - 1)E |
+
+**Who goes first when the change limit applies.** At most delta identities join and at most delta leave per epoch (from epoch 2 on; epochs 0
+and 1 take every candidate at S). The order at a snapshot is by rank, the lowest first:
+
+`rank = sha256(snapshot block hash || address)`
+
+over 152 ASCII bytes: the 64 lower-case hex characters of the hash, then the 88 lower-case hex characters of the address. Ranks compare as
+32-byte big-endian numbers. Once bonds are required, joiners go by the height of their bond first (the block of `uye-ol`) and by rank among
+bonds of one block; leavers always go by rank alone. Whoever still waits is ranked anew at the next snapshot. Only the miner of the
+snapshot block can influence ranks, by discarding blocks it has found, at a full proof of work each. The rules
+require `strictBlockHeight` at or below `finalityV2Height` because without the strict form one RandomX proof of work has more than one
+block hash (the nonce spelled `5` or `5.0`).
+
+Inactivity applies at a snapshot once its window of L blocks lies at or after H, and the RECOVERY distance of a final whose previous final
+is S counts from H.
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|
@@ -657,6 +694,20 @@ refused unless `finalityV2Height` >= 2, `finalityEpochBlocks` > `stateDepth`, `f
 | `finalityChangeMin` | 1 | members | 0 to 1000 | `finalityV2Height` | delta is at least one, so small sets can still change. |
 | `finalityMinMembers` | 3 | members | 1 to 1000 | `finalityV2Height` | A smaller set counts as empty (no supermajority). |
 | `finalityActivityPerBlock` | 16 | records per block | 0 to 1000 | `finalityV2Height` | Activity votes of candidates per block: about 7.5 KB, far more slots than candidates need. |
+
+**Conflicting finals** (`finality::judge_conflict`; node behaviour, not a block validity rule). A node that has verified two branches with
+conflicting finals judges each by its lowest final above the fork, and by nothing after it:
+
+| ours | the other | the node |
+|---|---|---|
+| normal | RECOVERY | ignores the other branch, warns, goes on |
+| normal | normal | halts: more than 1/3 of a common member set signed conflicting votes |
+| RECOVERY | RECOVERY | halts |
+| RECOVERY | normal | halts; an operator decides |
+
+An ignored branch is remembered by the block that decided its lowest final above the fork (at most 1000, in memory). Blocks on it are
+refused with `ignored-branch` before any validation and are neither passed on nor served, and a peer from which the node fetched one is
+removed until a restart. Evidence (at most one per voter) from both branches' blocks is submitted in every case.
 
 Bonded membership (rules key `bondHeight`; see "Bonded membership" above). When the key is set, the rules are refused unless
 `finalityV2Height` <= `bondHeight` and, from `bondHeight` on, `bondUnbondBlocks` >= 4 x `finalityEpochBlocks` and
