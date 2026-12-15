@@ -983,6 +983,8 @@ pub struct Chain {
     ignored_new: Vec<fin::Conflict>,
     /// branches refused as older than W that were reported already (the blocks that decided their first final)
     settled_seen: VecDeque<String>,
+    /// how many RandomX values of blocks were computed to check them (the log of the start, tests)
+    pub rx_checks: std::cell::Cell<u64>,
     /// the network clock as of the last block (None when a past chain is verified with i64::MAX): the age of a final is measured with it too
     clock: Option<i64>,
 }
@@ -1021,7 +1023,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None, rx_checks: Default::default() };
         let mut d = State::empty();
         // a new network with finality v2 from block 1: its root is the start checkpoint
         if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Arc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
@@ -1095,6 +1097,7 @@ impl Chain {
             let nonce = match full(b.get("nonce")) { Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32, _ => return Err("rules") };
             if !known {
                 let key = self.rx_key(prev, height_field).ok_or("unknown-parent")?;
+                self.rx_checks.set(self.rx_checks.get() + 1);
                 let v2 = self.config.randomx_version == 2;
                 if !rx_enough(&self.rx_value(&key, &rx_blob_with(b, v2, nonce, self.config.v2_on(height_field)), v2), i) { return Err("bad-pow"); }
             }

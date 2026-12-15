@@ -49,6 +49,8 @@ impl Appends {
         Some(format!("WARNING: CANNOT WRITE {}: {}. {}. The node goes on, but what it gets from now on is not stored. Check the disk (full, or not writable)", name, t.error,
             if half.is_some() { "Half a line is in the file and cannot be taken back; nothing is written behind it" } else { "Nothing of the line was left in the file" }))
     }
+    /// the last line of this file was stored, and nothing is wrong with it
+    pub fn fine(&self, name: &str) -> bool { !self.0.contains_key(name) }
     /// the file was replaced by another version: what was known about the old one no longer holds
     pub fn replaced(&mut self, name: &str) { self.0.remove(name); }
     /// for /status, one line per file that cannot be written; file names only, /status is public

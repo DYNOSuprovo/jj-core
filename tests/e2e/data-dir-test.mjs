@@ -82,6 +82,22 @@ try {
   await until(async () => { st = await get('/status'); return st?.finalityV2; }, 30);
   check('finalityV2Height 1: runs, with a warning in the log and in /status', /WARNING: finalityV2Height is 1/.test(n.out) && /start without finality v2/.test(st?.finalityV2?.startWarning ?? ''), JSON.stringify(st?.finalityV2));
   await stop(n);
+
+  // 5. RandomX: what this node verified before is not computed again at the next start; a file it did not write is (src/verified.rs)
+  const rx = join(temp, 'rx'), rxChain = join(rx, 'zincir.jsonl'), said = (n) => (/chain file: (\d+) lines read, the proof of work of (\d+) blocks computed/.exec(n.out) ?? []).slice(1).map(Number);
+  n = start(rx, ['--block-time', '1', '--randomx-height', '1', '--randomx-initial-work', '16']);
+  check('a RandomX chain grows', await until(async () => await height() >= 6, 90), n.out.slice(-600));
+  await stop(n);
+  const restarted = async (extra = []) => { const before = readFileSync(rxChain, 'utf8').trim().split('\n').length; const n = start(rx, ['--mine', '0', ...extra]); await until(async () => await height() >= 1, 60); await stop(n); return { before, lines: said(n)[0], computed: said(n)[1], out: n.out }; };
+  let s = await restarted();
+  check(`first start after it: all ${s.before} blocks are verified`, s.lines === s.before && s.computed === s.before, s.out.slice(-600));
+  s = await restarted();
+  check('next start: none of them again', s.lines === s.before && s.computed === 0 && /were verified by this node before/.test(s.out), s.out.slice(-600));
+  s = await restarted(['--recheck']);
+  check('--recheck: all of them', s.computed === s.before, s.out.slice(-600));
+  writeFileSync(rxChain, readFileSync(rxChain, 'utf8').replace(/,/, ', '));
+  s = await restarted();
+  check('a file with other bytes: all of them, and the log says why', s.computed === s.before && s.out.includes('not the one this node verified'), s.out.slice(-600));
 } catch (e) {
   failed++; console.log('  FAIL   ' + (e?.stack || e));
 } finally {

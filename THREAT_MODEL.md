@@ -339,6 +339,10 @@ still take a small node offline.
 - **Backups.** The supervisor copies the node's data, with its identity, transport key and finality vote log, once a day to the same disk and
   keeps 7 days. It does **not** copy the wallet keystore; do that yourself. The vote log in a backup lacks the votes signed after it. A node
   started from a backup notices that and waits before it votes again.
+- **The verified part of the chain file.** A start does not compute the proof of work again for blocks that `verified-chain.json` covers: a running hash of the
+  chain file, keyed with the node's identity. A chain file from someone else, an edited one or a restored backup is verified in full. Whoever can read and
+  write the data directory can make a false one, and so make this node believe a chain without work. The same person could already take the identity,
+  sign contradicting votes with it, and change the rules file and the peers. Never start a node on a whole data directory that someone else made.
 - **Upgrades.** A rule change applies at a height, and a node without it is on another chain from then on. Get the rules and their hash from
   someone you trust, and upgrade before that height.
 - **Supervisor port** (7899 by default). It listens only on the own machine. Any local program can read the job status. Stopping it or

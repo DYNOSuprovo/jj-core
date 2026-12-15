@@ -1,6 +1,6 @@
 // Whole recovery cases with real blocks (docs/UPGRADING.md, "Recovery drill"): a damaged chain file, a restored backup, a lost identity. The parts are
 // tested where they live: chain_file.rs, votelog_rules.rs, rules_source.rs. node::run reads the chain file inline after `chain_file::check`, so `start`
-// and `append` below repeat those lines; `the_node_still_loads_and_appends_this_way` fails when they change.
+// and `append` below repeat those lines (without the shortcut for verified blocks, which needs RandomX: verified_chain.rs); `the_node_still_loads_and_appends_this_way` fails when they change.
 // Run: cargo test --release --test recovery
 use jj_core::appends::{Appends, InFile};
 use jj_core::chain::{find_work, payouts_sorted, Chain, Config};
@@ -53,7 +53,7 @@ fn the_node_still_loads_and_appends_this_way() {
     let mut at = 0;
     for line in ["self.appends.borrow_mut().add(name, &mut crate::appends::InFile(d), &line_.to_string())", "match crate::chain_file::check(f) {",
                  "if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {",
-                 "for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {", "if let Err(why) = d.z.add_block(&b, now_) { refused.note(n + 1, &b, why,", "refused.warning(d.height())"] {
+                 "for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {", "let taken = match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) };", "if let Err(why) = taken { refused.note(n + 1, &b, why,", "refused.warning(d.height())"] {
         at += node[at..].find(line).unwrap_or_else(|| panic!("node.rs no longer has `{line}` in this order: update this file and the drill section of docs/UPGRADING.md"));
     }
 }

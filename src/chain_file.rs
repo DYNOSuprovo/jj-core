@@ -2,6 +2,7 @@
 //! CONFLICTING FINALITY halt.
 //! A new version is written beside the old one, fsynced, and renamed over it, so the name always leads to one complete version.
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -13,14 +14,28 @@ fn sync_dir(path: &Path) -> io::Result<()> { File::open(path.parent().filter(|p|
 #[cfg(not(unix))]
 fn sync_dir(_: &Path) -> io::Result<()> { Ok(()) }
 
+/// The content of a file that only grows: its running hash, length and number of lines
+#[derive(Clone, Default)]
+pub struct Content { sha: Sha256, pub bytes: u64, pub lines: usize }
+impl Content {
+    /// whole lines, with their line ends
+    pub fn add(&mut self, text: &str) { self.sha.update(text.as_bytes()); self.bytes += text.len() as u64; self.lines += text.bytes().filter(|c| *c == b'\n').count(); }
+    pub fn hash(&self) -> String { hex::encode(self.sha.clone().finalize()) }
+}
+
 /// The next version of a file, not in force until `commit`. Dropped without it: removed.
-pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf }
+pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf, /** what was written so far */ pub content: Content }
 impl NewFile {
     pub fn create(path: &Path) -> io::Result<NewFile> {
         let next = beside(path);
-        Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next })
+        Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next, content: Content::default() })
     }
-    pub fn line(&mut self, v: &Value) -> io::Result<()> { writeln!(self.out.as_mut().expect("not committed"), "{}", v) }
+    pub fn line(&mut self, v: &Value) -> io::Result<()> {
+        let text = format!("{}\n", v);
+        self.out.as_mut().expect("not committed").write_all(text.as_bytes())?;
+        self.content.add(&text);
+        Ok(())
+    }
     /// everything on disk; the old version is still the one in force
     pub fn finish(&mut self) -> io::Result<()> { let o = self.out.as_mut().expect("not committed"); o.flush()?; o.get_ref().sync_all() }
     /// puts the new version in force in one step
