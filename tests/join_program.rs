@@ -1,0 +1,205 @@
+// The program and running nodes: what an ordinary start still does, what is refused, and a new node between two chains with the same rules.
+// A few nodes run for some seconds on free ports of 127.0.0.1, in temporary folders.
+// Run: cargo test --release --test join_program
+mod common;
+use common::{checkpoint, Dir, Key};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::{Duration, Instant};
+
+fn rules() -> Value { json!({ "timedHeight": 1, "blockTime": 200, "window": 20, "initialWork": 256, "p2pEncryption": "require", "network": "join-1" }) }
+fn id(b: &Value) -> &str { b["hash"].as_str().unwrap() }
+/// a port whose gateway port (10 above) is free too
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let p = 23_000 + (std::process::id() % 400) as u16 * 40 + NEXT.fetch_add(1, Ordering::SeqCst) % 10;
+        if [p, p + 10].iter().all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()) { return p; }
+    }
+}
+fn jjnet(a: &[&str], jj: &Path) -> (i32, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_jjnet")).args(a).env("JJ_DATA", jj).env_remove("JJ_INPUT").stdin(Stdio::null()).output().unwrap();
+    (o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+#[test]
+fn scripts_and_existing_commands_see_no_setup() {
+    let d = Dir::new("cli");
+    let jj = d.0.join("JJ");
+    // no arguments and no JJ folder, but nobody at a terminal: the help text and exit code 0, as before
+    for a in [&[][..], &["help"], &["--help"]] { let (code, out) = jjnet(a, &jj); assert!(code == 0 && out.starts_with("JJ network") && out.contains("jjnet create"), "{a:?} {out}"); }
+    assert_eq!(jjnet(&["--version"], &jj).0, 0);
+    let (code, out) = jjnet(&["address"], &jj);
+    assert!(code == 1 && out.contains("no keystore"), "{out}");
+    // the setup never waits where nobody can answer
+    let (code, out) = jjnet(&["setup", "--terminal"], &jj);
+    assert!(code == 2 && out.contains("needs a terminal"), "{out}");
+    assert!(!jj.exists(), "nothing was created");
+}
+#[test]
+fn the_program_knows_no_network_and_accepts_no_checkpoint() {
+    let d = Dir::new("refuse");
+    let data = d.0.join("n");
+    let (s, port) = (data.to_string_lossy().to_string(), free_port().to_string());
+    let (code, out) = jjnet(&["node", "--port", &port, "--data", &s, "--join", "join-1"], &d.0);
+    assert!(code == 3 && out.contains("UNKNOWN NETWORK") && !data.exists(), "{out}");
+    // no key is built in, so any file is refused, whoever signed it
+    let file = d.0.join("cp");
+    std::fs::write(&file, Key::throwaway().file(&checkpoint("join-1", &rules(), 5, &"a".repeat(64), "2026-12-01"))).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("rules.json"), rules().to_string()).unwrap();
+    let (code, out) = jjnet(&["node", "--port", &port, "--data", &s, "--checkpoint-file", &file.to_string_lossy()], &d.0);
+    assert!(code == 3 && out.contains("CHECKPOINT REFUSED") && out.contains("no checkpoint key built in"), "{out}");
+}
+
+/// A node with a catalogue and a key of its own: this test program starts itself again as that node, because the real program has no way to
+/// be given either.
+#[test]
+fn child_node() {
+    let Ok(c) = std::env::var("JJ_JOIN_TEST_CHILD") else { return };
+    let v: Value = serde_json::from_str(&c).unwrap();
+    let t = jj_core::join::Trust::parse(&v["catalogue"].to_string(), &[], &[v["key"].as_str().unwrap()]).unwrap();
+    jj_core::node::run_with(v["options"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect(), &t);
+}
+struct Node { child: Child, port: u16, log: PathBuf }
+impl Node {
+    fn start(mut c: Command, port: u16, dir: &Dir) -> Node {
+        let log = dir.0.join(format!("{port}.log"));
+        let f = std::fs::File::create(&log).unwrap();
+        Node { child: c.stdin(Stdio::null()).stdout(f.try_clone().unwrap()).stderr(f).spawn().unwrap(), port, log }
+    }
+    /// with a catalogue of one network, join-1
+    fn known(d: &Dir, port: u16, data: &Path, key: &Key, seeds: &[&str], checkpoint: Option<&str>, options: &[(&str, &str)]) -> Node {
+        let catalogue = json!({ "networks": [{ "name": "join-1", "label": "Test", "state": "open", "rulesHash": jj_core::rules::hash(&rules()), "seeds": seeds, "checkpoint": checkpoint }] });
+        let mut o = json!({ "port": port.to_string(), "data": data.to_string_lossy(), "difficulty": "8", "discovery-interval": "1", "rate": "200" });
+        for (k, v) in options { o[*k] = json!(v); }
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "child_node", "--nocapture"]).env("JJ_JOIN_TEST_CHILD", json!({ "catalogue": catalogue, "key": key.line(), "options": o }).to_string());
+        Node::start(c, port, d)
+    }
+    fn url(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
+    fn get(&self, path: &str) -> Option<Value> { jj_core::client::get_json(&(self.url() + path)) }
+    fn height(&self) -> i64 { self.get("/tip").and_then(|t| t["yukseklik"].as_i64()).unwrap_or(-1) }
+    fn reached(&self) -> bool { self.get("/status").map_or(false, |s| s["entryCheckpoint"]["reached"] == true) }
+    fn chain(&self) -> Vec<Value> { self.get("/chain").unwrap().as_array().unwrap().clone() }
+    fn log(&self) -> String { std::fs::read_to_string(&self.log).unwrap() }
+    fn exit(&mut self) -> Option<i32> {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(20) { if let Some(s) = self.child.try_wait().unwrap() { return s.code(); } std::thread::sleep(Duration::from_millis(50)); }
+        None
+    }
+}
+impl Drop for Node { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+fn until(what: &str, secs: u64, f: impl Fn() -> bool) { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(secs), "{what}: not within {secs} s"); std::thread::sleep(Duration::from_millis(100)); } }
+
+/// X and A have the same rules and made two chains; A's is the right one. A new node that knows the network gets X as its own peer.
+#[test]
+fn a_new_node_follows_only_the_chain_with_the_signed_block() {
+    let d = Dir::new("nodes");
+    // X's chain stays the one with far more work: the new node passes A's blocks on to X, which would take A's chain otherwise
+    let miner = |port: u16, rate: &str| {
+        let dir = d.0.join(port.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+        // no discovery: through the new node the two would find each other, and the lighter chain would be given up
+        c.args(["node", "--discovery", "0", "--difficulty", "8", "--rate", rate, "--port", &port.to_string(), "--data"]).arg(&dir);
+        Node::start(c, port, &d)
+    };
+    let x = miner(free_port(), "3000");
+    until("X has blocks", 120, || x.height() >= 60);
+    let a = miner(free_port(), "200");
+    until("A has blocks", 40, || a.height() >= 6);
+    // X's chain file as it is now: later it also gets A's blocks, as a side branch, from the new node
+    let foreign = std::fs::read(d.0.join(x.port.to_string()).join("zincir.jsonl")).unwrap();
+    let (xu, au, block) = (x.url(), a.url(), a.chain()[3].clone());
+    let k = Key::throwaway();
+    let file = k.file(&checkpoint("join-1", &rules(), 4, id(&block), "2026-12-01"));
+    let (port, dir) = (free_port(), d.0.join("new"));
+    // the first start without a checkpoint: refused. The rules came from the catalogue's seed, but neither they nor a chain are written
+    let mut n = Node::known(&d, port, &dir, &k, &[&au], None, &[("join", "join-1")]);
+    assert_eq!(n.exit(), Some(3), "{}", n.log());
+    assert!(n.log().contains("CHECKPOINT MISSING") && !dir.join("rules.json").exists() && !dir.join("zincir.jsonl").exists(), "{}", n.log());
+    drop(n);
+    // with one, and with X as the operator's own peer: X is dropped and A's chain is followed. The node mines, but not before the
+    // checkpoint block is there
+    let n = Node::known(&d, port, &dir, &k, &[&au], Some(&file), &[("join", "join-1"), ("peers", &xu)]);
+    until("the checkpoint is reached", 60, || n.reached());
+    let log = n.log();
+    assert!(log.contains("entry checkpoint 4 "), "{log}");
+    let ids = |l: Vec<Value>| l.iter().take(4).map(|b| id(b).to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(n.chain()), ids(a.chain()));
+    until("X is dropped", 40, || n.log().contains(&format!("does not contain the checkpoint block 4 {}) {}", &id(&block)[..12], xu)));
+    let stored = std::fs::read_to_string(dir.join("zincir.jsonl")).unwrap();
+    assert!(x.chain().iter().all(|b| !stored.contains(id(b))), "no block of X was ever stored");
+    drop(n);
+    // the next start needs no option, and no checkpoint in the catalogue either
+    let n = Node::known(&d, port, &dir, &k, &[&au], None, &[]);
+    until("started again", 30, || n.reached());
+    assert!(n.log().contains("(from join.json)"), "{}", n.log());
+    drop(n);
+    // a data directory with X's chain does not start against the checkpoint
+    std::fs::write(dir.join("zincir.jsonl"), foreign).unwrap();
+    let mut n = Node::known(&d, port, &dir, &k, &[&au], None, &[]);
+    assert_eq!(n.exit(), Some(3), "{}", n.log());
+    assert!(n.log().contains("CHECKPOINT CONFLICT"), "{}", n.log());
+}
+/// A node that followed X's chain before there was a checkpoint: it gets A's chain, leaves X's, and says so
+#[test]
+fn a_node_on_another_branch_leaves_it_loudly_when_the_checkpoint_comes() {
+    let d = Dir::new("leaves");
+    let miner = |port: u16, rate: &str| {
+        let dir = d.0.join(port.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+        c.args(["node", "--discovery", "0", "--difficulty", "8", "--rate", rate, "--port", &port.to_string(), "--data"]).arg(&dir);
+        Node::start(c, port, &d)
+    };
+    // X stops at a few blocks; A goes on to more
+    let x = miner(free_port(), "3000");
+    until("X has blocks", 60, || x.height() >= 3);
+    let xdir = d.0.join(x.port.to_string());
+    drop(x);
+    let foreign: Vec<String> = std::fs::read_to_string(xdir.join("zincir.jsonl")).unwrap().lines().map(String::from).collect();
+    let a = miner(free_port(), "3000");
+    let n = foreign.len() as i64;
+    until("A has more blocks", 120, || a.height() >= n + 4);
+    let block = a.chain()[n as usize + 2].clone();
+    let k = Key::throwaway();
+    let file = k.file(&checkpoint("join-1", &rules(), n + 3, id(&block), "2026-12-01"));
+    let port = free_port();
+    let node = Node::known(&d, port, &xdir, &k, &[&a.url()], Some(&file), &[("mine", "0")]);
+    until("the checkpoint is reached", 60, || node.reached());
+    let st = node.get("/status").unwrap()["entryCheckpoint"]["left"].clone();
+    let name = format!("zincir.jsonl.left-1");
+    assert_eq!((st["height"].as_i64(), st["after"].as_i64(), st["blocks"].as_i64(), st["file"].as_str()), (Some(n), Some(0), Some(n), Some(name.as_str())), "{st}");
+    assert!(node.log().contains(&format!("BRANCH LEFT: this node followed a branch up to block {n} {}", st["tip"].as_str().unwrap())), "{}", node.log());
+    drop(node);
+    assert_eq!(std::fs::read_to_string(xdir.join(&name)).unwrap().lines().map(String::from).collect::<Vec<_>>(), foreign, "nothing is deleted");
+    let kept = std::fs::read_to_string(xdir.join("zincir.jsonl")).unwrap();
+    assert!(foreign.iter().all(|l| !kept.contains(l.as_str())));
+    // started again: the chain file loads without a warning, and the branch is still named
+    let node = Node::known(&d, port, &xdir, &k, &[&a.url()], Some(&file), &[("mine", "0")]);
+    until("started again", 30, || node.reached());
+    assert!(!node.log().contains("WARNING: CHAIN FILE") && !node.log().contains("BRANCH LEFT") && node.log().contains("gave up a branch at block"), "{}", node.log());
+    assert_eq!(node.get("/status").unwrap()["entryCheckpoint"]["left"], st);
+}
+/// The explicit option: the node starts from the first block, and later starts remember it
+#[test]
+fn the_explicit_option_starts_without_a_checkpoint() {
+    let d = Dir::new("genesis");
+    let (port, dir, k) = (free_port(), d.0.join("n"), Key::throwaway());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+    let mut n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0")]);
+    assert!(n.exit() == Some(3) && n.log().contains("CHECKPOINT MISSING"), "a rules file alone does not help: {}", n.log());
+    drop(n);
+    for options in [&[("mine", "0"), ("trust-peers-from-genesis", "1")][..], &[("mine", "0")]] {
+        let n = Node::known(&d, port, &dir, &k, &[], None, options);
+        until("running", 20, || n.height() == 0);
+        assert!(n.log().contains("NO CHECKPOINT") && n.get("/status").unwrap().get("entryCheckpoint").is_none(), "{}", n.log());
+    }
+}

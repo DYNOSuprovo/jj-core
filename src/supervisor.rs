@@ -113,8 +113,9 @@ impl Supervisor {
 }
 /// The node's files in a backup. A restore is copying them back into an empty data directory. `vote-log-marker.json` is left out on
 /// purpose: without it the node knows that its vote log comes from a backup and may miss votes (votelog.rs). `noise-key.json` is in it
-/// because peers refuse this identity with another transport key; `finality-halt.json` because a halt waits for the operator's decision.
-pub const BACKUP_FILES: [&str; 10] = ["zincir.jsonl", "rules.json", "kilit.json", "kimlik.json", "noise-key.json", "peer-ids.json", "hizmet.jsonl", "zarflar.jsonl", "finality-halt.json", crate::votelog::LOG_FILE];
+/// because peers refuse this identity with another transport key; `finality-halt.json` because a halt waits for the operator's decision;
+/// `join.json` because it names the entry checkpoint (join.rs).
+pub const BACKUP_FILES: [&str; 11] = ["zincir.jsonl", "rules.json", "join.json", "kilit.json", "kimlik.json", "noise-key.json", "peer-ids.json", "hizmet.jsonl", "zarflar.jsonl", "finality-halt.json", crate::votelog::LOG_FILE];
 /// Takes the backup `target`, beside an earlier one of the same name until it is whole: if it fails, the earlier one stays, and there is never half of one.
 pub fn backup_to(source: &Path, target: &Path) -> std::io::Result<()> {
     let (new, old) = (target.with_extension("new"), target.with_extension("old"));

@@ -15,7 +15,7 @@ import { join } from 'node:path';
 
 const sha = (s) => createHash('sha256').update(s).digest('hex');
 // src/supervisor.rs BACKUP_FILES and the site files; vote-log-marker.json is never in a backup
-const BACKUP = ['zincir.jsonl', 'rules.json', 'kilit.json', 'kimlik.json', 'noise-key.json', 'peer-ids.json', 'hizmet.jsonl', 'zarflar.jsonl', 'finality-halt.json', 'oy-kaydi.jsonl', 'dosya'];
+const BACKUP = ['zincir.jsonl', 'rules.json', 'join.json', 'kilit.json', 'kimlik.json', 'noise-key.json', 'peer-ids.json', 'hizmet.jsonl', 'zarflar.jsonl', 'finality-halt.json', 'oy-kaydi.jsonl', 'dosya'];
 const utf8 = (bytes) => { try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; } };
 const parse = (s) => { try { return s === null ? undefined : JSON.parse(s); } catch { return undefined; } };
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);

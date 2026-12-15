@@ -40,6 +40,7 @@ copy them yourself:
 | `oy-kaydi.jsonl` | the vote log: which finality votes this identity signed |
 | `finality-halt.json` | a halt after conflicting finals, or your decision about it |
 | `rules.json` | the rules; a chain without them does not start |
+| `join.json` | the checkpoint the node started with and the options kept by `jjnet setup` (not every node has it). Without it the node no longer insists on that block |
 | `zincir.jsonl`, `kilit.json` | the chain and the last finality proof; peers have the chain |
 | `hizmet.jsonl`, `zarflar.jsonl`, `dosya/` | sites, mailboxes, mail, messages, files |
 
@@ -146,10 +147,11 @@ What the node does (tests: `tests/chain_file.rs`, `votelog_rules.rs`, `rules_sou
 | `finality-halt.json` present | Stays halted until you decide | README.md, "The limit W" |
 
 These files are replaced in one step (a new version is written beside the old one, synced, and renamed), so a crash leaves the old one or the new one: `rules.json`,
-`kilit.json`, `zarflar.jsonl`, `peer-ids.json`, `finality-halt.json`, `vote-log-marker.json`, the chain file when another chain is adopted, and the wallet's
+`kilit.json`, `zarflar.jsonl`, `peer-ids.json`, `finality-halt.json`, `vote-log-marker.json`, `join.json`, the chain file when another chain is adopted, and the wallet's
 `name-commits.json`. `kimlik.json`, `noise-key.json`, the prober's key and the keystore are made whole or not at all, and never overwritten. A backup that fails leaves the earlier one of the
 day. A leftover `*.new` is an unfinished version and can be deleted while the node is stopped.
 
-If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json` and `finality-halt.json`. A node without its chain has forgotten which blocks were final, and
+If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json`, `finality-halt.json` and `join.json`. A file `zincir.jsonl.left-<height>` holds a branch that the node gave up for its checkpoint
+([`JOINING.md`](JOINING.md)); the node does not read it, and it is not in the backup. A node without its chain has forgotten which blocks were final, and
 follows what its peers show it. Start it with peers you trust, and with finality v2 compare a recent final block with another operator, or
 pass it as `--finality-checkpoint`.

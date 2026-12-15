@@ -26,6 +26,9 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | `src/services.rs` | Sites, mailboxes, files, work stamps. |
 | `src/bridge.rs` | Reads names on other networks (ENS, Base, Kaia, Unstoppable Domains, Solana Name Service) that their owners bound to JJ. |
 | `src/prober.rs` | Probes nodes for the services they claim to provide and writes the results to the chain. |
+| `src/setup.rs`, `assets/setup` | First run: the setup page on 127.0.0.1 and the same questions in the terminal. |
+| `src/own_console.rs` | Started by double-click on Windows: keeps the window open after an error until a key is pressed. |
+| `src/join.rs`, `src/pin.rs`, `src/sshsig.rs` | The list of known networks (`assets/networks.json`, empty today), signed checkpoints, and the rule that a chain without the checkpoint block is never followed. |
 | `src/supervisor.rs` | Keeps a node and its helper jobs running. |
 | `src/wire.rs` | Every fixed protocol name, with its English meaning. |
 | `src/bin/` | `jjnet` (node and wallet in one program) and small tools. |
@@ -46,6 +49,11 @@ cargo build --release
 This builds `target/release/jjnet` (`jjnet.exe` on Windows). `jjnet --version` prints the version and the commit, as does the
 start log; `/status` shows the version only. Releases and how to check one: [`docs/RELEASING.md`](docs/RELEASING.md). Upgrades, backups, recovery:
 [`docs/UPGRADING.md`](docs/UPGRADING.md).
+
+## Join or try a network
+
+`jjnet setup` asks which network and which folder, in your browser or in the terminal, checks the rules and starts the node. There is no public
+network yet: you can join one that somebody runs, or start a private one. See [`docs/JOINING.md`](docs/JOINING.md).
 
 ## Run a single node
 
@@ -81,7 +89,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   (`finalityV2.ignoredBranches`). In every other case it stops as CONFLICTING FINALITY. The message shows the total work of both
   branches for information; the decision does not use it. Slashing evidence found in the two branches is submitted in all cases.
   A new node has no chain of its own to compare with: if the first peers it meets serve such a branch it may take that one first and stop
-  when it learns the other. Start it with `--peers` you trust, or with `--finality-checkpoint` on the chain you know to be right.
+  when it learns the other. Start it with `--peers` you trust. `--finality-checkpoint` excludes nothing until its block is loaded; a signed checkpoint does (docs/JOINING.md).
 - Restoring a node that signs finality votes. The supervisor's daily backup has the vote log, but votes signed after the backup are not in
   it, and a vote that conflicts with a forgotten one costs half the bond. **With a bond at stake, do not restore the identity:
   start the node with a new one, bond that, and unbond the old one.** If the old identity is used anyway, the node notices and
