@@ -1,5 +1,6 @@
 // The fee the wallet signs (src/wallet_cli.rs): what a node may decide, and when the wallet refuses.
 // Run: cargo test --release --test wallet_fee
+// Also here, because it needs the same fake node: where the wallet reads balances (the last section).
 //
 // The wallet reads `minFee` from the node it talks to. These tests run the real program against a small fake node that asks for any fee
 // and keeps every transaction it receives. The keystore and the identity are made here, in a temporary directory.
@@ -17,10 +18,12 @@ use std::sync::{Arc, Mutex};
 
 const PASSWORD: &str = "throwaway password";
 
-struct Setup { dir: PathBuf, node: String, txs: Arc<Mutex<Vec<Value>>> }
+struct Setup { dir: PathBuf, node: String, txs: Arc<Mutex<Vec<Value>>>, paths: Arc<Mutex<Vec<String>>> }
 impl Drop for Setup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
 
-fn answer(mut s: TcpStream, rules: &Value, owner: &str, txs: &Mutex<Vec<Value>>) -> Option<()> {
+/// what the fake node says about balances: an answer (status code, body) for a path, or None for the ordinary answers below
+type Balances = Box<dyn Fn(&str) -> Option<(u16, Value)> + Send>;
+fn answer(mut s: TcpStream, rules: &Value, owner: &str, txs: &Mutex<Vec<Value>>, paths: &Mutex<Vec<String>>, balances: &Balances) -> Option<()> {
     let (mut raw, mut part) = (Vec::new(), [0u8; 4096]);
     let (head, body) = loop {
         let n = s.read(&mut part).ok()?;
@@ -32,7 +35,8 @@ fn answer(mut s: TcpStream, rules: &Value, owner: &str, txs: &Mutex<Vec<Value>>)
         if raw.len() >= end + 4 + length { break (head, raw[end + 4..].to_vec()); }
     };
     let path = head.split_whitespace().nth(1)?.to_string();
-    let reply = match path.as_str() {
+    paths.lock().unwrap().push(path.clone());
+    let (code, reply) = match balances(&path) { Some(x) => x, None => (200, match path.as_str() {
         "/rules" => rules.clone(),
         "/tip" => json!({ "yukseklik": 10, "tepe": "00" }),
         "/name/mine" => json!({ "sahip": owner, "bitis": 1000 }),
@@ -40,23 +44,28 @@ fn answer(mut s: TcpStream, rules: &Value, owner: &str, txs: &Mutex<Vec<Value>>)
         p if p.starts_with("/seq/") => json!({ "sira": 0 }),
         p if p.starts_with("/name/") => json!({ "sahip": null }),
         _ => json!([]),
-    }.to_string();
-    s.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply).as_bytes()).ok()
+    }) };
+    let reply = reply.to_string();
+    s.write_all(format!("HTTP/1.0 {} OK\r\nContent-Length: {}\r\n\r\n{}", code, reply.len(), reply).as_bytes()).ok()
 }
-fn setup(min_fee: i64) -> Setup {
+fn setup(min_fee: i64) -> Setup { setup_with(min_fee, 1, |_| Box::new(|_| None)) }
+/// a keystore with this many accounts, and a node with balances of its own (made from the addresses)
+fn setup_with(min_fee: i64, accounts: u32, balances: impl FnOnce(&[String]) -> Balances) -> Setup {
     static NO: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!("jj-wallet-fee-{}-{}", std::process::id(), NO.fetch_add(1, Ordering::SeqCst)));
     std::fs::create_dir_all(&dir).unwrap();
     let words = jj_core::wallet::new_mnemonic();
-    std::fs::write(dir.join("keystore.json"), write_keystore(&words, PASSWORD, 1).unwrap().to_string()).unwrap();
+    std::fs::write(dir.join("keystore.json"), write_keystore(&words, PASSWORD, accounts).unwrap().to_string()).unwrap();
     Identity::from_file(&dir.join("identity.json")).unwrap();
-    let owner = account(&seed(&words, ""), 0).address;
+    let addresses: Vec<String> = (0..accounts).map(|i| account(&seed(&words, ""), i).address).collect();
+    let (owner, balances) = (addresses[0].clone(), balances(&addresses));
     let rules = json!({ "feeHeight": 1, "minFee": min_fee, "transferHeight": 1, "nameCommitHeight": 1, "strictBlockHeight": 1, "finalityV2Height": 1, "bondHeight": 1 });
     let (listener, txs) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Mutex::new(Vec::new())));
     let node = format!("http://{}", listener.local_addr().unwrap());
-    let seen = txs.clone();
-    std::thread::spawn(move || for s in listener.incoming().flatten() { answer(s, &rules, &owner, &seen); });
-    Setup { dir, node, txs }
+    let paths: Arc<Mutex<Vec<String>>> = Default::default();
+    let (seen, asked) = (txs.clone(), paths.clone());
+    std::thread::spawn(move || for s in listener.incoming().flatten() { answer(s, &rules, &owner, &seen, &asked, &balances); });
+    Setup { dir, node, txs, paths }
 }
 struct Out { ok: bool, stdout: String, stderr: String }
 impl Setup {
@@ -196,4 +205,89 @@ fn plain_http_to_another_machine_gives_a_warning_on_stderr_only() {
     let o = s.finish(c, "");
     assert!(o.stderr.starts_with("WARNING: ") && o.stderr.contains("including the fee"), "{}", o.stderr);
     assert!(!o.stdout.contains("WARNING"), "{}", o.stdout);
+}
+
+// ---------------------------------------------------------------- balances: GET /balance/<address>, and the lists of an older node
+
+/// what the node knows: the height, per account (balance, balance in the last final state), the last final height, whether its state is there
+#[derive(Clone)]
+struct Book { height: i64, accounts: Vec<(i64, i64)>, last: Value, known: bool }
+/// How the node answers. New: /balance; its lists are left out, so a wallet that still needed them would show 0. Old(code): no /balance
+/// (404 on the main port of an older node, 403 on its public port), only the lists.
+#[derive(Clone, Copy, Debug)]
+enum Kind { New, Old(u16) }
+fn book_node(b: Book, kind: Kind) -> Setup {
+    let count = b.accounts.len() as u32;
+    setup_with(MIN_FEE, count, move |addresses| {
+        let addresses = addresses.to_vec();
+        Box::new(move |path| {
+            let list = |pick: fn(&(i64, i64)) -> i64| -> Value { Value::Object(addresses.iter().zip(&b.accounts).filter(|(_, x)| pick(x) != 0).map(|(a, x)| (a.clone(), json!(pick(x)))).collect()) };
+            let old = matches!(kind, Kind::Old(_));
+            if path == "/status" { return Some((200, if old { json!({ "yukseklik": b.height, "bakiye": list(|x| x.0) }) } else { json!({ "yukseklik": b.height }) })); }
+            if path == "/confirmed" { return Some((200, json!({ "yukseklik": b.last, "bakiye": if old && b.known { list(|x| x.1) } else { Value::Null } }))); }
+            let a = path.strip_prefix("/balance/")?;
+            if let Kind::Old(code) = kind { return Some((code, json!({ "hata": "none" }))); }
+            let x = addresses.iter().position(|y| y == a).map(|i| b.accounts[i]).unwrap_or((0, 0));
+            Some((200, json!({ "yukseklik": b.height, "bakiye": x.0, "sira": 0, "kilitYuksekligi": b.last, "kesin": if b.known { json!(x.1) } else { Value::Null } })))
+        })
+    })
+}
+/// the output without what differs from keystore to keystore: the short addresses
+fn lines(o: &Out) -> Vec<String> {
+    assert!(o.ok && o.stderr.is_empty(), "{}", o.stderr);
+    o.stdout.lines().map(|l| l.split("  ").map(|p| if p.starts_with("jj1") { "<address>" } else { p }).collect::<Vec<_>>().join("  ")).collect()
+}
+
+#[test]
+fn the_balance_output_is_the_same_from_a_new_and_an_old_node() {
+    let five = vec![(7 * UNIT + 1, 5 * UNIT), (0, 0), (UNIT, 3 * UNIT), (0, 0), (2 * UNIT, 2 * UNIT)];
+    let row = |i: usize, rest: &str| format!("account {i}  <address>  {rest}");
+    let cases = [
+        (Book { height: 12, accounts: five.clone(), last: json!(9), known: true }, vec![
+            row(0, "7,00000001 JJ  (confirmed 5,00 \u{b7} pending 2,00000001)"), row(1, "0,00 JJ  (confirmed 0,00 \u{b7} pending 0,00)"),
+            row(2, "1,00 JJ  (confirmed 1,00 \u{b7} pending 0,00)"),       // some of it was spent after the last final block
+            row(3, "0,00 JJ  (confirmed 0,00 \u{b7} pending 0,00)"), row(4, "2,00 JJ  (confirmed 2,00 \u{b7} pending 0,00)"),
+            "chain height 12 \u{b7} finalized block 9".to_string()]),
+        (Book { height: 900, accounts: vec![(UNIT, 0)], last: json!(9), known: false }, vec![row(0, "1,00 JJ"),
+            "chain height 900 \u{b7} finality is behind (finalized block 9): balances are not final yet".to_string()]),
+        (Book { height: 3, accounts: vec![(UNIT, 0)], last: json!(0), known: false }, vec![row(0, "1,00 JJ"),
+            "chain height 3 \u{b7} no block finality on this network: no balance is final".to_string()]),
+        (Book { height: 3, accounts: vec![(UNIT, 0)], last: Value::Null, known: false }, vec![row(0, "1,00 JJ"),
+            "chain height 3 \u{b7} no block finality on this network: no balance is final".to_string()]),
+    ];
+    for (book, expected) in cases {
+        for kind in [Kind::New, Kind::Old(404), Kind::Old(403)] {
+            let s = book_node(book.clone(), kind);
+            assert_eq!(lines(&s.run(&["balance"])), expected, "{kind:?}");
+            let asked = std::mem::take(&mut *s.paths.lock().unwrap());
+            let lists = asked.iter().filter(|p| *p == "/status" || *p == "/confirmed").count();
+            assert_eq!(lists, if matches!(kind, Kind::New) { 0 } else { 2 }, "{kind:?} {asked:?}");
+            // as the desktop window calls it
+            assert_eq!(lines(&s.run_json(&["balance"], &[])), expected, "{kind:?}, JSON input");
+        }
+    }
+}
+
+#[test]
+fn accounts_read_at_different_heights_are_read_again() {
+    // a block arrives between the questions about account 0 and account 1 and moves 1 JJ from one to the other
+    let s = setup_with(MIN_FEE, 2, |addresses| {
+        let (first, asked) = (addresses[0].clone(), AtomicUsize::new(0));
+        Box::new(move |path| {
+            let a = path.strip_prefix("/balance/")?;
+            let late = asked.fetch_add(1, Ordering::SeqCst) > 0;
+            let has = if (a == first) == late { 0 } else { UNIT };
+            Some((200, json!({ "yukseklik": if late { 6 } else { 5 }, "bakiye": has, "sira": 0, "kilitYuksekligi": 0, "kesin": null })))
+        })
+    });
+    assert_eq!(lines(&s.run(&["balance"])), ["account 0  <address>  0,00 JJ", "account 1  <address>  1,00 JJ", "chain height 6 \u{b7} no block finality on this network: no balance is final"]);
+}
+
+#[test]
+fn a_node_that_cannot_give_balances_is_an_error_not_a_zero() {
+    for (code, body) in [(503, json!({ "hata": "opening" })), (403, json!({ "hata": "closed" }))] {
+        let s = setup_with(MIN_FEE, 1, move |_| Box::new(move |_| Some((code, body.clone()))));
+        let o = s.run(&["balance"]);
+        assert!(!o.ok && o.stdout.is_empty() && o.stderr.contains("ERROR: cannot reach node: "), "{code}: {} {}", o.stdout, o.stderr);
+    }
 }

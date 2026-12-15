@@ -586,6 +586,16 @@ impl BranchState {
         for e in self.events() { if let Event::Final(c, m) = e { all.entry(c.height).or_insert(*m); } }
         all
     }
+    /// The highest final checkpoint whose mark is not RECOVERY, without going through all marks: finals of a later block are higher, so the
+    /// newest block that has one decides.
+    pub fn highest_kilit(&self) -> Option<Checkpoint> {
+        let mut found: Option<(Checkpoint, i64)> = None;
+        for e in self.events() {
+            let (c, m) = match e { Event::Final(c, m) if !m.recovery => (c, m), _ => continue };
+            match &found { Some((_, d)) if m.decided_at < *d => break, Some((f, _)) if f.height >= c.height => {} _ => found = Some((c.clone(), m.decided_at)) }
+        }
+        found.map(|x| x.0)
+    }
     /// a RECOVERY finalization decided in a block above `height` on this branch (for a fork after `height`)
     pub fn recovery_after(&self, height: i64) -> bool {
         self.events().any(|e| matches!(e, Event::Final(_, m) if m.recovery && m.decided_at > height))

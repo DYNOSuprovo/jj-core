@@ -633,18 +633,39 @@ Node behaviour only; no consensus effect.
   two copies the same record (tag and envelope are), so nodes may hold different times for one mail. A mail in `hizmet.jsonl` with a
   future time gets the time of the first start that finds it, as a second line for the same mail; the corrected line counts.
 
+## Balance of one address
+
+`GET /balance/<address>`, on the main and the public port. `<address>` is the 88-digit hex form (as in `/seq/<address>`); anything else
+gets 400 `{ "hata": "address" }`. The answer is below 400 bytes whatever the number of addresses:
+
+| Field | Meaning |
+|---|---|
+| `yukseklik` | height of the node's tip |
+| `bakiye` | balance at the tip; 0 for an address without an entry |
+| `sira` | next sequence number, the node's waiting transactions counted (as in `/seq/<address>`) |
+| `kilitYuksekligi` | height of the last final block, the same number as `yukseklik` in `/confirmed`. With finality v2 the highest block marked `kilit`; a RECOVERY final does not count. 0 (v2: null) if there is none |
+| `kesin` | balance in the state of that block; 0 for an address without an entry there; null if there is no such state: nothing is final yet, or the final block is so far back that its state is no longer kept |
+
+`kesin` can be above `bakiye` (JJ spent since). Once finality v2 has started, `kilitYuksekligi` in `/status` stays at the last v1 final.
+
+`/status` and `/confirmed` still list the balances of all addresses (`bakiye`), about 100 bytes each. **A later release takes this list out
+of both on the public port.** Programs that read the balance of known addresses should use `/balance/<address>` now; older nodes answer 404
+(403 on their public port).
+
 ## Web pages and the main port
 
 The main port is bound to 127.0.0.1, but a page in a browser on the same computer can send requests to it. The node therefore:
 
 - refuses (403) every `POST` that carries an `Origin` or `Referer` header, whatever the path. Programs, peers and the wallet send neither. The
   one exception is `/bind` from the node's own bridge page (`/bridge`): both headers must name the host the request was sent to;
-- sends no `access-control-allow-origin` with `/status`, `/confirmed` and `/wallet-requests`, so a page of another origin cannot read them;
-- refuses (403) these three, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
+- sends no `access-control-allow-origin` with `/status`, `/confirmed`, `/balance/<address>` and `/wallet-requests`, so a page of another origin
+  cannot read them. `/balance` is among them for every address: a rule for the operator's own address alone would tell a page which one that is;
+- refuses (403) these reads, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
   computer (DNS rebinding). Accepted: an IP address, `localhost`, `<name>.localhost`, the name in `--address`, or no `Host` at all.
 
 Other reads hold public network data and keep `access-control-allow-origin: *`. The site gateway has its own rule (a site's request must
-come from that site's page), and the public port serves anyone, without `access-control-allow-origin` on `/status` and `/confirmed`.
+come from that site's page), and the public port serves anyone, without `access-control-allow-origin` on `/status`,
+`/confirmed` and `/balance/<address>`.
 
 ## Node-to-node transport (Noise)
 

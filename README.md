@@ -160,9 +160,12 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
   Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's
-  own `/bridge` page), and a page of another origin cannot read `/status` and `/confirmed`. A tool that sends such a header must leave it
-  out. Behind a proxy or tunnel with its own host name, give that name in `--address`, or pass `Host: 127.0.0.1:<port>` on, or `/status` and
-  `/confirmed` answer 403. See "Web pages and the main port" in [PROTOCOL.md](PROTOCOL.md).
+  own `/bridge` page), and a page of another origin cannot read `/status`, `/confirmed` and `/balance/<address>`. A tool that sends such a
+  header must leave it out. Behind a proxy or tunnel with its own host name, give that name in `--address`, or pass
+  `Host: 127.0.0.1:<port>` on, or these three answer 403. See "Web pages and the main port" in [PROTOCOL.md](PROTOCOL.md).
+- `GET /balance/<address>` (also on the public port) gives one address's balance now and in the last final state, and its next sequence
+  number. Use it instead of the lists of all balances in `/status` and `/confirmed`: a later release takes those off the public port. See
+  "Balance of one address" in [PROTOCOL.md](PROTOCOL.md).
 - For the other options, see the header of [`src/node.rs`](src/node.rs).
 
 ## Wallet
@@ -184,6 +187,9 @@ fee. The wallet reads the minimum from its node, and a dishonest node could name
 the standard minimum) without asking. Above that it shows the fee and pays only if you type `yes`. Without a terminal it refuses and
 sends nothing, unless `--fee <JJ>` covers the amount. `--fee` works with all these commands. A `--fee` below the minimum is raised to
 the minimum with a note, and above 0.01 JJ only after the same question.
+
+**Balances.** `balance` asks the node about the keystore's own addresses only (`GET /balance/<address>`). A node of an older version does not
+know that question; then the wallet reads the lists in `/status` and `/confirmed`, with the same output.
 
 **Remote nodes.** With `--node http://<another machine>` the wallet warns on stderr: over plain HTTP the node's answers, including the
 fee, can be read and changed on the way. Prefer a node on the same computer, or an encrypted tunnel.
