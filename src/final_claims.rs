@@ -57,6 +57,8 @@ impl Claims {
         self.logged.insert(key, now);
         Some(Self::line(peer, &self.now[peer]))
     }
+    /// the peers with a claim that is shown now, and the claim: what a deep resync is for
+    pub fn unverified(&self, now: i64) -> Vec<(String, Checkpoint)> { self.now.iter().filter(|(_, e)| self.shown(e, now)).map(|(p, e)| (p.clone(), e.claim.clone())).collect() }
     /// forgets peers that left the list
     pub fn keep(&mut self, peers: &[String]) { self.now.retain(|p, _| peers.contains(p)); }
     fn shown(&self, e: &Entry, now: i64) -> bool { e.kind == Kind::Conflicting || now - e.since >= self.grace_ms }

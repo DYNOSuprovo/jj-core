@@ -145,6 +145,17 @@ fn backup_has_the_vote_log_and_not_the_marker() {
 }
 
 #[test]
+fn a_backup_has_every_file_a_restored_node_needs() {
+    let (d, b) = (Dir::new("all-files"), Dir::new("all-files-backup"));
+    let lines = ["zincir.jsonl", "hizmet.jsonl", "zarflar.jsonl"];
+    for f in BACKUP_FILES { fs::write(d.join(f), "{}\n").unwrap(); }
+    for f in lines { fs::write(d.join(f), "{}\n{\"half\":").unwrap(); }
+    copy_node_data(&d, &b).unwrap();
+    for f in ["rules.json", "kimlik.json", "noise-key.json", "peer-ids.json", "finality-halt.json", LOG_FILE] { assert!(b.join(f).exists(), "{f}"); }
+    for f in lines { assert_eq!(fs::read_to_string(b.join(f)).unwrap(), "{}\n", "{f}: a half-written last line is dropped"); }
+}
+
+#[test]
 fn the_floor_waits_for_two_peers_or_for_one_with_a_warning() {
     let has = |h: &str| h == "known";
     let mut g = SyncGate::default();

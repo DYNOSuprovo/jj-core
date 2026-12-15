@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Builds jjnet the way a release is built, twice, in two different directories with two different cargo homes, and compares the
+# SHA-256. Linux x86_64 (bash) and Windows x86_64 (Git Bash, MSVC). What this proves and what not: docs/RELEASING.md.
+#   scripts/repro-build.sh [--commit <ref>] [--out <dir>] [--work <dir>] [--jobs <n>]
+#     --commit   what to build (default HEAD). An export of that commit is built; local changes are not in it
+#     --out      copy the binary and a description of the tools there, if both builds are identical
+#     --work     where to build (default: a new temporary directory, removed at the end)
+#     --working-tree   builds the files as they are here instead (a test of the method; says "no git metadata", cannot be used with --out)
+# Exit code 0: identical. 1: different, or a build failed. 2: usage, or not the pinned compiler.
+# JJ_ANY_COMPILER=1 compares with another compiler than the pinned one (a test of the method; not with --out).
+set -euo pipefail
+commit=HEAD out="" work="" jobs="" tree=0
+need() { [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }; }
+while [ $# -gt 0 ]; do case $1 in
+  --commit) need "$@"; commit=$2; shift 2;;
+  --out) need "$@"; out=$2; shift 2;;
+  --work) need "$@"; work=$2; shift 2;;
+  --jobs) need "$@"; jobs=$2; shift 2;;
+  --working-tree) tree=1; shift;;
+  *) echo "unknown option $1" >&2; exit 2;;
+esac; done
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+case $(uname -s) in
+  Linux) system=linux exe="" host=x86_64-unknown-linux-gnu; native() { printf %s "$1"; };;
+  MINGW*|MSYS*) system=windows exe=.exe host=x86_64-pc-windows-msvc; native() { cygpath -w "$1"; };;
+  *) echo "only Linux and Windows (Git Bash)" >&2; exit 2;;
+esac
+
+if [ "$tree" = 1 ]; then
+  [ -z "$out" ] || { echo "--out needs a commit, not the working tree" >&2; exit 2; }
+  commit=""
+else
+  commit=$(git -C "$root" rev-parse --verify "$commit^{commit}")
+  [ -z "$(git -C "$root" status --porcelain)" ] || echo "note: local changes are not in this build; it is commit $commit"
+fi
+
+[ -z "$out" ] || { mkdir -p "$out"; out=$(cd "$out" && pwd); }
+if [ -n "$work" ]; then mkdir -p "$work"; work=$(cd "$work" && pwd); else work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; fi
+a=$work/a b=$work/second-build/with-a-longer-path
+rm -rf "$a" "$work/second-build"
+export_to() {           # the same bytes on every system: no line-ending conversion
+  mkdir -p "$1/src"
+  if [ "$tree" = 1 ]; then (cd "$root" && git ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do [ ! -e "$f" ] || printf '%s\0' "$f"; done | tar --null -T - -cf -) | tar -xf - -C "$1/src"
+  else git -C "$root" -c core.autocrlf=false -c core.eol=lf archive "$commit" | tar -xf - -C "$1/src"; fi
+}
+export_to "$a"; export_to "$b"
+
+cd "$a/src"
+pinned=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+compiler=$(rustc -vV | tr -d '\r')
+if [ "$(sed -n 's/^release: //p' <<<"$compiler")" != "$pinned" ] || [ "$(sed -n 's/^host: //p' <<<"$compiler")" != "$host" ]; then
+  echo "this is not the pinned compiler $pinned for $host:"; echo "$compiler"
+  [ "${JJ_ANY_COMPILER:-}" = 1 ] && [ -z "$out" ] || exit 2
+fi
+
+# Everything the result may depend on is set here; what the caller has in the environment is dropped.
+for v in $(compgen -e | grep -E '^(CARGO_(BUILD|PROFILE|TARGET|ENCODED|INCREMENTAL)|RUSTFLAGS|RUSTC_|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|CC$|CXX$|AR$|CL$|_CL_$|LINK$|_LINK_$|TARGET_|HOST_|OPENSSL_|JJ_BUILD_COMMIT)' || true); do unset "$v"; done
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_STRIP=symbols SOURCE_DATE_EPOCH=0 LC_ALL=C TZ=UTC
+[ -z "$commit" ] || export JJ_BUILD_COMMIT=$commit
+build() {               # $1: directory with src/   $2: cargo home
+  local sep=$'\x1f' flags
+  mkdir -p "$2"
+  flags="--remap-path-prefix=$(native "$2")=/cargo${sep}--remap-path-prefix=$(native "$1/src")=/jj-core"
+  if [ "$system" = windows ]; then
+    # /Brepro: the linker writes a hash of the content instead of the time. crt-static: no Visual C++ runtime has to be installed
+    flags="$flags${sep}-Clink-arg=/Brepro${sep}-Ctarget-feature=+crt-static"
+  fi
+  (cd "$1/src" && CARGO_HOME=$(native "$2") CARGO_TARGET_DIR=$(native "$1/src/target") CARGO_ENCODED_RUSTFLAGS=$flags nice -n 19 cargo build --release --locked --bin jjnet ${jobs:+-j "$jobs"})
+}
+build "$a" "$work/a/cargo-home"
+build "$b" "$work/second-build/another-cargo-home"
+
+one=$a/src/target/release/jjnet$exe two=$b/src/target/release/jjnet$exe
+h1=$(sha256sum < "$one" | cut -d' ' -f1) h2=$(sha256sum < "$two" | cut -d' ' -f1)
+echo "build 1  $h1"; echo "build 2  $h2"
+"$one" --version
+leaks=0                 # a build directory or user name in the binary: it would differ on the next machine
+for s in "$work" "$(native "$work")" "$HOME" "$(native "$HOME")"; do if [ "$s" != / ] && grep -aqF -- "$s" "$one"; then echo "the binary contains the path $s"; leaks=1; fi; done
+if [ "$h1" != "$h2" ]; then echo "NOT IDENTICAL: the two builds differ in $( { cmp -l "$one" "$two" || true; } 2>/dev/null | wc -l) bytes"; exit 1; fi
+[ "$leaks" = 0 ] || exit 1
+echo "IDENTICAL on this machine ($system x86_64)"
+
+if [ -n "$out" ]; then
+  version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+  name=jjnet-$version-$system-x86_64
+  cp "$one" "$out/$name$exe"
+  {   # what the compiler pin does not cover
+    echo "commit: $commit"; echo "sha256: $h1"; echo "$compiler"
+    if [ "$system" = linux ]; then (. /etc/os-release; echo "system: $PRETTY_NAME"); gcc --version | head -1; ld --version | head -1; ldd --version | head -1; echo "openssl: $(pkg-config --modversion openssl)"
+    else
+      # cc and rustc choose the newest Visual Studio tools by themselves; these are the ones that were there
+      vs="$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Microsoft Visual Studio/Installer/vswhere.exe"
+      "$vs" -latest -products '*' -property installationPath | tr -d '\r' | while read -r p; do ls "$(cygpath -u "$p")/VC/Tools/MSVC" | sed 's/^/msvc tools installed: /'; done
+      ls "$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Windows Kits/10/Lib" | sed 's/^/windows sdk installed: /'
+    fi
+  } > "$out/BUILD-INFO-$system-x86_64.txt"
+  cat "$out/BUILD-INFO-$system-x86_64.txt"
+fi

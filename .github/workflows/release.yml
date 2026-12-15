@@ -1,0 +1,105 @@
+# An UNSIGNED DRAFT, started by hand (docs/RELEASING.md). Without a maintainer's signature it is not a release. It never publishes: a maintainer checks the files, signs SHA256SUMS on a
+# computer of their own and presses "Publish". No key is stored here and none may be added.
+name: Release (draft)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, exactly as in Cargo.toml (for example 0.2.0)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: The version is the one in Cargo.toml, on main, and not released yet
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like 1.2.3"; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::start this on main"; exit 1; }
+          have=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "$have" = "$VERSION" ] || { echo "::error::Cargo.toml says $have"; exit 1; }
+          tag=$(git ls-remote origin "refs/tags/v$VERSION")
+          [ -z "$tag" ] || { echo "::error::tag v$VERSION exists already"; exit 1; }
+
+  # everything CI runs on a push: Rust tests and the end-to-end suites
+  test:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, system: linux }
+          - { os: windows-2022, system: windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      # CI runs them on Linux only
+      - name: Rust tests on Windows
+        if: matrix.system == 'windows'
+        run: cargo test --release --locked
+
+      # no cache: a release is built from the sources and Cargo.lock only
+      - name: Build twice and compare
+        run: bash scripts/repro-build.sh --commit "$GITHUB_SHA" --work "$RUNNER_TEMP/repro" --out "$GITHUB_WORKSPACE/dist"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.system }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write            # to create the draft; this job runs no code from the repository
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: files
+          merge-multiple: true
+
+      - name: SHA256SUMS and the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd files
+          [ "$(ls jjnet-"$VERSION"-* | wc -l)" = 2 ] || { echo "::error::expected two binaries"; ls -l; exit 1; }
+          LC_ALL=C sha256sum -- jjnet-* BUILD-INFO-* > SHA256SUMS
+          cat SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "UNSIGNED DRAFT, not a release. Do not publish without SHA256SUMS.sig: docs/RELEASING.md, steps 3 to 7." "" "Commit: $GITHUB_SHA" "" "Changes:" "" "Rules hash of the network this release is for:" > ../notes.md
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "jjnet $VERSION" --notes-file ../notes.md -- jjnet-* BUILD-INFO-* SHA256SUMS

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:            # release.yml
 
 permissions:
   contents: read
@@ -13,19 +14,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: actions/setup-node@v4.1.0
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: "22"
 
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
           rustc --version
 
-      - uses: actions/cache@v4.2.0
+      - uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
         with:
           path: |
             ~/.cargo/registry
@@ -53,7 +53,7 @@ jobs:
           for t in format-test fee-test node-test public-port-test metrics-test network-test network-id-test \
                    mining-test wallet-test mail-test gateway-test supervisor-test rx-finality-test \
                    attack-public attack-sync bridge-test bridge-sol-test bridge-ud-test bridge-base-kaia-test supervisor-control-test faucet-test bridge-paths-test \
-                   mail-privacy-test site-serving-test gateway-adversarial-test p2p-robustness-test finality-v2-test finality-v2-partition-test p2p-encryption-test rules-source-test; do
+                   mail-privacy-test site-serving-test gateway-adversarial-test p2p-robustness-test finality-v2-test finality-v2-partition-test p2p-encryption-test rules-source-test data-dir-test; do
             [ -f "tests/e2e/$t.mjs" ] || continue
             echo "::group::$t"
             start=$(date +%s)
@@ -62,3 +62,7 @@ jobs:
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then echo "failed suites:$failed"; exit 1; fi
+
+      # ports 8200, 8201, 8210 and 8211, used by no suite above
+      - name: Recovery drill (docs/UPGRADING.md; two local nodes, about 1 minute)
+        run: node scripts/recovery-drill.mjs run --program target/release/jjnet

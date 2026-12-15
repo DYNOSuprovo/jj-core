@@ -57,7 +57,8 @@ lost its vote log, or starts from a backup of it, reads its own votes back this 
 has a justified source above B + 2E, where B is the highest of: its stored blocks after the sync, the peers' tips (one whose blocks
 nobody delivers counts at most 2E above the stored blocks), and the targets of its own votes found. A vote with its source at or above
 another's target is neither a double nor a surrounding vote with it. This is a rule of the node, not of consensus (`src/votelog.rs`). B
-is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`.
+is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`. If B + 2E is below
+`finalityV2Height`, no vote can exist yet and the node votes as soon as B is set.
 
 | Name | Meaning |
 |---|---|
@@ -234,9 +235,12 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | Name | Meaning |
 |---|---|
 | `zincir.jsonl` | chain |
+| `zincir.jsonl.torn-<offset>` | a half-written last line cut off the chain file after a crash (the newest 5) |
+| `zincir.jsonl.damaged` | a damaged chain file put aside by `jjnet repair-chain` |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
 | `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
+| `finality-halt.json` | a CONFLICTING FINALITY halt, and the operator's decision about it |
 | `oy-kaydi.jsonl.torn-<offset>` | a half-written last line cut off the vote log after a crash |
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
 | `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
@@ -495,6 +499,11 @@ Rules keys that are not consensus parameters:
 |---|---|
 | `p2pEncryption` | default node-to-node transport mode (`off`, `prefer`, `require`); written as `require` by a new network |
 
+`minFee` (100000 units, 0.001 JJ, if the key is missing) is a minimum for the sender, and wallets read it from a node's `/rules`.
+That answer is not proven, so a wallet should not sign any fee it names. The wallet in this repository pays up to 10 times the standard
+minimum (`wallet_cli::FEE_CAP`, 1000000 units, 0.01 JJ) without asking. Above that the user has to accept the fee. This is a wallet
+setting, not a consensus rule: a network may set a higher `minFee`.
+
 ### Where a node's rules come from
 
 The rules decide what is valid, so **they reach a node through a release or through a file the operator puts in place, never
@@ -508,7 +517,8 @@ A node starts with, in this order:
 3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
 
 Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
-(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules.
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A data directory that has a chain but no
+`rules.json` does not start either, whatever a peer serves, unless `--rules-hash` is given.
 
 **Canonical form and hash.** The canonical form is the rules object as compact JSON, by the rule that measures a block (see
 Block size): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is
@@ -561,6 +571,35 @@ Node settings only; no consensus effect (`src/peers.rs`).
   peer and kind) and in `/status` `finalityV2.unverifiedFinals` (`peer`, `identity`, `height`, `hash`, `kind`, `since`). A claim is not
   proof: it never halts the node or changes its tip or votes.
 - `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no seeds, no announcements.
+
+## What a node checks before it keeps and passes on
+
+Node behaviour only; no consensus effect.
+
+- **Finality signatures, v1** (`POST /finality`, and `/finality-votes` of peers). A signature for a block the node has is kept and passed on
+  only if the signer is a member for that block (message score in the state before the block at or above the threshold) and the signature
+  over `kilit|<hash>` is valid. If the block is not there yet, a valid signature waits and is judged when the block arrives; until then
+  it is not passed on. Waiting signatures are limited (`src/early_sigs.rs`): members at the node's tip have room of their own, for 64
+  missing blocks each; all other addresses share room for 128 blocks with 128 signatures each, oldest block out first. A signature that
+  found no room comes back with `/finality-votes` once its block is final.
+- **Time of mail and messages.** With `kimden` (node to node) `zaman` is the time the record was first seen, so its lifetime (30 days for
+  mail, 7 for messages) does not start again at every node. A time later than the receiving node's clock becomes the time of arrival;
+  a record past its lifetime is refused (`expired`). Without `kimden` the node sets the time itself. The time is not part of what makes
+  two copies the same record (tag and envelope are), so nodes may hold different times for one mail. A mail in `hizmet.jsonl` with a
+  future time gets the time of the first start that finds it, as a second line for the same mail; the corrected line counts.
+
+## Web pages and the main port
+
+The main port is bound to 127.0.0.1, but a page in a browser on the same computer can send requests to it. The node therefore:
+
+- refuses (403) every `POST` that carries an `Origin` or `Referer` header, whatever the path. Programs, peers and the wallet send neither. The
+  one exception is `/bind` from the node's own bridge page (`/bridge`): both headers must name the host the request was sent to;
+- sends no `access-control-allow-origin` with `/status`, `/confirmed` and `/wallet-requests`, so a page of another origin cannot read them;
+- refuses (403) these three, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
+  computer (DNS rebinding). Accepted: an IP address, `localhost`, `<name>.localhost`, the name in `--address`, or no `Host` at all.
+
+Other reads hold public network data and keep `access-control-allow-origin: *`. The site gateway has its own rule (a site's request must
+come from that site's page), and the public port serves anyone, without `access-control-allow-origin` on `/status` and `/confirmed`.
 
 ## Node-to-node transport (Noise)
 
@@ -650,6 +689,11 @@ timestamp can only shift the span by the future limit; "later than the parent" k
 stops producing blocks (own mining and the miner endpoint), and warns in the log and in `/status` under `clockWarning`
 (`needed`, `cap`, `applied`, `producing`) until a measurement is within the cap again. The key is absent while the clock is fine.
 
+**Program version.** The answer to `GET /time` also has `version`, the release number (for example `0.1.0`), and `/status` has `version`
+and `peerVersionClaims` (peer URL -> what it said, or null if that is not three numbers with dots). They are for operators. The commit
+and the kind of build are not sent. A peer's version is a claim that
+nobody checks; no rule, no rules hash and no choice of peers depends on it (`src/version.rs`).
+
 ## Parameters
 
 Tunable consensus values come from the rules file. Each value has a default, which is what applies when the file sets nothing. A schedule changes values from a height on:
@@ -723,7 +767,10 @@ is S counts from H.
 | `finalityMinMembers` | 3 | members | 1 to 1000 | `finalityV2Height` | A smaller set counts as empty (no supermajority). |
 | `finalityActivityPerBlock` | 16 | records per block | 0 to 1000 | `finalityV2Height` | Activity votes of candidates per block: about 7.5 KB, far more slots than candidates need. |
 
-**Conflicting finals** (`finality::judge_conflict`; node behaviour, not a block validity rule). A node that has verified two branches with
+**Conflicting finals** (`finality::resolve_conflicts`; node behaviour, not a block validity rule). **A node never revisits a final older than W;
+conflicts within W are judged by the halt rule.** W = 2E, the time evidence has to reach a bond. A final is older than W when the block that
+decided it lies more than W blocks below the node's tip, or is older than W block times by the node's clock. A branch that forks below such a
+final is refused (`settled`), block by block and as a whole, with a warning and without a halt. Within W a node that has verified two branches with
 conflicting finals judges each by its lowest final above the fork, and by nothing after it:
 
 | ours | the other | the node |
@@ -735,7 +782,20 @@ conflicting finals judges each by its lowest final above the fork, and by nothin
 
 An ignored branch is remembered by the block that decided its lowest final above the fork (at most 1000, in memory). Blocks on it are
 refused with `ignored-branch` before any validation and are neither passed on nor served, and a peer from which the node fetched one is
-removed until a restart. Evidence (at most one per voter) from both branches' blocks is submitted in every case.
+removed until a restart. Evidence (at most one per voter) from both branches' blocks is submitted in every case that is judged. A refused branch is
+not read, so its blocks give no evidence; votes the node saw before, or gets by `POST /vote`, still do.
+
+Within W the judgement does not depend on when a node looks. At W it does: clocks, tips and the moment a node sees the branch differ, so of two
+honest nodes one can halt (`finalityV2.halted`, CONFLICTING FINALITY in the log) and the other refuse the branch (a warning, `finalityV2.unverifiedFinals`).
+The price of the limit: two sides that both finalized through RECOVERY and meet later than W stay split, with a warning. `--finality-checkpoint` is the
+way around the limit. A halt is stored in `finality-halt.json` and stays in force over restarts until the checkpoint is on the node's chain, above the fork.
+
+**Deep resync** (`src/resync.rs`; only with finality v2). Started by a peer's claimed final that this node cannot verify, or by a `--finality-checkpoint`
+that is not stored. Only over Noise; peers of `--peers` first, then chosen, then announced ones. `GET /blocks/<hash>` gives a run of blocks from that one
+downward, highest first: at most 500 blocks and about 4 MB, at least one. Limits per attempt: 20,000 blocks, 256 MB, 2 hours (ten times that for a checkpoint).
+After an attempt without a result the identity is asked again after 10 minutes, doubled each time, at most a day. Order: links and heights, then form, time,
+required work and proof of work of all blocks, then the state at the fork (the node's own stored blocks replayed) and full validation, then the claim. Refused if
+the fork, or the node's own highest final, is older than W, unless a checkpoint orders it.
 
 Bonded membership (rules key `bondHeight`; see "Bonded membership" above). When the key is set, the rules are refused unless
 `finalityV2Height` <= `bondHeight` and, from `bondHeight` on, `bondUnbondBlocks` >= 4 x `finalityEpochBlocks` and

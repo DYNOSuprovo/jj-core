@@ -112,14 +112,15 @@ impl Supervisor {
     }
 }
 /// The node's files in a backup. A restore is copying them back into an empty data directory. `vote-log-marker.json` is left out on
-/// purpose: without it the node knows that its vote log comes from a backup and may miss votes (votelog.rs).
-pub const BACKUP_FILES: [&str; 6] = ["zincir.jsonl", "rules.json", "kilit.json", "kimlik.json", "hizmet.jsonl", crate::votelog::LOG_FILE];
+/// purpose: without it the node knows that its vote log comes from a backup and may miss votes (votelog.rs). `noise-key.json` is in it
+/// because peers refuse this identity with another transport key; `finality-halt.json` because a halt waits for the operator's decision.
+pub const BACKUP_FILES: [&str; 10] = ["zincir.jsonl", "rules.json", "kilit.json", "kimlik.json", "noise-key.json", "peer-ids.json", "hizmet.jsonl", "zarflar.jsonl", "finality-halt.json", crate::votelog::LOG_FILE];
 /// Copies the node's data directory `source` into the backup `target`.
 pub fn copy_node_data(source: &Path, target: &Path) -> std::io::Result<()> {
     fs::create_dir_all(target)?;
     if source.join("dosya").is_dir() { copy_dir(&source.join("dosya"), &target.join("dosya"))?; }
     for a in BACKUP_FILES { if source.join(a).exists() { fs::copy(source.join(a), target.join(a))?; } }
-    for a in ["zincir.jsonl", crate::votelog::LOG_FILE] {              // a half-written last line is dropped
+    for a in ["zincir.jsonl", "hizmet.jsonl", "zarflar.jsonl", crate::votelog::LOG_FILE] {              // a half-written last line is dropped
         if !target.join(a).exists() { continue; }
         let z = fs::read(target.join(a))?;
         let whole = z.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);

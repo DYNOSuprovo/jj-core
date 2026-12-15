@@ -149,9 +149,12 @@ so no bond is lost. A node whose own first final is normal ignores that branch, 
 1. Do not just restart it. Read the message: it names the fork, both first finals and both tips.
 2. Find out from operators you trust, outside the network, which chain is the public one. Compare a block hash just above the fork.
 3. Restart with `--finality-checkpoint <hash of a block of that chain above the fork>` and `--peers` on that chain, as README.md
-   describes. Keep `kimlik.json` and `oy-kaydi.jsonl`.
+   describes. Keep `kimlik.json`, `oy-kaydi.jsonl` and `vote-log-marker.json` in place.
 
-After a long partition, choosing a side is also an operator's decision. README.md has the steps.
+**After a long partition** a node loads the other side's chain as a whole, verifies it and applies the table above. It never revisits a
+final older than two epochs (about a day): a branch that forks below one is refused with a warning. Two sides that both finalized through
+RECOVERY and meet later than that stay split until operators choose. Near the limit one honest node can halt while another only warns. A
+node that joins and first meets a private branch can stay on it if it learns of the public chain too late. README.md has the steps.
 
 **Start checkpoint.** The rules name one existing block S and a later height from which finality v2 applies (`finalityV2Start`,
 `finalityV2Height`). From that height on, a chain without S is invalid. The first two epochs use the members at S, so whoever picks S
@@ -169,8 +172,10 @@ throw blocks away to try for another order, and pays with a full proof of work a
 It cannot remove a member that is still wanted, and the claim does not depend on it.
 
 **Restored nodes and vote logs.** A member writes every vote to `oy-kaydi.jsonl` before sending it, so that it never contradicts
-itself. A node cannot tell that a restored log lacks votes it sent later. **Do not start a member identity from a backup without its
-current vote log, and never run one identity in two places.** Contradicting votes exclude the identity for good, and with bonds they
+itself. A restored log lacks the votes sent after the backup. The node notices a restored, missing or old log by a marker file that is
+never in a backup, and then does not vote until its new votes cannot contradict a forgotten one. This does not cover every case: a
+forgotten vote that no peer has, far above everything the node can see, stays unknown to it. **With a bond at stake, retire the identity
+instead of restoring it, and never run one identity in two places.** Contradicting votes exclude the identity for good, and with bonds they
 cost half the bond. In a set of three or four members, one or two excluded identities can stop finality until others join.
 
 ## Bonds
@@ -331,9 +336,9 @@ still take a small node offline.
 - **Keys on disk are not encrypted:** `kimlik.json` (the identity, also the key of the bond), `noise-key.json` and the prober key. The node
   does not restrict their file permissions. Let only the node's user read the data directory and its backups. Keep no more coins on the
   identity than the bond and fees.
-- **Backups.** The supervisor copies the chain, rules, finality proof, service records, site files and identity once a day to the same disk
-  and keeps 7 days. It does **not** copy the vote log, the transport key, the remembered peers or the wallet keystore. Copy the keystore
-  yourself. Do not use the supervisor's backup to run a member again without the current `oy-kaydi.jsonl`.
+- **Backups.** The supervisor copies the node's data, with its identity, transport key and finality vote log, once a day to the same disk and
+  keeps 7 days. It does **not** copy the wallet keystore; do that yourself. The vote log in a backup lacks the votes signed after it. A node
+  started from a backup notices that and waits before it votes again.
 - **Upgrades.** A rule change applies at a height, and a node without it is on another chain from then on. Get the rules and their hash from
   someone you trust, and upgrade before that height.
 - **Supervisor port** (7899 by default). It listens only on the own machine. Any local program can read the job status. Stopping it or
