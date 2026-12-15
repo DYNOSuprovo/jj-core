@@ -583,8 +583,8 @@ nodes drop it. A change that also adds or alters a key without a height (for exa
 **The legacy network is the weaker mode.** There is no public network. A private chain run by the author exists and its history is
 intended to continue as the main network, which is why the data formats are frozen. It has only ever run on private machines. It is
 from before named networks and has neither `network` nor `p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
-takes rules of that shape from a peer over plain HTTP, unchecked, and between two legacy nodes only the network name is
-compared. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
+takes rules of that shape from a peer over plain HTTP, unchecked. Between two legacy nodes only keys with a height of
+their own are compared, as above (a warning before the height, dropped from it on); a difference in any other key goes unnoticed, and a node without rules yet is not judged. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
 there too. A node given `--network` never takes this path.
 
 ### Known networks and the entry checkpoint

@@ -2092,6 +2092,18 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     false
 }
 
+/// Why a port of this computer cannot be opened. Windows can reserve ranges of ports for itself (for Hyper-V and WSL, often other ones after a restart);
+/// then no program at all holds the port, and the message must not send anybody looking for one.
+fn port_trouble(port: u16, e: &std::io::Error) -> String {
+    let why = match e.kind() {
+        std::io::ErrorKind::AddrInUse => "another program uses it, perhaps a second node".to_string(),
+        std::io::ErrorKind::PermissionDenied if cfg!(windows) => "Windows does not allow it, perhaps because it has reserved the port; `netsh int ipv4 show excludedportrange protocol=tcp` shows the reserved ones. Restart the computer or choose another --port".to_string(),
+        std::io::ErrorKind::PermissionDenied => "the system does not allow it; ports below 1024 need more rights".to_string(),
+        _ => e.to_string(),
+    };
+    format!("cannot open port {}: {}", port, why)
+}
+
 /// `Verified` for the chain file as it is now; says in the log how much of it was verified before
 fn verified_part(d: &Node, recheck: bool) -> std::io::Result<Option<crate::verified::Verified>> {
     let Some(f) = d.file_("zincir.jsonl") else { return Ok(None) };
@@ -2155,8 +2167,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     if number("queue-limit", 0) > 0 { QUEUE_LIMIT.store(number("queue-limit", 0) as usize, Ordering::Relaxed); }
     if number("site-grace", 0) > 0 { SITE_GRACE.store(number("site-grace", 0), Ordering::Relaxed); }
     let (main_, receiver) = mpsc::channel::<Event>();
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("cannot open port");
-    let gateway_listener = TcpListener::bind(("127.0.0.1", port + 10)).ok();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| { println!("{} {} {} (node not starting)", clock_text(), name, port_trouble(port, &e)); crate::own_console::exit(1) });
+    let gateway_listener = TcpListener::bind(("127.0.0.1", port + 10)).map_err(|e| println!("{} {} {}: pages of the network do not open on this computer", clock_text(), name, port_trouble(port + 10, &e))).ok();
     let ready = Arc::new(AtomicBool::new(false));
     // name bridge: read endpoints of the other networks. Without any the bridge is off; the node asks nowhere.
     // --eth-rpc: Ethereum (.eth names, UD names on Ethereum) · --polygon-rpc: Polygon (Unstoppable Domains names: .polygon, .crypto, .x ...)
@@ -2824,6 +2836,15 @@ mod tests {
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
             vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
+    }
+    #[test]
+    fn a_port_that_cannot_be_opened_is_explained() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let used = port_trouble(port, &TcpListener::bind(("127.0.0.1", port)).unwrap_err());
+        assert!(used.starts_with(&format!("cannot open port {}: another program", port)), "{used}");
+        let denied = port_trouble(7801, &std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(denied.starts_with("cannot open port 7801: ") && !denied.contains("another program") && denied.contains("excludedportrange") == cfg!(windows), "{denied}");
     }
     #[test]
     fn a_pushed_block_over_the_limit_is_named_in_the_log_once_in_ten_minutes() {
