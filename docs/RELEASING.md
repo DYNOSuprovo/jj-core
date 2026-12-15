@@ -17,8 +17,8 @@ linked in, so the program needs no Visual C++ runtime. `jjnet --version` shows t
 
 | Target | Two builds on one machine | Two different machines |
 |---|---|---|
-| Windows x86_64 | identical (checked 2026-12-15, Rust 1.94.1, MSVC 14.44.35207) | not done yet. Needs the same Visual Studio tools and Windows SDK |
-| Linux x86_64 | identical (checked 2026-12-15 on Ubuntu 26.04 with Rust 1.100.1, NOT the pinned compiler) | not done yet, see "Two machines". Needs the same gcc, binutils, glibc and OpenSSL packages: `BUILD-INFO` lists them |
+| Windows x86_64 | identical (checked 2026-12-15, Rust 1.94.1, MSVC 14.44.35207) | identical on two runners of GitHub (images of 2022 and 2025, both with MSVC 14.44.35207 and SDK 10.0.26100.0). With another MSVC the file is another one |
+| Linux x86_64 | identical (checked 2026-12-15) | identical on two runners of GitHub (hosts Ubuntu 22.04 and 24.04, both with the tools of an Ubuntu 24.04 container: gcc 13.3.0-6ubuntu2~24.04.2, binutils 2.42, glibc 2.39-0ubuntu8.13, OpenSSL 3.0.13). A change in the last digits of gcc and glibc gave another file |
 
 So this is **not** yet a build that anyone can repeat anywhere, as Bitcoin Core has with Guix. RandomX is C and C++ code, and its
 compiler and the linker come from the system. Until they are pinned too (a container image by digest for Linux, a fixed tools version
@@ -46,7 +46,8 @@ GitHub's machines.
 
 | Date | Commit | Runner's SHA-256 | Local SHA-256 | Tools equal | Result |
 |---|---|---|---|---|---|
-| | | | | | **not done yet** |
+| 2026-12-15 | run 49630790573 of "Checks by hand" | `e60ce445…5ae26` (Linux), `55075799…e16e` (Windows) | a second runner, not a computer of our own: the same | yes | identical |
+| | | | | | **our own computer: not done yet** |
 
 ## Maintainer steps
 
