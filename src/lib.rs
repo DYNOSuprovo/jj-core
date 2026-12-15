@@ -13,6 +13,7 @@ pub mod join;
 pub mod pin;
 pub mod setup;
 pub mod sshsig;
+pub mod own_console;
 pub mod peers;
 pub mod services;
 pub mod version;

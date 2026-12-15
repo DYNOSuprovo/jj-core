@@ -1,6 +1,6 @@
 # Joining a network
 
-**There is no public JJ network yet, and no release key.** The list of networks inside the program is empty. Today you can join a network that
+**There is no public JJ network yet, and no checkpoint key.** The list of networks inside the program is empty. Today you can join a network that
 somebody you know runs, or start a private one of your own to try things out. When a public network exists, a release will list it.
 
 ## The short way
@@ -10,7 +10,9 @@ Put the `jjnet` file anywhere and start it. Check the download first, see [`RELE
 - `jjnet setup` opens a page in your browser and asks: which network, which folder, mine or not. It shows what it checked and starts the node.
 - `jjnet` alone does the same, if you start it yourself in a terminal and this computer has no JJ folder yet (`JJ` in your home folder, or
   `JJ_DATA`). In a script, or once the folder exists, it prints the help text as always.
-- `jjnet setup --terminal` asks the same questions in the terminal. This also happens over SSH and on a Linux machine without a display.
+- The page is in English or Turkish, as your browser is set. `TR` / `EN` at the top changes it.
+- On Windows you can also double-click the file. If it ends with an error, its window waits for a key, so that you can read why.
+- `jjnet setup --terminal` asks the same questions in the terminal, in English. This also happens over SSH and on a Linux machine without a display.
   `--no-open` prints the address of the page and opens no browser.
 
 In the examples, write the name of the file you downloaded instead of `jjnet`.
@@ -46,7 +48,7 @@ another chain with the same rules. Use addresses from people you trust, more tha
 ## Networks in the list
 
 For a network in the list the program already knows the rules hash, the addresses of some nodes (seeds) and a **signed checkpoint**: the height
-and hash of a block that was final, signed with the release key.
+and hash of a block that was final, signed with a checkpoint key of this program.
 
 ```
 jjnet node --join <name> --data <folder>
@@ -60,9 +62,10 @@ jjnet node --join <name> --data <folder>
 | What you see | What it means |
 |---|---|
 | `CHECKPOINT MISSING` | The program has no valid signed checkpoint for this network. Use a newer release, or a checkpoint file from the people who run the network: `--checkpoint-file <file>` |
-| `CHECKPOINT REFUSED` | The file is not signed by the release key, was changed, or is for another network. Do not use it |
-| `... days old` | The checkpoint counts, but more blocks than usual rest on your peers. Get a newer release if there is one |
+| `CHECKPOINT REFUSED` | The file is not signed with a checkpoint key, was changed, or is for another network. Do not use it |
+| `... days old` | The checkpoint counts, but only your peers vouch for the blocks after it. Get a newer release of the program, or a newer checkpoint from the people who run the network |
 | `PEER REMOVED (its chain does not contain the checkpoint block ...)` | This node follows another chain. Yours goes on without it |
+| `BRANCH LEFT` | Your node had followed another branch, from before it knew the checkpoint, and gave it up. See "If your node left a branch" |
 | `CHECKPOINT CONFLICT` | The folder already holds a chain without the checkpoint block. Ask before you go on; the message says what to move away |
 | `OTHER RULES` | The rules carry the name of a known network but are not its rules |
 
@@ -70,6 +73,16 @@ jjnet node --join <name> --data <folder>
 
 `--trust-peers-from-genesis` starts a node on a listed network without one. It means: *I trust the nodes I connect to to show me the right chain.*
 If somebody tells you to use it, ask why. If there is a valid checkpoint, it is used even with this option. The folder remembers the decision.
+
+### If your node left a branch
+
+A node that has been running since before its checkpoint can find that it was on another branch. It then goes over to the chain with the checkpoint block and
+says so: `BRANCH LEFT` in the log, and `entryCheckpoint.left` in `/status` (also after a restart), with the height and hash of the highest block of the branch,
+the last block both have in common, and the reason. **Payments that are only on that branch do not count.** If you received money or registered a name meanwhile, look
+whether it is on the chain now.
+
+The blocks of the branch are not deleted. They are in `zincir.jsonl.left-<height>` beside the chain file, one per line, starting at that height. The node never reads this
+file again. Keep it if you want to ask somebody about it; otherwise you may delete it.
 
 ### Later
 

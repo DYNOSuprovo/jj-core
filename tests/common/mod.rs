@@ -1,4 +1,4 @@
-// Shared by join_rules.rs and setup_page.rs: throwaway release keys, made at run time, and checkpoint files signed with them.
+// Shared by join_rules.rs and setup_page.rs: throwaway keys, made at run time, and checkpoint files signed with them.
 #![allow(dead_code)]
 use ed25519_dalek::{Signer, SigningKey};
 use jj_core::join::{Checkpoint, Trust, NAMESPACE};
@@ -30,11 +30,16 @@ pub fn armor(blob: &[u8]) -> String {
 pub fn checkpoint(network: &str, rules: &Value, height: i64, hash: &str, date: &str) -> Checkpoint {
     Checkpoint { network: network.into(), rules: jj_core::rules::hash(rules), height, hash: hash.into(), date: date.into() }
 }
-/// a catalogue with one open network
+/// no network, and these lists of keys
+pub fn keys(release: &[&Key], checkpoint: &[&Key]) -> Trust {
+    let lines = |k: &[&Key]| k.iter().map(|k| k.line()).collect();
+    Trust { networks: Vec::new(), release_keys: lines(release), checkpoint_keys: lines(checkpoint) }
+}
+/// a catalogue with one open network; `keys`: its checkpoint keys
 pub fn trust(name: &str, rules: &Value, seeds: &[&str], checkpoint: Option<&str>, keys: &[&Key]) -> Trust {
     let text = json!({ "networks": [{ "name": name, "label": "Test network", "state": "open", "rulesHash": jj_core::rules::hash(rules), "seeds": seeds, "checkpoint": checkpoint }] }).to_string();
     let lines: Vec<String> = keys.iter().map(|k| k.line()).collect();
-    Trust::parse(&text, &lines.iter().map(|l| l.as_str()).collect::<Vec<_>>()).unwrap()
+    Trust::parse(&text, &[], &lines.iter().map(|l| l.as_str()).collect::<Vec<_>>()).unwrap()
 }
 /// a temporary folder, removed at the end
 pub struct Dir(pub PathBuf);

@@ -7,6 +7,9 @@
 //!   files must be a POST with our own Origin and the token. The page loads nothing from anywhere else.
 //! - Without a browser or display (or with `--terminal`): the same questions in the terminal.
 //!
+//! All texts are in `assets/setup/texts.json`, in English and Turkish. This file names them by key, with values; the page shows them in the chosen
+//! language, the terminal in English.
+//!
 //! Neither asks for a password or the 24 words: the wallet is separate (`jjnet create`).
 use crate::join::{self, Checkpoint, Entry, NetworkState, Record, Trust};
 use crate::rules;
@@ -50,13 +53,24 @@ pub struct Choice {
     pub dir: String,
     pub mine: bool,
 }
-/// why it cannot go on, and which field to look at
+/// the texts of the page: key -> [English, Turkish], with {0}, {1} ... for the values
+pub const TEXTS: &str = include_str!("../assets/setup/texts.json");
+/// a text in English, for the terminal
+pub fn english(key: &str, values: &[String]) -> String {
+    static T: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let mut t = T.get_or_init(|| serde_json::from_str(TEXTS).expect("checked by tests/setup_page.rs"))[key][0].as_str().unwrap_or(key).to_string();
+    for (i, v) in values.iter().enumerate() { t = t.replace(&format!("{{{}}}", i), v); }
+    t
+}
+/// why it cannot go on (a key of `TEXTS` and its values), and which field to look at. detail: in English, for the window of the program only
 #[derive(Debug, PartialEq)]
-pub struct Problem { pub field: &'static str, pub text: String }
-fn problem<T>(field: &'static str, text: impl Into<String>) -> Result<T, Problem> { Err(Problem { field, text: text.into() }) }
-/// one line of "what is checked". warn: something the user should know
+pub struct Problem { pub field: &'static str, pub key: &'static str, pub values: Vec<String>, pub detail: Option<String> }
+impl Problem { fn detail(mut self, d: impl std::fmt::Display) -> Problem { self.detail = Some(d.to_string()); self } }
+fn wrong(field: &'static str, key: &'static str, values: &[&str]) -> Problem { Problem { field, key, values: values.iter().map(|v| v.to_string()).collect(), detail: None } }
+fn problem<T>(field: &'static str, key: &'static str, values: &[&str]) -> Result<T, Problem> { Err(wrong(field, key, values)) }
+/// one line of "what is checked": the keys of its heading and its text. warn: something the user should know
 #[derive(Debug, Clone, PartialEq)]
-pub struct Check { pub what: &'static str, pub text: String, pub warn: bool }
+pub struct Check { pub what: &'static str, pub key: &'static str, pub values: Vec<String>, pub warn: bool }
 #[derive(Debug)]
 pub struct Plan {
     pub dir: PathBuf,
@@ -71,8 +85,8 @@ impl Plan {
     pub fn command(&self) -> String { format!("jjnet node --data \"{}\"", self.dir.display()) }
     /// creates the folder with the rules and join.json; the node does the rest
     pub fn write(&self) -> Result<(), Problem> {
-        let cannot = |e: String| Problem { field: "dir", text: format!("The folder cannot be used: {}", e) };
-        std::fs::create_dir_all(&self.dir).map_err(|e| cannot(e.to_string()))?;
+        let cannot = |e: String| wrong("dir", "p_dir_bad", &[]).detail(e);
+        std::fs::create_dir_all(&self.dir).map_err(|e| dir_problem(&e))?;
         if let Some(k) = &self.rules { std::fs::write(self.dir.join("rules.json"), rules::canonical(k)).map_err(|e| cannot(e.to_string()))?; }
         self.record.save(&self.dir).map_err(cannot)
     }
@@ -82,70 +96,73 @@ fn read_peers(text: &str) -> Result<Vec<String>, Problem> {
     for p in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()) {
         let p = p.trim_end_matches('/');
         let url = if p.starts_with("http://") { p.to_string() } else { format!("http://{}", p) };
-        if !crate::node::is_peer_address(&url) { return problem("peers", format!("'{}' is not a node address. It looks like http://203.0.113.5:7801", p.escape_default())); }
+        if !crate::node::is_peer_address(&url) { return problem("peers", "p_peer_bad", &[&p.escape_default().to_string()]); }
         if !l.contains(&url) { l.push(url); }
     }
-    if l.len() > 16 { return problem("peers", "At most 16 addresses."); }
+    if l.len() > 16 { return problem("peers", "p_peer_many", &[]); }
     Ok(l)
 }
+/// the system's own message is in the system's language, so it goes to the window, not to the page
+fn dir_problem(e: &std::io::Error) -> Problem { wrong("dir", match e.kind() { std::io::ErrorKind::PermissionDenied => "p_dir_denied", _ => "p_dir_bad" }, &[]).detail(e) }
 fn read_dir(text: &str) -> Result<PathBuf, Problem> {
     let t = text.trim().trim_matches('"');
     let dir = match t.strip_prefix('~') { Some(r) if r.is_empty() || r.starts_with(['/', '\\']) => home_dir().join(r.trim_start_matches(['/', '\\'])), _ => PathBuf::from(t) };
-    if t.is_empty() || !dir.is_absolute() { return problem("dir", "Write the whole path of the folder."); }
+    if t.is_empty() || !dir.is_absolute() { return problem("dir", "p_dir_whole", &[]); }
+    if dir.is_file() { return problem("dir", "p_dir_file", &[]); }
     match std::fs::read_dir(&dir) {
-        Ok(mut l) => if l.next().is_some() { return problem("dir", "This folder is not empty. Choose a new one. A node that is already there starts with: jjnet node --data <folder>"); },
+        Ok(mut l) => if l.next().is_some() { return problem("dir", "p_dir_used", &[]); },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return problem("dir", format!("This folder cannot be used: {}", e)),
+        Err(e) => return Err(dir_problem(&e)),
     }
     Ok(dir)
 }
 /// the first free pair of ports (the node's API and, 10 above it, the site gateway)
 fn free_port() -> Result<u16, Problem> {
     let free = |p: u16| TcpListener::bind(("127.0.0.1", p)).is_ok();
-    (7801..=7981).step_by(20).find(|p| free(*p) && free(*p + 10)).ok_or(Problem { field: "", text: "No free port between 7801 and 7991 on this computer.".into() })
+    (7801..=7981).step_by(20).find(|p| free(*p) && free(*p + 10)).ok_or(wrong("", "p_ports", &[]))
 }
 /// Checks a choice and says what the node will do. Writes nothing. `fetch` reads a peer's public rules.
 pub fn plan(trust: &Trust, c: &Choice, fetch: &dyn Fn(&str) -> Option<Value>) -> Result<Plan, Problem> {
     let mut peers = read_peers(&c.peers)?;
     let mut checks: Vec<Check> = Vec::new();
-    let mut line = |what, text: String, warn| checks.push(Check { what, text, warn });
+    let mut line = |what, key, values: &[&str], warn| checks.push(Check { what, key, values: values.iter().map(|v| v.to_string()).collect(), warn });
     let mut options: HashMap<String, String> = HashMap::new();
     let (mut rules, mut entry) = (None, Entry::default());
     let dir;
     if c.kind == Kind::New {
         let name = c.network.trim();
-        if !join::name_ok(name) { return problem("network", "Use lower-case letters, digits and hyphens, at most 32."); }
-        if trust.networks.iter().any(|n| n.name == name) { return problem("network", "A known network has this name. Choose another one."); }
-        let seconds = match c.block_time.trim().parse::<u32>() { Ok(s) if (1..=3600).contains(&s) => s, _ => return problem("blockTime", "Use whole seconds, from 1 to 3600.") };
+        if !join::name_ok(name) { return problem("network", "p_name", &[]); }
+        if trust.networks.iter().any(|n| n.name == name) { return problem("network", "p_name_taken", &[]); }
+        let seconds = match c.block_time.trim().parse::<u32>() { Ok(s) if (1..=3600).contains(&s) => s, _ => return problem("blockTime", "p_seconds", &[]) };
         dir = read_dir(&c.dir)?;
         peers.clear();
         options.insert("network".into(), name.into());
         options.insert("block-time".into(), seconds.to_string());
-        line("Network", format!("{}: a new network with its own first block. Its coins exist only there and are worth nothing.", name), false);
-        line("Rules", format!("Made on this computer: one block about every {} seconds. The node shows their hash; whoever joins needs it.", seconds), false);
-        if !c.mine { line("Blocks", "Nobody mines yet, so the chain stands still.".into(), true); }
+        line("w_network", "c_new_network", &[name], false);
+        line("w_rules", "c_new_rules", &[&seconds.to_string()], false);
+        if !c.mine { line("w_blocks", "c_new_still", &[], true); }
     } else {
         let hash = c.rules_hash.trim().to_lowercase();
         let (hash, sources, field) = if c.kind == Kind::Catalogue {
-            let n = match trust.open(&c.network) { Ok(n) => n, Err(e) => return problem("network", e) };
+            let n = match trust.open(&c.network) { Ok(n) => n, Err(e) => return Err(wrong("network", "p_network_unknown", &[]).detail(e)) };
             let all: Vec<String> = peers.iter().chain(n.seeds.iter().filter(|s| !peers.contains(s))).cloned().collect();
             (n.rules_hash.clone(), all, "network")
         } else {
-            if hash.is_empty() && c.rules_file.is_empty() { return problem("rulesHash", "Give the rules hash or the rules file."); }
-            if !hash.is_empty() && !join::hash_ok(&hash) { return problem("rulesHash", "A rules hash has 64 characters: digits and the letters a to f."); }
-            if peers.is_empty() { return problem("peers", "Give the address of at least one node of the network."); }
+            if hash.is_empty() && c.rules_file.is_empty() { return problem("rulesHash", "p_hash_none", &[]); }
+            if !hash.is_empty() && !join::hash_ok(&hash) { return problem("rulesHash", "p_hash_bad", &[]); }
+            if peers.is_empty() { return problem("peers", "p_peer_none", &[]); }
             (hash, peers.clone(), "rulesHash")
         };
         dir = read_dir(&c.dir)?;
         // the rules: from the file, or from a peer; with a hash only exactly the file it names
         let k: Value = if !c.rules_file.is_empty() {
-            let k: Value = match serde_json::from_str::<Value>(&c.rules_file) { Ok(k) if k.is_object() => k, _ => return problem("rulesFile", "This is not a rules file.") };
-            if !hash.is_empty() && rules::hash(&k) != hash { return problem("rulesFile", format!("The file does not match. Its hash is {}, expected {}.", rules::hash(&k), hash)); }
+            let k: Value = match serde_json::from_str::<Value>(&c.rules_file) { Ok(k) if k.is_object() => k, _ => return problem("rulesFile", "p_file_bad", &[]) };
+            if !hash.is_empty() && rules::hash(&k) != hash { return problem("rulesFile", "p_file_other", &[&rules::hash(&k), &hash]); }
             let answers: Vec<Value> = sources.iter().filter_map(|s| fetch(s)).collect();
             let fits = |x: &Value| !matches!(rules::compare(&k, x, 0), rules::Verdict::Drop(_));
-            if !answers.is_empty() && !answers.iter().any(fits) { return problem("peers", "The nodes at these addresses follow other rules. This file is for another network, or the addresses are wrong."); }
-            line("Rules", format!("From your file. Their hash is {}.{}", rules::hash(&k), if hash.is_empty() { " Compare it with someone you trust." } else { " It is the expected one." }), false);
-            if answers.is_empty() { line("Nodes", "None of the addresses answers now. The node keeps trying.".into(), true); }
+            if !answers.is_empty() && !answers.iter().any(fits) { return problem("peers", "p_peer_other_rules", &[]); }
+            line("w_rules", if hash.is_empty() { "c_file_compare" } else { "c_file_ok" }, &[&rules::hash(&k)], false);
+            if answers.is_empty() { line("w_nodes", "c_no_answer", &[], true); }
             k
         } else {
             let mut other = None;
@@ -156,28 +173,29 @@ pub fn plan(trust: &Trust, c: &Choice, fetch: &dyn Fn(&str) -> Option<Value>) ->
                 other = Some((rules::hash(&k), s));
             }
             match (found, other) {
-                (Some((k, s)), _) => { line("Rules", format!("Read from {} and checked: their hash is the expected one, {}.", s, hash), false); k }
-                (None, Some((h, s))) => return problem(field, format!("Wrong rules, refused. {} serves rules with the hash {}, expected {}.", s, h, hash)),
-                (None, None) => return problem(if c.kind == Kind::Catalogue { "network" } else { "peers" }, "No node answered, so the rules could not be read. Check the address and your connection."),
+                (Some((k, s)), _) => { line("w_rules", "c_rules_read", &[s, &hash], false); k }
+                (None, Some((h, s))) => return problem(field, "p_rules_wrong", &[s, &h, &hash]),
+                (None, None) => return problem(if c.kind == Kind::Catalogue { "network" } else { "peers" }, "p_no_answer", &[]),
             }
         };
-        if let Err(e) = crate::chain::Config::from_rules(&k, 16).check_params() { return problem(field, format!("This program cannot follow these rules: {}", e)); }
-        entry = match join::entry(trust, &join::Given { rules: &k, file: None, from_genesis: c.from_genesis, record: None, chain_exists: false, now_ms: now_ms() }) { Ok(e) => e, Err(e) if e.starts_with("CHECKPOINT MISSING") => return problem("fromGenesis", "There is no valid signed checkpoint for this network in this program. A newer release may have one."), Err(e) => return problem(field, e) };
+        if let Err(e) = crate::chain::Config::from_rules(&k, 16).check_params() { return Err(wrong(field, "p_rules_unfit", &[]).detail(e)); }
+        entry = match join::entry(trust, &join::Given { rules: &k, file: None, from_genesis: c.from_genesis, record: None, chain_exists: false, now_ms: now_ms() }) { Ok(e) => e, Err(e) if e.starts_with("CHECKPOINT MISSING") => return Err(wrong("fromGenesis", "p_checkpoint_none", &[]).detail(e)), Err(e) => return Err(wrong(field, "p_rules_name", &[]).detail(e)) };
         let name = entry.network.clone().unwrap_or_else(|| rules::network(&k).to_string());
-        line("Network", if name.is_empty() { "The rules give it no name.".into() } else { name }, false);
+        if name.is_empty() { line("w_network", "c_network_unnamed", &[], false); } else { line("w_network", "c_network", &[&name], false); }
         match &entry.pin {
-            Some(p) => line("Checkpoint", format!("Block {}, signed by the release key. A chain without this block is never followed. Its hash: {}", p.height, p.hash), false),
-            None => line("Checkpoint", "None. Your node checks every block, but only the nodes it talks to can show it which chain is the right one. Use addresses from people you trust.".into(), true),
+            Some(p) => line("w_checkpoint", "c_checkpoint", &[&p.height.to_string(), &p.hash], false),
+            None => line("w_checkpoint", "c_no_checkpoint", &[], true),
         }
-        line("Blocks", "Every block is checked on this computer, from the first one on.".into(), false);
+        if let Some(days) = entry.old_days { line("w_checkpoint", "c_checkpoint_old", &[&days.to_string()], true); }
+        line("w_blocks", "c_blocks", &[], false);
         rules = Some(k);
     }
     let port = free_port()?;
-    line("Access", format!("The node answers on this computer only, at 127.0.0.1:{}. It opens no port to the internet and does not start by itself.", port), false);
-    line("Mining", if c.mine { "On. It uses processor time. Rewards go to the key of this node, kimlik.json in the folder.".into() } else { "Off.".into() }, false);
-    line("Folder", dir.display().to_string(), false);
+    line("w_access", "c_access", &[&port.to_string()], false);
+    line("w_mining", if c.mine { "c_mining_on" } else { "c_mining_off" }, &[], false);
+    line("w_folder", "c_folder", &[&dir.display().to_string()], false);
     let record = Record { checkpoint: entry.pin.as_ref().map(|p| (p.height, p.hash.clone())), from_genesis: entry.from_genesis && entry.network.is_some(),
-        node: [("port", port.to_string()), ("mine", (c.mine as u8).to_string())].into_iter().chain((!peers.is_empty()).then(|| ("peers", peers.join(",")))).map(|(k, v)| (k.to_string(), v)).collect() };
+        left: None, node: [("port", port.to_string()), ("mine", (c.mine as u8).to_string())].into_iter().chain((!peers.is_empty()).then(|| ("peers", peers.join(",")))).map(|(k, v)| (k.to_string(), v)).collect() };
     options.insert("data".into(), dir.to_string_lossy().into_owned());
     record.fill(&mut options);
     Ok(Plan { dir, port, rules, record, options, checks })
@@ -185,7 +203,7 @@ pub fn plan(trust: &Trust, c: &Choice, fetch: &dyn Fn(&str) -> Option<Value>) ->
 /// the catalogue as the page shows it
 fn catalogue(trust: &Trust) -> Vec<Value> {
     trust.networks.iter().map(|n| {
-        let c = n.checkpoint.as_ref().and_then(|t| Checkpoint::verify(t, &trust.keys).ok()).filter(|c| c.network == n.name && c.rules == n.rules_hash);
+        let c = n.checkpoint.as_ref().and_then(|t| Checkpoint::verify(t, trust).ok()).filter(|c| c.network == n.name && c.rules == n.rules_hash);
         json!({ "name": n.name, "label": n.label, "state": n.state.text(), "open": n.state == NetworkState::Open, "checkpoint": c.map(|c| json!({ "height": c.height, "date": c.date })) })
     }).collect()
 }
@@ -203,7 +221,10 @@ impl Request {
 pub struct Answer { pub code: u16, pub kind: &'static str, pub body: Vec<u8> }
 fn answer(code: u16, v: Value) -> Answer { Answer { code, kind: "application/json; charset=utf-8", body: v.to_string().into_bytes() } }
 fn refused(code: u16, why: &str) -> Answer { answer(code, json!({ "refused": why })) }
-fn show(p: &Problem) -> Answer { answer(200, json!({ "problem": { "field": p.field, "text": p.text } })) }
+fn show(p: &Problem) -> Answer {
+    if let Some(d) = &p.detail { println!("{}", d); }
+    answer(200, json!({ "problem": { "field": p.field, "key": p.key, "values": p.values } }))
+}
 /// compares without stopping at the first difference
 fn same(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0 }
 
@@ -237,6 +258,7 @@ impl Page {
                 "/" => ("text/html; charset=utf-8", include_bytes!("../assets/setup/page.html")),
                 "/page.css" => ("text/css; charset=utf-8", include_bytes!("../assets/setup/page.css")),
                 "/page.js" => ("text/javascript; charset=utf-8", include_bytes!("../assets/setup/page.js")),
+                "/texts.json" => ("application/json; charset=utf-8", TEXTS.as_bytes()),
                 "/fonts/instrument-serif.woff2" => ("font/woff2", include_bytes!("../assets/setup/fonts/instrument-serif.woff2")),
                 "/fonts/jetbrains-mono.woff2" => ("font/woff2", include_bytes!("../assets/setup/fonts/jetbrains-mono.woff2")),
                 "/fonts/OFL.txt" => ("text/plain; charset=utf-8", include_bytes!("../assets/setup/fonts/OFL.txt")),
@@ -270,7 +292,7 @@ impl Page {
                     if let Err(p) = p.write() { return show(&p); }
                     self.started = Some(Started { options: p.options.clone(), port: p.port, dir: p.dir.display().to_string(), command: p.command() });
                 }
-                answer(200, json!({ "checks": p.checks.iter().map(|c| json!({ "what": c.what, "text": c.text, "warn": c.warn })).collect::<Vec<_>>() }))
+                answer(200, json!({ "checks": p.checks.iter().map(|c| json!({ "what": c.what, "key": c.key, "values": c.values, "warn": c.warn })).collect::<Vec<_>>() }))
             }
             "/api/state" => {
                 let Some(n) = &self.started else { return refused(409, "not-started") };
@@ -346,10 +368,10 @@ fn open_browser(url: &str) -> bool {
 pub fn run(trust: &Trust, a: &[String]) {
     let has = |x: &str| a.iter().any(|y| y == x);
     let options = if has("--terminal") || !(has("--no-open") || has_browser()) {
-        if !std::io::stdin().is_terminal() { eprintln!("jjnet setup asks questions and needs a terminal or a browser. To start a node without questions, see: jjnet help"); std::process::exit(2); }
+        if !std::io::stdin().is_terminal() { eprintln!("jjnet setup asks questions and needs a terminal or a browser. To start a node without questions, see: jjnet help"); crate::own_console::exit(2); }
         terminal(trust, &mut std::io::stdin().lock(), &mut std::io::stdout(), &crate::node::read_rules)
     } else { browser(trust, !has("--no-open")) };
-    match options { Some(o) => crate::node::run_with(o, trust), None => println!("Nothing was started.") }
+    match options { Some(o) => crate::node::run_with(o, trust), None => { println!("Nothing was started."); crate::own_console::wait(); } }
 }
 fn browser(trust: &Trust, open: bool) -> Option<HashMap<String, String>> {
     let listener = match TcpListener::bind(("127.0.0.1", 0)) { Ok(l) => l, Err(e) => { eprintln!("The setup page cannot be opened: {}. Try: jjnet setup --terminal", e); return None; } };
@@ -376,6 +398,7 @@ fn browser(trust: &Trust, open: bool) -> Option<HashMap<String, String>> {
     }
 }
 
+fn tell(out: &mut dyn Write, p: &Problem) { let _ = writeln!(out, "\n{}{}", english(p.key, &p.values), p.detail.as_ref().map(|d| format!("\n{}", d)).unwrap_or_default()); }
 /// The same questions in a terminal. None: the user gave up (end of input, or "q").
 pub fn terminal(trust: &Trust, input: &mut dyn BufRead, out: &mut dyn Write, fetch: &dyn Fn(&str) -> Option<Value>) -> Option<HashMap<String, String>> {
     let mut ask = |out: &mut dyn Write, question: &str, otherwise: &str| -> Option<String> {
@@ -411,19 +434,19 @@ pub fn terminal(trust: &Trust, input: &mut dyn BufRead, out: &mut dyn Write, fet
         c.mine = ask(out, "Mine on this computer (y/n)", if c.kind == Kind::New { "y" } else { "n" })?.to_lowercase().starts_with('y');
         let mut p = plan(trust, &c, fetch);
         if let Some(e) = p.as_ref().err().filter(|e| e.field == "fromGenesis") {
-            let _ = writeln!(out, "\n{}\n", e.text);
+            let _ = writeln!(out, "\n{}\n", english(e.key, &e.values));
             if !ask(out, "Start from the first block and trust your peers to show the right chain? Write yes", "no")?.eq_ignore_ascii_case("yes") { continue; }
             c.from_genesis = true;
             p = plan(trust, &c, fetch);
         }
-        let p = match p { Ok(p) => p, Err(e) => { let _ = writeln!(out, "\n{}", e.text); continue; } };
+        let p = match p { Ok(p) => p, Err(e) => { tell(out, &e); continue; } };
         let _ = writeln!(out);
-        for c in &p.checks { let _ = writeln!(out, "  {:<11} {}{}", c.what, if c.warn { "! " } else { "" }, c.text); }
+        for c in &p.checks { let _ = writeln!(out, "  {:<11} {}{}", english(c.what, &[]), if c.warn { "! " } else { "" }, english(c.key, &c.values)); }
         let _ = writeln!(out);
         if !ask(out, "Start the node (y/n)", "y")?.to_lowercase().starts_with('y') { continue; }
         match p.write() {
             Ok(()) => { let _ = writeln!(out, "\nNext time: {}\nCtrl+C stops the node.\n", p.command()); return Some(p.options); }
-            Err(e) => { let _ = writeln!(out, "\n{}", e.text); }
+            Err(e) => tell(out, &e),
         }
     }
 }

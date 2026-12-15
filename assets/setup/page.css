@@ -20,7 +20,9 @@ h1:focus,h1:focus-visible{outline:none}
 
 header{display:flex;justify-content:space-between;align-items:center;gap:24px;padding:22px var(--edge) 0}
 .mark{font:400 40px/1 var(--serif)}
-#steps{display:flex;gap:clamp(16px,3vw,48px);margin:0;padding:0;list-style:none;font-size:12px;letter-spacing:.08em;color:var(--quiet)}
+#lang{height:44px;min-width:44px;padding:0;border:0;background:none;cursor:pointer;font:600 12px var(--mono);color:var(--quiet);text-align:right}
+#lang:hover{color:#fff}
+#steps{margin-left:auto;display:flex;gap:clamp(16px,3vw,48px);margin-top:0;margin-bottom:0;margin-right:0;padding:0;list-style:none;font-size:12px;letter-spacing:.08em;color:var(--quiet)}
 #steps li{display:flex;align-items:center;gap:10px}
 #steps i{width:16px;height:2px;border-radius:1px;background:var(--quiet);opacity:.5;transition:width .4s cubic-bezier(.2,.8,.2,1)}
 #steps li:nth-child(1){--s:var(--amber)}#steps li:nth-child(2){--s:var(--teal)}#steps li:nth-child(3){--s:var(--green)}#steps li:nth-child(4){--s:var(--violet)}
@@ -32,7 +34,6 @@ main{flex:1;display:flex;padding:clamp(36px,8vh,104px) var(--edge) 40px}
 .step{display:none;flex:1;min-width:0;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(32px,5vw,96px);align-items:start}
 .step.open{display:grid}
 h1{margin:0;font:400 clamp(48px,6.4vw,128px)/.96 var(--serif);letter-spacing:-.018em;text-wrap:balance}
-h1 em{font-style:normal;white-space:nowrap}
 .say p{margin:24px 0 0;max-width:46ch;color:var(--soft)}
 .do{min-width:0;margin:0}
 fieldset{margin:0;padding:0;border:0;min-width:0}
@@ -78,10 +79,10 @@ input:focus-visible+.dot{box-shadow:0 0 0 3px var(--ground),0 0 0 5px var(--ink)
 #trust .tick{margin-top:24px}
 
 dl{margin:0}
-dl div{display:grid;grid-template-columns:130px minmax(0,1fr);gap:20px;padding:16px 0;border-top:1px solid var(--line)}
+dl div{display:grid;grid-template-columns:146px minmax(0,1fr);gap:4px;padding:16px 0;border-top:1px solid var(--line)}
 dl div:last-child{border-bottom:1px solid var(--line)}
-dt{display:flex;align-items:center;gap:12px;align-self:start;font-size:13px;line-height:24px;color:var(--quiet)}
-dt::before{content:"";width:14px;height:2px;border-radius:1px;background:var(--green)}
+dt{display:flex;align-items:center;gap:8px;align-self:start;font-size:13px;line-height:24px;color:var(--quiet)}
+dt::before{content:"";flex:none;width:10px;height:2px;border-radius:1px;background:var(--green)}
 dl .warn dt::before{background:var(--amber)}
 dl .warn dd{color:var(--error)}
 dl:empty{display:none}
@@ -105,11 +106,12 @@ nav{display:flex;gap:8px;align-items:center}
 .plain:hover{text-decoration:underline;text-underline-offset:5px}
 
 @media (max-width:860px){
-  header{padding-top:16px}
+  header{padding-top:12px;gap:14px}
   .mark{font-size:32px}
   #steps{gap:8px;font-size:12px;letter-spacing:0}
-  #steps li{font-size:0;gap:0}
-  #steps li[aria-current]{font-size:12px;gap:10px}
+  #steps li{gap:0}
+  #steps li:not([aria-current]) span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  #steps li[aria-current]{gap:10px}
   #steps li[aria-current] i{width:28px}
   main{padding-top:36px;padding-bottom:32px}
   .step,.step.open{grid-template-columns:minmax(0,1fr);gap:32px;align-content:start}

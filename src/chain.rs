@@ -967,6 +967,8 @@ pub struct Chain {
     pub checkpoint: Option<String>,
     /// the entry checkpoint (`pin` module): up to its height only that block and its ancestors are taken. None: no such rule.
     pub pin: Option<crate::pin::Pin>,
+    /// the branch `pin_reached` gave up, for the node to report; taken with `take_left`
+    left: Option<crate::pin::Left>,
     /// TESTS ONLY (tests/finality_v2_chain.rs): the tip rule before review #47 (most work, limited by the depth rule) instead of
     /// `v2_choice`, to show that it stalls finality. Nothing in the node, the CLI or the rules file sets it; it is a public field
     /// only because integration tests cannot see `cfg(test)` items. Never set it anywhere else.
@@ -1023,7 +1025,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, left: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None };
         let mut d = State::empty();
         // a new network with finality v2 from block 1: its root is the start checkpoint
         if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Arc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
@@ -1104,6 +1106,8 @@ impl Chain {
         } else if !work_enough(hash, i) { return Err("bad-pow"); }
         Ok((Some(z), Some(i)))
     }
+    /// the work a block states for itself
+    pub(crate) fn own_work(&self, b: &Value) -> f64 { self.total_work(b, "", full(b.get("is")).filter(|_| self.timed(full(b.get("yukseklik")).unwrap_or(0)))) }
     fn total_work(&self, b: &Value, prev: &str, work: Option<i64>) -> f64 {
         self.work.get(prev).copied().unwrap_or(0.0) + match work { Some(i) => i as f64, None => 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) }
     }
@@ -1394,12 +1398,21 @@ impl Chain {
     /// a block at this height that `pin_allows` took lies on the way to a checkpoint that is not reached yet: our own finals do not judge its age
     fn leads_to_pin(&self, height: i64) -> bool { self.awaits_pin() && self.pin.as_ref().map_or(false, |p| height <= p.height) }
     /// The checkpoint block is stored now, and `tip` is the highest new block of its chain. A chain file from before the checkpoint can have left
-    /// the tip on another branch: that branch ends here. Without its states nothing can be built on it or choose it.
+    /// the tip on another branch: that branch ends here. Without its states nothing can be built on it or choose it. The node says so, and moves its
+    /// blocks out of the chain file (`take_left`).
     fn pin_reached(&mut self, tip: &str) {
         let Some(p) = self.pin.as_mut() else { return };
-        p.reached();
-        let pin = p.hash.clone();
-        if self.is_ancestor(&self.tip, &pin) { return; }
+        let (from, pin) = (p.reached(), p.hash.clone());
+        let on_chain = self.is_ancestor(&self.tip, &pin);
+        // the branch it followed when the checkpoint was set (perhaps left by work on the way here), or the one it is on
+        let old = from.filter(|h| self.blocks.contains_key(h)).unwrap_or(self.tip.clone());
+        if self.is_ancestor(&old, &pin) && on_chain { return; }
+        let old = if self.is_ancestor(&old, &pin) { self.tip.clone() } else { old };
+        let chain: HashSet<String> = self.path_(&pin).into_iter().collect();
+        let blocks: Vec<String> = self.path_(&old).into_iter().take_while(|h| !chain.contains(h)).collect();
+        let height = self.height_[&old];
+        self.left = Some(crate::pin::Left { tip: old, height, after: height - blocks.len() as i64, blocks });
+        if on_chain { return; }
         let other: Vec<String> = self.states.keys().filter(|h| !self.is_ancestor(h, &pin) && !self.is_ancestor(&pin, h)).cloned().collect();
         self.switch_tip(tip);
         for h in other { self.states.remove(&h); self.ignored_blocks.remove(&h); }
@@ -1407,6 +1420,8 @@ impl Chain {
         // a final of the old rule on that branch no longer holds the fork choice
         if self.finality_tip.as_ref().map_or(false, |f| !self.is_ancestor(f, &pin)) { self.finality_tip = None; self.finalized_height = 0; }
     }
+    /// the branch given up for the entry checkpoint since the last call
+    pub fn take_left(&mut self) -> Option<crate::pin::Left> { self.left.take() }
     /// with an operator checkpoint: a block below the checkpoint's height, or a block whose chain contains the checkpoint
     fn keeps_checkpoint(&self, h: &str) -> bool {
         let c = match &self.checkpoint { Some(c) => c, None => return true };

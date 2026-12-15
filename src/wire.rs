@@ -269,6 +269,7 @@ pub const DATA_FILES: &[(&str, &str)] = &[
     ("bekci.json", "supervisor config"), ("bekci.txt", "supervisor log"), ("kazici.txt", "mining node log"), ("zincir", "default data directory of the node"),
     ("oy-kaydi.jsonl", "finality v2 vote log: every vote the node signed, fsynced before it is sent"),
     ("vote-log-marker.json", "count and hash of the vote log this node wrote last ({ address, count, hash, seen, state, why, floor }); never in a backup"),
+    ("zincir.jsonl.left-<height>", "the blocks, from that height on, of a branch the node gave up because it does not contain the entry checkpoint (pin.rs)"),
     ("join.json", "the entry checkpoint and the options kept by jjnet setup (join.rs)"),
     ("hizmet.jsonl.torn-<offset>", "a half-written last record cut off after a crash; the same for zarflar.jsonl"),
     ("hizmet.jsonl.damaged", "a record file with damaged lines, put aside when its whole lines were taken over; the same for zarflar.jsonl"),

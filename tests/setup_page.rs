@@ -4,7 +4,8 @@
 mod common;
 use common::{checkpoint, trust, Dir, Key};
 use jj_core::join::{Record, Trust};
-use jj_core::setup::{plan, serve, terminal, Answer, Choice, Kind, Page, Request, WRONG_KEYS};
+use jj_core::setup::{english, plan, serve, terminal, Answer, Choice, Kind, Page, Request, TEXTS, WRONG_KEYS};
+use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -80,7 +81,7 @@ fn guessing_closes_the_setup() {
 fn the_page_loads_nothing_from_elsewhere_and_asks_for_no_secret() {
     let mut p = page();
     let mut all = String::new();
-    for path in ["/", "/page.css", "/page.js"] {
+    for path in ["/", "/page.css", "/page.js", "/texts.json"] {
         let a = p.handle(&Request { method: "GET".into(), path: path.into(), headers: vec![("Host".into(), "127.0.0.1:40123".into())], body: Vec::new() });
         all += &String::from_utf8(a.body).unwrap();
     }
@@ -120,10 +121,10 @@ fn only_the_rules_with_the_given_hash_are_taken() {
     // one lying node does not stop the honest one
     let p = plan(&t, &c, &fetch).unwrap();
     assert_eq!(p.rules, Some(rules()));
-    assert!(p.checks.iter().any(|c| c.what == "Checkpoint" && c.warn && c.text.starts_with("None.")), "says that there is no checkpoint");
+    assert!(p.checks.iter().any(|c| c.what == "w_checkpoint" && c.warn && c.key == "c_no_checkpoint"), "says that there is no checkpoint");
     assert!(!d.0.join("node").exists(), "a check writes nothing");
     let e = plan(&t, &Choice { peers: EVIL.into(), ..c.clone() }, &fetch).unwrap_err();
-    assert!(e.field == "rulesHash" && e.text.starts_with("Wrong rules, refused.") && e.text.contains(&jj_core::rules::hash(&altered())), "{}", e.text);
+    assert!(e.field == "rulesHash" && e.key == "p_rules_wrong" && e.values.contains(&jj_core::rules::hash(&altered())), "{e:?}");
     assert_eq!(field(&t, &Choice { peers: "http://192.0.2.9:1".into(), ..c.clone() }), "peers", "nobody answers");
     for (f, c) in [("peers", Choice { peers: "".into(), ..c.clone() }), ("peers", Choice { peers: "https://a:1".into(), ..c.clone() }), ("peers", Choice { peers: "a".into(), ..c.clone() }), ("rulesHash", Choice { rules_hash: "ab".into(), ..c.clone() }), ("rulesHash", Choice { rules_hash: "".into(), ..c.clone() })] { assert_eq!(field(&t, &c), f); }
     // a rules file: with the hash it must fit, and the nodes must follow the same rules
@@ -132,7 +133,7 @@ fn only_the_rules_with_the_given_hash_are_taken() {
     assert_eq!(field(&t, &Choice { rules_file: altered().to_string(), ..c.clone() }), "rulesFile");
     assert_eq!(field(&t, &Choice { rules_file: "[]".into(), ..f.clone() }), "rulesFile");
     assert_eq!(field(&t, &Choice { peers: EVIL.into(), ..f.clone() }), "peers");
-    assert!(plan(&t, &Choice { peers: "192.0.2.9:1".into(), ..f }, &fetch).unwrap().checks.iter().any(|c| c.what == "Nodes" && c.warn));
+    assert!(plan(&t, &Choice { peers: "192.0.2.9:1".into(), ..f }, &fetch).unwrap().checks.iter().any(|c| c.what == "w_nodes" && c.warn));
 }
 #[test]
 fn a_known_network_needs_its_checkpoint_here_too() {
@@ -141,7 +142,7 @@ fn a_known_network_needs_its_checkpoint_here_too() {
     let c = choice(Kind::Catalogue, &d);
     let without = trust("join-1", &r, &[GOOD], None, &[&k]);
     let e = plan(&without, &c, &fetch).unwrap_err();
-    assert!(e.field == "fromGenesis" && e.text.starts_with("There is no valid signed checkpoint"), "{}", e.text);
+    assert!(e.field == "fromGenesis" && e.key == "p_checkpoint_none" && e.detail.as_ref().unwrap().starts_with("CHECKPOINT MISSING"), "{e:?}");
     let p = plan(&without, &Choice { from_genesis: true, ..c.clone() }, &fetch).unwrap();
     assert!(p.record.from_genesis && p.record.checkpoint.is_none());
     // joining the same network by its hash is no way around it
@@ -151,7 +152,7 @@ fn a_known_network_needs_its_checkpoint_here_too() {
     let with = trust("join-1", &r, &[GOOD], Some(&file), &[&k]);
     for c in [&c, &by_hash] { assert_eq!(plan(&with, c, &fetch).unwrap().record.checkpoint, Some((900, "a".repeat(64)))); }
     // its seeds serve wrong rules, or nobody answers; unknown; a new network with its name
-    assert!(plan(&trust("join-1", &r, &[EVIL], Some(&file), &[&k]), &c, &fetch).unwrap_err().text.starts_with("Wrong rules, refused."));
+    assert!(plan(&trust("join-1", &r, &[EVIL], Some(&file), &[&k]), &c, &fetch).unwrap_err().key == "p_rules_wrong");
     assert_eq!(field(&trust("join-1", &r, &[], Some(&file), &[&k]), &c), "network");
     assert_eq!(field(&Trust::shipped(), &c), "network");
     assert_eq!(field(&with, &choice(Kind::New, &d)), "network");
@@ -226,4 +227,75 @@ fn the_same_questions_in_a_terminal() {
     assert!(o.is_none() && out.contains("There is no valid signed checkpoint") && !d.0.join("second").exists(), "{out}");
     assert!(talk(&t, &["1", &dir2, "n", "yes", "y"]).0.is_some());
     assert!(Record::load(&d.0.join("second")).unwrap().unwrap().from_genesis);
+}
+
+// ---------------------------------------------------------------- the two languages
+fn texts() -> BTreeMap<String, [String; 2]> { serde_json::from_str(TEXTS).unwrap() }
+/// every quoted word in `source` that has the form of a text key
+fn quoted(source: &str) -> BTreeSet<String> {
+    source.split(['"', '\'']).filter(|w| !w.is_empty() && w.len() < 30 && w.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')).map(String::from).collect()
+}
+#[test]
+fn every_text_is_there_in_both_languages() {
+    let t = texts();
+    let marks = |s: &str| (0..10).filter(|i| s.contains(&format!("{{{i}}}"))).collect::<Vec<_>>();
+    for (k, [en, tr]) in &t {
+        assert!(!en.trim().is_empty() && !tr.trim().is_empty(), "{k}");
+        assert_eq!(marks(en), marks(tr), "{k}: the same values in both");
+        assert!(en.contains('{') || en != tr, "{k}: not translated");
+        assert!(en.chars().all(|c| !"ğışİĞŞ".contains(c)) || k == "language", "{k}: English");
+    }
+    // Turkish written without its letters would show up here
+    let tr: String = t.values().map(|x| x[1].as_str()).collect();
+    for c in "ğıİşçöüŞÇÖÜ".chars().filter(|c| !"İŞÇÖÜ".contains(*c)) { assert!(tr.contains(c), "{c}"); }
+    // every key the program and the page name exists, and none is left over
+    let (html, js) = (include_str!("../assets/setup/page.html"), include_str!("../assets/setup/page.js"));
+    let rust = include_str!("../src/setup.rs");
+    for k in quoted(rust).iter().filter(|k| ["c_", "p_", "w_"].iter().any(|p| k.starts_with(p))) { assert!(t.contains_key(k), "setup.rs: {k}"); }
+    for a in ["data-t=\"", "data-p=\"", "data-a=\""] { for k in html.split(a).skip(1).map(|x| x.split('"').next().unwrap()) { assert!(t.contains_key(k), "page.html: {k}"); } }
+    let used: BTreeSet<String> = [quoted(rust), quoted(html), quoted(js)].into_iter().flatten().collect();
+    for k in t.keys() { assert!(used.contains(k) || (k.starts_with("s_") && k.ends_with("_text") && used.contains(k.trim_end_matches("_text"))), "nobody shows {k}"); }
+    for k in used.iter().filter(|k| k.starts_with("s_") || k.starts_with("q_") || k.starts_with("run_") || k.starts_with("net_")) { assert!(t.contains_key(k), "page.js: {k}"); }
+}
+#[test]
+fn no_text_stands_in_the_page_itself() {
+    // between two tags of the page there is only the mark; everything else comes by key. (noscript has both languages.)
+    let html = include_str!("../assets/setup/page.html");
+    let (before, rest) = html.split_once("<noscript>").unwrap();
+    let body = format!("{}{}", before.split_once("<body").unwrap().1, rest.split_once("</noscript>").unwrap().1);
+    let words: Vec<&str> = body.split('<').filter_map(|x| x.split_once('>')).map(|x| x.1.trim()).filter(|x| !x.is_empty()).collect();
+    assert_eq!(words, ["JJ"]);
+    for a in ["title=", "aria-label=", "alt="] { assert!(!html.contains(a), "{a}"); }
+    // what the script puts in as plain text is data: a label, a path, a hash, a command
+    let js = include_str!("../assets/setup/page.js");
+    for l in js.lines().filter(|l| l.contains("textContent = '")) { assert!(l.contains("textContent = ''"), "{l}"); }
+}
+#[test]
+fn what_the_program_says_to_the_page_is_keys_and_values() {
+    let d = Dir::new("keys");
+    let t = texts();
+    let known = |k: &Value| t.contains_key(k.as_str().unwrap());
+    let mut p = page();
+    let token = open(&mut p);
+    let mut ask = |body: Value| json_of(&p.handle(&post("/api/check", &token, body)));
+    let dir = d.0.join("node").to_string_lossy().to_string();
+    for body in [json!({ "kind": "new", "network": "a", "blockTime": "60", "dir": dir }), json!({ "kind": "rules", "rulesFile": rules().to_string(), "peers": "192.0.2.9:1", "dir": dir }), json!({ "kind": "rules", "rulesHash": jj_core::rules::hash(&rules()), "peers": GOOD, "dir": dir, "mine": true })] {
+        for c in ask(body)["checks"].as_array().unwrap() { assert!(known(&c["what"]) && known(&c["key"]) && c.get("text").is_none(), "{c}"); }
+    }
+    for body in [json!({ "kind": "new", "dir": dir }), json!({ "kind": "new", "network": "a", "blockTime": "60", "dir": "x" }), json!({ "kind": "rules", "peers": GOOD, "dir": dir }), json!({ "kind": "catalogue", "network": "x", "dir": dir }),
+        json!({ "kind": "rules", "rulesFile": "{\"finalityV2Height\":5}", "peers": "192.0.2.9:1", "dir": dir }), json!({ "kind": "new", "network": "a", "blockTime": "60", "dir": std::env::current_exe().unwrap().to_string_lossy() })] {
+        let e = ask(body.clone())["problem"].clone();
+        assert!(known(&e["key"]) && e["values"].is_array() && e.as_object().unwrap().len() == 3, "{body}: {e}");
+    }
+    assert_eq!(english("p_peer_bad", &["x".into()]), "'x' is not a node address. It looks like http://203.0.113.5:7801");
+}
+#[test]
+fn an_old_checkpoint_says_what_to_do() {
+    let d = Dir::new("old");
+    let (k, r) = (Key::throwaway(), rules());
+    let old = k.file(&checkpoint("join-1", &r, 900, &"a".repeat(64), "2020-01-01"));
+    let p = plan(&trust("join-1", &r, &[GOOD], Some(&old), &[&k]), &choice(Kind::Catalogue, &d), &fetch).unwrap();
+    let c = p.checks.iter().find(|c| c.key == "c_checkpoint_old").unwrap();
+    assert!(c.warn && c.values[0].parse::<i64>().unwrap() > 2000);
+    assert!(english(c.key, &c.values).contains("Get a newer release") && texts()["c_checkpoint_old"][1].contains("yeni sürüm"));
 }

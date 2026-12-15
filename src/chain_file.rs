@@ -99,6 +99,24 @@ fn free_name(path: &Path, what: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     (1..).map(|i| path.with_file_name(if i == 1 { format!("{}.{}", name, what) } else { format!("{}.{}-{}", name, what, i) })).find(|p| !p.exists()).unwrap()
 }
+/// Moves the blocks in `out` (hashes) from the chain file into a file beside it, `<chain file>.<what>`, in the order they had. The new file is whole on
+/// disk before the chain file is replaced in one step, so a crash in between leaves them in both and loses none. None: the file has none of them.
+pub fn set_aside(path: &Path, out: &HashSet<String>, what: &str) -> io::Result<Option<(PathBuf, usize)>> {
+    if !path.exists() { return Ok(None); }
+    let aside = free_name(path, what);
+    let (mut keep, mut left, mut n, mut line) = (NewFile::create(path)?, NewFile::create(&aside)?, 0, Vec::new());
+    let mut f = BufReader::new(File::open(path)?);
+    while { line.clear(); f.read_until(b'\n', &mut line)? > 0 } {
+        if !line.ends_with(b"\n") { line.push(b'\n'); }
+        let goes = serde_json::from_slice::<Value>(&line).ok().and_then(|b| b["hash"].as_str().map(|h| out.contains(h))).unwrap_or(false);
+        if goes { left.bytes(&line)?; n += 1; } else { keep.bytes(&line)?; }
+    }
+    drop(f);                                                                  // closed before the rename (Windows)
+    if n == 0 { return Ok(None); }
+    left.commit()?;
+    keep.commit()?;
+    Ok(Some((aside, n)))
+}
 /// Before the chain file is read: removes a new version that never came into force, then looks at every line. Damage in the LAST line is what a crash
 /// leaves: it is cut off and its bytes are kept. Damage anywhere else is an error, and nothing is changed.
 pub fn check(path: &Path) -> Result<Checked, Damage> {
@@ -196,7 +214,7 @@ pub fn recover(path: &Path) -> Result<String, String> {
 }
 
 /// Stored blocks the chain did not take while the file was read. Most are no reason to worry: a block stored twice, a side branch that is now older than
-/// W or ignored, a side branch whose root is gone. What matters is a block ABOVE the tip after the last line: the chain should have gone on
+/// W, ignored or without the entry checkpoint, a side branch whose root is gone. What matters is a block ABOVE the tip after the last line: the chain should have gone on
 /// there. That is damage which `check` cannot see (a changed digit, a missing line), other rules, or a wrong clock. Once the node has fetched the
 /// blocks again they are further down in the file and the tip is above the old lines, so later starts say nothing.
 #[derive(Default)]
@@ -204,7 +222,7 @@ pub struct Refused { aside: HashSet<String>, odd: Vec<(usize, &'static str, i64)
 impl Refused {
     /// Line `line` (from 1) holds block `b`, refused with `why`. `parent`: the height of its parent, if the chain has it; `tip`: the height now.
     pub fn note(&mut self, line: usize, b: &Value, why: &'static str, parent: Option<i64>, tip: i64) {
-        let settled = why == "settled" || why == "ignored-branch" || (why == "unknown-parent" && b["onceki"].as_str().map_or(false, |p| self.aside.contains(p)));
+        let settled = why == "settled" || why == "ignored-branch" || why == "checkpoint" || (why == "unknown-parent" && b["onceki"].as_str().map_or(false, |p| self.aside.contains(p)));
         if settled { if let Some(h) = b["hash"].as_str() { self.aside.insert(h.to_string()); } }
         // the parent says where a block belongs; its own height may be the damaged part
         if !settled && why != "exists" { self.odd.push((line, why, parent.map(|h| h + 1).or(b["yukseklik"].as_i64()).unwrap_or(tip + 1))); }

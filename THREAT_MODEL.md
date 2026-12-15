@@ -163,7 +163,7 @@ height 1 is possible, but it has no members at first and its first final is RECO
 
 **Weak subjectivity.** A node that is new, or was away for a long time, cannot tell from the data alone which of two histories was
 the public one. Keys of former members can still sign old heights. The program can check a signed checkpoint and then never follows
-a chain without that block (see [Joining a network](#joining-a-network)). **There is no release key and no listed network yet**, so today give such a
+a chain without that block (see [Joining a network](#joining-a-network)). **There is no checkpoint key and no listed network yet**, so today give such a
 node `--peers` you trust, and compare a recent final block with an operator you know.
 
 **Change of the set.** The set changes once per epoch. By default at most a quarter of it (at least one member) joins, and at most as
@@ -296,9 +296,10 @@ a node that joins it with `--peers` alone takes the rules unchecked over plain H
 | Serves other rules | the rules hash, from the program or from a person | a wrong hash given to you by the attacker |
 | Serves another chain with the same rules, with more work or its own finals | a signed checkpoint: not one block of it is taken | nothing, on a network that is not in the list or with `--trust-peers-from-genesis` |
 | Branches off above the checkpoint | work and finality, as for every node. So a recent checkpoint matters | an old checkpoint and only dishonest peers |
-| Offers its own list, key or checkpoint | none of them can be given to the program from outside; a checkpoint needs the release key | a changed program: check the release signature |
+| Offers its own list, key or checkpoint | none of them can be given to the program from outside; a checkpoint needs a checkpoint key | a changed program: check the release signature |
 | Talks you into `--trust-peers-from-genesis` | a valid checkpoint is used in spite of it | you, when there is none |
-| Holds the release key | nothing: it can name any block, for new nodes. Nodes that have a chain notice (`CHECKPOINT CONFLICT`) | |
+| Holds a checkpoint key | nothing: it can name any block, for new nodes. Nodes whose chain already reaches that height stop (`CHECKPOINT CONFLICT`); one that is below it goes over, and says so (`BRANCH LEFT`) | |
+| Holds only a release key | it signs no checkpoint: the roles are separate lists. At first one key is planned for both roles, and then this does not help | a forged release |
 
 **The signer** of a checkpoint says which history is the public one. That is trust in the maintainers, the same as in the program itself. It decides nothing
 for blocks after the checkpoint and nothing for a node that already follows the chain.
@@ -394,5 +395,5 @@ still take a small node offline.
 | Padding off by default | on by default, once all wallets can read it |
 | Plain HTTP for wallets and browsers | TLS or another encrypted connection in the wallet |
 | The first contact between nodes is trusted | identities pinned in advance |
-| No release key and no listed network, so no signed checkpoint for new nodes | a release key, a public network, and a checkpoint with each release |
+| No checkpoint key and no listed network, so no signed checkpoint for new nodes | a checkpoint key, a public network, and a checkpoint with each release |
 | Unsigned builds | a release key |

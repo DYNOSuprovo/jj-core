@@ -151,6 +151,7 @@ These files are replaced in one step (a new version is written beside the old on
 `name-commits.json`. `kimlik.json`, `noise-key.json`, the prober's key and the keystore are made whole or not at all, and never overwritten. A backup that fails leaves the earlier one of the
 day. A leftover `*.new` is an unfinished version and can be deleted while the node is stopped.
 
-If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json`, `finality-halt.json` and `join.json`. A node without its chain has forgotten which blocks were final, and
+If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json`, `finality-halt.json` and `join.json`. A file `zincir.jsonl.left-<height>` holds a branch that the node gave up for its checkpoint
+([`JOINING.md`](JOINING.md)); the node does not read it, and it is not in the backup. A node without its chain has forgotten which blocks were final, and
 follows what its peers show it. Start it with peers you trust, and with finality v2 compare a recent final block with another operator, or
 pass it as `--finality-checkpoint`.

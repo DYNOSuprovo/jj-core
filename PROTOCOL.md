@@ -236,7 +236,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | Name | Meaning |
 |---|---|
 | `zincir.jsonl` | chain |
-| `join.json` | the entry checkpoint, the decision to start without one, and node options kept by `jjnet setup` (`{ checkpoint: { height, hash }, fromGenesis, node: { port, peers, mine } }`) |
+| `zincir.jsonl.left-<height>` | the blocks, from that height on, of a branch the node gave up because it does not contain the entry checkpoint |
+| `join.json` | the entry checkpoint, the decision to start without one, node options kept by `jjnet setup`, and the branch given up for the checkpoint (`{ checkpoint: { height, hash }, fromGenesis, node: { port, peers, mine }, left }`) |
 | `zincir.jsonl.torn-<offset>` | a half-written last line cut off the chain file after a crash (the newest 5) |
 | `zincir.jsonl.damaged` | a damaged chain file put aside by `jjnet repair-chain` |
 | `kilit.json` | latest finality proof |
@@ -562,12 +563,13 @@ A network is recognised by its rules hash, however the node got the rules; its s
 
 **A checkpoint file** is the signed text, six lines ending in `\n`, and directly after it the SSH signature block of `ssh-keygen -Y sign` (SSHSIG
 version 1, `ssh-ed25519`, SHA-512 or SHA-256, namespace `jj-checkpoint`). `block` is a final block of the network, `height` its height, `date` the UTC day of
-the signature. The text has one spelling only. It is accepted from the keys built into the program. There is none yet, so none is accepted.
+the signature. The text has one spelling only. It is accepted from the checkpoint keys built into the program (`CHECKPOINT_KEYS`). Release keys (`RELEASE_KEYS`) are a
+list of their own: a signature of one of them counts only if the key stands in both. Both lists are empty, so no checkpoint is accepted yet.
 
 **First start.** With no chain in the data directory and the rules of a listed network, the node starts only with a valid checkpoint (from the list
 or `--checkpoint-file`, or the one in `join.json`) or with `--trust-peers-from-genesis`. Rules that name a listed network but have another hash are refused.
 A bad `--checkpoint-file` refuses the start in every case. The highest checkpoint counts; two with different blocks at one height refuse the start. One older
-than 30 days counts, with a warning. Nodes that have a chain, and networks that are not in the list, start as before.
+than 30 days counts, with a warning that says to get a newer release or checkpoint. Nodes that have a chain, and networks that are not in the list, start as before.
 
 **The entry checkpoint C** is a rule of admission in front of the fork choice, with or without finality v2:
 
@@ -581,6 +583,11 @@ than 30 days counts, with a warning. Nodes that have a chain, and networks that 
   below, the node goes on to C; when C arrives, a branch that does not lead to it ends, also one that the old finality rule or finality v2 had made final.
   With finality v2, a fork too deep for the ordinary sync is loaded by a deep resync, as one ordered by the operator. Without finality v2 such a
   node has to start again without its chain file.
+
+**A branch that was left.** When C arrives and the node had followed a branch without it, or a start finds such a branch in the chain file that has more work than C's
+chain there, the node logs `BRANCH LEFT`, and `/status` `entryCheckpoint` gets `left`: `{ height, tip, after, blocks, why, file }` (highest block, last common
+block, number of blocks). It stays there over restarts. The blocks move to `zincir.jsonl.left-<after + 1>`, which is on disk before they leave the chain file. Lighter
+side branches stay in the chain file and are passed over.
 
 `--finality-checkpoint` is another thing: it decides between branches above a fork that the node has loaded, and excludes nothing until its block is there. Both
 can be given. The entry checkpoint comes first: a block named by `--finality-checkpoint` that lies on a chain without it is never followed.

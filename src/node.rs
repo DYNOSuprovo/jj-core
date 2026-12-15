@@ -532,6 +532,8 @@ struct Node {
     resync_last: Option<Value>,
     /// the files written by `add` that cannot be written at the moment
     appends: std::cell::RefCell<crate::appends::Appends>,
+    /// the branch given up for the entry checkpoint, for /status (`pin::Left::json`); kept in join.json
+    left_branch: Option<Value>,
     /// blocks of the chain that are not in the chain file yet, by hash (`store_blocks`)
     unsaved: crate::appends::Waiting,
     data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
@@ -639,6 +641,30 @@ impl Node {
         let said = self.unsaved.flush(&mut self.appends.borrow_mut(), "zincir.jsonl", &mut crate::appends::InFile(f), &|h| blocks.get(h).map(|b| b.value.to_string()), BLOCKS_AT_ONCE);
         if let Some(m) = said { self.write_(&m); }
     }
+    /// A branch was given up for the entry checkpoint: said loudly, its blocks moved from the chain file into one beside it, and noted in join.json,
+    /// so that /status still says it after a restart
+    fn branch_left(&mut self, left: crate::pin::Left) {
+        let Some(pin) = self.z.pin.clone() else { return };
+        self.write_(&left.text(&pin));
+        let mut name = None;
+        if let Some(f) = self.file_("zincir.jsonl") {
+            match crate::chain_file::set_aside(&f, &left.blocks.iter().cloned().collect(), &format!("left-{}", left.after + 1)) {
+                Ok(Some((to, n))) => {
+                    self.appends.borrow_mut().replaced("zincir.jsonl");
+                    self.write_(&format!("BRANCH LEFT: its {} blocks are out of the chain file and kept in {}", n, to.display()));
+                    name = to.file_name().map(|n| n.to_string_lossy().to_string());
+                }
+                Ok(None) => {}
+                Err(e) => self.write_(&format!("WARNING: the blocks of the branch could not be moved out of the chain file: {}. They stay in it and are passed over at every start", e)),
+            }
+        }
+        let noted = left.json(name);
+        self.left_branch = Some(noted.clone());
+        if let Some(v) = self.data.clone() {
+            let saved = crate::join::Record::load(&v).and_then(|r| crate::join::Record { left: Some(noted), ..r.unwrap_or_default() }.save(&v));
+            if let Err(e) = saved { self.write_(&format!("WARNING: {}", e)); }
+        }
+    }
     /// Replaces a small file of the data directory in one step (chain_file.rs). False: not possible, the earlier version stays; the log and /status say so.
     fn replace_file(&self, name: &str, text: &str) -> bool {
         let Some(f) = self.file_(name) else { return true };
@@ -685,6 +711,7 @@ impl Node {
         if let Some(k) = rx_from { match &result { Ok(()) => self.rx_result(k, true), Err("bad-pow") => self.rx_result(k, false), _ => {} } }
         match result {
             Ok(()) => {
+                if let Some(l) = self.z.take_left() { self.branch_left(l); }
                 if self.stored_halt.is_some() { self.check_stored_halt(); }
                 self.report_ignored();
                 // a block of an ignored branch is not passed on
@@ -1520,7 +1547,7 @@ impl Node {
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
                 let warnings: Vec<String> = self.peer_warnings.iter().cloned().chain(self.rule_notes.lock().unwrap().lines()).chain(self.final_claims.lines(local_time())).collect();
                 if !warnings.is_empty() { st["peerWarnings"] = json!(warnings); }          // only while there is something to warn about
-                if let Some(p) = &self.z.pin { st["entryCheckpoint"] = json!({ "height": p.height, "hash": p.hash, "reached": !self.z.awaits_pin() }); }          // only with an entry checkpoint (pin.rs)
+                if let Some(p) = &self.z.pin { st["entryCheckpoint"] = json!({ "height": p.height, "hash": p.hash, "reached": !self.z.awaits_pin() }); if let Some(l) = &self.left_branch { st["entryCheckpoint"]["left"] = l.clone(); } }          // only with an entry checkpoint (pin.rs)
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
                 let disk = self.appends.borrow().warnings();
                 if !disk.is_empty() { st["diskWarnings"] = json!(disk); }          // only while a file cannot be written
@@ -1970,7 +1997,7 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
 pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shipped()) }
 /// `run` with a given catalogue and keys. The program itself only ever passes `Trust::shipped()`.
 pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
-    let refuse = |why: String| -> ! { println!("{} {} (node not starting)", clock_text(), why); std::process::exit(3) };
+    let refuse = |why: String| -> ! { println!("{} {} (node not starting)", clock_text(), why); crate::own_console::exit(3) };
     // join.json (join.rs): options kept by `jjnet setup`, and the entry checkpoint. Without the file nothing changes.
     let mut record = match o.get("data").map(|v| crate::join::Record::load(std::path::Path::new(v))) { Some(Ok(r)) => r, Some(Err(e)) => refuse(e), None => None };
     if let Some(r) = &record { r.fill(&mut o); }
@@ -2084,7 +2111,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     // network name (--network <name>): separates a test network from the main network. On a new chain it is written into the rules; if the rules came from disk or a peer and their network
     // does not match the requested one, the node does NOT START. Without a name, whatever the rules say applies (the main network has no name).
     let wanted_network: Option<String> = o.get("network").cloned();
-    if let Some(a) = &wanted_network { if a.is_empty() || a.len() > 32 || !a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') { println!("{} {} INVALID NETWORK NAME: '{}' (lowercase letters, digits, hyphen; at most 32)", clock_text(), name, a); std::process::exit(3); } }
+    if let Some(a) = &wanted_network { if a.is_empty() || a.len() > 32 || !a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') { println!("{} {} INVALID NETWORK NAME: '{}' (lowercase letters, digits, hyphen; at most 32)", clock_text(), name, a); crate::own_console::exit(3); } }
     // rules (rules.rs): rules.json on disk -> --rules-hash (exactly that file, from a peer) -> a new chain from the options;
     // never adopted unchecked from a peer, except for the legacy network
     let rules_file = data.as_ref().map(|v| v.join("rules.json"));
@@ -2094,7 +2121,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let entry;
     let file_text = match rules_file.as_ref().map(std::fs::read_to_string) {
         Some(Ok(t)) => Some(t),
-        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => { println!("{} {} RULES FILE BROKEN: cannot read rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); }
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => { println!("{} {} RULES FILE BROKEN: cannot read rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); }
         _ => None,
     };
     {
@@ -2102,7 +2129,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         let chain_exists = chain_file.as_ref().map(|d| d.exists()).unwrap_or(false);
         let rule_sources: Vec<String> = peers.iter().chain(rule_seeds.iter().filter(|s| !peers.contains(s))).cloned().collect();
         let given = Given { file: file_text.as_deref(), hash: o.get("rules-hash").map(|s| s.as_str()), network: wanted_network.as_deref(), create: o.contains_key("block-time") && !chain_exists, peers: &rule_sources, rounds: if chain_exists && !o.contains_key("rules-hash") { 1 } else { 6 }, has_chain: chain_exists };
-        let start = match crate::rules::load(&given, |e| read_rules_plain(e, 3000), || std::thread::sleep(Duration::from_secs(1))) { Ok(x) => x, Err(e) => { println!("{} {} {} (node not starting)", clock_text(), name, e); std::process::exit(3); } };
+        let start = match crate::rules::load(&given, |e| read_rules_plain(e, 3000), || std::thread::sleep(Duration::from_secs(1))) { Ok(x) => x, Err(e) => { println!("{} {} {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); } };
         let (mut save, mut source) = (false, "rules.json");
         match start {
             Start::File(k) => rules = k,
@@ -2136,16 +2163,16 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         let empty = chain_file.as_ref().and_then(|d| std::fs::metadata(d).ok()).map_or(true, |m| m.len() == 0);
         entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty, now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
         // a rules file of another network is not left behind: the name is checked before it is written
-        if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); } } }
+        if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); } } }
         println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);
     }
     let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); std::process::exit(3); } }
+    if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); crate::own_console::exit(3); } }
     let mut config = Config::from_rules(&rules, difficulty);
     if let Some(d) = o.get("prober") { config.probers.insert(0, d.clone()); }
     if rules.get("finalityMembers").is_some() { println!("{} {} WARNING: finalityMembers in rules.json has no effect (finality members come from probe scores)", clock_text(), name); }
     if number("score-height", 0) != 0 { config.score_height = Some(number("score-height", 0)); }
-    if let Err(e) = config.check_params() { println!("{} {} RULES INVALID: {}", clock_text(), name, e); std::process::exit(3); }
+    if let Err(e) = config.check_params() { println!("{} {} RULES INVALID: {}", clock_text(), name, e); crate::own_console::exit(3); }
     let finality_min = if number("finality-min", 0) != 0 { number("finality-min", 0) } else { rules.get("finalityMin").and_then(|v| v.as_i64()).filter(|&x| x != 0).unwrap_or(3) } as usize;
 
     // wallet gateway key: renewed at each start and written to the data dir. Only the wallet window on this computer reads it; sites cannot.
@@ -2159,13 +2186,13 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default(), unsaved: Default::default() };
+        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default() };
 
     // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
     {
-        let (mode, warning) = match crate::p2p::resolve_mode(o.get("p2p-encryption").map(|s| s.as_str()), &d.rules) { Ok(x) => x, Err(e) => { d.write_(&format!("P2P ENCRYPTION SETTING INVALID: {} (node not starting)", e)); std::process::exit(3); } };
+        let (mode, warning) = match crate::p2p::resolve_mode(o.get("p2p-encryption").map(|s| s.as_str()), &d.rules) { Ok(x) => x, Err(e) => { d.write_(&format!("P2P ENCRYPTION SETTING INVALID: {} (node not starting)", e)); crate::own_console::exit(3); } };
         if let Some(w) = warning { d.write_(&w); }
-        let secret = match crate::p2p::load_or_create_key(d.data.as_ref().map(|v| v.join("noise-key.json")).as_deref()) { Ok(k) => k, Err(e) => { d.write_(&format!("NOISE KEY: {} (node not starting)", e)); std::process::exit(3); } };
+        let secret = match crate::p2p::load_or_create_key(d.data.as_ref().map(|v| v.join("noise-key.json")).as_deref()) { Ok(k) => k, Err(e) => { d.write_(&format!("NOISE KEY: {} (node not starting)", e)); crate::own_console::exit(3); } };
         let (mut pins, broken) = crate::p2p::PinStore::load(d.data.as_ref().map(|v| v.join("peer-ids.json")), local_time());
         if let Some(b) = broken { d.write_(&b); }
         for (id, url) in &peer_entries { if let Some(id) = id { if is_address(id) { pins.pin_explicit(url, id, local_time()); } else { d.write_(&format!("--peers: '{}' is not an identity address; {} is not pinned", id, url)); } } }
@@ -2186,6 +2213,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         let mut r = record.take().unwrap_or_default();
         let before = r.clone();
         if let Some(p) = &entry.pin { r.checkpoint = Some((p.height, p.hash.clone())); } else { r.from_genesis = true; }
+        d.left_branch = r.left.clone();
+        if let Some(l) = &r.left { d.write_(&format!("note: this node gave up a branch at block {} {} for the checkpoint; see entryCheckpoint in /status", l["height"], l["tip"].as_str().unwrap_or(""))); }
         if r != before { if let Some(Err(e)) = d.data.as_ref().map(|v| r.save(v)) { refuse(e); } }
     }
     if let Some(f) = &chain_file {
@@ -2193,7 +2222,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             Ok(crate::chain_file::Checked::Fine) => {}
             Ok(crate::chain_file::Checked::Ended) => d.write_(&format!("WARNING: the last line of {} had no end (a crash?); the block in it is whole and kept", f.display())),
             Ok(crate::chain_file::Checked::Cut { offset, bytes, kept }) => d.write_(&format!("WARNING: CHAIN FILE: the last line of {} was not whole (a crash while it was written?): {} bytes cut off at byte {}, kept in {}. The block is fetched again from peers", f.display(), bytes, offset, kept.display())),
-            Err(e) => { d.write_(&format!("{} (node not starting)", e)); std::process::exit(3); }
+            Err(e) => { d.write_(&format!("{} (node not starting)", e)); crate::own_console::exit(3); }
         }
     }
     // a halt of an earlier run, or the decision about it, read before the chain: a decided checkpoint limits the chain from its first block on
@@ -2227,9 +2256,9 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     }
     if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {
         let now_ = d.now_();
-        let mut refused = crate::chain_file::Refused::default();
+        let (mut refused, mut aside) = (crate::chain_file::Refused::default(), crate::pin::Aside::default());
         for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
-            if let Err(why) = d.z.add_block(&b, now_) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_.get(p).copied()), d.height()); }
+            if let Err(why) = d.z.add_block(&b, now_) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_.get(p).copied()), d.height()); aside.note(&b, why, b["onceki"].as_str().and_then(|p| d.z.work.get(p).copied()), d.z.own_work(&b)); }
             d.file_high = d.file_high.max(b["yukseklik"].as_i64().unwrap_or(0));
             if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
                 finality_loaded = true;
@@ -2237,10 +2266,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             } } }
         } }
         if let Some(m) = refused.warning(d.height()) { d.write_(&m); }
+        // the file also holds the branch this node followed until now (the checkpoint is new, and its block came as a side branch)
+        if !d.z.awaits_pin() { if let Some(l) = aside.left(d.z.work[&d.z.tip]) { d.branch_left(l); } }
     }
     if let Some(p) = late_pin {
         if d.height() >= p.height { refuse(format!("{} {}", d.name, crate::join::conflict(&p, d.height()))); }
-        d.z.pin = Some(p);
+        d.z.pin = Some(p.following(&d.z.tip));
     }
     if d.z.awaits_pin() { d.write_("the checkpoint block is not in this node's chain yet; the node does not mine until it is"); }
     if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); } } }
@@ -2669,7 +2700,7 @@ mod tests {
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default(), unsaved: Default::default() }
+            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default() }
     }
     fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
 

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#1A0D2E">
-<title>JJ setup</title>
+<title data-t="title">JJ</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/page.css">
 <script src="/page.js" defer></script>
@@ -12,19 +12,20 @@
 <body data-step="0">
 <header>
   <div class="mark">JJ</div>
-  <ol id="steps" aria-label="Steps">
-    <li><i></i>Network</li>
-    <li><i></i>Folder</li>
-    <li><i></i>Check</li>
-    <li><i></i>Node</li>
+  <ol id="steps" data-a="steps">
+    <li><i></i><span data-t="step0"></span></li>
+    <li><i></i><span data-t="step1"></span></li>
+    <li><i></i><span data-t="step2"></span></li>
+    <li><i></i><span data-t="step3"></span></li>
   </ol>
+  <button type="button" id="lang"></button>
 </header>
 
 <main>
-  <noscript><section class="step open"><div class="say"><h1>This page needs JavaScript.</h1><p>Or use the terminal: jjnet setup --terminal</p></div></section></noscript>
+  <noscript><section class="step open"><div class="say"><h1>JavaScript</h1><p>This page needs JavaScript. Or use the terminal: jjnet setup --terminal</p><p lang="tr">Bu sayfa için JavaScript gerekli. Ya da terminalde: jjnet setup --terminal</p></div></section></noscript>
 
   <section class="step" id="s-wait">
-    <div class="say"><h1 tabindex="-1">One moment.</h1></div>
+    <div class="say"><h1 tabindex="-1" data-t="wait"></h1></div>
   </section>
 
   <section class="step" id="s-stop">
@@ -33,35 +34,35 @@
 
   <section class="step" id="s0">
     <div class="say">
-      <h1 tabindex="-1">Which <em>network?</em></h1>
+      <h1 tabindex="-1" data-t="q_network"></h1>
       <p id="intro"></p>
     </div>
     <form class="do" id="f0" novalidate>
       <fieldset>
-        <legend class="quiet">Network</legend>
+        <legend class="quiet" data-t="step0"></legend>
         <div id="networks"></div>
 
         <div class="option">
-          <label><input type="radio" name="kind" value="rules"><span class="dot"></span><span><b>Join with a rules hash or a rules file</b><small>Somebody you trust runs a network and gave you one of the two.</small></span></label>
+          <label><input type="radio" name="kind" value="rules"><span class="dot"></span><span><b data-t="join"></b><small data-t="join_text"></small></span></label>
           <div class="more">
-            <label class="field">Rules hash<input id="rulesHash" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="64 characters" maxlength="80"></label>
+            <label class="field"><span data-t="f_hash"></span><input id="rulesHash" autocomplete="off" autocapitalize="off" spellcheck="false" data-p="f_hash_hint" maxlength="80"></label>
             <p class="error" id="e-rulesHash"></p>
-            <div class="field">Or the rules file
-              <span class="file"><input id="rulesFile" type="file" accept=".json,application/json"><label for="rulesFile" class="button small">Choose file</label><span id="fileName">No file chosen</span></span>
+            <div class="field"><span data-t="f_file"></span>
+              <span class="file"><input id="rulesFile" type="file" accept=".json,application/json"><label for="rulesFile" class="button small" data-t="choose_file"></label><span id="fileName" data-t="no_file"></span></span>
             </div>
             <p class="error" id="e-rulesFile"></p>
-            <label class="field">Addresses of nodes in this network<input id="peers" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://203.0.113.5:7801"></label>
-            <p class="hint">More than one: separate them with a comma. Use addresses from people you trust.</p>
+            <label class="field"><span data-t="f_peers"></span><input id="peers" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="http://203.0.113.5:7801"></label>
+            <p class="hint" data-t="f_peers_hint"></p>
             <p class="error" id="e-peers"></p>
           </div>
         </div>
 
         <div class="option">
-          <label><input type="radio" name="kind" value="new"><span class="dot"></span><span><b>Start a private test network</b><small>A chain of its own on this computer, to try things out. Its coins are worth nothing.</small></span></label>
+          <label><input type="radio" name="kind" value="new"><span class="dot"></span><span><b data-t="new"></b><small data-t="new_text"></small></span></label>
           <div class="more two">
-            <div><label class="field">Name<input id="newName" autocomplete="off" autocapitalize="off" spellcheck="false" value="test-1" maxlength="32"></label>
+            <div><label class="field"><span data-t="f_name"></span><input id="newName" autocomplete="off" autocapitalize="off" spellcheck="false" value="test-1" maxlength="32"></label>
             <p class="error" id="e-network"></p></div>
-            <div><label class="field">Seconds per block<input id="blockTime" inputmode="numeric" value="60" maxlength="4"></label>
+            <div><label class="field"><span data-t="f_seconds"></span><input id="blockTime" inputmode="numeric" value="60" maxlength="4"></label>
             <p class="error" id="e-blockTime"></p></div>
           </div>
         </div>
@@ -72,27 +73,27 @@
 
   <section class="step" id="s1">
     <div class="say">
-      <h1 tabindex="-1">Where does it <em>live?</em></h1>
-      <p>The chain and the key of your node go into one folder. Keep it private and do not share it.</p>
+      <h1 tabindex="-1" data-t="q_dir"></h1>
+      <p data-t="dir_text"></p>
     </div>
     <form class="do" id="f1" novalidate>
-      <label class="field">Folder<input id="dir" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-      <p class="hint">A new or empty folder. It is made when the node starts.</p>
+      <label class="field"><span data-t="f_dir"></span><input id="dir" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+      <p class="hint" data-t="f_dir_hint"></p>
       <p class="error" id="e-dir"></p>
-      <label class="option tick"><input type="checkbox" id="mine"><span class="dot"></span><span><b>Mine on this computer</b><small id="mine-text"></small></span></label>
+      <label class="option tick"><input type="checkbox" id="mine"><span class="dot"></span><span><b data-t="mine"></b><small id="mine-text"></small></span></label>
     </form>
   </section>
 
   <section class="step" id="s2">
     <div class="say">
-      <h1 tabindex="-1" id="check-title">Ready to <em>start.</em></h1>
-      <p id="check-text">This is what was checked and what the node will do.</p>
+      <h1 tabindex="-1" id="check-title"></h1>
+      <p id="check-text"></p>
     </div>
     <div class="do">
       <dl id="checks"></dl>
       <div id="trust" hidden>
         <p class="error" id="e-fromGenesis"></p>
-        <label class="option tick"><input type="checkbox" id="fromGenesis"><span class="dot"></span><span><b>Start from the first block and trust my peers</b><small>Nothing signed tells your node which chain is the right one. If all nodes it meets are dishonest, it follows a wrong chain.</small></span></label>
+        <label class="option tick"><input type="checkbox" id="fromGenesis"><span class="dot"></span><span><b data-t="trust"></b><small data-t="trust_text"></small></span></label>
       </div>
       <p class="error big" id="e-any"></p>
     </div>
@@ -100,25 +101,25 @@
 
   <section class="step" id="s3">
     <div class="say">
-      <h1 tabindex="-1" id="run-title">Starting.</h1>
+      <h1 tabindex="-1" id="run-title"></h1>
       <p id="run-text"></p>
     </div>
     <div class="do">
       <dl id="run"></dl>
       <div class="again" id="again" hidden>
-        <p class="quiet">To start it again later, in a terminal</p>
-        <div class="command"><code id="command"></code><button type="button" class="button small" id="copy">Copy</button></div>
+        <p class="quiet" data-t="again"></p>
+        <div class="command"><code id="command"></code><button type="button" class="button small" id="copy" data-t="copy"></button></div>
       </div>
     </div>
   </section>
 </main>
 
 <footer>
-  <p id="foot">This page runs on your computer. It never asks for a password or the 24 words. <a href="/fonts/OFL.txt" target="_blank" rel="noopener">Font licence</a></p>
+  <p id="foot"><span data-t="foot"></span> <a href="/fonts/OFL.txt" target="_blank" rel="noopener" data-t="font_licence"></a></p>
   <div id="live" role="status" aria-live="polite"></div>
   <nav>
-    <button type="button" class="plain" id="back">Back</button>
-    <button type="button" class="button" id="next">Next</button>
+    <button type="button" class="plain" id="back" data-t="back"></button>
+    <button type="button" class="button" id="next"></button>
   </nav>
 </footer>
 </body>

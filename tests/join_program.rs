@@ -51,7 +51,7 @@ fn the_program_knows_no_network_and_accepts_no_checkpoint() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("rules.json"), rules().to_string()).unwrap();
     let (code, out) = jjnet(&["node", "--port", &port, "--data", &s, "--checkpoint-file", &file.to_string_lossy()], &d.0);
-    assert!(code == 3 && out.contains("CHECKPOINT REFUSED") && out.contains("no release key built in"), "{out}");
+    assert!(code == 3 && out.contains("CHECKPOINT REFUSED") && out.contains("no checkpoint key built in"), "{out}");
 }
 
 /// A node with a catalogue and a key of its own: this test program starts itself again as that node, because the real program has no way to
@@ -60,7 +60,7 @@ fn the_program_knows_no_network_and_accepts_no_checkpoint() {
 fn child_node() {
     let Ok(c) = std::env::var("JJ_JOIN_TEST_CHILD") else { return };
     let v: Value = serde_json::from_str(&c).unwrap();
-    let t = jj_core::join::Trust::parse(&v["catalogue"].to_string(), &[v["key"].as_str().unwrap()]).unwrap();
+    let t = jj_core::join::Trust::parse(&v["catalogue"].to_string(), &[], &[v["key"].as_str().unwrap()]).unwrap();
     jj_core::node::run_with(v["options"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect(), &t);
 }
 struct Node { child: Child, port: u16, log: PathBuf }
@@ -145,6 +145,47 @@ fn a_new_node_follows_only_the_chain_with_the_signed_block() {
     let mut n = Node::known(&d, port, &dir, &k, &[&au], None, &[]);
     assert_eq!(n.exit(), Some(3), "{}", n.log());
     assert!(n.log().contains("CHECKPOINT CONFLICT"), "{}", n.log());
+}
+/// A node that followed X's chain before there was a checkpoint: it gets A's chain, leaves X's, and says so
+#[test]
+fn a_node_on_another_branch_leaves_it_loudly_when_the_checkpoint_comes() {
+    let d = Dir::new("leaves");
+    let miner = |port: u16, rate: &str| {
+        let dir = d.0.join(port.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+        c.args(["node", "--discovery", "0", "--difficulty", "8", "--rate", rate, "--port", &port.to_string(), "--data"]).arg(&dir);
+        Node::start(c, port, &d)
+    };
+    // X stops at a few blocks; A goes on to more
+    let x = miner(free_port(), "3000");
+    until("X has blocks", 60, || x.height() >= 3);
+    let xdir = d.0.join(x.port.to_string());
+    drop(x);
+    let foreign: Vec<String> = std::fs::read_to_string(xdir.join("zincir.jsonl")).unwrap().lines().map(String::from).collect();
+    let a = miner(free_port(), "3000");
+    let n = foreign.len() as i64;
+    until("A has more blocks", 120, || a.height() >= n + 4);
+    let block = a.chain()[n as usize + 2].clone();
+    let k = Key::throwaway();
+    let file = k.file(&checkpoint("join-1", &rules(), n + 3, id(&block), "2026-12-01"));
+    let port = free_port();
+    let node = Node::known(&d, port, &xdir, &k, &[&a.url()], Some(&file), &[("mine", "0")]);
+    until("the checkpoint is reached", 60, || node.reached());
+    let st = node.get("/status").unwrap()["entryCheckpoint"]["left"].clone();
+    let name = format!("zincir.jsonl.left-1");
+    assert_eq!((st["height"].as_i64(), st["after"].as_i64(), st["blocks"].as_i64(), st["file"].as_str()), (Some(n), Some(0), Some(n), Some(name.as_str())), "{st}");
+    assert!(node.log().contains(&format!("BRANCH LEFT: this node followed a branch up to block {n} {}", st["tip"].as_str().unwrap())), "{}", node.log());
+    drop(node);
+    assert_eq!(std::fs::read_to_string(xdir.join(&name)).unwrap().lines().map(String::from).collect::<Vec<_>>(), foreign, "nothing is deleted");
+    let kept = std::fs::read_to_string(xdir.join("zincir.jsonl")).unwrap();
+    assert!(foreign.iter().all(|l| !kept.contains(l.as_str())));
+    // started again: the chain file loads without a warning, and the branch is still named
+    let node = Node::known(&d, port, &xdir, &k, &[&a.url()], Some(&file), &[("mine", "0")]);
+    until("started again", 30, || node.reached());
+    assert!(!node.log().contains("WARNING: CHAIN FILE") && !node.log().contains("BRANCH LEFT") && node.log().contains("gave up a branch at block"), "{}", node.log());
+    assert_eq!(node.get("/status").unwrap()["entryCheckpoint"]["left"], st);
 }
 /// The explicit option: the node starts from the first block, and later starts remember it
 #[test]

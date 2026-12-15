@@ -3,10 +3,11 @@
 // catalogue or key; these tests pass their own to the functions the node calls.
 // Run: cargo test --release --test join_rules
 mod common;
-use common::{armor, checkpoint, trust, Dir, Key};
+use common::{armor, checkpoint, keys, trust, Dir, Key};
 use jj_core::chain::{find_work, payouts_sorted, Branch, Chain, Config};
-use jj_core::join::{entry, Checkpoint, Entry, Given, NetworkState, Record, Trust, NAMESPACE, RELEASE_KEYS};
-use jj_core::pin::{path_to, Pin};
+use jj_core::join::{entry, Checkpoint, Entry, Given, NetworkState, Record, Trust, CHECKPOINT_KEYS, NAMESPACE, RELEASE_KEYS};
+use jj_core::chain_file::set_aside;
+use jj_core::pin::{path_to, Aside, Pin};
 use jj_core::services::base64_decode;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -23,23 +24,23 @@ fn pinned(e: Entry) -> Option<(i64, char)> { e.pin.map(|p| (p.height, p.hash.cha
 // ---------------------------------------------------------------- what is shipped
 #[test]
 fn the_shipped_catalogue_offers_no_network_and_no_key() {
-    // There is no public network and no release key. When one of them exists, this test changes together with docs/JOINING.md and
+    // There is no public network and no key. When one of them exists, this test changes together with docs/JOINING.md and
     // docs/RELEASING.md.
     let t = Trust::shipped();
-    assert!(t.networks.is_empty() && t.keys.is_empty() && RELEASE_KEYS.is_empty());
+    assert!(t.networks.is_empty() && t.release_keys.is_empty() && t.checkpoint_keys.is_empty() && RELEASE_KEYS.is_empty() && CHECKPOINT_KEYS.is_empty());
     let e = t.open("main").unwrap_err();
     assert!(e.starts_with("UNKNOWN NETWORK") && e.contains("there is no public JJ network"), "{e}");
 }
 #[test]
 fn a_bad_catalogue_is_not_read() {
     let good = json!({ "name": "a", "label": "A", "state": "open", "rulesHash": "0".repeat(64), "seeds": ["http://192.0.2.1:7801"], "checkpoint": null });
-    let read = |key: &str, v: Value| { let mut n = good.clone(); n[key] = v; Trust::parse(&json!({ "networks": [n] }).to_string(), &[]) };
+    let read = |key: &str, v: Value| { let mut n = good.clone(); n[key] = v; Trust::parse(&json!({ "networks": [n] }).to_string(), &[], &[]) };
     assert!(read("label", json!("B")).is_ok());
     for (key, v) in [("name", json!("A b")), ("state", json!("on")), ("rulesHash", json!("0")), ("rulesHash", json!("")), ("seeds", json!(["192.0.2.1"])), ("seeds", json!([1])), ("seeds", Value::Null),
         ("checkpoint", json!({})), ("label", Value::Null), ("more", json!(1))] { assert!(read(key, v.clone()).is_err(), "{key} {v}"); }
-    assert!(Trust::parse(&json!({ "networks": [good, good] }).to_string(), &[]).is_err(), "listed twice");
-    assert!(Trust::parse("{}", &[]).is_err() && Trust::parse("", &[]).is_err());
-    assert!(Trust::parse("{\"networks\":[]}", &["ssh-rsa AAAA"]).is_err(), "only Ed25519 keys");
+    assert!(Trust::parse(&json!({ "networks": [good, good] }).to_string(), &[], &[]).is_err(), "listed twice");
+    assert!(Trust::parse("{}", &[], &[]).is_err() && Trust::parse("", &[], &[]).is_err());
+    for (r, c) in [(&["ssh-rsa AAAA"][..], &[][..]), (&[], &["ssh-rsa AAAA"])] { assert!(Trust::parse("{\"networks\":[]}", r, c).is_err(), "only Ed25519 keys"); }
 }
 #[test]
 fn only_an_open_network_can_be_joined() {
@@ -52,22 +53,22 @@ fn only_an_open_network_can_be_joined() {
 
 // ---------------------------------------------------------------- signatures
 #[test]
-fn only_the_release_key_and_the_right_purpose_count() {
+fn only_a_checkpoint_key_and_the_right_purpose_count() {
     let (k, other) = (Key::throwaway(), Key::throwaway());
-    let keys = vec![k.line()];
+    let keys = keys(&[], &[&k]);
     let c = cp(900, "a", "2026-12-01");
     assert_eq!(Checkpoint::verify(&k.file(&c), &keys).unwrap(), c);
-    assert_eq!(Checkpoint::verify(&k.file(&c), &[other.line(), k.line()]).unwrap(), c, "one of several keys");
-    let refused = |file: &str, keys: &[String], why: &str| { let e = Checkpoint::verify(file, keys).unwrap_err(); assert!(e.starts_with("CHECKPOINT REFUSED") && e.contains(why), "{why}: {e}"); };
-    refused(&k.file(&c), &[], "no release key built in");
-    refused(&other.file(&c), &keys, "not the release key");
+    assert_eq!(Checkpoint::verify(&k.file(&c), &common::keys(&[], &[&other, &k])).unwrap(), c, "one of several keys");
+    let refused = |file: &str, keys: &Trust, why: &str| { let e = Checkpoint::verify(file, keys).unwrap_err(); assert!(e.starts_with("CHECKPOINT REFUSED") && e.contains(why), "{why}: {e}"); };
+    refused(&k.file(&c), &Trust::default(), "no checkpoint key built in");
+    refused(&other.file(&c), &keys, "not a checkpoint key");
     refused(&c.text(), &keys, "no signature");
     refused(&(c.text() + &k.sign(&c.text(), "jj-core-release")), &keys, "another purpose");
     refused(&(c.text() + &k.sign(&c.text(), "")), &keys, "another purpose");
     refused(&(cp(901, "a", "2026-12-01").text() + &k.sign(&c.text(), NAMESPACE)), &keys, "does not fit");
     refused(&k.file(&c).replace('\n', "\r\n"), &keys, "does not fit");
     refused(&(k.file(&c) + &" ".repeat(9000)), &keys, "too large");
-    // the other key's signature under the name of the release key (the first 61 bytes: magic, version, key)
+    // the other key's signature under the name of the right key (the first 61 bytes: magic, version, key)
     let blob = |f: &str| base64_decode(&f.split("-----").nth(2).unwrap().split_whitespace().collect::<String>());
     let raw = blob(&k.file(&c));
     let mut forged = blob(&other.file(&c));
@@ -84,12 +85,26 @@ fn only_the_release_key_and_the_right_purpose_count() {
     assert!(Checkpoint::verify(&k.file(&c).replace("BEGIN SSH SIGNATURE-----\n", "BEGIN SSH SIGNATURE-----\n*"), &keys).is_err());
 }
 #[test]
+fn a_release_key_signs_no_checkpoint_unless_it_is_listed_for_that_too() {
+    let (release, other) = (Key::throwaway(), Key::throwaway());
+    let file = release.file(&cp(900, "a", "2026-12-01"));
+    let e = Checkpoint::verify(&file, &keys(&[&release], &[&other])).unwrap_err();
+    assert!(e.starts_with("CHECKPOINT REFUSED") && e.contains("release keys do not sign checkpoints"), "{e}");
+    assert!(Checkpoint::verify(&file, &keys(&[&release], &[])).unwrap_err().contains("no checkpoint key built in"));
+    assert!(Checkpoint::verify(&file, &keys(&[&release], &[&release])).is_ok(), "one key in both roles stands in both lists");
+    assert!(Checkpoint::verify(&file, &keys(&[], &[&release])).is_ok());
+    // and so for the first start
+    let mut t = trust("join-1", &rules(), &[], Some(&file), &[&other]);
+    t.release_keys = vec![release.line()];
+    assert!(entry(&t, &first(&rules())).unwrap_err().contains("release keys do not sign checkpoints"));
+}
+#[test]
 fn a_signed_text_that_is_not_a_checkpoint_is_refused() {
     let k = Key::throwaway();
     let good = cp(900, "a", "2026-02-28").text();
     let bad = [good.replace("checkpoint 1", "checkpoint 2"), good.replace("900", "0900"), good.replace("900", "-900"), good.replace("900", "0"), good.replace("aaaa", "AAAA"), good.replace("02-28", "02-30"), good.replace("02-28", "2-28"),
         good.clone() + "more 1\n", good.replace("join-1", "join 1"), good.trim_end().to_string(), String::new()];
-    for b in bad { let e = Checkpoint::verify(&(b.clone() + &k.sign(&b, NAMESPACE)), &[k.line()]).unwrap_err(); assert!(e.contains("not a checkpoint this program understands"), "{b}: {e}"); }
+    for b in bad { let e = Checkpoint::verify(&(b.clone() + &k.sign(&b, NAMESPACE)), &keys(&[], &[&k])).unwrap_err(); assert!(e.contains("not a checkpoint this program understands"), "{b}: {e}"); }
 }
 /// docs/RELEASING.md tells the maintainer to use ssh-keygen. Skipped, with a line in the output, where it is not installed.
 #[test]
@@ -105,7 +120,7 @@ fn ssh_keygen_makes_the_same_format() {
         assert!(Command::new("ssh-keygen").args(["-Y", "sign", "-n", space, "-f"]).arg(&key).arg(&text).stdin(Stdio::null()).stderr(Stdio::null()).status().unwrap().success());
         c.text() + &std::fs::read_to_string(d.0.join("join-1.txt.sig")).unwrap()
     };
-    let keys = vec![std::fs::read_to_string(d.0.join("k.pub")).unwrap()];
+    let keys = Trust { checkpoint_keys: vec![std::fs::read_to_string(d.0.join("k.pub")).unwrap()], ..Trust::default() };
     assert_eq!(Checkpoint::verify(&sign(NAMESPACE), &keys).unwrap(), c);
     assert!(Checkpoint::verify(&sign("file"), &keys).unwrap_err().contains("another purpose"));
 }
@@ -118,8 +133,8 @@ fn the_first_start_needs_a_checkpoint_or_the_explicit_option() {
     let missing = |t: &Trust| { let e = entry(t, &first(&r)).unwrap_err(); assert!(e.starts_with("CHECKPOINT MISSING") && e.contains("--trust-peers-from-genesis") && e.contains("--checkpoint-file"), "{e}"); e };
     assert!(missing(&trust("join-1", &r, &[], None, &[&k])).contains("has none"));
     // no key built in: even the catalogue's own checkpoint does not count; the same with a foreign key
-    assert!(missing(&trust("join-1", &r, &[], Some(&file), &[])).contains("no release key built in"));
-    assert!(missing(&trust("join-1", &r, &[], Some(&file), &[&Key::throwaway()])).contains("not the release key"));
+    assert!(missing(&trust("join-1", &r, &[], Some(&file), &[])).contains("no checkpoint key built in"));
+    assert!(missing(&trust("join-1", &r, &[], Some(&file), &[&Key::throwaway()])).contains("not a checkpoint key"));
     // the explicit option
     let t = trust("join-1", &r, &["http://192.0.2.1:7801"], None, &[&k]);
     let e = entry(&t, &Given { from_genesis: true, ..first(&r) }).unwrap();
@@ -153,10 +168,11 @@ fn an_old_checkpoint_counts_with_a_warning_and_never_replaces_a_newer_one() {
     let (old, new) = (k.file(&cp(900, "a", "2026-11-14")), k.file(&cp(2000, "b", "2026-11-15")));
     let with = |c: &str| trust("join-1", &r, &[], Some(c), &[&k]);
     let e = entry(&with(&old), &first(&r)).unwrap();
-    assert!(e.notes[0].contains("31 days old"), "{}", e.notes[0]);
+    assert_eq!(e.old_days, Some(31));
+    for x in ["31 days old", "newer release", "newer checkpoint", "--checkpoint-file"] { assert!(e.notes[1].contains(x), "{x}: {}", e.notes[1]); }
     assert_eq!(pinned(e), Some((900, 'a')));
     let e = entry(&with(&new), &first(&r)).unwrap();
-    assert!(!e.notes[0].contains("days old"), "30 days: {}", e.notes[0]);
+    assert!(e.old_days.is_none() && e.notes.len() == 1, "30 days: {:?}", e.notes);
     // newer file, old catalogue; and the reverse
     assert_eq!(pinned(entry(&with(&old), &Given { file: Some(&new), ..first(&r) }).unwrap()), Some((2000, 'b')));
     assert_eq!(pinned(entry(&with(&new), &Given { file: Some(&old), ..first(&r) }).unwrap()), Some((2000, 'b')));
@@ -187,7 +203,7 @@ fn other_networks_and_running_nodes_start_as_before() {
 fn join_json_keeps_the_decision() {
     let d = Dir::new("record");
     assert_eq!(Record::load(&d.0), Ok(None));
-    let rec = Record { checkpoint: Some((900, "a".repeat(64))), from_genesis: true, node: vec![("port".into(), "7821".into()), ("mine".into(), "0".into())] };
+    let rec = Record { checkpoint: Some((900, "a".repeat(64))), from_genesis: true, node: vec![("port".into(), "7821".into()), ("mine".into(), "0".into())], left: Some(json!({ "height": 7 })) };
     rec.save(&d.0).unwrap();
     assert_eq!(Record::load(&d.0), Ok(Some(rec.clone())));
     let mut o = HashMap::from([("port".to_string(), "7900".to_string())]);
@@ -341,6 +357,7 @@ fn another_branch_in_an_old_chain_file_ends_when_the_checkpoint_is_reached() {
         z.finality_tip = Some(id(&w[0]).into()); z.finalized_height = 4;
         z.pin = Some(Pin::new(6, id(&r[2])));
         assert_eq!(z.tip, id(&w[1]));
+        assert!(z.take_left().is_none());
         if whole { z.attach(branch(&right, &r)).unwrap(); } else {
             z.pin.as_mut().unwrap().learn(path_to(&r, 6, id(&r[2])).unwrap());
             assert!(add_all(&mut z, &r[..2]).is_empty() && z.tip == id(&w[1]), "by work alone it would stay there");
@@ -348,6 +365,12 @@ fn another_branch_in_an_old_chain_file_ends_when_the_checkpoint_is_reached() {
         }
         assert_eq!((z.tip.as_str(), z.finality_tip.as_ref()), (id(&r[4]), None), "whole {whole}");
         assert!(w.iter().all(|b| !z.states.contains_key(id(b))));
+        // what was given up, for the log, /status and the side file
+        let left = z.take_left().unwrap();
+        assert_eq!((left.tip.as_str(), left.height, left.after, left.blocks.clone()), (id(&w[1]), 5, 3, vec![id(&w[1]).to_string(), id(&w[0]).to_string()]));
+        let text = left.text(z.pin.as_ref().unwrap());
+        for x in ["BRANCH LEFT", "up to block 5", id(&w[1]), "after block 3", "does not contain the signed checkpoint block 6", id(&r[2]), "2 blocks"] { assert!(text.contains(x), "{x}: {text}"); }
+        assert!(z.take_left().is_none(), "said once");
         // nothing can be built on the other branch any more
         let mut more = chain(false); add_all(&mut more, &common); add_all(&mut more, &w);
         let next = grow(&mut more, 2, 1, 8);
@@ -364,4 +387,66 @@ fn a_backup_takes_the_checkpoint_along() {
     std::fs::write(from.join("zincir.jsonl"), "{}\n").unwrap();
     jj_core::supervisor::copy_node_data(&from, &to).unwrap();
     assert_eq!(Record::load(&to), Ok(Some(rec)));
+}
+#[test]
+fn a_branch_left_by_work_on_the_way_to_the_checkpoint_is_reported_too() {
+    let (mut right, mut wrong) = (chain(false), chain(false));
+    let (r, w) = (grow(&mut right, 8, 0, 4), grow(&mut wrong, 3, 1, 4));
+    let mut z = chain(false);
+    add_all(&mut z, &w);
+    z.pin = Some(Pin::new(6, id(&r[5])).following(&z.tip.clone()));
+    z.pin.as_mut().unwrap().learn(path_to(&r, 6, id(&r[5])).unwrap());
+    add_all(&mut z, &r[..5]);
+    assert!(z.tip == id(&r[4]) && z.take_left().is_none());
+    add_all(&mut z, &r[5..]);
+    let left = z.take_left().unwrap();
+    assert_eq!((left.tip.as_str(), left.height, left.after, z.tip.as_str()), (id(&w[2]), 3, 0, id(&r[7])));
+    // a node that was on the right chain all the time has nothing to say
+    let mut z = chain(false);
+    add_all(&mut z, &r[..4]);
+    z.pin = Some(Pin::new(6, id(&r[5])).following(&z.tip.clone()));
+    z.pin.as_mut().unwrap().learn(path_to(&r, 6, id(&r[5])).unwrap());
+    assert!(add_all(&mut z, &r[4..]).is_empty() && z.take_left().is_none() && !z.awaits_pin());
+}
+#[test]
+fn the_blocks_of_a_branch_that_was_left_go_into_a_file_beside_the_chain_file() {
+    let d = Dir::new("aside");
+    let file = d.0.join("zincir.jsonl");
+    let (mut right, mut wrong) = (chain(false), chain(false));
+    let common = grow(&mut right, 3, 0, 1);
+    add_all(&mut wrong, &common);
+    let (r, w) = (grow(&mut right, 5, 0, 1), grow(&mut wrong, 4, 1, 8));
+    // as they arrived: the wrong branch first, then the right chain
+    let lines = |l: &[&[Value]]| l.concat().iter().map(|b| format!("{b}\n")).collect::<String>();
+    std::fs::write(&file, lines(&[&common, &w, &r])).unwrap();
+    // a start with a checkpoint finds the branch that was followed until now
+    let mut z = chain(false);
+    let mut p = Pin::new(6, id(&r[2]));
+    let all = [common.clone(), w.clone(), r.clone()].concat();
+    p.learn(path_to(&all, 6, id(&r[2])).unwrap());
+    z.pin = Some(p);
+    let mut aside = Aside::default();
+    let mut other = 0;
+    for b in &all { if let Err(why) = z.add_block(b, i64::MAX) { if !aside.note(b, why, b["onceki"].as_str().and_then(|p| z.work.get(p).copied()), 256.0) { other += 1; } } }
+    assert_eq!((z.tip.as_str(), other), (id(&r[4]), 0));
+    let left = aside.left(z.work[&z.tip]).unwrap();
+    assert_eq!((left.tip.as_str(), left.height, left.after, left.blocks.len()), (id(&w[3]), 7, 3, 4));
+    assert!(aside.left(1e12).is_none(), "a lighter side branch was never followed: nothing to say");
+    // out of the chain file, whole, in order, none lost
+    let out = left.blocks.iter().cloned().collect();
+    let (to, n) = set_aside(&file, &out, "left-4").unwrap().unwrap();
+    assert_eq!((to.file_name().unwrap().to_str().unwrap(), n), ("zincir.jsonl.left-4", 4));
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), lines(&[&w]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), lines(&[&common, &r]));
+    assert_eq!(std::fs::read_dir(&d.0).unwrap().count(), 2, "no half-made file stays");
+    // the chain file loads cleanly, with and without the checkpoint
+    assert_eq!(jj_core::chain_file::check(&file), Ok(jj_core::chain_file::Checked::Fine));
+    let mut z = chain(false);
+    assert!(add_all(&mut z, &[common.clone(), r.clone()].concat()).is_empty() && z.tip == id(&r[4]));
+    // nothing to move: nothing changes; a second branch does not overwrite the first file
+    assert!(set_aside(&file, &out, "left-4").unwrap().is_none() && std::fs::read_dir(&d.0).unwrap().count() == 2);
+    std::fs::write(&file, lines(&[&common, &w, &r])).unwrap();
+    assert_eq!(set_aside(&file, &out, "left-4").unwrap().unwrap().0.file_name().unwrap().to_str().unwrap(), "zincir.jsonl.left-4-2");
+    assert!(set_aside(&d.0.join("none"), &out, "x").unwrap().is_none());
+    assert!(jj_core::wire::DATA_FILES.iter().any(|f| f.0 == "zincir.jsonl.left-<height>"));
 }

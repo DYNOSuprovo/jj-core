@@ -145,6 +145,8 @@ impl Node {
         let (count, tip) = (v.branch.blocks.len(), v.tip.clone());
         if let Err(e) = self.z.attach(v.branch) { self.resync_note(&format!("the verified chain of {} is refused: {}", peer, if e == "checkpoint" { "it does not contain this node's entry checkpoint (join.json)" } else { e })); return Err(()); }
         let adopted = self.z.tip == tip.hash;
+        // before the chain file is replaced: the blocks of a branch given up for the entry checkpoint are kept
+        if let Some(l) = self.z.take_left() { self.branch_left(l); }
         if adopted {
             match file.map(|x| x.commit()) {
                 Some(Err(e)) => self.write_(&format!("WARNING: the chain file could not be replaced: {}. This run follows the new chain, a restart starts from the old one and resyncs again", e)),
