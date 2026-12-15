@@ -109,7 +109,7 @@ fn public_allowed(method: &str, full_path: &str) -> bool {
     let path_ = full_path.split('?').next().unwrap_or("");
     match method {
         "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/bind-tombs" | "/peers" | "/pending" | "/finality-votes" | "/votes-of" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
-            || ["/block/", "/blocks/", "/bind/", "/name/", "/names/", "/seq/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
+            || ["/block/", "/blocks/", "/bind/", "/name/", "/names/", "/seq/", "/balance/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
         "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/vote" | "/evidence" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
         _ => false,
     }
@@ -266,6 +266,7 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
     }
 }
 // node-to-node requests: node/peer_http.rs is the only way out (the plain socket code is private to it)
+mod balance;
 mod peer_http;
 pub use peer_http::read_rules;
 mod resync_run;
@@ -1109,7 +1110,7 @@ impl Node {
     fn vote_log_text(&self) -> String { if self.vote_log.is_broken() || self.vote_quarantine() { self.vote_log.text() } else { "ok".into() } }
     /// the highest block shown as "kilit" on the tip's chain: the highest final whose mark is not RECOVERY
     fn v2_kilit_height(&self) -> Option<i64> {
-        self.z.finality_v2_tip().and_then(|f| f.branch.marks().iter().filter(|(_, m)| !m.recovery).map(|(h, _)| *h).max())
+        self.z.finality_v2_tip().and_then(|f| f.branch.highest_kilit()).map(|k| k.height)
     }
     /// a tx signed with the node's identity: fields are written in the given order, the signature is appended last
     fn signed_tx(&self, fields: Vec<(&str, Value)>) -> Value {
@@ -1571,9 +1572,8 @@ impl Node {
                 // finality v2: "confirmed" is the highest block shown as kilit (a final that is not RECOVERY); ?h=<height> gives the
                 // lock mark of one block of the tip's chain: open, kilit or recovery
                 let br = &self.z.finality_v2_tip().unwrap().branch;
-                let kilit = self.v2_kilit_height();
-                let hash_at = |h: i64| { use crate::finality::BlockTree; self.z.ancestor_at(&self.z.tip, h).map(|x| x.to_string()) };
-                let balance = kilit.and_then(hash_at).and_then(|k| self.z.states.get(&k)).map(|d| balance_json(d));
+                let (kilit, last) = self.confirmed_state();
+                let balance = last.map(|d| balance_json(d));
                 let asked: Option<i64> = query.split('&').find_map(|p| p.strip_prefix("h=")).and_then(|x| x.parse().ok());
                 own_only(j(200, json!({ "yukseklik": kilit, "bakiye": balance, "finalityV2": { "final": br.highest_final().height, "kilit": kilit,
                     "lock": asked.map(|h| lock_text(br.lock(h))), "h": asked } })))
@@ -1787,6 +1787,7 @@ impl Node {
                     };
                 }
                 if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a && self.bind_state_of(b) != BindState::Suspended).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
+                if let Some(a) = path_.strip_prefix("/balance/") { return self.balance_of(a); }
                 if let Some(a) = part("/seq/", 88) { return j(200, json!({ "sira": self.seq(a) })); }
                 if let Some(own_hash) = part("/file/", 64) { return match self.read_file(own_hash) { Some(inner) => Reply { code_: 200, kind: "application/octet-stream".into(), body: inner, extra: vec![("access-control-allow-origin", "*".into())] }, None => none() }; }
                 if let Some(s) = part("/site/", 88) { return match self.sites.get(s) { Some(x) => j(200, json!({ "beyan": x.manifest })), None => none() }; }
@@ -1955,8 +1956,10 @@ fn host_is_ours(host: &str) -> bool {
 ///  - POST with one of them: refused, whatever the path (each POST changes something: one with `kimden` adds a candidate peer). The one page that
 ///    posts here is the node's own bridge page: /bind is taken if the page and the request have the same host, and that host is ours.
 ///  - reads in OWN_READS: refused if the Host is not ours. A rebinding page is of the same origin to the browser, so no CORS header stops it.
+///    /balance/<address> too, for every address: the operator's balance is in the answer as it is in /status, and a rule for the own address
+///    alone would tell a page which address that is.
 fn page_refused(method: &str, route: &str, host: Option<&str>, origin: Option<&str>, referer: Option<&str>) -> bool {
-    if method != "POST" { return OWN_READS.contains(&route) && host.map(|h| !host_is_ours(h)).unwrap_or(false); }
+    if method != "POST" { return (OWN_READS.contains(&route) || route.starts_with("/balance/")) && host.map(|h| !host_is_ours(h)).unwrap_or(false); }
     if origin.is_none() && referer.is_none() { return false; }
     let same = |x: &str| host.map(|h| host_is_ours(h) && x.strip_prefix("http://").and_then(|r| r.split('/').next()).map(|r| r.eq_ignore_ascii_case(h)).unwrap_or(false)).unwrap_or(false);
     !(route == "/bind" && origin.map(same).unwrap_or(false) && referer.map(same).unwrap_or(true))
@@ -2756,7 +2759,7 @@ mod tests {
     }
 
     // ---- a node without a data directory, peers or a run loop: requests are handed to it directly
-    fn test_node(main_: mpsc::Sender<Event>) -> Node {
+    pub(super) fn test_node(main_: mpsc::Sender<Event>) -> Node {
         let rules = json!({});
         Node { z: Chain::new_(Config::from_rules(&rules, 1)), name: "t".into(), self_addr: "http://127.0.0.1:1".into(), port: 1, peers: Default::default(), candidates: Default::default(), rules, difficulty: 1, data: None,
             peer_set: Arc::new(Mutex::new(PeerSet::new(PeerSettings::default()))), tip_seen: (String::new(), Instant::now()), stall_warn_ms: 600_000, peer_warnings: Vec::new(), rule_notes: Default::default(), final_claims: crate::final_claims::Claims::new(120_000), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, verified: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(),
@@ -3215,7 +3218,7 @@ mod tests {
 
     // ---- requests from web pages
     /// one raw HTTP request to a port of a node (main, gateway or public): (status, response header block, requests the node itself got)
-    fn http(port: &str, method: &str, path_: &str, headers: &[(&str, &str)], body: &str) -> (u16, String, usize) {
+    pub(super) fn http(port: &str, method: &str, path_: &str, headers: &[(&str, &str)], body: &str) -> (u16, String, usize) {
         let (main_, events) = mpsc::channel();
         let to_node = main_.clone();
         let node = std::thread::spawn(move || {

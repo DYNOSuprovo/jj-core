@@ -292,6 +292,31 @@ fn name_terms(k: &Value, node_: &str) -> Outcome<Vec<(String, usize, Option<i64>
     }
     Ok(o)
 }
+/// The balances of these addresses, in the form of the lists in /status and /confirmed: ({ yukseklik, bakiye }, { yukseklik, bakiye }; the second
+/// `bakiye` is null when the node has no final state). Asks GET /balance/<address>; a node without it (404, or 403 on the public port of an
+/// older one) is asked for its lists. None: the node cannot be reached.
+fn read_balances(node_: &str, addresses: &[&str]) -> Option<(Value, Option<Value>)> {
+    let ask = || -> Option<Result<Vec<Value>, ()>> {
+        let mut l: Vec<Value> = Vec::new();
+        for a in addresses {
+            let (code_, body) = request("GET", &format!("{}/balance/{}", node_, a), None, 5000)?;
+            match serde_json::from_slice::<Value>(&body) { Ok(v) if code_ == 200 && v["bakiye"].is_i64() => l.push(v), _ => return Some(Err(())) }
+        }
+        Some(Ok(l))
+    };
+    // a block that arrives between two answers may move JJ from one account to another: then all are read again
+    let mut all = ask()?;
+    for _ in 0..3 { match &all { Ok(l) if l.iter().any(|v| v["yukseklik"] != l[0]["yukseklik"] || v["kilitYuksekligi"] != l[0]["kilitYuksekligi"]) => all = ask()?, _ => break } }
+    match all {
+        Ok(l) if !l.is_empty() => {
+            let list = |field: &str| Value::Object(addresses.iter().zip(&l).map(|(a, v)| (a.to_string(), v[field].clone())).collect());
+            let last = if l.iter().all(|v| v["kesin"].is_i64()) { list("kesin") } else { Value::Null };
+            let newest = &l[l.len() - 1];
+            Some((json!({ "yukseklik": newest["yukseklik"], "bakiye": list("bakiye") }), Some(json!({ "yukseklik": newest["kilitYuksekligi"], "bakiye": last }))))
+        }
+        _ => Some((get_json(&format!("{}/status", node_))?, get_json(&format!("{}/confirmed", node_)))),
+    }
+}
 // ---------------------------------------------------------------- name commit-reveal (rules `nameCommitHeight`)
 /// Commitments waiting for their reveal are kept next to the keystore (name, salt, commitment signature), so a crash between the two steps loses nothing.
 fn commits_path(keystore: &Path) -> PathBuf {
@@ -444,8 +469,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         }
         "balance" => {
             let k = read_keystore()?;
-            let d = get_json(&format!("{}/status", node_)).ok_or_else(unreachable_)?;
-            let final_r = get_json(&format!("{}/confirmed", node_));
+            let addresses: Vec<&str> = k["adresler"].as_array().map(|l| l.iter().filter_map(|a| a.as_str()).collect()).unwrap_or_default();
+            let (d, final_r) = read_balances(&node_, &addresses).ok_or_else(unreachable_)?;
             let final_known = final_r.as_ref().map(|x| x["bakiye"].is_object()).unwrap_or(false);
             for (i, name) in k["adresler"].as_array().cloned().unwrap_or_default().iter().enumerate() {
                 let name = name.as_str().unwrap_or("");
