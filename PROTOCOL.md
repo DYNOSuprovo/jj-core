@@ -185,15 +185,31 @@ block** (`probe-twice`), `liste` fits the list, `sonuc` is not longer than it an
 
 **Effect.** The same as single results of the prober, applied in this order: the numbered nodes by number, then the new ones as they stand in `yeni`; for each node
 `mesaj`, `site`, `mail`, `isim`. Each result moves a score of its own, so the order does not change any value. New nodes are appended to
-the list in the order of `yeni`. For each node with a result in the record, the list remembers the height of the block.
+the list in the order of `yeni`.
+
+**Nodes a prober has given up.** The state also keeps for each prober the number of its records (the first one is 1) and the height of the first, and for each node of its list the
+height and the number of the prober's last record with a result for it, of any kind. After the results of a record of prober P, at height `h` and with number `c`, a node X leaves the list, and
+**P's scores for X of all kinds are deleted**, when both hold, with X's remembered height `s` and number `n`:
+
+- `h - s >= proberNodeIdle`, and
+- `c - n >= proberNodeIdleRounds`: so many records of P, this one included, came after the last one with a result for X.
+
+The other nodes move up and keep their order. This happens only with a record of P and only to P's own scores. A prober that is silent deletes nothing, however long, and after
+its return nothing goes before it has written that many records.
+
+P can have scores for nodes that never came into its list: from single results below `proberRecordHeight`, or copied when it joined. They count as last tested in
+P's first record: with the first record of P for which `h - first height >= proberNodeIdle` and `c - 1 >= proberNodeIdleRounds`, all scores of P for nodes that are not in its list
+(after the step above) are deleted. That is needed once; afterwards P has scores only for nodes of its list.
+
+What a deletion means for the effective score follows from "Scores": P counts with the start value 0.5 for X as long as another allowed prober has a score for it. When nobody has one,
+X has no effective score and no entry in the state. 0.5 is below 0.6, so a deletion can take a node out of the members and the reward, and can never bring one in. The
+payouts of a block come from the state of its parent, so the share ends with the block after the deletion. A node that is tested again starts at 0.5.
 
 **Order of events in a block at height h:**
 
-1. If `h` is a multiple of `proberNodeIdle`: from each prober's list the nodes leave whose remembered height is at or below `h - proberNodeIdle`. The others move up and keep their
-   order. Scores are not touched: a node that comes back as a new one goes on with its old score.
-2. Scores of probers that are new at `h` (above).
-3. The transactions.
-4. Lists and scores of probers that are not allowed at `h` are removed. A prober that comes back starts with an empty list.
+1. Scores of probers that are new at `h` (above).
+2. The transactions; with each record its results, its new nodes, then what its prober has given up.
+3. Lists (with their counts) and scores of probers that are not allowed at `h` are removed. A prober that comes back starts with an empty list.
 
 **Limits.** With the default of 5000 nodes a record has at most 12,000 bytes: 5000 numbered nodes (10,349 bytes), or about 129 new ones. A prober that starts
 with more new nodes needs several blocks for its first round. The lists hold at most `proberNodesMax` entries per allowed prober.
@@ -878,7 +894,8 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 | `nameGraceBlocks` | 10080 | blocks | 0 to 1000000 | `nameCommitHeight` (names expiring at or after it) | About a week after expiry in which the name still resolves and only its owner can renew it. |
 
 | `proberNodesMax` | 5000 | nodes in the list of one prober | 1 to 20000 | `proberRecordHeight` | Far above what the payout list of a block has room for; it bounds the state, and with it the size of a record (2 bytes per node and 2000 more). |
-| `proberNodeIdle` | 10080 | blocks | 1 to 1000000 | `proberRecordHeight` | About a week without a result of its prober: the node gives its number back, between one and two weeks after the last test. Longer than any outage a prober should wait for. |
+| `proberNodeIdle` | 10080 | blocks | 1 to 1000000 | `proberRecordHeight` | About a week without a result of a prober, after which that prober's scores for the node are deleted. In normal operation this is the limit that decides: a week is 672 rounds at 900 s, 2016 at 300 s. |
+| `proberNodeIdleRounds` | 50 | records of the prober | 2 to 100000 | `proberRecordHeight` | The time must have passed in the prober's own work too. It decides after a silence: a prober that returns after weeks needs 50 records (12.5 hours at 900 s, 4 at 300 s) before anything goes. More than the 45 records that a first round with a full list of new nodes can take. Not 1, or the first record after a silence would delete. |
 
 The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, raising `nameCommitMaxAge` to 1,000,000 from some height X while an older ownership ended with the old grace of 10,081 blocks would allow that: a registration lasts at least 525,600 + grace blocks, which is less than a 1,000,000-block window, so the answer could be wrong. Such a schedule is refused at start.
 

@@ -42,22 +42,30 @@ fn record(a: &Account, list: &[String], numbered: &[u8], new: &[(String, u8)], s
 fn probe(a: &Account, node: &str, work: &str, good: bool, seq: i64) -> Value {
     a.signed(vec![("tur", json!("deneme")), ("gon", json!(a.address)), ("dugum", json!(node)), ("is", json!(work)), ("basari", json!(good)), ("sira", json!(seq))])
 }
-/// the list of one prober, kept as PROTOCOL.md says
+/// the list of one prober, kept as PROTOCOL.md says: (node, height and number of the last record with a result for it)
 #[derive(Default, Clone)]
-struct List(Vec<(String, i64)>);
+struct List { nodes: Vec<(String, i64, i64)>, first: i64, records: i64, clean: bool }
+/// whose columns of this prober go with a record: the nodes that left the list, and once everything that never was in it
+#[derive(Default)]
+struct Gone { left: Vec<String>, rest: Option<BTreeSet<String>> }
 impl List {
-    fn names(&self) -> Vec<String> { self.0.iter().map(|x| x.0.clone()).collect() }
-    /// at a height that is a multiple of `idle`, before the records of the block; the number of nodes that left
-    fn sweep(&mut self, height: i64, idle: i64) -> usize { let n = self.0.len(); if height % idle == 0 { self.0.retain(|x| x.1 > height - idle); } n - self.0.len() }
-    /// a round as a record: (bytes by number, new nodes). The list is then the one after it
-    fn round(&mut self, results: &BTreeMap<String, [Option<bool>; 4]>, height: i64) -> (Vec<u8>, Vec<(String, u8)>) {
-        let mut numbered: Vec<u8> = self.0.iter().map(|(n, _)| results.get(n).map_or(0, |r| byte(*r))).collect();
+    fn names(&self) -> Vec<String> { self.nodes.iter().map(|x| x.0.clone()).collect() }
+    /// a round as a record at `height`: (bytes by number, new nodes, what is deleted). The list is then the one after it
+    fn round(&mut self, results: &BTreeMap<String, [Option<bool>; 4]>, height: i64, idle: i64, need: i64) -> (Vec<u8>, Vec<(String, u8)>, Gone) {
+        self.records += 1;
+        if self.records == 1 { self.first = height; }
+        let mut numbered: Vec<u8> = self.nodes.iter().map(|(n, _, _)| results.get(n).map_or(0, |r| byte(*r))).collect();
         while numbered.last() == Some(&0) { numbered.pop(); }
-        for (i, b) in numbered.iter().enumerate() { if *b != 0 { self.0[i].1 = height; } }
+        for (i, b) in numbered.iter().enumerate() { if *b != 0 { (self.nodes[i].1, self.nodes[i].2) = (height, self.records); } }
         let known: BTreeSet<String> = self.names().into_iter().collect();
         let new: Vec<(String, u8)> = results.iter().filter(|(n, r)| !known.contains(*n) && byte(**r) != 0).map(|(n, r)| (n.clone(), byte(*r))).collect();
-        self.0.extend(new.iter().map(|(n, _)| (n.clone(), height)));
-        (numbered, new)
+        self.nodes.extend(new.iter().map(|(n, _)| (n.clone(), height, self.records)));
+        let records = self.records;
+        let old = |h: i64, n: i64| height - h >= idle && records - n >= need;
+        let mut gone = Gone::default();
+        self.nodes.retain(|x| { if old(x.1, x.2) { gone.left.push(x.0.clone()); } !old(x.1, x.2) });
+        if !self.clean && old(self.first, 1) { self.clean = true; gone.rest = Some(self.names().into_iter().collect()); }
+        (numbered, new, gone)
     }
 }
 fn rules(probers: &[&Account]) -> Value { json!({ "feeHeight": 1, "scoreHeight": 1, "proberSetHeight": 1, "proberRecordHeight": 10, "probers": probers.iter().map(|p| p.address.clone()).collect::<Vec<_>>() }) }
@@ -239,31 +247,187 @@ fn the_size_and_the_length_of_the_list_are_limited() {
     assert!(size(&full) < LIMIT);
     assert_eq!(apply_tx(&mut d, &full, &c), None);
 }
+// ---------------------------------------------------------------- nodes a prober has given up
+/// a chain with short limits for giving up a node, and probers that write whole rounds
+struct Net { z: Chain, idle: i64, need: i64, p: Vec<(Account, List, i64)> }
+impl Net {
+    /// records from block `from` on
+    fn new(probers: usize, from: i64, idle: i64, need: i64, schedule: Value) -> Net {
+        let p: Vec<(Account, List, i64)> = (1..=probers).map(|i| (acct(i as u8), List::default(), 0)).collect();
+        let z = chain(json!({ "feeHeight": 1, "scoreHeight": 1, "proberSetHeight": 1, "proberRecordHeight": from, "probers": p.iter().map(|x| x.0.address.clone()).collect::<Vec<_>>(), "proberSchedule": schedule,
+            "params": [{ "height": 0, "values": { "proberNodeIdle": idle, "proberNodeIdleRounds": need } }] }));
+        Net { z, idle, need, p }
+    }
+    fn height(&self) -> i64 { self.z.height_[&self.z.tip] }
+    /// the record of prober `i` for the next block: a `mesaj` result for each node
+    fn record(&mut self, i: usize, nodes: &[(&String, bool)]) -> Value {
+        let h = self.height() + 1;
+        let round = nodes.iter().map(|(n, g)| ((*n).clone(), [Some(*g), None, None, None])).collect();
+        let (a, l, seq) = &mut self.p[i];
+        let before = l.names();
+        let (numbered, new, _) = l.round(&round, h, self.idle, self.need);
+        *seq += 1;
+        record(a, &before, &numbered, &new, *seq - 1)
+    }
+    /// the next block: for each (prober, nodes) a record
+    fn block(&mut self, rounds: &[(usize, &[(&String, bool)])]) {
+        let txs = rounds.iter().map(|(i, n)| self.record(*i, n)).collect();
+        let h = self.height() + 1;
+        mine(&mut self.z, txs).unwrap_or_else(|e| panic!("block {}: {}", h, e));
+    }
+    fn column(&self, i: usize, n: &str) -> Option<f64> { self.z.state().prober_score.get("mesaj").and_then(|m| m.get(n)).and_then(|c| c.get(&self.p[i].0.address)).copied() }
+    fn score(&self, n: &str) -> Option<f64> { jj_core::chain::scores(self.z.state(), &self.z.config, "mesaj").get(n).copied() }
+    fn member(&self, n: &str) -> bool { jj_core::finality::candidates(self.z.state(), &self.z.config).contains(n) }
+    /// is it paid in the next block
+    fn paid(&self, n: &str) -> bool { payouts_sorted(self.z.state(), &self.z.config, self.height() + 1, &acct(99).address, 0).iter().any(|x| x.0 == n) }
+    fn listed(&mut self, i: usize, n: &str) -> bool { let a = self.p[i].0.address.clone(); self.z.probe_view(&a).nodes.iter().any(|x| x == n) }
+}
 #[test]
-fn a_node_that_its_prober_stops_testing_loses_its_number_and_keeps_its_score() {
-    let (p, q, n) = (acct(1), acct(2), sorted_nodes(2));
-    let mut z = chain(json!({ "feeHeight": 1, "scoreHeight": 1, "proberSetHeight": 1, "proberRecordHeight": 1, "probers": [p.address, q.address], "params": [{ "height": 0, "values": { "proberNodeIdle": 4 } }],
-        "proberSchedule": [{ "height": 13, "probers": [q.address] }, { "height": 14, "probers": [p.address, q.address] }] }));
-    let both = vec![(n[0].clone(), 0x80), (n[1].clone(), 0x80)];
-    mine(&mut z, vec![]).unwrap();
-    mine(&mut z, vec![record(&p, &[], &[], &both, 0), record(&q, &[], &[], &both, 0)]).unwrap();             // height 2
-    mine(&mut z, vec![record(&p, &n, &[0, 0x80], &[], 1)]).unwrap();                                           // 3: p tests only the second
-    mine(&mut z, vec![record(&p, &n, &[0, 0x80], &[], 2)]).unwrap();                                           // 4: a sweep, but nothing is that old yet
-    for _ in 5..=7 { mine(&mut z, vec![]).unwrap(); }
-    let names = |z: &Chain| bits(z.state()).into_iter().map(|x| (x.0, x.1, x.2)).collect::<Vec<_>>();
-    let before = names(&z);
-    // 8: everything last tested at 4 or before leaves
-    assert_eq!(mine(&mut z, vec![record(&p, &n, &[0, 0x80], &[], 3)]), Err("tx-probe-list"), "signed for the list before the sweep");
-    mine(&mut z, vec![record(&p, &[], &[], &both, 3)]).unwrap();
-    assert_eq!(names(&z), before, "no column went or came");
-    let score = |z: &Chain, who: &Account| f64::from_bits(bits(z.state()).iter().find(|x| x.1 == n[0] && x.2 == who.address).unwrap().3);
-    assert_eq!((score(&z, &p), score(&z, &q)), ((0.5 * 0.9 + 0.1) * 0.9 + 0.1, 0.5 * 0.9 + 0.1), "the new number goes on with the old score");
-    for _ in 9..=11 { mine(&mut z, vec![]).unwrap(); }
-    mine(&mut z, vec![record(&p, &[], &[], &both[..1], 4)]).unwrap();                                          // 12: swept again
-    // 13: p is out; 14: back, with an empty list
-    mine(&mut z, vec![]).unwrap();
-    assert_eq!(mine(&mut z, vec![record(&p, &n[..1], &[0x80], &[], 5)]), Err("tx-probe-list"));
-    assert_eq!(mine(&mut z, vec![record(&p, &[], &[], &both[..1], 5)]), Ok(()));
+fn an_abandoned_node_loses_score_membership_and_reward_and_leaves_the_state() {
+    let (x, y, bad) = (node(1), node(2), node(3));
+    let (with, without) = ([(&x, true), (&y, true), (&bad, false)], [(&y, true)]);
+    let mut t = Net::new(3, 1, 10, 3, json!([]));
+    for _ in 1..=8 { t.block(&[(0, &with), (1, &with), (2, &with)]); }
+    assert!(t.member(&x) && t.paid(&x) && !t.member(&bad) && t.score(&bad).unwrap() < 0.3);
+    // the last result for x: block 8 of the first prober, 9 of the second, 10 of the third
+    t.block(&[(0, &without), (1, &with), (2, &with)]);
+    t.block(&[(0, &without), (1, &without), (2, &with)]);
+    for _ in 11..=17 { t.block(&[(0, &without), (1, &without), (2, &without)]); assert!(t.column(0, &x).is_some() && t.member(&x)); }
+    let last = t.column(2, &x).unwrap();
+    t.block(&[(0, &without), (1, &without), (2, &without)]);                              // 18
+    assert_eq!((t.column(0, &x), t.listed(0, &x), t.listed(1, &x)), (None, false, true));
+    assert!(t.member(&x) && t.paid(&x) && t.score(&x).unwrap() > 0.6, "one column missing: it counts as 0.5, the two others decide");
+    t.block(&[(0, &without), (1, &without), (2, &without)]);                              // 19
+    assert_eq!((t.score(&x), t.column(2, &x)), (Some(0.5), Some(last)), "two of three missing");
+    assert!(!t.member(&x) && !t.paid(&x));
+    assert!(t.score(&bad).unwrap() <= 0.5 && !t.member(&bad), "a low score rises to the start value at most, which is no membership");
+    t.block(&[(0, &without), (1, &without), (2, &without)]);                              // 20
+    let d = t.z.state();
+    assert!(d.prober_score.values().all(|m| !m.contains_key(&x) && !m.contains_key(&bad)) && d.probe_lists.values().all(|l| l.nodes.len() == 1), "nothing of it is left");
+    assert!(t.score(&x).is_none() && t.member(&y));
+    // tested again it starts as a node nobody knows
+    t.block(&[(0, &with)]);
+    assert_eq!(t.column(0, &x), Some(0.5 * 0.9 + 0.1));
+}
+#[test]
+fn a_prober_that_is_silent_deletes_nothing_and_neither_do_its_first_records_after_it() {
+    let (x, y, w) = (node(1), node(2), node(3));
+    let all = [(&x, true), (&y, true), (&w, true)];
+    let mut t = Net::new(3, 1, 10, 3, json!([]));
+    for _ in 1..=8 { t.block(&[(0, &all), (1, &all), (2, &all)]); }
+    // two of three fall silent, and the third gives x up: far longer than any limit
+    let frozen = (t.column(1, &x), t.column(2, &x), t.column(1, &w), t.column(2, &w));
+    for _ in 9..=60 { t.block(&[(0, &[(&y, true)])]); }
+    assert_eq!((t.column(1, &x), t.column(2, &x), t.column(1, &w), t.column(2, &w)), frozen);
+    assert!(t.column(0, &x).is_none() && t.member(&x) && t.paid(&x) && t.member(&w) && t.paid(&w), "two silent probers push nobody out");
+    // the second one is back; it tests x at once, w not yet
+    let (one, score) = ([(&x, true), (&y, true)], frozen.0.unwrap());
+    t.block(&[(1, &one)]);
+    assert_eq!(t.column(1, &x), Some(score * 0.9 + 0.1), "x goes on from its old score");
+    assert_eq!(t.column(1, &w), frozen.2);
+    for _ in 0..30 { t.block(&[]); }
+    t.block(&[(1, &one)]);
+    assert_eq!((t.column(1, &w), t.listed(1, &w)), (frozen.2, true), "its second record, any time later");
+    t.block(&[(1, &one)]);
+    assert_eq!((t.column(1, &w), t.listed(1, &w)), (None, false), "its third");
+    assert!(t.column(1, &x).is_some() && t.member(&x) && t.column(2, &w) == frozen.3);
+    // the other way round: many records in a short time do not delete either
+    let mut t = Net::new(1, 1, 10, 3, json!([]));
+    t.block(&[(0, &all)]);
+    for _ in 2..=10 { t.block(&[(0, &[(&y, true)])]); assert!(t.column(0, &x).is_some()); }
+    t.block(&[(0, &[(&y, true)])]);
+    assert!(t.column(0, &x).is_none(), "block 11 = 1 + proberNodeIdle");
+}
+#[test]
+fn columns_from_before_the_records_or_from_joining_go_the_same_way() {
+    let (x, y) = (node(1), node(2));
+    // records from block 10; the third prober joins at 14 with copies of the scores. Limits: 6 blocks, 3 records
+    let who = |l: &[u8]| l.iter().map(|i| acct(*i).address).collect::<Vec<_>>();
+    let mut t = Net::new(3, 10, 6, 3, json!([{ "height": 1, "probers": who(&[1, 2]) }, { "height": 14, "probers": who(&[1, 2, 3]) }]));
+    for i in 0..2 { let a = &t.p[i].0; let txs = vec![probe(a, &x, "mesaj", true, 0), probe(a, &x, "site", true, 1), probe(a, &y, "mesaj", true, 2)]; mine(&mut t.z, txs).unwrap(); t.p[i].2 = 3; }
+    for _ in 3..=9 { t.block(&[]); }
+    for i in 0..2 { assert!(t.column(i, &x).is_some(), "below the height nothing is ever deleted"); }
+    let only = [(&y, true)];
+    for _ in 10..=11 { t.block(&[]); }
+    t.block(&[(0, &only)]);                                                                  // 12: the first record of the first prober
+    for h in 13..=17 { t.block(&[(0, &only)]); assert!(t.column(0, &x).is_some(), "block {}", h); }
+    let copy = t.column(2, &x);
+    assert!(copy.is_some() && copy == t.column(1, &x), "the third one has joined");
+    t.block(&[(0, &only)]);                                                                  // 18 = 12 + 6
+    assert!(t.column(0, &x).is_none() && t.column(0, &y).is_some());
+    assert!(!t.z.state().prober_score["site"][&x].contains_key(&t.p[0].0.address), "all kinds");
+    assert!(t.column(1, &x).is_some() && t.column(2, &x) == copy, "they have written nothing");
+    t.block(&[(2, &only)]);                                                                  // 19: the first record of the third
+    for _ in 20..=40 { t.block(&[]); }
+    t.block(&[(2, &only)]); t.block(&[(2, &only)]);
+    assert_eq!(t.column(2, &x), copy);
+    t.block(&[(2, &only)]);
+    assert!(t.column(2, &x).is_none() && t.column(1, &x).is_some());
+    // a node from before that is tested in time is an ordinary one
+    let mut t = Net::new(1, 3, 6, 3, json!([]));
+    let a = acct(1);
+    mine(&mut t.z, vec![probe(&a, &x, "mesaj", true, 0), probe(&a, &y, "mesaj", true, 1)]).unwrap();
+    t.p[0].2 = 2;
+    t.block(&[]);
+    t.block(&[(0, &only)]);                                                                  // 3
+    t.block(&[(0, &[(&x, true), (&y, true)])]);                                              // 4
+    for _ in 5..=9 { t.block(&[(0, &only)]); }
+    assert_eq!(t.column(0, &x), Some((0.5 * 0.9 + 0.1) * 0.9 + 0.1), "9 = 3 + 6, but its own last result is from 4");
+    t.block(&[(0, &only)]);
+    assert!(t.column(0, &x).is_none());
+}
+#[test]
+fn a_deletion_is_the_same_on_every_path() {
+    let (x, y) = (node(1), node(2));
+    let mut t = Net::new(1, 1, 5, 2, json!([]));
+    t.block(&[(0, &[(&x, true), (&y, true)])]);
+    for _ in 2..=5 { t.block(&[(0, &[(&y, true)])]); }
+    let (fork, before) = (t.z.tip.clone(), bits(t.z.state()));
+    t.block(&[(0, &[(&y, true)])]);
+    let (deleted, after) = (t.z.tip.clone(), bits(t.z.state()));
+    assert!(before.iter().any(|b| b.1 == x) && !after.iter().any(|b| b.1 == x));
+    // a longer branch without that record: x is back, and the waiting record deletes it there too
+    let on = |z: &mut Chain, parent: &str, txs: Vec<Value>| { let b = block_on(z, parent, &acct(98).address, txs); z.add_block(&b, i64::MAX).unwrap(); b["hash"].as_str().unwrap().to_string() };
+    let one = on(&mut t.z, &fork, vec![]);
+    let two = on(&mut t.z, &one, vec![]);
+    assert_eq!((&t.z.tip, bits(t.z.state())), (&two, before));
+    assert!(t.listed(0, &x) == false, "the view is for the next block, with the record that waits");
+    let waiting = t.z.pending.clone();
+    assert_eq!(waiting.len(), 1);
+    let three = on(&mut t.z, &two, waiting);
+    assert_eq!((&t.z.tip, bits(t.z.state())), (&three, after.clone()));
+    // and back to the first branch
+    let mut tip = deleted;
+    for _ in 0..3 { tip = on(&mut t.z, &tip, vec![]); }
+    assert_eq!((&t.z.tip, bits(t.z.state())), (&tip, after));
+    // a start reads the file, branches and all, in the order the blocks came; another node has only the main chain
+    let mut file: Vec<(i64, String)> = t.z.blocks.values().map(|b| (b.height_field, b.value.to_string())).collect();
+    file.sort();
+    let main: Vec<String> = t.z.path_(&t.z.tip).iter().rev().map(|h| t.z.blocks[h].value.to_string()).collect();
+    for lines in [file.into_iter().map(|x| x.1).collect::<Vec<_>>(), main] {
+        let mut z = Chain::new_(t.z.config.clone());
+        for l in &lines { z.add_block(&serde_json::from_str(l).unwrap(), i64::MAX).unwrap(); }
+        assert_eq!((&z.tip, bits(z.state()), &z.state().probe_lists), (&t.z.tip, bits(t.z.state()), &t.z.state().probe_lists));
+    }
+}
+#[test]
+fn a_prober_that_comes_back_into_the_rules_starts_with_an_empty_list() {
+    let (x, who) = (node(1), |l: &[u8]| l.iter().map(|i| acct(*i).address).collect::<Vec<_>>());
+    let mut t = Net::new(2, 1, 100, 2, json!([{ "height": 3, "probers": who(&[2]) }, { "height": 4, "probers": who(&[1, 2]) }]));
+    t.block(&[(0, &[(&x, true)]), (1, &[(&x, true)])]);
+    for _ in 2..=3 { t.block(&[]); }
+    let p = acct(1);
+    assert_eq!(mine(&mut t.z, vec![record(&p, &[x.clone()], &[0x80], &[], 1)]), Err("tx-probe-list"));
+    assert_eq!(mine(&mut t.z, vec![record(&p, &[], &[], &[(x.clone(), 0x80)], 1)]), Ok(()));
+    assert_eq!(t.column(0, &x), Some((0.5 * 0.9 + 0.1) * 0.9 + 0.1), "from the effective score it got when it joined");
+}
+#[test]
+fn the_limits_for_giving_up_a_node() {
+    let c = Config::from_rules(&json!({}), 1);
+    assert_eq!((c.param("proberNodeIdle", 1), c.param("proberNodeIdleRounds", 1)), (10_080, 50));
+    for (v, ok) in [(1, false), (2, true), (100_000, true), (100_001, false)] { assert_eq!(Config::from_rules(&json!({ "params": [{ "height": 1, "values": { "proberNodeIdleRounds": v } }] }), 1).check_params().is_ok(), ok, "{}", v); }
+    // with any list length the first round, all nodes new, fits into fewer records than that
+    for max in [1i64, 100, 5000, 20_000] { assert!((90 * max) / (2 * max + 2000 - 450) + 1 < 50); }
 }
 
 // ---------------------------------------------------------------- the same scores, bit for bit
@@ -274,11 +438,31 @@ impl Rng {
     fn chance(&mut self, percent: u64) -> bool { self.next() % 100 < percent }
     fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
 }
+/// The same columns computed a second time from the text of PROTOCOL.md, for the histories in which nodes are given up
+#[derive(Default)]
+struct Model(BTreeMap<(String, String, String), f64>);
+impl Model {
+    fn median(&self, probers: &[String]) -> BTreeMap<(String, String), f64> {
+        let nodes: BTreeSet<(String, String)> = self.0.keys().filter(|k| probers.contains(&k.2)).map(|k| (k.0.clone(), k.1.clone())).collect();
+        nodes.into_iter().map(|k| {
+            let mut v: Vec<f64> = probers.iter().map(|q| self.0.get(&(k.0.clone(), k.1.clone(), q.clone())).copied().unwrap_or(0.5)).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (k, v[(v.len() - 1) / 2])
+        }).collect()
+    }
+    fn bits(&self) -> Vec<(String, String, String, u64)> { self.0.iter().map(|(k, p)| (k.0.clone(), k.1.clone(), k.2.clone(), p.to_bits())).collect() }
+}
+/// With the default limits no node is given up in these 160 blocks: the records and the single results give the same bits all the way. That
+/// is the whole claim. From the first deletion on the scores differ on purpose; the next test looks at that.
 #[test]
-fn the_same_random_history_gives_the_same_bits_in_both_forms() {
+fn the_same_random_history_gives_the_same_bits_in_both_forms() { assert_eq!(history(10_080, 50), 0); }
+/// With short limits the bits are those of single results up to the first block in which a node is given up, and after it those of the model
+#[test]
+fn until_a_node_is_given_up_and_then_the_bits_of_the_rule() { assert!(history(12, 4) > 40); }
+/// returns the number of deletions
+fn history(idle: i64, need: i64) -> usize {
     const BLOCKS: i64 = 160;
-    const IDLE: i64 = 12;
-    let (mut records, mut results, mut swept) = (0, 0, 0);
+    let (mut records, mut results, mut deleted, mut after) = (0, 0, 0, 0);
     for seed in 1..=4u64 {
         let mut r = Rng(0x5eed_0b17 + seed * 7919);
         let probers: Vec<Account> = (1..=5).map(acct).collect();
@@ -286,18 +470,25 @@ fn the_same_random_history_gives_the_same_bits_in_both_forms() {
         let nodes: Vec<String> = (0..14).map(|i| node(seed as usize * 100 + i)).collect();
         // the set shrinks to an even number and to one, grows, and takes somebody back
         let schedule: Vec<(i64, Vec<usize>)> = vec![(0, vec![0, 1, 2]), (30, vec![0, 1]), (45, vec![0, 1, 3, 4]), (70, vec![1, 2, 3, 4, 0]), (100, vec![4]), (110, vec![4, 0, 2])];
-        let base = json!({ "feeHeight": 1, "scoreHeight": 3, "proberSetHeight": 5, "probers": set(&schedule[0].1), "params": [{ "height": 0, "values": { "proberNodeIdle": IDLE } }],
+        let base = json!({ "feeHeight": 1, "scoreHeight": 3, "proberSetHeight": 5, "probers": set(&schedule[0].1), "params": [{ "height": 0, "values": { "proberNodeIdle": idle, "proberNodeIdleRounds": need } }],
             "proberSchedule": schedule[1..].iter().map(|(h, l)| json!({ "height": h, "probers": set(l) })).collect::<Vec<_>>() });
         let mut with_key = base.clone();
         with_key["proberRecordHeight"] = json!(20);
         // single records in the defined order; single records of each round in a random order; compact records
         let (mut single, mut mixed, mut compact) = (chain(base.clone()), chain(base), chain(with_key));
         let (mut lists, mut old_seq, mut new_seq) = (vec![List::default(); 5], [0i64; 5], [0i64; 5]);
+        let (mut model, mut same) = (Model::default(), true);
         // a node is alive for a time; dead, every test of it fails
         let life: Vec<(i64, i64)> = nodes.iter().map(|_| (r.below(60) as i64, 60 + r.below(120) as i64)).collect();
         for h in 1..=BLOCKS {
             let allowed = &schedule.iter().rev().find(|(x, _)| *x <= h).unwrap().1;
-            for (i, l) in lists.iter_mut().enumerate() { if h >= 20 { swept += l.sweep(h, IDLE); } if !allowed.contains(&i) { *l = List::default(); } }
+            for (i, l) in lists.iter_mut().enumerate() { if !allowed.contains(&i) { *l = List::default(); } }
+            if h == 20 { model.0 = bits(compact.state()).into_iter().map(|x| ((x.0, x.1, x.2), f64::from_bits(x.3))).collect(); }
+            if h > 20 {
+                let before = set(&schedule.iter().rev().find(|(x, _)| *x < h).unwrap().1);
+                let m = model.median(&before);
+                for q in set(allowed).iter().filter(|q| !before.contains(q)) { for (k, p) in &m { model.0.insert((k.0.clone(), k.1.clone(), q.clone()), *p); } }
+            }
             let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
             for &q in allowed {
                 if !r.chance(if (120..140).contains(&h) { 5 } else { 70 }) { continue; }                          // a gap: hardly any round for 20 blocks
@@ -322,7 +513,11 @@ fn the_same_random_history_gives_the_same_bits_in_both_forms() {
                 b.extend(sign(&shuffled));
                 if h >= 20 {
                     let before = lists[q].names();
-                    let (numbered, new) = lists[q].round(&round, h);
+                    let (numbered, new, gone) = lists[q].round(&round, h, idle, need);
+                    for (n, k, g) in &flat { let x = model.0.entry((k.to_string(), n.clone(), p.address.clone())).or_insert(0.5); *x = *x * 0.9 + if *g { 0.1 } else { 0.0 }; }
+                    let size = model.0.len();
+                    model.0.retain(|k, _| k.2 != p.address || !(gone.left.contains(&k.1) || gone.rest.as_ref().map_or(false, |l| !l.contains(&k.1))));
+                    if model.0.len() < size { deleted += 1; same = false; }
                     c.push(record(p, &before, &numbered, &new, new_seq[q]));
                     new_seq[q] += 1;
                     records += 1;
@@ -330,19 +525,27 @@ fn the_same_random_history_gives_the_same_bits_in_both_forms() {
                 old_seq[q] += flat.len() as i64;
                 results += flat.len();
             }
+            if h >= 20 { let now = set(allowed); model.0.retain(|k, _| now.contains(&k.2)); }
             mine(&mut single, a).unwrap();
             mine(&mut mixed, b).unwrap();
             mine(&mut compact, c).unwrap_or_else(|e| panic!("seed {} height {}: {}", seed, h, e));
             for (what, other) in [("shuffled", &mixed), ("compact", &compact)] {
+                if what == "compact" && !same { continue; }
                 assert_eq!(bits(single.state()), bits(other.state()), "{} columns, seed {} height {}", what, seed, h);
                 assert_eq!(median_bits(&single), median_bits(other), "{} medians, seed {} height {}", what, seed, h);
                 assert_eq!(single.blocks[&single.tip].value["odeme"], other.blocks[&other.tip].value["odeme"], "{} payouts, seed {} height {}", what, seed, h);
             }
+            if h >= 20 {
+                assert_eq!(bits(compact.state()), model.bits(), "model columns, seed {} height {}", seed, h);
+                assert_eq!(median_bits(&compact), model.median(&set(allowed)).into_iter().map(|(k, p)| (k.0, k.1, p.to_bits())).collect::<Vec<_>>(), "model medians, seed {} height {}", seed, h);
+            }
+            if !same { after += 1; }
             if h > 60 { assert!(median_bits(&single).len() > 20); }
         }
     }
-    println!("{} records, {} results, {} numbers given back", records, results, swept);
-    assert!(records > 900 && results > 20_000 && swept > 100, "{} records, {} results, {} numbers given back", records, results, swept);
+    println!("{} records, {} results, {} records that deleted something, {} blocks after the first one", records, results, deleted, after);
+    assert!(records > 900 && results > 20_000);
+    deleted
 }
 /// Where the order of single records inside a block does matter: two results of one prober for the same node and kind. One record cannot
 /// hold two, and a block cannot hold two records of one prober, so the question does not exist in the new form.
@@ -436,7 +639,7 @@ fn what_a_record_costs() {
         for m in KINDS { for x in &names { d.prober_score.entry(m.into()).or_default().entry(x.clone()).or_default().extend((1..=3).map(|q| (acct(q).address, 0.9))); } }
         let mut one = d.clone();
         d.height = 10;
-        let list = jj_core::probes::ProbeList { last: 9, nodes: std::sync::Arc::new(names.iter().map(|x| (x.as_str().into(), 9)).collect()) };
+        let list = jj_core::probes::ProbeList { first: 9, last: 9, records: 1, only: false, nodes: std::sync::Arc::new(names.iter().map(|x| jj_core::probes::Seen { node: x.as_str().into(), height: 9, record: 1 }).collect()) };
         d.probe_lists.insert(p.address.clone(), list);
         let t = p.signed(fields(&p, &names, &vec![0xaa; n], &[], seq, Some(net)));
         let bytes = t.to_string().len();
@@ -449,6 +652,13 @@ fn what_a_record_costs() {
         // one byte more: the comma between transactions
         let (day_old, day_new) = (3 * 96 * 4 * n * (single.to_string().len() + 1), 3 * 96 * (bytes + 1));
         println!("{:5} nodes: record {:6} bytes, a day {:>9} -> {:>8} bytes ({:.1} % less); a round of one prober {:?} -> {:?}", n, bytes, day_old, day_new, 100.0 - 100.0 * day_new as f64 / day_old as f64, old, compact);
+        // the dearest record: it deletes all nodes but one, and looks for those that never were in the list
+        let t = p.signed(fields(&p, &names, &[0x80], &[], seq + 1, Some(net)));
+        (d.height, d.probe_lists.get_mut(&p.address).unwrap().records) = (20_000, 100);
+        let t0 = Instant::now();
+        assert_eq!(apply_tx(&mut d, &t, &c), None);
+        println!("            a record that gives up {} nodes: {:?}", n - 1, t0.elapsed());
+        assert_eq!(d.probe_lists[&p.address].nodes.len(), 1);
         assert!(bytes < 420 + 2 * n && bytes as i64 <= jj_core::probes::size_limit(5000));
     }
 }

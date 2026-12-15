@@ -28,8 +28,8 @@ fn setup() -> &'static Setup {
         let strict = Config { fee_height: Some(1), ..plain.clone() };
         let compact = Config { score_height: Some(1), prober_set_height: Some(1), prober_record_height: Some(1), ..strict.clone() };
         // the prober has two nodes in its list
-        let list = |h: i64| vec![(a[0].address.as_str().into(), h), (a[1].address.as_str().into(), h)];
-        base.probe_lists.insert(a[3].address.clone(), probes::ProbeList { last: 9, nodes: std::sync::Arc::new(list(9)) });
+        let list = a[..2].iter().map(|x| probes::Seen { node: x.address.as_str().into(), height: 9, record: 1 }).collect();
+        base.probe_lists.insert(a[3].address.clone(), probes::ProbeList { first: 9, last: 9, records: 1, only: false, nodes: std::sync::Arc::new(list) });
         let record = a[3].signed(vec![("tur", json!(probes::KIND)), ("gon", json!(a[3].address)), ("liste", json!(base.probe_lists[&a[3].address].digest())), ("sonuc", json!("8061")), ("yeni", json!(format!("{}80", a[2].address))), ("sira", json!(0))]);
         let txs = vec![
             transfer_tx_(&a[0], &a[1].address, 5 * UNIT, MIN_FEE, 0, None),
@@ -58,7 +58,7 @@ fuzz_target!(|data: &[u8]| {
             let r = probes::parse(m.as_object().unwrap(), false, probes::size_limit(5000)).expect("applied, so it has the form");
             let again = format!("{}|{}", hex::encode(&r.numbered), r.new.iter().map(|(n, b)| format!("{}{:02x}", n, b)).collect::<String>());
             assert_eq!(again, format!("{}|{}", m["sonuc"].as_str().unwrap(), m["yeni"].as_str().unwrap()), "two spellings of one record");
-            let names: std::collections::HashSet<_> = d.probe_lists[&s.prober.address].nodes.iter().map(|x| x.0.clone()).collect();
+            let names: std::collections::HashSet<_> = d.probe_lists[&s.prober.address].nodes.iter().map(|x| x.node.clone()).collect();
             assert_eq!(names.len(), 2 + r.new.len());
             assert!(d.prober_score.values().flat_map(|w| w.values()).flat_map(|c| c.values()).all(|p| (0.0..=1.0).contains(p)));
             assert_eq!(apply_tx(&mut d, &m, cfg), Some("seq"));

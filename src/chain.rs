@@ -85,10 +85,11 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     ("bondGraceEpochs", 2, 0, 1000),
     ("bondGraceMax", 8, 0, 1000),
     // Compact prober records (`probes` module; read only from proberRecordHeight on). proberNodesMax: nodes a prober can have numbers
-    // for; a record may have 2 bytes for each and probes::ROOM more. proberNodeIdle: at every height that is a multiple of it, a
-    // prober's nodes without a result of that prober for that many blocks give their number back (their scores stay).
+    // for; a record may have 2 bytes for each and probes::ROOM more. proberNodeIdle, proberNodeIdleRounds: a
+    // prober's scores for a node are deleted once it has had no result of that prober for that many blocks and that many of its records.
     ("proberNodesMax", 5000, 1, 20_000),
     ("proberNodeIdle", 10_080, 1, 1_000_000),
+    ("proberNodeIdleRounds", 50, 2, 100_000),
 ];
 const SAFE: f64 = 9_007_199_254_740_991.0;
 const SPKI: &str = "302a300506032b6570032100";
@@ -621,12 +622,7 @@ pub fn all_scores(d: &State, config: &Config) -> BTreeMap<String, BTreeMap<Strin
 /// only its own column through its own reports. (A prober that leaves is dropped from the count and pruned by `end_block`.)
 /// The first block from `proberSetHeight` on is the same rule with every allowed prober joining: the effective score of the
 /// previous height is the old single score, which then leaves `score` (only its work-kind keys stay).
-/// From `proberRecordHeight` on, at heights that are a multiple of proberNodeIdle, nodes a prober has not tested for that long leave its list.
 pub fn begin_block(d: &mut State, config: &Config) {
-    if probe_records(config, d.height) {
-        let idle = config.param("proberNodeIdle", d.height);
-        if d.height % idle == 0 { for l in d.probe_lists.values_mut() { l.drop_idle(d.height - idle); } }
-    }
     if !prober_columns(config, d.height) { return; }
     let now = prober_set(config, d.height);
     if !prober_columns(config, d.height - 1) {
@@ -654,8 +650,9 @@ pub fn begin_block(d: &mut State, config: &Config) {
 }
 /// End of a block (from `proberSetHeight` on): pruning. Columns of probers not allowed at this height are removed, and a node left
 /// without columns is removed. Both are invisible to `scores` at this height (it ignores such columns and such nodes); they keep the
-/// state from growing with every prober that ever existed (a prober that rejoins gets a fresh column from `begin_block`). Nodes are not pruned otherwise: the chain has no notion of a node leaving, and before `proberSetHeight` every probed
-/// node stays in the state too; growth is (nodes probed) x (work kinds) x (allowed probers), and only allowed probers add entries.
+/// state from growing with every prober that ever existed (a prober that rejoins gets a fresh column from `begin_block`). Nodes are not pruned here otherwise: before `proberRecordHeight` every probed
+/// node stays in the state; growth is (nodes probed) x (work kinds) x (allowed probers), and only allowed probers add entries. From
+/// `proberRecordHeight` on a prober's own records take out the nodes it has given up (`apply_record`).
 /// Deterministic: it depends only on the state, the height and the rules; states are cloned per block, so a reorg replays it.
 pub fn end_block(d: &mut State, config: &Config) {
     if !prober_columns(config, d.height) { return; }
@@ -801,6 +798,9 @@ fn count_result(p: &mut f64, good: bool) { *p = *p * 0.9 + if good { 0.1 } else 
 /// A compact record: the same as single results of its prober, in this order: the numbered nodes by number, then the new ones; for each
 /// node the kinds in the order of `probes::WORKS`. (Each result has a column of its own, so no other order would change a score.)
 /// The new nodes get the next numbers. Everything is checked before anything is written.
+/// Last, the nodes this prober has given up lose its scores of all kinds and their number (`ProbeList::give_up`). For `scores` it is then a
+/// prober that never reported them: the start value, or no score at all once no allowed prober has one. Only a prober's own record does
+/// this, so a silent prober deletes nothing and a block without records costs nothing.
 fn apply_record(d: &mut State, t: &Map<String, Value>, config: &Config) -> Option<&'static str> {
     let nodes_max = config.param("proberNodesMax", d.height);
     let r = match probes::parse(t, config.network.is_some(), probes::size_limit(nodes_max)) { Some(r) => r, None => return Some("format") };
@@ -810,13 +810,14 @@ fn apply_record(d: &mut State, t: &Map<String, Value>, config: &Config) -> Optio
     if r.seq != *d.seq.get(r.from).unwrap_or(&0) { return Some("seq"); }
     let mut list = d.probe_lists.get(r.from).cloned().unwrap_or_default();
     if list.last == d.height { return Some("probe-twice"); }
-    if r.numbered.len() > list.nodes.len() || list.digest() != r.list || list.nodes.iter().any(|x| r.new.binary_search_by(|n| n.0.cmp(&*x.0)).is_ok()) { return Some("probe-list"); }
+    if r.numbered.len() > list.nodes.len() || list.digest() != r.list || list.nodes.iter().any(|x| r.new.binary_search_by(|n| n.0.cmp(&*x.node)).is_ok()) { return Some("probe-list"); }
     if !r.new.is_empty() && (list.nodes.len() + r.new.len()) as i64 > nodes_max { return Some("probe-full"); }
-    let results: Vec<(Arc<str>, u8)> = r.numbered.iter().enumerate().filter(|(_, b)| **b != 0).map(|(i, b)| (list.nodes[i].0.clone(), *b)).chain(r.new.iter().map(|(n, b)| (Arc::from(*n), *b))).collect();
-    let nodes = Arc::make_mut(&mut list.nodes);
-    for (i, _) in r.numbered.iter().enumerate().filter(|(_, b)| **b != 0) { nodes[i].1 = d.height; }
-    nodes.extend(results[results.len() - r.new.len()..].iter().map(|(n, _)| (n.clone(), d.height)));
-    list.last = d.height;
+    let results: Vec<(Arc<str>, u8)> = r.numbered.iter().enumerate().filter(|(_, b)| **b != 0).map(|(i, b)| (list.nodes[i].node.clone(), *b)).chain(r.new.iter().map(|(n, b)| (Arc::from(*n), *b))).collect();
+    (list.last, list.records) = (d.height, list.records + 1);
+    if list.records == 1 { list.first = d.height; }
+    let (nodes, record) = (Arc::make_mut(&mut list.nodes), list.records);
+    for (i, _) in r.numbered.iter().enumerate().filter(|(_, b)| **b != 0) { (nodes[i].height, nodes[i].record) = (d.height, record); }
+    nodes.extend(results[results.len() - r.new.len()..].iter().map(|(n, _)| probes::Seen { node: n.clone(), height: d.height, record }));
     let first_ = start_score(config, d.height);
     for (w, work) in probes::WORKS.into_iter().enumerate() {
         for (node, good) in results.iter().filter_map(|(n, b)| probes::result(*b, w).map(|g| (n, g))) {
@@ -824,6 +825,15 @@ fn apply_record(d: &mut State, t: &Map<String, Value>, config: &Config) -> Optio
             if !columns.contains_key(&**node) { columns.insert(node.to_string(), BTreeMap::new()); }
             count_result(columns.get_mut(&**node).unwrap().entry(r.from.to_string()).or_insert(first_), good);
         }
+    }
+    let (idle, rounds) = (config.param("proberNodeIdle", d.height), config.param("proberNodeIdleRounds", d.height));
+    let (gone, rest) = (list.give_up(idle, rounds), list.give_up_the_rest(idle, rounds));
+    for m in d.prober_score.values_mut() {
+        for node in &gone { if let Some(c) = m.get_mut(&**node) { c.remove(r.from); if c.is_empty() { m.remove(&**node); } } }
+    }
+    if rest {
+        let listed: HashSet<&str> = list.nodes.iter().map(|x| &*x.node).collect();
+        for m in d.prober_score.values_mut() { m.retain(|node, c| { if !listed.contains(node.as_str()) { c.remove(r.from); } !c.is_empty() }); }
     }
     d.probe_lists.insert(r.from.to_string(), list);
     d.seq.insert(r.from.to_string(), r.seq + 1);
@@ -1672,7 +1682,7 @@ impl Chain {
             mined: self.state().seq.get(address).copied().unwrap_or(0),
             waiting: self.pending.iter().filter(|t| text(t.get("gon")) == Some(address)).count() as i64,
             nodes_max: self.config.param("proberNodesMax", d.height),
-            nodes: d.probe_lists.get(address).map(|l| l.nodes.iter().map(|x| x.0.to_string()).collect()).unwrap_or_default(),
+            nodes: d.probe_lists.get(address).map(|l| l.nodes.iter().map(|x| x.node.to_string()).collect()).unwrap_or_default(),
         }
     }
     /// Makes room when the queue is full: removes and returns the tx with the lowest fee. Only a sender's LAST tx can be removed

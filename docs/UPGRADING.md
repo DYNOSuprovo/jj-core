@@ -127,7 +127,8 @@ The order matters. Do not start a step before the one above it is confirmed.
 
 ## Activating compact prober records
 
-`proberRecordHeight` H changes how probers write their results ([`PROBERS.md`](PROBERS.md), "Compact records"). No score changes by it, and nodes keep no new files. It needs `proberSetHeight` at or
+`proberRecordHeight` H changes how probers write their results ([`PROBERS.md`](PROBERS.md), "Compact records"). The same results give the same scores as before. What changes: scores for nodes that a prober
+has not tested for a week are deleted, the first ones a week after H. Make sure before H that every prober tests every node that should stay a member. Nodes keep no new files. It needs `proberSetHeight` at or
 below H; on a chain that does not have it yet, both can get the same future height.
 
 1. **The release everywhere, with the old rules file.** Every node **and every prober machine**. An older node drops peers that announce the key only at H, but then it refuses the blocks

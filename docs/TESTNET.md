@@ -111,7 +111,7 @@ Every operator gives the others a way to be reached that does not depend on the 
 
 **New nodes of other people:** they can sync and mine without asking. To be scored, and so to become a finality member, a node needs an open port
 and must be in the list of at least two probers. Its operator sends the address; the prober operators change `PROBE_NODES` and restart the
-prober. One record of a prober has room for 5000 nodes; with more than about 125 new ones at once its first round takes several blocks.
+prober. A node that its probers no longer test loses its scores after a week ([`PROBERS.md`](PROBERS.md)). One record of a prober has room for 5000 nodes; with more than about 125 new ones at once its first round takes several blocks.
 
 ## Phase 2: finality v2
 

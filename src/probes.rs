@@ -38,16 +38,36 @@ fn lower_hex(s: &str) -> bool { s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=
 /// It is part of the state: cloned per block, so the names are shared and the list is copied only when it changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProbeList {
-    /// height of the prober's last record
-    pub last: i64,
-    /// (address, height of the last record with a result for it)
-    pub nodes: Arc<Vec<(Arc<str>, i64)>>,
+    /// heights of the prober's first and last record, and how many it has written
+    pub first: i64, pub last: i64, pub records: i64,
+    /// the prober has scores only for nodes of this list. Before that it can have others: from single results below proberRecordHeight, or
+    /// copied when it joined
+    pub only: bool,
+    pub nodes: Arc<Vec<Seen>>,
 }
+/// a node, with the height and the number (the first is 1) of the prober's last record that had a result for it
+#[derive(Clone, Debug, PartialEq)]
+pub struct Seen { pub node: Arc<str>, pub height: i64, pub record: i64 }
 impl ProbeList {
-    pub fn digest(&self) -> String { list_digest(self.nodes.iter().map(|x| &x.0)) }
-    /// takes the nodes out whose last result is from `until` or before; the others keep their order
-    pub fn drop_idle(&mut self, until: i64) {
-        if self.nodes.iter().any(|x| x.1 <= until) { Arc::make_mut(&mut self.nodes).retain(|x| x.1 > until); }
+    pub fn digest(&self) -> String { list_digest(self.nodes.iter().map(|x| &x.node)) }
+    /// Has the prober given up what it last tested in its record number `record` at `height`? Both must have passed since: `idle` blocks, and
+    /// `rounds` records of its own. The second one makes its silence, however long, count for nothing.
+    fn given_up(&self, height: i64, record: i64, idle: i64, rounds: i64) -> bool { self.last - height >= idle && self.records - record >= rounds }
+    /// Right after a record: takes the nodes out that the prober has given up and returns them; the others keep their order.
+    pub fn give_up(&mut self, idle: i64, rounds: i64) -> Vec<Arc<str>> {
+        let gone: Vec<Arc<str>> = self.nodes.iter().filter(|x| self.given_up(x.height, x.record, idle, rounds)).map(|x| x.node.clone()).collect();
+        if !gone.is_empty() {
+            let mut nodes = std::mem::take(&mut self.nodes);
+            Arc::make_mut(&mut nodes).retain(|x| !self.given_up(x.height, x.record, idle, rounds));
+            self.nodes = nodes;
+        }
+        gone
+    }
+    /// Right after a record: is it time for the scores of nodes that never came into the list? They count as tested in the first record. True once.
+    pub fn give_up_the_rest(&mut self, idle: i64, rounds: i64) -> bool {
+        let now = !self.only && self.given_up(self.first, 1, idle, rounds);
+        self.only |= now;
+        now
     }
 }
 

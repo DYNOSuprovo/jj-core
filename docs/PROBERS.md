@@ -60,9 +60,27 @@ A node costs 90 bytes more in the first record that names it. What an operator n
   the program loses those that wait.
 - **A round counts as a whole.** A miner that leaves the record out delays all its results. The single results no longer have signatures of their own; the record has.
 - **A prober numbers its own nodes,** up to 5000 (`proberNodesMax`). With more than about 125 new nodes at once the first round takes several blocks.
-- **A node that a prober no longer tests** gives its number back after one to two weeks (`proberNodeIdle`). Its scores stay as they are, as before: a node that every prober stops testing keeps
-  its last score, and its share of the rewards. Before you take a dead node off the list, let its score fall.
+- **A node that a prober no longer tests** loses that prober's scores and its number after a week (`proberNodeIdle`, 10080 blocks), if the prober has written at least 50 records since
+  (`proberNodeIdleRounds`). See below.
 - One key, one running program. Two with the same key always disturbed each other; now they also lose rounds.
+
+### Nodes that are no longer tested
+
+Below `proberRecordHeight` a score that nobody renews stays for ever, and so do a membership and a reward share that rest on it. From that height on:
+
+| What happens | Scores of the node |
+|---|---|
+| One of three probers takes it off its list | after a week that prober counts with 0.5; the two others decide, nothing changes as long as they agree |
+| Two of three take it off | after a week it is no longer a member and gets no share |
+| All take it off | after a week it has left the state. Tested again, it starts like a new node |
+| It is dead but still on the lists | failed results bring it below 0.6 within five rounds, as before. This is the fast way |
+| A prober is silent, for whatever reason | nothing is deleted: its scores stand still. Two silent probers of three push nobody out, not even a node that the third one has given up |
+| A silent prober comes back | it goes on from its old scores. Nothing is deleted before it has written 50 records, 12.5 hours at 900 s; so put back its whole `--nodes` list first |
+
+- **A restart of the program while a node is down.** The program learns a node's address when it first reaches it. If it was never reached since the start, no failure can be written: after a week its scores go.
+- A prober that joined the set or that wrote single results before the height can have scores for nodes it never tests. They go a week and 50 records after its first record.
+- Any kind of result counts as a test, and all kinds go together.
+- `--interval` above about 3 hours would make the 50 records the slower limit.
 
 ## Changing the set: `proberSchedule`
 Changes take effect from a height through the rules key `proberSchedule: [{ "height": H, "probers": [...] }]`. Choose H far enough ahead that all node operators can update their rules file before it: at least two days of blocks, and more for a planned change.

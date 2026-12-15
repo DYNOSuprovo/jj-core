@@ -389,7 +389,7 @@ fn a_changed_prober_record_applies_only_in_the_exact_form() {
     let cfg = Config { difficulty: 1, probers: vec![prober.address.clone()], fee_height: Some(1), score_height: Some(1), prober_set_height: Some(1), prober_record_height: Some(1), ..Default::default() };
     let mut base = State::empty();
     base.height = 10;
-    base.probe_lists.insert(prober.address.clone(), probes::ProbeList { last: 9, nodes: std::sync::Arc::new(vec![(n[0].as_str().into(), 9), (n[1].as_str().into(), 9)]) });
+    base.probe_lists.insert(prober.address.clone(), probes::ProbeList { first: 9, last: 9, records: 1, only: false, nodes: std::sync::Arc::new(n[..2].iter().map(|x| probes::Seen { node: x.as_str().into(), height: 9, record: 1 }).collect()) });
     let fields = |sonuc: &str, yeni: &str| vec![("tur", json!(probes::KIND)), ("gon", json!(prober.address)), ("liste", json!(base.probe_lists[&prober.address].digest())), ("sonuc", json!(sonuc)), ("yeni", json!(yeni)), ("sira", json!(0))];
     let t = prober.signed(fields("8061", &format!("{}80{}12", n[2], n[3])));
     assert_eq!(apply_tx(&mut base.clone(), &t, &cfg), None, "template must be valid");
@@ -411,7 +411,7 @@ fn a_changed_prober_record_applies_only_in_the_exact_form() {
         let x = probes::parse(m.as_object().unwrap(), false, probes::size_limit(5000)).unwrap();
         assert_eq!(m["sonuc"], json!(hex::encode(&x.numbered)));
         assert_eq!(m["yeni"], json!(x.new.iter().map(|(n, b)| format!("{}{:02x}", n, b)).collect::<String>()));
-        let names: std::collections::BTreeSet<_> = d.probe_lists[&prober.address].nodes.iter().map(|x| x.0.clone()).collect();
+        let names: std::collections::BTreeSet<_> = d.probe_lists[&prober.address].nodes.iter().map(|x| x.node.clone()).collect();
         assert_eq!(names.len(), 2 + x.new.len(), "a node twice: {}", m);
         assert!(d.prober_score.values().flat_map(|w| w.values()).flat_map(|c| c.values()).all(|p| (0.0..=1.0).contains(p)));
     }
