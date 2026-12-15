@@ -24,11 +24,13 @@ impl Target for InFile {
     fn cut(&mut self, len: u64) -> io::Result<()> { if self.len()? == len { return Ok(()); } OpenOptions::new().write(true).open(&self.0)?.set_len(len) }
 }
 
-/// a target that also keeps what was really appended, in order (the node's statement about its chain file, verified.rs)
-pub struct Noted<T> { pub to: T, pub stored: Vec<Vec<u8>> }
+/// a target that also keeps what was really appended, in order, and at which offsets (the node's statement about its chain file, verified.rs, and where its
+/// blocks are, blocks.rs)
+pub struct Noted<T> { pub to: T, pub stored: Vec<Vec<u8>>, pub at: Vec<u64> }
+impl<T> Noted<T> { pub fn new(to: T) -> Noted<T> { Noted { to, stored: Vec::new(), at: Vec::new() } } }
 impl<T: Target> Target for Noted<T> {
     fn len(&self) -> io::Result<u64> { self.to.len() }
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> { self.to.append(bytes)?; self.stored.push(bytes.to_vec()); Ok(()) }
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> { let at = self.to.len()?; self.to.append(bytes)?; self.stored.push(bytes.to_vec()); self.at.push(at); Ok(()) }
     fn cut(&mut self, len: u64) -> io::Result<()> { self.to.cut(len) }
 }
 
@@ -91,8 +93,8 @@ impl Appends {
     }
 }
 
-/// Lines on their way to a file, named by a key (for the chain file the block hash). Only the keys are kept: the node holds every block in memory as it
-/// is, and a key is small beside its block, so there is no limit to forget something at.
+/// Lines on their way to a file, named by a key (for the chain file the block hash). Only the keys are kept: the blocks themselves stay in memory
+/// until they have a line in the file (`blocks::ChainFile`), so there is no limit to forget something at.
 #[derive(Default)]
 pub struct Waiting(VecDeque<String>);
 impl Waiting {

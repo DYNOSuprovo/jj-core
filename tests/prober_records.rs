@@ -401,9 +401,9 @@ fn a_deletion_is_the_same_on_every_path() {
     for _ in 0..3 { tip = on(&mut t.z, &tip, vec![]); }
     assert_eq!((&t.z.tip, bits(t.z.state())), (&tip, after));
     // a start reads the file, branches and all, in the order the blocks came; another node has only the main chain
-    let mut file: Vec<(i64, String)> = t.z.blocks.values().map(|b| (b.height_field, b.value.to_string())).collect();
+    let mut file: Vec<(i64, String)> = t.z.blocks.iter().map(|(h, b)| (b.height_field, t.z.block(h).unwrap().to_string())).collect();
     file.sort();
-    let main: Vec<String> = t.z.path_(&t.z.tip).iter().rev().map(|h| t.z.blocks[h].value.to_string()).collect();
+    let main: Vec<String> = t.z.path_(&t.z.tip).iter().rev().map(|h| t.z.block(h).unwrap().to_string()).collect();
     for lines in [file.into_iter().map(|x| x.1).collect::<Vec<_>>(), main] {
         let mut z = Chain::new_(t.z.config.clone());
         for l in &lines { z.add_block(&serde_json::from_str(l).unwrap(), i64::MAX).unwrap(); }
@@ -533,7 +533,7 @@ fn history(idle: i64, need: i64) -> usize {
                 if what == "compact" && !same { continue; }
                 assert_eq!(bits(single.state()), bits(other.state()), "{} columns, seed {} height {}", what, seed, h);
                 assert_eq!(median_bits(&single), median_bits(other), "{} medians, seed {} height {}", what, seed, h);
-                assert_eq!(single.blocks[&single.tip].value["odeme"], other.blocks[&other.tip].value["odeme"], "{} payouts, seed {} height {}", what, seed, h);
+                assert_eq!(single.block(&single.tip).unwrap()["odeme"], other.block(&other.tip).unwrap()["odeme"], "{} payouts, seed {} height {}", what, seed, h);
             }
             if h >= 20 {
                 assert_eq!(bits(compact.state()), model.bits(), "model columns, seed {} height {}", seed, h);

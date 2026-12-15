@@ -21,6 +21,7 @@ pub mod version;
 pub mod wire;
 pub mod bridge;
 pub mod randomx;
+pub mod blocks;
 pub mod chain;
 pub mod finality;
 pub mod votelog;

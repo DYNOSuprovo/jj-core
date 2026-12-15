@@ -211,7 +211,7 @@ fn strict_fields_and_fees_to_the_miner() {
     assert_eq!(n.refused(&extra), "format", "the amount is the rule's, never the sender's");
     n.bond(&a);
     n.block();
-    let b = &n.z.blocks[&n.z.tip].value;
+    let b = &n.z.block(&n.z.tip).unwrap();
     assert_eq!(b["odeme"].as_object().unwrap().values().map(|v| v.as_i64().unwrap()).sum::<i64>(), reward(10) as i64 + MIN_FEE);
 }
 
@@ -231,7 +231,7 @@ fn a_slash_burns_rewards_and_excludes() {
     n.burned += cut - rew;
     n.block();
     let at = n.height();
-    let b = &n.z.blocks[&n.z.tip].value;
+    let b = &n.z.block(&n.z.tip).unwrap();
     assert_eq!(b["oylar"].as_array().unwrap().iter().filter(|r| r["tur"] == "kanit").count(), 1);
     assert_eq!(n.z.state().supply, s0 + reward(at) as i64 - (cut - rew), "the rest of the cut is burned");
     let paid = b["odeme"][&n.miner.address].as_i64().unwrap();
@@ -441,7 +441,8 @@ fn a_full_vote_pool_does_not_crowd_out_evidence() {
         if with_bonds { n.burned += BOND / 2 - BOND / 40; }
         n.block();
         assert!(!n.z.pending_votes.is_empty(), "more votes waited than the budget holds");
-        let kinds: Vec<&str> = n.z.blocks[&n.z.tip].value["oylar"].as_array().unwrap().iter().map(|x| x["tur"].as_str().unwrap()).collect();
+        let last = n.z.block(&n.z.tip).unwrap();
+        let kinds: Vec<&str> = last["oylar"].as_array().unwrap().iter().map(|x| x["tur"].as_str().unwrap()).collect();
         if with_bonds {
             assert_eq!(kinds, ["kanit"], "evidence first");
             assert_eq!(n.bond_of(&a.address).unwrap().amount, BOND / 2);

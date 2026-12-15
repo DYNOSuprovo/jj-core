@@ -49,40 +49,54 @@ pub struct Verified {
     lost: bool,
 }
 impl Verified {
-    /// `text`: the chain file as the node is about to load it (after `chain_file::check`). None: nothing to save here, the rules have no RandomX.
-    /// `recheck`: the statement is not used (--recheck); a new one is written. Returns also a line for the log.
-    pub fn open(chain: &Path, identity: &Identity, root: &str, config: &Config, text: &str, recheck: bool) -> Option<(Verified, String)> {
-        config.randomx_height?;
+    /// Reads the chain file once, after `chain_file::check` and before it is loaded. None: nothing to save here, the rules have no RandomX.
+    /// `recheck`: the statement is not used (--recheck); a new one is written. Returns also a line for the log. Err: the file cannot be read.
+    pub fn open(chain: &Path, identity: &Identity, root: &str, config: &Config, recheck: bool) -> std::io::Result<Option<(Verified, String)>> {
+        if config.randomx_height.is_none() { return Ok(None); }
         let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&identity.seed()).expect("any key length");
         m.update(b"jj verified chain");
         let mut v = Verified { chain: chain.to_path_buf(), mark: chain.with_file_name(FILE), key: m.finalize().into_bytes().into(), rules: pow_rules(root, config), now: Content::default(), refused: vec![], known: 0, marked: 0, failed: false, lost: false };
-        let found = if recheck { Err("--recheck") } else { v.read(text) };
+        let (whole, found) = v.read(if recheck { Err("--recheck") } else { v.claim() })?;
         let said = match &found {
             Ok((c, _)) => format!("chain file: the first {} lines were verified by this node before; their proof of work is not computed again", c.lines),
-            Err(why) if text.is_empty() => format!("chain file: new ({})", why),
+            Err(why) if whole.bytes == 0 => format!("chain file: new ({})", why),
             Err(why) => format!("chain file: every block is verified in full ({}); this takes a while on a long chain", why),
         };
-        if let Ok((c, refused)) = found { (v.known, v.marked, v.refused, v.now) = (c.lines, c.bytes, refused, c); }
-        v.now.add(&text[v.marked as usize..]);
-        Some((v, said))
+        if let Ok((c, refused)) = found { (v.known, v.marked, v.refused) = (c.lines, c.bytes, refused); }
+        v.now = whole;
+        Ok(Some((v, said)))
     }
     fn mac(&self, bytes: u64, sha256: &str, refused: &[usize]) -> String {
         let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.key).expect("any key length");
         m.update(json!([self.rules, bytes, sha256, refused]).to_string().as_bytes());
         hex::encode(m.finalize().into_bytes())
     }
-    /// the part of `text` that the statement on disk covers, and the lines in it that were refused; or why it does not count
-    fn read(&self, text: &str) -> Result<(Content, Vec<usize>), &'static str> {
+    /// what the statement on disk says, if it is by this node and for these rules: length, hash, refused lines
+    fn claim(&self) -> Result<(u64, String, Vec<usize>), &'static str> {
         let s = std::fs::read_to_string(&self.mark).map_err(|_| "no statement of an earlier run")?;
         let v: Value = serde_json::from_str(&s).map_err(|_| "the statement of the earlier run is broken")?;
         let (bytes, sha, mac) = match (v["bytes"].as_u64(), v["sha256"].as_str(), v["mac"].as_str()) { (Some(b), Some(s), Some(m)) => (b, s, m), _ => return Err("the statement of the earlier run is broken") };
         let refused: Vec<usize> = v["refused"].as_array().map(|l| l.iter().filter_map(|x| x.as_u64().map(|x| x as usize)).collect()).unwrap_or_default();
         if self.mac(bytes, sha, &refused) != mac { return Err("the statement is not by this node, or for other rules"); }
-        let part = text.get(..bytes as usize).filter(|p| p.is_empty() || p.ends_with('\n')).ok_or("the chain file is not the one this node verified")?;
-        let mut c = Content::default();
-        c.add(part);
-        if c.hash() != sha { return Err("the chain file is not the one this node verified"); }
-        Ok((c, refused))
+        Ok((bytes, sha.to_string(), refused))
+    }
+    /// The content of the whole chain file (none yet: empty), and of the part that the statement covers with its refused lines, or why it does not count
+    #[allow(clippy::type_complexity)]
+    fn read(&self, claim: Result<(u64, String, Vec<usize>), &'static str>) -> std::io::Result<(Content, Result<(Content, Vec<usize>), &'static str>)> {
+        use std::io::Read;
+        let upto = claim.as_ref().map_or(0, |c| c.0);
+        let (mut whole, mut part, mut ended) = (Content::default(), (upto == 0).then(Content::default), true);
+        let mut f = match std::fs::File::open(&self.chain) { Ok(f) => Some(f), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e) };
+        let mut piece = vec![0; 1 << 20];
+        while let Some(f) = f.as_mut() {
+            // a piece never goes over the end of the covered part
+            let most = if part.is_none() { (upto - whole.bytes).min(piece.len() as u64) as usize } else { piece.len() };
+            let n = match f.read(&mut piece[..most]) { Ok(0) => break, Ok(n) => n, Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue, Err(e) => return Err(e) };
+            whole.add(&piece[..n]);
+            if part.is_none() && whole.bytes == upto { ended = piece[n - 1] == b'\n'; part = Some(whole.clone()); }
+        }
+        let found = claim.and_then(|(_, sha, refused)| match part { Some(c) if ended && c.hash() == sha => Ok((c, refused)), _ => Err("the chain file is not the one this node verified") });
+        Ok((whole, found))
     }
     /// Adds the block of line `n` (from 0) of the file. A block the chain does not take counts as not verified, now and at later starts.
     pub fn add(&mut self, z: &mut Chain, n: usize, b: &Value, now_: i64) -> Result<(), &'static str> {

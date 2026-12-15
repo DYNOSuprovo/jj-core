@@ -25,7 +25,7 @@ impl Rng {
 fn in_chain(z: &Chain) -> BTreeMap<(String, usize), Vec<bool>> {
     let (mut out, mut list): (BTreeMap<(String, usize), Vec<bool>>, Vec<String>) = Default::default();
     for h in z.path_(&z.tip).iter().rev() {
-        for t in z.blocks[h].value["txler"].as_array().unwrap() {
+        for t in z.block(h).unwrap()["txler"].as_array().unwrap() {
             if t["tur"] == "deneme" { out.entry((t["dugum"].as_str().unwrap().into(), WORKS.iter().position(|w| t["is"] == *w).unwrap())).or_default().push(t["basari"] == true); continue; }
             let (numbers, new) = (t["sonuc"].as_str().unwrap(), t["yeni"].as_str().unwrap());
             let mut l: Vec<(String, u8)> = (0..numbers.len() / 2).map(|i| (list[i].clone(), u8::from_str_radix(&numbers[2 * i..2 * i + 2], 16).unwrap())).collect();

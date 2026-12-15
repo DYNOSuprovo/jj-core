@@ -28,6 +28,7 @@ use crate::services::{content_type_ok, read_address, write_address, base64_decod
 use crate::services::is_address;
 use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, tomb_decode, tomb_fresh, tomb_key_jj, BindState, BridgeConfig, TombBy, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
 use crate::randomx::{work_value, Light};
+use crate::blocks::{Changed, ChainFile};
 use crate::finality as fin;
 use crate::votelog::{AtTip, Sync, SyncGate, VoteLog, VoteMemory};
 use crate::peers::{GroupCache, Origin, PeerSet, PeerSettings};
@@ -271,6 +272,7 @@ mod balance;
 mod peer_http;
 pub use peer_http::read_rules;
 mod resync_run;
+mod totals;
 use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain, rules_to_compare};
 
 // ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
@@ -300,6 +302,22 @@ fn gateway_amount(v: &Value) -> Option<i64> {
 }
 /// writes units in a single form ("2.5"): the window shows exactly the text the wallet sends
 fn gateway_amount_text(b: i64) -> String { format!("{}.{:08}", b / UNIT, b % UNIT).trim_end_matches('0').trim_end_matches('.').to_string() }
+/// What the main loop gives for a request: the answer, or the work that makes it, for the thread of the connection
+enum Answer { Now(Reply), Later(Box<dyn FnOnce() -> Reply + Send>) }
+impl Answer { fn reply(self) -> Reply { match self { Answer::Now(y) => y, Answer::Later(f) => f() } } }
+/// The lines of these blocks as they are stored, up to the first that cannot be read; `one`: the block itself instead of a list
+fn blocks_reply(hashes: &[String], one: bool, limit: usize, line: impl Fn(&str) -> Option<Arc<str>>) -> Reply {
+    let mut body = Vec::new();
+    for h in hashes {
+        let Some(l) = line(h) else { break };
+        if !one { body.push(if body.is_empty() { b'[' } else { b',' }); }
+        body.extend_from_slice(l.as_bytes());
+        if body.len() > limit { break; }
+    }
+    if body.is_empty() && (one || !hashes.is_empty()) { return none(); }
+    if !one { if body.is_empty() { body.push(b'['); } body.push(b']'); }
+    Reply { body, ..j(200, Value::Null) }
+}
 fn none() -> Reply { j(404, json!({ "hata": "none" })) }
 /// when the name or page does not exist yet: an explanatory page that refreshes itself
 fn wait_page(header: &str, description: &str) -> Reply {
@@ -312,7 +330,7 @@ fn wait_page(header: &str, description: &str) -> Reply {
 /// VoteQuarantine: whether finality votes are being withheld (votelog.rs)
 enum Query { VoteQuarantine, BlockKnown(String), StateKnown(String), BindFresh(String, String, i64), TombFresh(String, i64), BindHeld(String, String, i64) }
 enum Event {
-    Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, plain_net: bool, response: mpsc::Sender<Reply> },
+    Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, plain_net: bool, response: mpsc::Sender<Answer> },
     /// fetched_from: the peer this node itself asked for the block. `sender` may only be an address a pushed request named, so no peer is
     /// dropped because of it
     Block { block: Value, sender: Option<String>, fetched_from: Option<String>, propagate: bool, response: Option<mpsc::Sender<Option<String>>> },
@@ -365,7 +383,7 @@ fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, bod
     for kind in 0..2 {
         let (g, a) = mpsc::channel();
         main_.send(Event::Request { method: method.into(), path_: path_.into(), body: body.clone(), who, plain_net, response: g }).ok()?;
-        let y = a.recv().ok()?;
+        let y = a.recv().ok()?.reply();
         if y.code_ != 599 { return Some(y); }
         if kind == 1 { break; }
         let v: Value = serde_json::from_slice(&y.body).ok()?;
@@ -514,6 +532,9 @@ fn mail_trace(whom: &[u64], bucketed: bool) -> Value {
     for k in whom { bucket[(k >> 60) as usize].push(*k); }
     json!({ "hepsi": trace(whom), "kova": bucket.iter().map(|l| trace(l)).collect::<Vec<_>>() })
 }
+/// finality votes in the blocks of the chain file: this node's own, and all of the last blocks by height
+#[derive(Default)]
+struct LoadedVotes { own: Vec<fin::Link>, recent: BTreeMap<i64, Vec<fin::Vote>> }
 struct Node {
     z: Chain, name: String, self_addr: String, port: u16, peers: Peers, candidates: Peers, rules: Value, difficulty: i64,
     /// peer selection (outgoing / incoming, groups, anchors); `peers` is always its all()
@@ -542,6 +563,12 @@ struct Node {
     left_branch: Option<Value>,
     /// blocks of the chain that are not in the chain file yet, by hash (`store_blocks`)
     unsaved: crate::appends::Waiting,
+    /// where the contents of the blocks are (blocks.rs); None without a data directory: then the chain holds them in memory
+    store: Option<ChainFile>,
+    /// running totals for /metrics.json
+    totals: std::cell::RefCell<totals::Totals>,
+    /// finality votes met while the chain file was read, for `load_vote_log`
+    loaded_votes: LoadedVotes,
     data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
     /// v1 finality signatures: for blocks this node has, only checked signatures of their members · for others, see early_sigs.rs ·
     /// members by the state before the block (a small memory; `members_after`)
@@ -629,8 +656,16 @@ impl Node {
     fn seq(&self, address: &str) -> i64 {
         self.z.state().seq.get(address).copied().unwrap_or(0) + self.z.pending.iter().filter(|t| t["gon"].as_str() == Some(address)).count() as i64
     }
+    /// With a data directory the contents of the blocks are read from the chain file (blocks.rs). Before the first block.
+    fn open_store(&mut self) {
+        let Some(f) = self.file_("zincir.jsonl") else { return };
+        let s = ChainFile::new(&f, self.z.config.state_depth.unwrap_or(300).max(1) as usize);
+        self.z.contents = Box::new(s.clone());
+        self.store = Some(s);
+    }
     fn chain_add(&mut self, b: &Value) -> Result<(), &'static str> {
         let r = self.z.add_block(b, self.now_());
+        if r.is_ok() { self.totals.borrow_mut().follow(&self.z, Some(b)); }
         if let (Ok(()), Some(h), true) = (&r, b["hash"].as_str(), self.data.is_some()) { self.unsaved.push(h); self.store_blocks(); }
         r
     }
@@ -643,9 +678,17 @@ impl Node {
             self.rules_on_disk = true;
         }
         let Some(f) = self.file_("zincir.jsonl") else { return };
-        let blocks = &self.z.blocks;
-        let mut file = crate::appends::Noted { to: crate::appends::InFile(f), stored: Vec::new() };
-        let said = self.unsaved.flush(&mut self.appends.borrow_mut(), "zincir.jsonl", &mut file, &|h| blocks.get(h).map(|b| b.value.to_string()), BLOCKS_AT_ONCE);
+        let mut file = crate::appends::Noted::new(crate::appends::InFile(f));
+        let asked = std::cell::RefCell::new(Vec::new());                        // the blocks whose lines were tried, in order: a failure ends the run, so the first ones are those in `file.stored`
+        let line_of = |h: &str| {
+            let line = match &self.store { Some(s) => s.line(h).map(|l| l.to_string()), None => self.z.block(h).map(|b| b.to_string()) };
+            if line.is_some() { asked.borrow_mut().push(h.to_string()); }
+            line
+        };
+        let said = self.unsaved.flush(&mut self.appends.borrow_mut(), "zincir.jsonl", &mut file, &line_of, BLOCKS_AT_ONCE);
+        if let Some(s) = &self.store {
+            for (h, (line, at)) in asked.borrow().iter().zip(file.stored.iter().zip(&file.at)) { if let Ok(l) = std::str::from_utf8(line) { s.written(h, *at, l.trim_end_matches('\n')); } }
+        }
         if let Some(m) = said { self.write_(&m); }
         // the statement about the verified part covers what is on the disk now, in the order of the file, not what still waits
         if let Some(m) = self.verified.as_mut().and_then(|v| v.stored(&file.stored)) { self.write_(&m); }
@@ -655,9 +698,19 @@ impl Node {
     fn branch_left(&mut self, left: crate::pin::Left) {
         let Some(pin) = self.z.pin.clone() else { return };
         self.write_(&left.text(&pin));
+        self.totals.borrow_mut().follow(&self.z, None);                         // while the branch can still be read
         let mut name = None;
         if let Some(f) = self.file_("zincir.jsonl") {
-            match crate::chain_file::set_aside(&f, &left.blocks.iter().cloned().collect(), &format!("left-{}", left.after + 1)) {
+            let set_aside = || crate::chain_file::set_aside(&f, &left.blocks.iter().cloned().collect(), &format!("left-{}", left.after + 1));
+            let moved = match &self.store {
+                // the places of all blocks behind them change; a block of the branch whose state is still kept stays in memory
+                Some(s) => {
+                    let keep: Vec<String> = left.blocks.iter().filter(|h| self.z.states.contains_key(*h)).cloned().collect();
+                    s.replace(&keep, || { let m = set_aside()?; let cut = m.as_ref().map(|m| Changed::Without(m.cut.clone())); Ok((m, cut)) })
+                }
+                None => set_aside(),
+            };
+            match moved {
                 Ok(Some(moved)) => {
                     self.appends.borrow_mut().replaced("zincir.jsonl");
                     self.write_(&format!("BRANCH LEFT: its {} blocks are out of the chain file and kept in {}", moved.lines.len(), moved.file.display()));
@@ -818,20 +871,26 @@ impl Node {
         self.add_sig(h, &address, &sig, None);
     }
     // ---- finality v2 (part 4): vote log, signing, gossip, evidence, halt. Inert without finalityV2Height.
+    /// A block of the chain file was taken at start: its votes are noted for `load_vote_log` (the blocks are not all in memory afterwards)
+    fn note_votes(&mut self, b: &Value) {
+        if self.z.config.finality_v2_height.is_none() { return; }
+        let Some(Ok((votes, _))) = b.get(fin::RECORDS_FIELD).map(fin::parse_records) else { return };
+        if votes.is_empty() { return; }
+        let height = b["yukseklik"].as_i64().unwrap_or(0);
+        self.loaded_votes.own.extend(votes.iter().filter(|v| v.voter == self.identity.address).map(|v| v.link.clone()));
+        self.loaded_votes.recent.entry(height).or_default().extend(votes);
+        // twice what is needed in the end, in case the tip is lower then
+        let low = self.height() - 8 * fin::Rules::at(&self.z.config, self.height()).epoch_blocks;
+        while self.loaded_votes.recent.first_key_value().map_or(false, |(h, _)| *h <= low) { self.loaded_votes.recent.pop_first(); }
+    }
     /// Adds this node's own votes found in the stored blocks to the vote log (one that was missing there: quarantine), and remembers the
     /// votes of the last 4E blocks, so that `/votes-of` can answer after a restart.
     fn load_vote_log(&mut self) {
         if self.z.config.finality_v2_height.is_none() { return; }
         let e = fin::Rules::at(&self.z.config, self.height()).epoch_blocks;
         let from = self.height() - 4 * e;
-        let (mut own, mut recent): (Vec<fin::Link>, Vec<(i64, fin::Vote)>) = (Vec::new(), Vec::new());
-        for (h, blk) in &self.z.blocks {
-            let height = self.z.height_.get(h).copied().unwrap_or(0);
-            if let Some(Ok((votes, _))) = blk.value.get(fin::RECORDS_FIELD).map(fin::parse_records) { for v in votes {
-                if v.voter == self.identity.address { own.push(v.link.clone()); }
-                if height > from { recent.push((height, v)); }
-            } }
-        }
+        let LoadedVotes { own, recent } = std::mem::take(&mut self.loaded_votes);
+        let mut recent: Vec<(i64, fin::Vote)> = recent.into_iter().flat_map(|(h, l)| l.into_iter().map(move |v| (h, v))).filter(|(h, _)| *h > from).collect();
         recent.sort();
         for (_, v) in recent { self.remember_vote(&v); }
         if let Some(m) = self.vote_log.learned(own, e) { self.write_(&m); }
@@ -1388,47 +1447,11 @@ impl Node {
     }
     /// the network's public numbers (/.jj/ag on the gateway): no balances, addresses or identities
     /// Network metrics: the network's real numbers and the trend of the last 14 days (public info; the /metrics page shows it).
-    /// The part derived from the chain stays in memory until the tip changes; stored message, mail and peer counts are read fresh on each query.
+    /// The part derived from the chain is kept as running totals (node/totals.rs); stored message, mail and peer counts are read fresh on each query.
     /// "real tx" = para, isim, devir. The prober's probe txs are counted separately so they do not inflate activity.
     fn metrics(&self) -> Value {
-        static MEMORY: std::sync::OnceLock<Mutex<(String, Value)>> = std::sync::OnceLock::new();
-        let memory = MEMORY.get_or_init(|| Mutex::new((String::new(), Value::Null)));
         let (d, height) = (self.z.state(), self.height());
-        let mut chain_ = { let b = memory.lock().unwrap(); if b.0 == self.z.tip { b.1.clone() } else { Value::Null } };
-        if chain_.is_null() {
-            let path_ = self.z.path_(&self.z.tip);                               // from the tip backwards
-            let short = |a: &str| write_address(a).map(|j| if j.chars().count() > 20 { format!("{}…{}", j.chars().take(10).collect::<String>(), j.chars().skip(j.chars().count() - 6).collect::<String>()) } else { j }).unwrap_or_default();
-            let (mut kind, mut day): (BTreeMap<String, i64>, BTreeMap<i64, [i64; 4]>) = (BTreeMap::new(), BTreeMap::new());      // day: [blocks, real txs, probes, new names]
-            let (mut fee, mut burned, mut printed) = (0i64, 0i64, 0f64);
-            let (mut miners, mut last_miners): (HashSet<String>, HashSet<String>) = (HashSet::new(), HashSet::new());
-            let (mut last_blocks, mut times): (Vec<Value>, Vec<i64>) = (Vec::new(), Vec::new());
-            let empty = Vec::new();
-            for (seq, h) in path_.iter().enumerate() {
-                let b = &self.z.blocks[h];
-                let miner = b.value["kazan"].as_str().unwrap_or("").to_string();
-                let txs = b.value["txler"].as_array().unwrap_or(&empty);
-                printed += b.value["odeme"].as_object().map(|o| o.values().filter_map(|v| v.as_f64()).sum::<f64>()).unwrap_or(0.0);
-                let g = b.time_.map(|z| z.div_euclid(86_400_000));
-                if let Some(g) = g { day.entry(g).or_insert([0; 4])[0] += 1; }
-                if let Some(z) = b.time_ { if times.len() <= 100 { times.push(z); } }
-                for t in txs {
-                    let tr = t["tur"].as_str().unwrap_or("?");
-                    *kind.entry(tr.to_string()).or_insert(0) += 1;
-                    if tr == "para" || tr == "devir" || tr == "isim-niyet" { fee += t["ucret"].as_i64().unwrap_or(0); }
-                    if tr == "isim" { burned += t["isim"].as_str().filter(|i| !i.is_empty()).map(name_price).unwrap_or(0); }
-                    if let Some(g) = g { let k = day.entry(g).or_insert([0; 4]); if tr == "deneme" || tr == crate::probes::KIND { k[2] += 1; } else if tr == "para" || tr == "isim" || tr == "devir" { k[1] += 1; } if tr == "isim" { k[3] += 1; } }
-                }
-                if !miner.is_empty() { if seq < 1000 { last_miners.insert(miner.clone()); } miners.insert(miner.clone()); }
-                if seq < 15 { last_blocks.push(json!({ "yukseklik": b.height_field, "zaman": b.time_, "kazan": short(&miner), "islem": txs.len(), "is": b.work })); }
-            }
-            let last_day = day.keys().next_back().copied().unwrap_or(0);
-            let days: Vec<Value> = (0..14).rev().map(|k| { let g = last_day - k; let v = day.get(&g).copied().unwrap_or([0; 4]); json!({ "gun": g * 86_400_000, "blok": v[0], "islem": v[1], "deneme": v[2], "isim": v[3] }) }).collect();
-            let interval = if times.len() >= 2 { (times[0] - times[times.len() - 1]) as f64 / (times.len() - 1) as f64 } else { 0.0 };
-            chain_ = json!({ "islemTurleri": kind, "gercekIslem": kind.get("para").copied().unwrap_or(0) + kind.get("isim").copied().unwrap_or(0) + kind.get("devir").copied().unwrap_or(0),
-                "denemeIslemi": kind.get("deneme").copied().unwrap_or(0) + kind.get(crate::probes::KIND).copied().unwrap_or(0), "toplamUcret": fee, "yakilan": burned, "basilan": printed as i64 - fee,
-                "kazanAdres": miners.len(), "kazanAdresSon1000": last_miners.len(), "gunler": days, "sonBloklar": last_blocks, "blokAraligi": interval as i64 });
-            *memory.lock().unwrap() = (self.z.tip.clone(), chain_.clone());
-        }
+        let chain_ = self.totals.borrow_mut().json(&self.z);
         let required = if self.z.timed(height + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
         let duration = self.rules.get("blockTime").and_then(|v| v.as_f64()).filter(|x| *x > 0.0).unwrap_or(60_000.0);
         let live = json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": duration as i64,
@@ -1496,6 +1519,22 @@ impl Node {
     }
 
     // ---- endpoints
+    /// `/block/<hash>`, `/blocks/<hash>` (a run of blocks from this one downward, highest first: at most 500 and about 4 MB, at least one; deep resync) and
+    /// `/chain`; None for every other path. Which blocks to send is decided here, from the headers. They are read by whoever asks `Answer::reply`:
+    /// the thread of the connection, so that the node goes on meanwhile. Only a chain without a file answers from memory at once.
+    fn stored_blocks(&self, full_path: &str) -> Option<Answer> {
+        const RUN: usize = 4 * 1024 * 1024;
+        let path_ = full_path.split('?').next().unwrap_or("");
+        let part = |pre: &str| path_.strip_prefix(pre).filter(|x| lower_hex(x, 64));
+        let run = |from: &str, most: usize| { let (mut l, mut x) = (Vec::new(), from); while let Some(b) = self.z.blocks.get(x).filter(|_| l.len() < most) { l.push(x.to_string()); x = &b.prev; } l };
+        let (hashes, one, limit) = if let Some(h) = part("/blocks/") { (run(h, 500), false, RUN) } else if let Some(h) = part("/block/") { (run(h, 1), true, RUN) }
+            else if path_ == "/chain" { let mut l = self.z.path_(&self.z.tip); l.reverse(); (l, false, usize::MAX) } else { return None };
+        if hashes.first().map_or(path_ != "/chain", |h| path_ != "/chain" && self.z.is_ignored(h)) { return Some(Answer::Now(none())); }
+        Some(match self.store.clone() {
+            Some(s) => Answer::Later(Box::new(move || blocks_reply(&hashes, one, limit, |h| s.line(h)))),
+            None => Answer::Now(blocks_reply(&hashes, one, limit, |h| self.z.block(h).map(|b| b.to_string().into()))),
+        })
+    }
     fn request(&mut self, method: &str, full_path: &str, body: &[u8]) -> Reply {
         if method == "GATEWAY" {           // site gateway: each site at its own address, http://<name>.jj.localhost:<port>/
             let mut part = full_path.splitn(4, '\n');
@@ -1558,13 +1597,14 @@ impl Node {
                 if !warnings.is_empty() { st["peerWarnings"] = json!(warnings); }          // only while there is something to warn about
                 if let Some(p) = &self.z.pin { st["entryCheckpoint"] = json!({ "height": p.height, "hash": p.hash, "reached": !self.z.awaits_pin() }); if let Some(l) = &self.left_branch { st["entryCheckpoint"]["left"] = l.clone(); } }          // only with an entry checkpoint (pin.rs)
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
-                let disk = self.appends.borrow().warnings();
-                if !disk.is_empty() { st["diskWarnings"] = json!(disk); }          // only while a file cannot be written
+                let mut disk = self.appends.borrow().warnings();
+                disk.extend(self.store.as_ref().and_then(|s| s.status()));
+                if !disk.is_empty() { st["diskWarnings"] = json!(disk); }          // only while a file cannot be written, or a stored block not read back
                 st["version"] = crate::version::PROGRAM.into();
                 st["peerVersionClaims"] = crate::version::PEERS.lock().unwrap().of(&self.peers.lock().unwrap());          // what they say, not checked
                 own_only(j(200, st))
             }
-            (_, "/chain") => { let mut l: Vec<&Value> = self.z.path_(&self.z.tip).iter().map(|h| &self.z.blocks[h].value).collect(); l.reverse(); j(200, json!(l)) }
+            (_, "/chain") => self.stored_blocks(path_).map_or_else(none, Answer::reply),
             (_, "/bind-tombs") => j(200, Value::Array(self.bind_signed_tombs.values().take(5000).map(|x| x.1.clone()).collect())),        // signed tombstones (shared; local automatic drops are not listed)
             (_, "/binds") => j(200, Value::Array(self.binds.values().take(1000).map(|b| if query.contains("full=1") { json!({ "bag": b.log, "sahip": b.owner }) } else { b.log.clone() }).collect())),
             // wallet gateway, wallet window side: hands out pending site requests and takes results. Calls without the key are rejected.
@@ -1734,14 +1774,7 @@ impl Node {
             }
             _ => {
                 let part = |pre: &str, height: usize| path_.strip_prefix(pre).filter(|x| lower_hex(x, height));
-                // a run of blocks from this one downward, highest first: at most 500 and about 4 MB, at least one (deep resync)
-                if let Some(h) = part("/blocks/", 64) {
-                    if self.z.is_ignored(h) { return none(); }
-                    let (mut l, mut bytes, mut x) = (Vec::new(), 0, h);
-                    while let Some(b) = self.z.blocks.get(x) { if l.len() >= 500 || bytes > 4 * 1024 * 1024 { break; } bytes += b.value.to_string().len(); l.push(b.value.clone()); x = &b.prev; }
-                    return if l.is_empty() { none() } else { j(200, Value::Array(l)) };
-                }
-                if let Some(h) = part("/block/", 64) { return match self.z.blocks.get(h).filter(|_| !self.z.is_ignored(h)) { Some(b) => j(200, b.value.clone()), None => none() }; }
+                if let Some(a) = self.stored_blocks(path_) { return a.reply(); }
                 if let Some(name_) = path_.strip_prefix("/bind/").filter(|i| is_bridge_name(i)) {
                     // durum: dogrulandi / dogrulanamiyor (re-check failing; still resolved) / askida (suspended: answered 503 without the address, sends are refused)
                     // dogrulama: time of the last successful verification (ms; null if not verified since the node started). Between two re-checks
@@ -2006,11 +2039,11 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     false
 }
 
-/// `Verified` for the chain file with this content; says in the log how much of it was verified before
-fn verified_part(d: &Node, text: &str, recheck: bool) -> Option<crate::verified::Verified> {
-    let (v, said) = crate::verified::Verified::open(&d.file_("zincir.jsonl")?, &d.identity, &d.z.root, &d.z.config, text, recheck)?;
-    if !text.is_empty() { d.write_(&said); }
-    Some(v)
+/// `Verified` for the chain file as it is now; says in the log how much of it was verified before
+fn verified_part(d: &Node, recheck: bool) -> std::io::Result<Option<crate::verified::Verified>> {
+    let Some(f) = d.file_("zincir.jsonl") else { return Ok(None) };
+    let found = crate::verified::Verified::open(&f, &d.identity, &d.z.root, &d.z.config, recheck)?;
+    Ok(found.map(|(v, said)| { if f.metadata().map_or(false, |m| m.len() > 0) { d.write_(&said); } v }))
 }
 /// Runs the node; does not return (runs until the process exits).
 pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shipped()) }
@@ -2205,7 +2238,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default() };
+        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() };
+    d.open_store();
 
     // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
     {
@@ -2268,32 +2302,38 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     // entry checkpoint: if the chain file has its block, only that chain is loaded. If not, the file is from before the checkpoint was
     // reached: it is loaded as it is, and from then on only the checkpoint's chain is taken
     let mut late_pin = entry.pin.clone();
-    if let Some(text) = chain_file.as_ref().filter(|_| late_pin.is_some()).and_then(|z| std::fs::read_to_string(z).ok()) {
-        let stored: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-        let path = late_pin.as_ref().and_then(|p| crate::pin::path_to(&stored, p.height, &p.hash));
-        if let (Some(path), Some(mut p)) = (path, late_pin.clone()) { p.learn(path); d.z.pin = Some(p); late_pin = None; }
+    // the file is read line by line, here and below: it can be larger than the memory. `check` has read it, so an error now is the disk's
+    let unreadable = |d: &Node, e: std::io::Error| -> ! { d.write_(&format!("the chain file cannot be read: {} (node not starting)", e)); crate::own_console::exit(3) };
+    let stored = chain_file.as_ref().filter(|f| f.exists());
+    if let (Some(f), Some(mut p)) = (stored, late_pin.clone()) {
+        match crate::pin::path_in_file(f, p.height, &p.hash) { Ok(Some(path)) => { p.learn(path); d.z.pin = Some(p); late_pin = None; } Ok(None) => {} Err(e) => unreadable(&d, e) }
     }
-    if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {
+    // blocks this node verified before (verified.rs) go in without computing their RandomX value again
+    let mut verified = match verified_part(&d, o.get("recheck").map(|k| k != "0").unwrap_or(false)) { Ok(v) => v, Err(e) => unreadable(&d, e) };
+    if let (Some(f), Some(store)) = (stored, d.store.clone()) {
         let now_ = d.now_();
         let (mut refused, mut aside) = (crate::chain_file::Refused::default(), crate::pin::Aside::default());
-        // blocks this node verified before (verified.rs) go in without computing their RandomX value again
-        let mut verified = verified_part(&d, &text, o.get("recheck").map(|k| k != "0").unwrap_or(false));
-        for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
-            let taken = match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) };
+        let (mut lines, mut count) = (match crate::chain_file::Lines::open(f) { Ok(l) => l, Err(e) => unreadable(&d, e) }, 0);
+        loop {
+            let (n, offset, line_) = match lines.read() { Ok(Some(l)) => l, Ok(None) => break, Err(e) => unreadable(&d, e) };
+            count = n + 1;
+            let Ok(b) = serde_json::from_str::<Value>(line_) else { continue };
+            let taken = store.loading(offset, line_, || match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) });
             if let Err(why) = taken { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_.get(p).copied()), d.height()); aside.note(&b, why, b["onceki"].as_str().and_then(|p| d.z.work.get(p).copied()), d.z.own_work(&b)); }
+            else { d.totals.borrow_mut().follow(&d.z, Some(&b)); d.note_votes(&b); }
             d.file_high = d.file_high.max(b["yukseklik"].as_i64().unwrap_or(0));
             if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
                 finality_loaded = true;
                 for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); }
             } } }
-        } }
+        }
         if let Some(m) = refused.warning(d.height()) { d.write_(&m); }
-        if verified.is_some() && !text.is_empty() { d.write_(&format!("chain file: {} lines read, the proof of work of {} blocks computed, {} ms", text.lines().count(), d.z.rx_checks.get(), t0.elapsed().as_millis())); }
+        if verified.is_some() && count > 0 { d.write_(&format!("chain file: {} lines read, the proof of work of {} blocks computed, {} ms", count, d.z.rx_checks.get(), t0.elapsed().as_millis())); }
         d.verified = verified;
         // the file also holds the branch this node followed until now (the checkpoint is new, and its block came as a side branch)
         if !d.z.awaits_pin() { if let Some(l) = aside.left(d.z.work[&d.z.tip]) { d.branch_left(l); } }
         if let Some(m) = d.verified.as_mut().and_then(|v| v.write()) { d.write_(&m); }          // after the branch is out of the file, before any refusal below
-    } else { d.verified = verified_part(&d, "", false); }
+    } else { d.verified = verified; }
     if let Some(p) = late_pin {
         if d.height() >= p.height { refuse(format!("{} {}", d.name, crate::join::conflict(&p, d.height()))); }
         d.z.pin = Some(p.following(&d.z.tip));
@@ -2324,7 +2364,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     {
         let (main1, peers1, busy1, root1, set1) = (main_.clone(), common_peers.clone(), d.busy.clone(), d.z.root.clone(), peer_set.clone());
         let v2_set = d.z.config.finality_v2_height.is_some();
-        if v2_set { resync_run::start(main_.clone(), peer_set.clone(), d.busy.clone(), chain_file.clone()); }
+        if v2_set { resync_run::start(main_.clone(), peer_set.clone(), d.busy.clone(), chain_file.clone(), d.store.clone()); }
         // a node of another network cannot be a peer: every peer in the list (including those given with --peers) is polled now and then; if the network name in its rules
         // does not match ours, it is removed from the list. Blocks cannot be added anyway because of the root; this avoids useless traffic and reveals a wrong setup early.
         {
@@ -2591,7 +2631,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         // blocks a failing disk did not take: tried again also when no new block comes
         if !d.unsaved.is_empty() && last_store.elapsed() > Duration::from_secs(5) { last_store = Instant::now(); d.store_blocks(); }
         match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(Event::Request { method, path_, body, who, plain_net, response }) => { d.request_from = who; d.request_plain = plain_net; let y = d.request(&method, &path_, &body); d.request_from = None; d.request_plain = false; let _ = response.send(y); }
+            Ok(Event::Request { method, path_, body, who, plain_net, response }) => {
+                let y = if method == "GET" { d.stored_blocks(&path_) } else { None };
+                let y = y.unwrap_or_else(|| { d.request_from = who; d.request_plain = plain_net; let y = d.request(&method, &path_, &body); d.request_from = None; d.request_plain = false; Answer::Now(y) });
+                let _ = response.send(y);
+            }
             Ok(Event::Block { block, sender, fetched_from, propagate, response }) => {
                 let r = d.block_arrived_inner(&block, sender.as_deref(), propagate, false, fetched_from.is_some());
                 if let Some(p) = fetched_from { if r.as_deref() == Some("ignored-branch") || block["hash"].as_str().map_or(false, |h| d.z.is_ignored(h)) { d.refuse_peer(&p, "served blocks of an ignored branch"); } }
@@ -2657,6 +2701,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
         }
+        if let Some(m) = d.store.as_ref().and_then(|s| s.warning()) { d.write_(&m); }
         finality_height.store(d.z.finalized_height, Ordering::Relaxed);
         tip_height.store(d.height(), Ordering::Relaxed);
         if last_bind.elapsed() > Duration::from_secs(5) { last_bind = Instant::now(); d.reward_bind(); d.check_peer_warnings(); let l = d.peers.lock().unwrap().clone(); d.final_claims.keep(&l); d.sync_floor.retain(|p, t| l.contains(p) && t.elapsed() < Duration::from_secs(600)); d.warn_start(); }
@@ -2725,7 +2770,7 @@ mod tests {
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default() }
+            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
     }
     fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
 
@@ -2975,6 +3020,168 @@ mod tests {
         assert_eq!((z.height_[&z.tip], &z.tip, z.blocks.len()), (9, &d.z.tip, 10), "the file alone, without a peer, gives the whole chain, side block included");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// a node that keeps its blocks in the chain file of `dir`, with a cache of two blocks
+    fn node_on_disk(dir: &PathBuf) -> Node { let mut d = test_node(mpsc::channel().0); d.data = Some(dir.clone()); d.z.config.state_depth = Some(2); d.open_store(); d.z.config.state_depth = None; d }
+    fn mined(d: &mut Node, n: usize, who: &str) -> Vec<Value> { (0..n).map(|_| { let b = mine(d, who); assert_eq!(d.block_arrived(&b, None, false), None); b }).collect() }
+    fn h(b: &Value) -> &str { b["hash"].as_str().unwrap() }
+    /// what a deep resync brings: the chain `new`, which leaves ours after `fork` blocks, verified in a chain of its own and written to the next chain file
+    fn found(dir: &PathBuf, new: &[Value], fork: usize) -> resync_run::Found {
+        let mut y = Chain::new_(Config::from_rules(&json!({}), 1));
+        let mut file = resync_run::NewChain::create(&dir.join("zincir.jsonl")).unwrap();
+        for b in new { y.add_block(b, i64::MAX).unwrap(); file.add(b).unwrap(); }
+        let branch = crate::chain::Branch { blocks: new[fork..].to_vec(), states: new[fork..].iter().map(|b| (h(b).to_string(), y.states[h(b)].clone())).collect() };
+        resync_run::Found { verified: crate::resync::Verified { branch, fork: fork as i64, tip: fin::Checkpoint::new(new.len() as i64, &y.tip), claim: None }, goal: crate::resync::Goal::Claim, file: Some(file), peer: "http://127.0.0.1:9".into() }
+    }
+    /// Another chain is adopted while two blocks wait for the disk: the file, the places of the blocks, what waits and the totals change together.
+    #[test]
+    fn after_another_chain_was_adopted_every_block_is_found_in_the_new_file() {
+        let dir = data_dir("adopt");
+        let file = dir.join("zincir.jsonl");
+        let mut d = node_on_disk(&dir);
+        let (me, other) = (d.reward.clone(), Identity::new_().address);
+        let mut own = mined(&mut d, 8, &me);
+        let mut rival = test_node(mpsc::channel().0);
+        for b in &own[..3] { rival.z.add_block(b, i64::MAX).unwrap(); }
+        let new: Vec<Value> = own[..3].iter().cloned().chain(mined(&mut rival, 9, &other)).collect();
+        let away = dir.join("away");
+        std::fs::rename(&file, &away).unwrap(); std::fs::create_dir(&file).unwrap();
+        own.extend(mined(&mut d, 2, &me));
+        std::fs::remove_dir(&file).unwrap(); std::fs::rename(&away, &file).unwrap();
+        assert_eq!(d.store.as_ref().unwrap().size().1, 2);
+        assert!(d.adopt(found(&dir, &new, 3)).is_ok());
+        assert_eq!((d.z.tip.as_str(), d.unsaved.is_empty()), (h(&new[11]), true));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), new.iter().map(|b| format!("{b}\n")).collect::<String>());
+        let last = mined(&mut d, 1, &me);
+        for b in new.iter().chain(&own).chain(&last) { assert_eq!(d.z.block(h(b)).as_deref(), Some(b), "height {}", b["yukseklik"]); }
+        let s = d.store.clone().unwrap();
+        assert_eq!((s.size().0, s.size().1, s.warning()), (13, 7, None), "the branch that was left has no line any more and stays in memory");
+        let z = reloaded(&dir);
+        assert_eq!((&z.tip, z.blocks.len()), (&d.z.tip, 13));
+        assert_eq!(d.metrics()["kazanAdres"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// The new file cannot take the old one's place: the node follows the new chain and still has every block
+    #[test]
+    fn if_the_chain_file_cannot_be_replaced_no_block_is_lost_from_sight() {
+        let dir = data_dir("adopt-fails");
+        let mut d = node_on_disk(&dir);
+        let (me, other) = (d.reward.clone(), Identity::new_().address);
+        let own = mined(&mut d, 6, &me);
+        let mut rival = test_node(mpsc::channel().0);
+        for b in &own[..2] { rival.z.add_block(b, i64::MAX).unwrap(); }
+        let new: Vec<Value> = own[..2].iter().cloned().chain(mined(&mut rival, 7, &other)).collect();
+        let f = found(&dir, &new, 2);
+        let (file, away) = (dir.join("zincir.jsonl"), dir.join("away"));
+        std::fs::rename(&file, &away).unwrap(); std::fs::create_dir_all(file.join("x")).unwrap();          // a folder there that is not empty
+        assert!(d.adopt(f).is_ok());
+        std::fs::remove_dir_all(&file).unwrap(); std::fs::rename(&away, &file).unwrap();
+        assert_eq!(d.z.tip, h(&new[8]));
+        for b in new.iter().chain(&own) { assert_eq!(d.z.block(h(b)).as_deref(), Some(b)); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// `/block`, `/blocks` and `/chain` give the same bytes from the file as from memory, and are read by the asking thread, not by the node
+    #[test]
+    fn stored_blocks_are_served_from_the_file_by_the_connection() {
+        let dir = data_dir("serve");
+        let (mut d, mut m) = (node_on_disk(&dir), test_node(mpsc::channel().0));
+        let me = d.reward.clone();
+        let l = mined(&mut d, 12, &me);
+        for b in &l { assert_eq!(m.block_arrived(b, None, false), None); }
+        for path_ in [format!("/block/{}", h(&l[2])), format!("/blocks/{}", h(&l[9])), format!("/blocks/{}", h(&l[0])), "/chain".into(), format!("/block/{}", "0".repeat(64)), format!("/blocks/{}?x=1", "0".repeat(64)), "/block/x".into()] {
+            let (a, b) = (d.request("GET", &path_, b""), m.request("GET", &path_, b""));
+            assert_eq!((a.code_, a.kind, a.extra, String::from_utf8(a.body).unwrap()), (b.code_, b.kind, b.extra, String::from_utf8(b.body).unwrap()), "{path_}");
+            if let Some(y) = d.stored_blocks(&path_) { let known = !path_.contains("0000"); assert_eq!(matches!(y, Answer::Later(_)), known, "{path_}"); }
+        }
+        assert_eq!(d.request("GET", &format!("/blocks/{}", h(&l[9])), b"").body, json!(l[..10].iter().rev().collect::<Vec<_>>()).to_string().into_bytes());
+        // a block that cannot be read back: not served, in /status, and the run ends above it
+        let text = std::fs::read_to_string(dir.join("zincir.jsonl")).unwrap();
+        std::fs::write(dir.join("zincir.jsonl"), text.replacen("\"yukseklik\":5,", "\"yukseklik\":6,", 1)).unwrap();
+        let get = |d: &mut Node, p: &str, i: usize| d.request("GET", &format!("/{p}/{}", h(&l[i])), b"");
+        assert_eq!((get(&mut d, "block", 4).code_, get(&mut d, "blocks", 4).code_, get(&mut d, "block", 5).code_), (404, 404, 200));
+        assert_eq!(serde_json::from_slice::<Vec<Value>>(&get(&mut d, "blocks", 8).body).unwrap().len(), 4);
+        let st: Value = serde_json::from_slice(&d.request("GET", "/status", b"").body).unwrap();
+        assert!(st["diskWarnings"][0].as_str().unwrap().contains("cannot read back 1 blocks from zincir.jsonl"), "{}", st["diskWarnings"]);
+        mined(&mut d, 1, &me);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// what /metrics.json says about the chain, counted from scratch over all its blocks, as it was before the totals
+    fn metrics_from_scratch(z: &Chain) -> Value {
+        let path_ = z.path_(&z.tip);
+        let short = |a: &str| write_address(a).map(|j| if j.chars().count() > 20 { format!("{}…{}", j.chars().take(10).collect::<String>(), j.chars().skip(j.chars().count() - 6).collect::<String>()) } else { j }).unwrap_or_default();
+        let (mut kind, mut day): (BTreeMap<String, i64>, BTreeMap<i64, [i64; 4]>) = (BTreeMap::new(), BTreeMap::new());
+        let (mut fee, mut burned, mut printed) = (0i64, 0i64, 0f64);
+        let (mut miners, mut last_miners): (HashSet<String>, HashSet<String>) = (HashSet::new(), HashSet::new());
+        let (mut last_blocks, mut times): (Vec<Value>, Vec<i64>) = (Vec::new(), Vec::new());
+        for (seq, h) in path_.iter().enumerate() {
+            let (b, value) = (&z.blocks[h], z.block(h).unwrap());
+            let miner = value["kazan"].as_str().unwrap_or("").to_string();
+            let txs = value["txler"].as_array().unwrap();
+            printed += value["odeme"].as_object().map(|o| o.values().filter_map(|v| v.as_f64()).sum::<f64>()).unwrap_or(0.0);
+            let g = b.time_.map(|z| z.div_euclid(86_400_000));
+            if let Some(g) = g { day.entry(g).or_insert([0; 4])[0] += 1; }
+            if let Some(z) = b.time_ { if times.len() <= 100 { times.push(z); } }
+            for t in txs {
+                let tr = t["tur"].as_str().unwrap_or("?");
+                *kind.entry(tr.to_string()).or_insert(0) += 1;
+                if tr == "para" || tr == "devir" || tr == "isim-niyet" { fee += t["ucret"].as_i64().unwrap_or(0); }
+                if tr == "isim" { burned += t["isim"].as_str().filter(|i| !i.is_empty()).map(crate::chain::name_price).unwrap_or(0); }
+                if let Some(g) = g { let k = day.entry(g).or_insert([0; 4]); if tr == "deneme" { k[2] += 1; } else if tr == "para" || tr == "isim" || tr == "devir" { k[1] += 1; } if tr == "isim" { k[3] += 1; } }
+            }
+            if !miner.is_empty() { if seq < 1000 { last_miners.insert(miner.clone()); } miners.insert(miner.clone()); }
+            if seq < 15 { last_blocks.push(json!({ "yukseklik": b.height_field, "zaman": b.time_, "kazan": short(&miner), "islem": txs.len(), "is": b.work })); }
+        }
+        let last_day = day.keys().next_back().copied().unwrap_or(0);
+        let days: Vec<Value> = (0..14).rev().map(|k| { let g = last_day - k; let v = day.get(&g).copied().unwrap_or([0; 4]); json!({ "gun": g * 86_400_000, "blok": v[0], "islem": v[1], "deneme": v[2], "isim": v[3] }) }).collect();
+        let interval = if times.len() >= 2 { (times[0] - times[times.len() - 1]) as f64 / (times.len() - 1) as f64 } else { 0.0 };
+        json!({ "islemTurleri": kind, "gercekIslem": kind.get("para").copied().unwrap_or(0) + kind.get("isim").copied().unwrap_or(0) + kind.get("devir").copied().unwrap_or(0),
+            "denemeIslemi": kind.get("deneme").copied().unwrap_or(0), "toplamUcret": fee, "yakilan": burned, "basilan": printed as i64 - fee,
+            "kazanAdres": miners.len(), "kazanAdresSon1000": last_miners.len(), "gunler": days, "sonBloklar": last_blocks, "blokAraligi": interval as i64 })
+    }
+    /// The running totals against that count: while the chain grows over days, over reorgs of 1 to 1400 blocks, with payments, names, probes and several miners
+    #[test]
+    fn the_totals_are_the_count_over_all_blocks_whatever_way_the_tip_took() {
+        let who: Vec<crate::wallet::Account> = (1..5).map(|n| wallet::account_from_seed([n; 32])).collect();
+        let rules = json!({ "timedHeight": 1, "initialWork": 16, "blockTime": 600_000, "probers": [who[0].address], "transferHeight": 1 });
+        let mut z = Chain::new_(Config::from_rules(&rules, 1));
+        let (mut t, mut seen, mut names) = (totals::Totals::default(), 0, 0);
+        assert_eq!(t.json(&z), metrics_from_scratch(&z));
+        let mut grow = |z: &mut Chain, t: &mut totals::Totals, parent: String, n: usize, slow: i64, often: usize| {
+            let mut at = parent;
+            for i in 0..n {
+                let m = &who[(i / 7 + n) % 4];
+                let (s, height, time) = (z.states[&at].clone(), z.height_[&at] + 1, z.blocks.get(&at).and_then(|b| b.time_).unwrap_or(1_760_000_000_000) + 600_000 + slow);
+                let mut txs = vec![];
+                let (p, seq) = (&who[0], |a: &crate::wallet::Account, k: i64| s.seq.get(&a.address).copied().unwrap_or(0) + k);
+                if i % 3 == 0 { txs.push(p.signed(vec![("tur", json!("deneme")), ("gon", json!(p.address)), ("dugum", json!(m.address)), ("is", json!("mesaj")), ("basari", json!(true)), ("sira", json!(seq(p, 0)))])); }
+                let a = &who[1];
+                if i % 5 == 0 && s.balance.get(&a.address).copied().unwrap_or(0) > 40 * UNIT {
+                    txs.push(a.signed(vec![("tur", json!("para")), ("gon", json!(a.address)), ("al", json!(p.address)), ("miktar", json!(1000 + i)), ("ucret", json!(MIN_FEE)), ("sira", json!(seq(a, 0)))]));
+                    names += 1;
+                    if i % 2 == 0 { txs.push(a.signed(vec![("tur", json!("isim")), ("gon", json!(a.address)), ("isim", json!(format!("somelongname{}", names))), ("sira", json!(seq(a, 1)))])); }
+                }
+                let fees: i64 = txs.iter().map(crate::chain::tx_fee).sum();
+                let pay: Map<String, Value> = crate::chain::payouts_sorted(&s, &z.config, height, &m.address, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
+                let work = z.next_work(&at) as i64;
+                let mut b = json!({ "yukseklik": height, "onceki": at, "kazan": m.address, "zorluk": 1, "txler": txs, "odeme": pay, "nonce": 0, "zaman": time, "is": work });
+                find_work(&mut b, Some(work), 1, 0, u64::MAX).unwrap();
+                z.add_block(&b, i64::MAX).unwrap();
+                at = b["hash"].as_str().unwrap().to_string();
+                t.follow(z, if i % 2 == 0 { Some(&b) } else { None });
+                if i % often == 0 || i + 1 == n { assert_eq!(t.json(z), metrics_from_scratch(z), "height {height}"); seen += 1; }
+            }
+        };
+        z.config.state_depth = Some(10_000);
+        let root = z.tip.clone();
+        grow(&mut z, &mut t, root, 1600, 0, 100);
+        for (back, more) in [(1, 2), (3, 5), (40, 45), (350, 360), (1400, 1420)] {
+            let (from, before) = (z.path_(&z.tip)[back].clone(), z.tip.clone());
+            grow(&mut z, &mut t, from, more, 0, 60);
+            assert!(!z.is_ancestor(&before, &z.tip), "a reorg of {back} blocks");
+        }
+        // a tip far below the last one (finality can choose a branch with fewer blocks), and back up
+        for back in [700, 600, 0] { let top = z.tip.clone(); z.tip = z.path_(&top)[back].clone(); assert_eq!(t.json(&z), metrics_from_scratch(&z), "{back} blocks down"); if back == 600 { z.tip = top; } }
+        assert!(seen > 40 && t.json(&z)["yakilan"].as_i64().unwrap() > 0);
+    }
     /// Replaced, not overwritten: a second name of the old file still shows the old content, so there is no moment with half a file.
     #[test]
     fn files_that_matter_are_replaced_in_one_step() {
@@ -3044,7 +3251,7 @@ mod tests {
         let to_node = main_.clone();
         let node = std::thread::spawn(move || {
             let (mut d, mut n) = (test_node(to_node), 0);
-            while let Ok(Event::Request { method, path_, body, response, .. }) = events.recv() { if method.is_empty() { break; } n += 1; let _ = response.send(d.request(&method, &path_, &body)); }
+            while let Ok(Event::Request { method, path_, body, response, .. }) = events.recv() { if method.is_empty() { break; } n += 1; let _ = response.send(Answer::Now(d.request(&method, &path_, &body))); }
             n
         });
         let mut text = format!("{} {} HTTP/1.1\r\ncontent-length: {}\r\n", method, path_, body.len());
