@@ -45,7 +45,7 @@ fn every_rules_key_and_error_name_is_in_the_specification() {
     let missing: Vec<&String> = keys.iter().filter(|k| !names.contains(*k)).collect();
     assert!(missing.is_empty(), "rules keys that are not in the specification: {:?}", missing);
     // error names of transactions (as `tx_name` in chain.rs lists them), records and blocks
-    let list = &chain[chain.find("fn tx_name").unwrap()..chain.find("pub struct Block {").unwrap()];
+    let list = &chain[chain.find("fn tx_name").unwrap()..chain.find("pub struct Chain {").unwrap()];
     let mut errors: BTreeSet<String> = list.split('"').skip(1).step_by(2).filter(|x| !x.starts_with("tx")).map(String::from).collect();
     errors.extend(literals(&read("src/finality.rs"), |x| x.starts_with("oy-") || x.starts_with("kanit-") || x == "oylar-format"));
     errors.extend(["hash", "height", "too-large", "oylar-height", "rules", "bad-pow", "unknown-parent", "time-behind", "time-ahead", "payouts", "v2-start", "settled", "network"].map(String::from));
