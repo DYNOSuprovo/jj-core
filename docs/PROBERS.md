@@ -47,4 +47,4 @@ Use the same schedule change, with notice. Ideally the replacement operator is r
 - The change is announced together with H, the old list and the new list.
 
 ## Later
-Bonded membership (design gap 3a.3) would make finality membership depend on locked stake, with probers only as a liveness filter. It needs its own design note and approval, and comes after the finality package.
+Bonded membership (rules key `bondHeight`, PROTOCOL.md "Bonded membership") makes finality membership depend on a locked bond as well as the score. Probers can then keep an identity out, but they cannot give anyone control. It is meant for test networks first; a chain without `bondHeight` relies on the prober rules above.

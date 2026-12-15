@@ -4,12 +4,18 @@
 //! rule calls `reorg_allowed`; without `finalityV2Height` none of it runs. The node's voting is part 4 (`honest_fork_choice`,
 //! `honest_vote`, `Chain::vote_choice`).
 //!
-//! - A vote is the text `kilit2|<h_t>|<t>|<h_s>|<s>` signed (ed25519) by a member: source s at height h_s, target t at height h_t.
+//! - A vote is the text `kilit2|<root>|<h_t>|<t>|<h_s>|<s>` signed (ed25519) by a member: source s at height h_s, target t at height
+//!   h_t, on the network whose chain root is `root` (`Chain::root`: the hash of the network's name, "0" on the unnamed network).
+//!   A vote for another root neither counts nor is evidence here, so one identity that votes honestly on two networks is slashable on
+//!   neither. A block with such a record is invalid (`oy-root`, `kanit-root`). No live network ran finality v2 with the earlier text
+//!   without the root, so that form is simply not a vote text: there is no compatibility path.
 //! - Epochs: `epoch_of(h) = floor(h / E)`. The set of epoch e, S(e), is computed from the state of the block at the snapshot
 //!   height `snapshot_height(e) = max((e - 1) * E, start height)` on the same chain: candidates (score), minus exclusions
 //!   (`kanit`), minus members with no `oy` record in the L blocks ending at the snapshot (inactivity), and the change from S(e - 1)
 //!   is limited to at most delta joins AND at most delta leaves per epoch, so up to 2 delta changes (`next_epoch_set`; the
 //!   excess waits for later epochs, in address order).
+//!   From `bondHeight` on, once the grace is over, a candidate also needs a locked bond, and a member without one leaves at the
+//!   next snapshot outside the delta limit (`EpochSets::after_block_with`, `next_bonded_set`).
 //!   S(e) depends only on the chain up to the snapshot block: never on which later blocks carry votes, nor on what is final.
 //! - A link (s -> t) counts when s is justified on the branch, t descends from s, h_t > h_s, h_s >= h(F(t)) (source lower bound,
 //!   F(t) = last final checkpoint at or below t) and more than 2/3 of S(e) voted it for EVERY epoch e from epoch(h_s) to
@@ -35,6 +41,7 @@
 //! Every slashable pair of the FFG case analysis falls in those epochs: a double vote at h_A or h_A + 1, or a link of B's
 //! canonical justification chain surrounding (A -> A'), which spans epoch(h_A + 1) and, not being an escape link (B is not
 //! RECOVERY), counts its set. Two supermajorities of one set share more than 1/3 of it.
+use crate::bond::BondView;
 use crate::chain::{scores, sig_valid, Config, State, THRESHOLD};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,12 +57,14 @@ impl Checkpoint {
     pub fn new(height: i64, hash: &str) -> Checkpoint { Checkpoint { height, hash: hash.to_string() } }
 }
 
-/// A link (source -> target), the content of a vote.
+/// A link (source -> target) on the network with chain root `root`: the content of a vote.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Link { pub source: Checkpoint, pub target: Checkpoint }
+pub struct Link { pub root: Rc<str>, pub source: Checkpoint, pub target: Checkpoint }
 
 /// a block hash in a vote text: 64 lowercase hex characters
 fn hash_ok(s: &str) -> bool { s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
+/// a chain root in a vote text: "0" (the unnamed network) or a hash
+fn root_ok(s: &str) -> bool { s == "0" || hash_ok(s) }
 /// a height in a vote text: canonical decimal (digits only, no sign, no leading zero), at most 15 digits
 fn height_of(s: &str) -> Option<i64> {
     if s.is_empty() || s.len() > 15 || !s.bytes().all(|c| c.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) { return None; }
@@ -63,19 +72,19 @@ fn height_of(s: &str) -> Option<i64> {
 }
 
 impl Link {
-    pub fn new(source: Checkpoint, target: Checkpoint) -> Link { Link { source, target } }
-    /// The signed text: `kilit2|h_t|t|h_s|s`.
+    pub fn new(root: &str, source: Checkpoint, target: Checkpoint) -> Link { Link { root: root.into(), source, target } }
+    /// The signed text: `kilit2|root|h_t|t|h_s|s`.
     pub fn text(&self) -> String {
-        format!("{}|{}|{}|{}|{}", VOTE_TAG, self.target.height, self.target.hash, self.source.height, self.source.hash)
+        format!("{}|{}|{}|{}|{}|{}", VOTE_TAG, self.root, self.target.height, self.target.hash, self.source.height, self.source.hash)
     }
-    /// Reads a vote text. Only the canonical form is accepted (so `parse(x).text() == x`): five fields, the tag, canonical
+    /// Reads a vote text. Only the canonical form is accepted (so `parse(x).text() == x`): six fields, the tag, a root, canonical
     /// heights, 64-hex hashes, and h_t > h_s (a vote whose target is not above its source can never count and is refused).
     pub fn parse(text: &str) -> Option<Link> {
         let f: Vec<&str> = text.split('|').collect();
-        if f.len() != 5 || f[0] != VOTE_TAG || !hash_ok(f[2]) || !hash_ok(f[4]) { return None; }
-        let (ht, hs) = (height_of(f[1])?, height_of(f[3])?);
+        if f.len() != 6 || f[0] != VOTE_TAG || !root_ok(f[1]) || !hash_ok(f[3]) || !hash_ok(f[5]) { return None; }
+        let (ht, hs) = (height_of(f[2])?, height_of(f[4])?);
         if ht <= hs { return None; }
-        Some(Link { source: Checkpoint::new(hs, f[4]), target: Checkpoint::new(ht, f[2]) })
+        Some(Link::new(f[1], Checkpoint::new(hs, f[5]), Checkpoint::new(ht, f[3])))
     }
 }
 
@@ -101,8 +110,8 @@ pub fn is_double(a: &Link, b: &Link) -> bool { a.target.height == b.target.heigh
 pub fn surrounds(outer: &Link, inner: &Link) -> bool {
     outer.source.height < inner.source.height && inner.target.height < outer.target.height
 }
-/// the two votes of one member form slashing evidence
-pub fn is_slashable(a: &Link, b: &Link) -> bool { is_double(a, b) || surrounds(a, b) || surrounds(b, a) }
+/// The two votes of one member form slashing evidence: votes for the same network only (heights of two networks are unrelated).
+pub fn is_slashable(a: &Link, b: &Link) -> bool { a.root == b.root && (is_double(a, b) || surrounds(a, b) || surrounds(b, a)) }
 
 /// `kanit`: two signed votes of one member.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +120,8 @@ impl Evidence {
     pub fn voter(&self) -> &str { &self.first.voter }
 }
 /// Branch-independent check of evidence: one voter, both signatures valid, and the two links slashable. Only the two signed
-/// texts are looked at; whether the sources are justified or the blocks exist on any branch is NOT asked.
+/// texts are looked at; whether the sources are justified or the blocks exist on any branch is NOT asked. That their root is this
+/// chain's is checked by `BranchState::check_evidence_next_with`.
 pub fn check_evidence(e: &Evidence) -> Result<(), &'static str> {
     if e.first.voter != e.second.voter { return Err("kanit-voter"); }
     if !e.first.sig_ok() || !e.second.sig_ok() { return Err("kanit-signature"); }
@@ -149,8 +159,10 @@ impl MemberSet {
     }
 }
 /// Candidates in the state of a snapshot block: nodes whose effective `mesaj` score (`chain::scores`) is >= THRESHOLD (0.6).
+/// Once the bond grace is over on the branch (`EpochSets::bonded_from`), also only those with a locked bond.
 pub fn candidates(d: &State, config: &Config) -> MemberSet {
-    MemberSet(scores(d, config, "mesaj").into_iter().filter(|(_, p)| *p >= THRESHOLD).map(|(a, _)| a).collect())
+    let bonded = d.finality.as_ref().map_or(false, |f| f.sets.bonded_from.is_some());
+    MemberSet(scores(d, config, "mesaj").into_iter().filter(|(a, p)| *p >= THRESHOLD && (!bonded || d.bonds.is_locked(a))).map(|(a, _)| a).collect())
 }
 /// The epoch of a block height: floor(h / E).
 pub fn epoch_of(height: i64, epoch_blocks: i64) -> i64 { height.div_euclid(epoch_blocks) }
@@ -182,6 +194,18 @@ pub fn next_epoch_set(prev: &MemberSet, wanted: &MemberSet, rules: &Rules) -> Me
     let mut s = prev.0.clone();
     for a in leave { s.remove(a); }
     for a in join { s.insert(a.clone()); }
+    MemberSet(s)
+}
+/// `next_epoch_set` once the bond grace is over: a member of S(e - 1) that is not in `locked` (it asked to leave, was slashed or
+/// never bonded) leaves now, outside the delta limit. Otherwise it would keep counting after its bond is back, when a double vote
+/// costs it nothing. delta (from the size of S(e - 1)) still limits the joins and the leaves of bonded members (score,
+/// inactivity). The safety argument does not use delta. `wanted` holds only identities in `locked`.
+pub fn next_bonded_set(prev: &MemberSet, wanted: &MemberSet, locked: &BTreeSet<String>, rules: &Rules) -> MemberSet {
+    let delta = change_limit(prev.len(), rules);
+    let mut s: BTreeSet<String> = prev.0.intersection(locked).cloned().collect();
+    let leave: Vec<String> = s.iter().filter(|a| !wanted.contains(a)).take(delta).cloned().collect();
+    for a in leave { s.remove(&a); }
+    s.extend(wanted.0.iter().filter(|a| !prev.contains(a)).take(delta).cloned());
     MemberSet(s)
 }
 
@@ -439,6 +463,8 @@ impl std::fmt::Debug for History {
 /// Version 3 (tests only) keeps everything in the maps.
 #[derive(Clone, Debug)]
 pub struct BranchState {
+    /// the chain root: votes and evidence for any other root are refused
+    pub root: Rc<str>,
     pub start: Checkpoint,
     pub tip: Checkpoint,
     justified: BTreeMap<i64, String>,
@@ -482,7 +508,7 @@ pub type Candidates<'a> = dyn Fn(&str) -> bool + 'a;
 
 impl BranchState {
     /// At activation: the start block (height finalityV2Height - 1) is justified and final (not RECOVERY).
-    pub fn start(start: Checkpoint) -> BranchState {
+    pub fn start(root: &str, start: Checkpoint) -> BranchState {
         let mut justified = BTreeMap::new();
         justified.insert(start.height, start.hash.clone());
         let mut marks = BTreeMap::new();
@@ -490,7 +516,7 @@ impl BranchState {
         marks.insert(start.height, mark);
         let history = Some(Rc::new(History { event: Event::Final(start.clone(), mark), prev: None }));
         BranchState {
-            tip: start.clone(), justified: justified.clone(), finals: justified, marks, justified_by: BTreeMap::new(), tally: PMap::new(),
+            root: root.into(), tip: start.clone(), justified: justified.clone(), finals: justified, marks, justified_by: BTreeMap::new(), tally: PMap::new(),
             counted: PMap::new(), voted: PMap::new(), pruned_to: start.height, activity: BTreeSet::new(), last_vote: BTreeMap::new(), last_finality_block: start.height,
             evidence: BTreeSet::new(), history, inactivity_used: false, first_escape: None, start,
         }
@@ -599,6 +625,7 @@ impl BranchState {
     }
 
     /// Rules of one `oy` record in the block `carrier` (whose parent is `self.tip`). Any failure makes the block invalid.
+    /// - the vote is for this chain's root (`oy-root`);
     /// - the target is a strict ancestor of the carrier, and the heights in the text are the real heights;
     /// - version 4: the target is above the branch's highest final (`oy-final`: such a vote can no longer change anything);
     /// - the source is an ancestor of the target at or above the start block;
@@ -621,6 +648,7 @@ impl BranchState {
     /// how a node checks a vote for its pool and its next block.
     pub fn check_vote_next<T: BlockTree + ?Sized>(&self, tree: &T, parent: &Checkpoint, v: &Vote, sets: &Sets, rules: &Rules, candidate: &Candidates) -> Result<bool, &'static str> {
         // cheap checks first, the signature last (the order only decides which error a broken record reports)
+        if v.link.root != self.root { return Err("oy-root"); }
         let (s, t) = (&v.link.source, &v.link.target);
         if t.height > parent.height || tree.ancestor_at(&parent.hash, t.height) != Some(t.hash.as_str()) { return Err("oy-target"); }
         if !rules.checks.finality_sets && t.height <= self.highest_final().height { return Err("oy-final"); }
@@ -635,7 +663,8 @@ impl BranchState {
         if self.activity.contains(&(v.voter.clone(), epoch_of(parent.height + 1, rules.epoch_blocks))) { return Err("oy-activity-repeat"); }
         Ok(true)
     }
-    /// Rules of one `kanit` record in `carrier`: the evidence itself (`check_evidence`, branch-independent), once per identity on
+    /// Rules of one `kanit` record in `carrier`: both votes are for this chain's root (`kanit-root`), the evidence itself
+    /// (`check_evidence`, branch-independent), once per identity on
     /// the branch, and the voter is a member of the set of the carrier's epoch or of a vote source's epoch (sources on this branch).
     ///
     /// Why the membership condition: without it anyone could fill blocks with free `kanit` records made from keys that were
@@ -644,17 +673,28 @@ impl BranchState {
     /// That gap does not weaken the claim: the claim counts slashable pairs SIGNED by members of a common epoch set, whether or
     /// not a `kanit` record ever enters a block; and while the signer is still a member (it leaves by at most delta per epoch
     /// and only through later snapshots) the evidence, which is branch-independent, can be recorded on any branch. After it has
-    /// left, excluding it no longer changes any set. Where slashing will cost a bond (bonded membership, later), the unbonding
-    /// time is at least W = 2E, so evidence found within W still reaches the bond even if the chain no longer accepts it.
+    /// left, excluding it no longer changes any set.
+    /// With bonds (`bondHeight`) `kanit` is the only way to a bond, so the membership condition is not enough: evidence against an
+    /// identity that has a bond, locked or unbonding, is accepted whether or not it is in a set and wherever the sources lie
+    /// (`check_evidence_next_with`). That costs the identity part of its bond, once, so it is no way to fill blocks for free.
+    /// Evidence that comes after the bond has been returned falls under the membership condition again and slashes nothing: too
+    /// late by design, at least W = 2E after the last height of membership (`bond` module).
     pub fn check_evidence_record<T: BlockTree + ?Sized>(&self, tree: &T, carrier: &Checkpoint, e: &Evidence, sets: &Sets, rules: &Rules) -> Result<(), &'static str> {
         let parent = tree.parent(&carrier.hash).ok_or("parent")?;
         self.check_evidence_next(tree, &Checkpoint::new(carrier.height - 1, parent), e, sets, rules)
     }
     /// `check_evidence_record` for the next block on `parent`
     pub fn check_evidence_next<T: BlockTree + ?Sized>(&self, tree: &T, parent: &Checkpoint, e: &Evidence, sets: &Sets, rules: &Rules) -> Result<(), &'static str> {
+        self.check_evidence_next_with(tree, parent, e, sets, rules, &|_| false)
+    }
+    /// `check_evidence_next` where `bonded` tells who has a bond (locked or unbonding) in the parent's state: evidence against
+    /// those needs no membership.
+    pub fn check_evidence_next_with<T: BlockTree + ?Sized>(&self, tree: &T, parent: &Checkpoint, e: &Evidence, sets: &Sets, rules: &Rules, bonded: &Candidates) -> Result<(), &'static str> {
+        if e.first.link.root != self.root || e.second.link.root != self.root { return Err("kanit-root"); }
         check_evidence(e)?;
         let voter = e.voter();
         if self.evidence.contains(voter) { return Err("kanit-repeat"); }
+        if bonded(voter) { return Ok(()); }
         let carrier_height = parent.height + 1;
         let mut heights = vec![carrier_height];
         for v in [&e.first, &e.second] {
@@ -672,7 +712,7 @@ impl BranchState {
     /// strict: the first broken rule is the error (the block is invalid); otherwise broken records are left out (what a
     /// miner does). Returns the records that went in and the links that got member votes.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn apply_records<T: BlockTree + ?Sized>(&mut self, tree: &T, parent: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates, strict: bool) -> Result<(Vec<Vote>, Vec<Evidence>, BTreeSet<Link>), &'static str> {
+    fn apply_records<T: BlockTree + ?Sized>(&mut self, tree: &T, parent: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates, bonded: &Candidates, strict: bool) -> Result<(Vec<Vote>, Vec<Evidence>, BTreeSet<Link>), &'static str> {
         let h = parent.height + 1;
         let (mut vin, mut ein, mut touched) = (Vec::new(), Vec::new(), BTreeSet::new());
         let mut activity = 0usize;
@@ -688,7 +728,7 @@ impl BranchState {
             }
         }
         for e in evidence {
-            match self.check_evidence_next(tree, parent, e, sets, rules) {
+            match self.check_evidence_next_with(tree, parent, e, sets, rules, bonded) {
                 Ok(()) => { self.evidence.insert(e.voter().to_string()); ein.push(e.clone()); }
                 Err(x) => { if strict { return Err(x); } }
             }
@@ -698,9 +738,9 @@ impl BranchState {
     /// The records a miner may put into the next block on `parent`, in the given order, leaving out every record that breaks a
     /// rule (including the per-block activity limit). The state itself does not change.
     #[allow(clippy::too_many_arguments)]
-    pub fn select_records<T: BlockTree + ?Sized>(&self, tree: &T, parent: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates) -> (Vec<Vote>, Vec<Evidence>) {
+    pub fn select_records<T: BlockTree + ?Sized>(&self, tree: &T, parent: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates, bonded: &Candidates) -> (Vec<Vote>, Vec<Evidence>) {
         let mut st = self.clone();
-        let (v, e, _) = st.apply_records(tree, parent, votes, evidence, sets, rules, candidate, false).unwrap_or_default();
+        let (v, e, _) = st.apply_records(tree, parent, votes, evidence, sets, rules, candidate, bonded, false).unwrap_or_default();
         (v, e)
     }
 
@@ -713,7 +753,7 @@ impl BranchState {
     /// `finalityActivityPerBlock` of them per block)
     #[allow(clippy::too_many_arguments)]
     pub fn extend_with<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates) -> Result<BranchState, &'static str> {
-        self.extend_inner(tree, block, votes, evidence, sets, rules, candidate, true).map(|x| x.0)
+        self.extend_inner(tree, block, votes, evidence, sets, rules, candidate, &|_| false, true).map(|x| x.0)
     }
     /// Like `extend`, but records that break a rule are left out instead of invalidating the block (what a miner does when
     /// choosing records to include). Returns the state and the records that were included.
@@ -723,14 +763,20 @@ impl BranchState {
     }
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn extend_filtered_with<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates) -> Result<(BranchState, Vec<Vote>, Vec<Evidence>), &'static str> {
-        self.extend_inner(tree, block, votes, evidence, sets, rules, candidate, false)
+        self.extend_inner(tree, block, votes, evidence, sets, rules, candidate, &|_| false, false)
+    }
+    /// The full form: `candidate` as in `extend_with`, `bonded` as in `check_evidence_next_with`, `strict` as in `extend` (true)
+    /// or `extend_filtered` (false).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn extend_bonded<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates, bonded: &Candidates, strict: bool) -> Result<(BranchState, Vec<Vote>, Vec<Evidence>), &'static str> {
+        self.extend_inner(tree, block, votes, evidence, sets, rules, candidate, bonded, strict)
     }
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn extend_inner<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates, strict: bool) -> Result<(BranchState, Vec<Vote>, Vec<Evidence>), &'static str> {
+    fn extend_inner<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates, bonded: &Candidates, strict: bool) -> Result<(BranchState, Vec<Vote>, Vec<Evidence>), &'static str> {
         if tree.parent(&block.hash) != Some(self.tip.hash.as_str()) || block.height != self.tip.height + 1 { return Err("parent"); }
         let mut st = self.clone();
         let parent = st.tip.clone();
-        let (vin, ein, touched) = st.apply_records(tree, &parent, votes, evidence, sets, rules, candidate, strict)?;
+        let (vin, ein, touched) = st.apply_records(tree, &parent, votes, evidence, sets, rules, candidate, bonded, strict)?;
         st.tip = block.clone();
         st.settle(tree, block.height, sets, rules, touched);
         st.prune(block.height, rules);
@@ -846,8 +892,8 @@ impl BranchState {
             todo = if rules.checks.finality_sets { self.tally.iter().into_iter().map(|(l, _)| l.clone()).collect() } else {
                 let mut v = Vec::new();
                 for src in &new_sources {
-                    let lo = Link::new(src.clone(), Checkpoint::new(i64::MIN, ""));
-                    let hi = Link::new(src.clone(), Checkpoint::new(i64::MAX, "~"));
+                    let lo = Link::new(&self.root, src.clone(), Checkpoint::new(i64::MIN, ""));
+                    let hi = Link::new(&self.root, src.clone(), Checkpoint::new(i64::MAX, "~"));
                     v.extend(self.tally.range(&lo, &hi).into_iter().map(|(l, _)| l.clone()));
                 }
                 v
@@ -864,9 +910,14 @@ impl BranchState {
 /// are dropped: no counted link can need them (a link spanning more than K epochs counts with its target epoch only).
 /// E must not change after activation (`check_params`).
 #[derive(Clone, Debug)]
-pub struct EpochSets { pub start_height: i64, pub init: Rc<MemberSet>, pub sets: BTreeMap<i64, Rc<MemberSet>> }
+pub struct EpochSets {
+    pub start_height: i64, pub init: Rc<MemberSet>, pub sets: BTreeMap<i64, Rc<MemberSet>>,
+    /// the snapshot at which the bond grace ended on this branch: the sets from that snapshot on hold only identities with a bond.
+    /// Once set it stays (the rule does not fall back to scores when bonded candidates get few). None without `bondHeight`.
+    pub bonded_from: Option<i64>,
+}
 impl EpochSets {
-    pub fn start(start_height: i64, init: MemberSet) -> EpochSets { EpochSets { start_height, init: Rc::new(init), sets: BTreeMap::new() } }
+    pub fn start(start_height: i64, init: MemberSet) -> EpochSets { EpochSets { start_height, init: Rc::new(init), sets: BTreeMap::new(), bonded_from: None } }
     /// S(e) for the snapshot block `c` of epoch e (the `Sets` callback of a branch). Dropped epochs: the empty set.
     pub fn get(&self, c: &Checkpoint, rules: &Rules) -> MemberSet {
         if c.height <= self.start_height { return (*self.init).clone(); }
@@ -877,11 +928,26 @@ impl EpochSets {
     }
     /// After the block at `height` (its candidates, its branch state): if it is a snapshot block, the sets with S(e) added.
     pub fn after_block(&self, height: i64, candidates: &MemberSet, st: &BranchState, rules: &Rules) -> Option<EpochSets> {
+        self.after_block_with(height, candidates, st, rules, None)
+    }
+    /// `after_block` with the bonds of the block (None below `bondHeight`). Until the grace ends (`BondRules::grace_ends`, judged at
+    /// each snapshot with the candidates that have a locked bond and no `kanit`) the set is computed from scores as before; from
+    /// that snapshot on only those candidates are wanted, and members without a locked bond leave at once (`next_bonded_set`).
+    pub fn after_block_with(&self, height: i64, candidates: &MemberSet, st: &BranchState, rules: &Rules, bonds: Option<&BondView>) -> Option<EpochSets> {
         if height <= self.start_height || height % rules.epoch_blocks != 0 { return None; }
         let e = height / rules.epoch_blocks + 1;
-        let wanted = wanted_set(candidates, st.excluded(), st.last_votes(), height, self.start_height, rules);
-        let next = next_epoch_set(&self.set_of_epoch(e - 1, rules), &wanted, rules);
+        let prev = self.set_of_epoch(e - 1, rules);
+        let want = |c: &MemberSet| wanted_set(c, st.excluded(), st.last_votes(), height, self.start_height, rules);
         let mut out = self.clone();
+        let mut next = None;
+        if let Some(b) = bonds {
+            // a `kanit` in this very block starts unbonding too
+            let locked: BTreeSet<String> = b.after.locked().into_iter().filter(|a| !st.excluded().contains(a)).collect();
+            let both = MemberSet(candidates.0.intersection(&locked).cloned().collect());
+            if out.bonded_from.is_none() && b.rules.grace_ends(height, rules.epoch_blocks, both.len(), rules.min_members) { out.bonded_from = Some(height); }
+            if out.bonded_from.is_some() { next = Some(next_bonded_set(&prev, &want(&both), &locked, rules)); }
+        }
+        let next = next.unwrap_or_else(|| next_epoch_set(&prev, &want(candidates), rules));
         out.sets.insert(e, Rc::new(next));
         out.sets = out.sets.split_off(&(e - rules.span_epochs - 1));
         Some(out)
@@ -893,19 +959,25 @@ impl EpochSets {
 #[derive(Clone, Debug)]
 pub struct ChainFinality { pub branch: BranchState, pub sets: EpochSets }
 impl ChainFinality {
-    /// The start block (height finalityV2Height - 1) with its state's candidates: the first epoch sets.
-    pub fn start(start: Checkpoint, candidates: MemberSet) -> ChainFinality {
-        ChainFinality { sets: EpochSets::start(start.height, candidates), branch: BranchState::start(start) }
+    /// The start block (height finalityV2Height - 1) of the chain with root `root`, with its state's candidates: the first epoch sets.
+    pub fn start(root: &str, start: Checkpoint, candidates: MemberSet) -> ChainFinality {
+        ChainFinality { sets: EpochSets::start(start.height, candidates), branch: BranchState::start(root, start) }
     }
     /// The finality data after `block` (a child of this data's tip): `extend_with` with this chain's epoch sets and the parent's
     /// candidates (`parent_candidates`, for activity records), then the epoch sets after the block (`block_candidates`: the
     /// candidates in the block's own state). Err: the block is invalid.
     #[allow(clippy::too_many_arguments)]
     pub fn extend<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], rules: &Rules, parent_candidates: &MemberSet, block_candidates: &MemberSet) -> Result<ChainFinality, &'static str> {
+        self.extend_with_bonds(tree, block, votes, evidence, rules, parent_candidates, block_candidates, None)
+    }
+    /// `extend` with the bonds of the parent and of the block (None below `bondHeight`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn extend_with_bonds<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], rules: &Rules, parent_candidates: &MemberSet, block_candidates: &MemberSet, bonds: Option<&BondView>) -> Result<ChainFinality, &'static str> {
         let sets = |c: &Checkpoint| self.sets.get(c, rules);
         let candidate = |a: &str| parent_candidates.contains(a);
-        let branch = self.branch.extend_with(tree, block, votes, evidence, &sets, rules, &candidate)?;
-        let sets = self.sets.after_block(block.height, block_candidates, &branch, rules).unwrap_or_else(|| self.sets.clone());
+        let bonded = |a: &str| bonds.map_or(false, |b| b.before.holds(a));
+        let branch = self.branch.extend_bonded(tree, block, votes, evidence, &sets, rules, &candidate, &bonded, true)?.0;
+        let sets = self.sets.after_block_with(block.height, block_candidates, &branch, rules, bonds).unwrap_or_else(|| self.sets.clone());
         Ok(ChainFinality { branch, sets })
     }
     /// `check_vote_next` on this data's tip (for a vote pool); Ok(true) for an activity record
@@ -913,10 +985,10 @@ impl ChainFinality {
         let sets = |c: &Checkpoint| self.sets.get(c, rules);
         self.branch.check_vote_next(tree, &self.branch.tip, v, &sets, rules, &|a| candidates.contains(a))
     }
-    /// `check_evidence_next` on this data's tip (for an evidence pool)
-    pub fn check_evidence<T: BlockTree + ?Sized>(&self, tree: &T, e: &Evidence, rules: &Rules) -> Result<(), &'static str> {
+    /// `check_evidence_next_with` on this data's tip (for an evidence pool); `bonded`: who has a bond in the tip's state
+    pub fn check_evidence<T: BlockTree + ?Sized>(&self, tree: &T, e: &Evidence, rules: &Rules, bonded: &Candidates) -> Result<(), &'static str> {
         let sets = |c: &Checkpoint| self.sets.get(c, rules);
-        self.branch.check_evidence_next(tree, &self.branch.tip, e, &sets, rules)
+        self.branch.check_evidence_next_with(tree, &self.branch.tip, e, &sets, rules, bonded)
     }
     /// S(epoch of `target`), the set a vote for `target` (a block on this data's chain) is counted with in its target epoch
     pub fn epoch_set_for<T: BlockTree + ?Sized>(&self, tree: &T, target: &Checkpoint, rules: &Rules) -> MemberSet {
@@ -924,9 +996,9 @@ impl ChainFinality {
         match tree.ancestor_at(&target.hash, h) { Some(x) => self.sets.get(&Checkpoint::new(h, x), rules), None => MemberSet::default() }
     }
     /// `select_records` for the next block on this data's tip
-    pub fn select<T: BlockTree + ?Sized>(&self, tree: &T, votes: &[Vote], evidence: &[Evidence], rules: &Rules, candidates: &MemberSet) -> (Vec<Vote>, Vec<Evidence>) {
+    pub fn select<T: BlockTree + ?Sized>(&self, tree: &T, votes: &[Vote], evidence: &[Evidence], rules: &Rules, candidates: &MemberSet, bonded: &Candidates) -> (Vec<Vote>, Vec<Evidence>) {
         let sets = |c: &Checkpoint| self.sets.get(c, rules);
-        self.branch.select_records(tree, &self.branch.tip, votes, evidence, &sets, rules, &|a| candidates.contains(a))
+        self.branch.select_records(tree, &self.branch.tip, votes, evidence, &sets, rules, &|a| candidates.contains(a), bonded)
     }
 }
 
@@ -973,13 +1045,22 @@ pub fn parse_records(v: &Value) -> Result<(Vec<Vote>, Vec<Evidence>), &'static s
 /// One line of a node's vote log (data dir file `oy-kaydi.jsonl`): `{"oy":<vote text>}`. The node appends the line and fsyncs
 /// the file BEFORE it sends the vote, so a vote it ever sent is in the log.
 pub fn vote_log_line(l: &Link) -> String { serde_json::json!({ "oy": l.text() }).to_string() }
-/// Reads a vote log: the links of every line (empty lines are skipped). Err(line number, from 1) at the first line that is not
-/// a valid log line: a broken log, after which the node must not vote (it cannot know what it signed).
-pub fn parse_vote_log(text: &str) -> Result<Vec<Link>, usize> {
+/// Why a vote log is refused, with the line number (from 1) of the first bad line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoteLogError {
+    /// not a valid log line
+    Broken(usize),
+    /// a vote for another chain root: the log of a node on another network
+    OtherNetwork(usize),
+}
+/// Reads the vote log of a node on the chain with root `root`: the links of every line (empty lines are skipped). Err at the first
+/// line that is not a valid log line or is a vote for another root; the node must then not vote (it cannot know what it signed).
+pub fn parse_vote_log(text: &str, root: &str) -> Result<Vec<Link>, VoteLogError> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() { continue; }
-        let l = serde_json::from_str::<Value>(line).ok().and_then(|v| v.get("oy").and_then(|x| x.as_str()).and_then(Link::parse)).ok_or(i + 1)?;
+        let l = serde_json::from_str::<Value>(line).ok().and_then(|v| v.get("oy").and_then(|x| x.as_str()).and_then(Link::parse)).ok_or(VoteLogError::Broken(i + 1))?;
+        if &*l.root != root { return Err(VoteLogError::OtherNetwork(i + 1)); }
         out.push(l);
     }
     Ok(out)
@@ -1048,12 +1129,12 @@ pub fn honest_fork_choice_among<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Chec
         .max_by(|a, b| work(&leaves[*a].0).total_cmp(&work(&leaves[*b].0)).then(leaves[*b].0.hash.cmp(&leaves[*a].0.hash))).unwrap();
     Ok((tip, j))
 }
-/// The honest vote for a fork-choice result: (J -> tip), only if the tip is above J and above every target height the member
+/// The honest vote for a fork-choice result on the chain with root `root`: (J -> tip), only if the tip is above J and above every target height the member
 /// has voted for (one vote per target height), and the vote forms no slashable pair with the member's own votes (an honest
 /// member never surrounds its own votes). The member must write the vote to its vote log (fsync) before sending it.
-pub fn honest_vote(own: &[Link], tip: &Checkpoint, source: &Checkpoint) -> Option<Link> {
+pub fn honest_vote(root: &str, own: &[Link], tip: &Checkpoint, source: &Checkpoint) -> Option<Link> {
     if source.height >= tip.height || own.iter().any(|o| o.target.height >= tip.height) { return None; }
-    let link = Link::new(source.clone(), tip.clone());
+    let link = Link::new(root, source.clone(), tip.clone());
     if own.iter().any(|o| is_slashable(o, &link)) { return None; }
     Some(link)
 }
