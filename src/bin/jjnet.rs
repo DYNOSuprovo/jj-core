@@ -1,5 +1,7 @@
 //! JJ NETWORK: one program. The node and the wallet are both inside it.
 //!   jjnet node --port 7801 --data <folder> --peers ...     runs the node (options: top of src/node.rs)
+//!   jjnet setup                                            asks which network and which folder, in a browser or (--terminal) here, and starts the node
+//!                                                          (also what `jjnet` alone does at a terminal, on a computer without a JJ folder; src/setup.rs)
 //!   jjnet mine                                             starts a mining node paying the keystore's address (no password needed)
 //!   jjnet supervisor [status|stop|backup]                  keeps the network running: starts the node and the other jobs, restarts what stops
 //!   jjnet prober --nodes ... --key <file>                  sends probe jobs to nodes, writes the results to the chain
@@ -21,10 +23,12 @@ fn main() {
         return;
     }
     if a.first().map(|x| x == "--version" || x == "-V" || x == "version").unwrap_or(false) { println!("{}", jj_core::version::line()); return; }
+    if a.first().map(|x| x == "setup").unwrap_or(false) { jj_core::setup::run(&jj_core::join::Trust::shipped(), &a[1..]); return; }
     // JJ_INPUT=json: command and password are piped in as one record (the desktop app calls it this way); the command line is empty
     let from_pipe = std::env::var("JJ_INPUT").as_deref() == Ok("json");
+    if !from_pipe && a.is_empty() && jj_core::setup::first_run() { jj_core::setup::run(&jj_core::join::Trust::shipped(), &[]); return; }
     if !from_pipe && (a.is_empty() || a[0] == "help" || a[0] == "--help") {
-        println!("JJ network\n  jjnet node [options]            runs the node\n  jjnet mine                      starts a mining node paying the keystore's address\n  jjnet create                    new keystore: asks for a password, shows the 24 words once\n  jjnet restore [--file path]     rebuilds the keystore from the 24 words\n  jjnet address [account]         prints the JJ address (no password needed)\n  jjnet mnemonic                  shows the 24 words again (asks for the password)\n  jjnet balance                   balances of the accounts\n  jjnet send <to> <JJ>            sends JJ (to: jj1 address, .jj name or a bound .eth name)\n  jjnet name-register <name>      registers a .jj name · names · name-transfer <name> <to>\n  jjnet bond --identity <kimlik.json>     locks the finality bond of a node's identity · unbond --identity <kimlik.json>\n  jjnet msg-send <to> \"message\" · msg-read\n  jjnet mail-send <to> \"subject\" \"text\" · mail-read · mailbox-open\n  jjnet site-publish <folder> · page-write \"title\" \"text\"\n  options: --keystore <file> --node <address> --port <port> --account <no>\n  jjnet --version                 program version and the commit it was built from");
+        println!("JJ network\n  jjnet setup                     asks which network and folder, and starts a node (--terminal: without a browser)\n  jjnet node [options]            runs the node\n  jjnet mine                      starts a mining node paying the keystore's address\n  jjnet create                    new keystore: asks for a password, shows the 24 words once\n  jjnet restore [--file path]     rebuilds the keystore from the 24 words\n  jjnet address [account]         prints the JJ address (no password needed)\n  jjnet mnemonic                  shows the 24 words again (asks for the password)\n  jjnet balance                   balances of the accounts\n  jjnet send <to> <JJ>            sends JJ (to: jj1 address, .jj name or a bound .eth name)\n  jjnet name-register <name>      registers a .jj name · names · name-transfer <name> <to>\n  jjnet bond --identity <kimlik.json>     locks the finality bond of a node's identity · unbond --identity <kimlik.json>\n  jjnet msg-send <to> \"message\" · msg-read\n  jjnet mail-send <to> \"subject\" \"text\" · mail-read · mailbox-open\n  jjnet site-publish <folder> · page-write \"title\" \"text\"\n  options: --keystore <file> --node <address> --port <port> --account <no>\n  jjnet --version                 program version and the commit it was built from");
         return;
     }
     if let Err(e) = jj_core::wallet_cli::run(a) { eprintln!("ERROR: {}", e); std::process::exit(1); }

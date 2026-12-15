@@ -13,6 +13,8 @@
 //!        [--mail-envelope-max bytes] [--message-envelope-max bytes] (largest encrypted mail / message body taken; node settings)
 //!        [--rules-hash <sha256>] (joining: take exactly the rules file with this hash from a peer, rules.rs; else rules.json must
 //!        be in the data directory; --block-time makes the rules of a NEW chain from the options)
+//!        [--join <name>] (join.rs: a network in the list built into the program: its rules hash and seeds; the first start needs a signed
+//!        checkpoint) [--checkpoint-file <file>] (a newer signed checkpoint) [--trust-peers-from-genesis] (start there without one)
 //!        [--p2p-encryption off|prefer|require] (node-to-node Noise transport, p2p.rs; default from the rules, "require" on networks
 //!        created by this binary; "off" behaves like an old node) — a --peers entry may pin an identity: <identity>@http://host:port
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
@@ -151,7 +153,7 @@ fn public_leave(ip: &std::net::IpAddr) {
 /// peer addresses: grows while the node runs (nodes learn about each other from their peers)
 type Peers = Arc<Mutex<Vec<String>>>;
 /// can this be a peer address: http://host:port, no path
-fn is_peer_address(u: &str) -> bool {
+pub(crate) fn is_peer_address(u: &str) -> bool {
     match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false), None => false }
 }
 
@@ -308,6 +310,8 @@ enum Event {
     Clock(i64, usize),
     /// a peer's /tip answer: its highest v2 final as it claims it (None: no claim) and its pinned identity (final_claims.rs)
     FinalClaim { peer: String, id: Option<String>, claim: Option<fin::Checkpoint> },
+    /// entry checkpoint (pin.rs): what the peer's blocks say about it: the checkpoint block and its ancestors, or None if its chain has another block there
+    Path { peer: String, path: Option<Vec<String>> },
     /// name bridge: verified bind record (signature and name owner checked in the calling thread)
     Bind { log: Value, owner: String, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
     /// name bridge: the name's owner changed (or it expired, or it is gone), the bind is dropped
@@ -390,7 +394,7 @@ fn apply_unbind(main_: &mpsc::Sender<Event>, bridge: &BridgeConfig, log: &Value,
 ///  - every downloaded block must have the requested hash (the hash must match its content) and a height exactly one below the previous one
 ///  - floor: never goes below the pruned state or finality (if no known state is reached by then, this chain cannot be accepted anyway)
 ///  - a sync started by a block pushed from outside uses a separate slot and lasts at most 10 minutes: internal syncing (peer polling) does not wait for it
-fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b: Value, b_fetched: bool, floor_: i64, from_public: bool) {
+fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b: Value, b_fetched: bool, floor_: i64, from_public: bool, pin: Option<(i64, String, bool)>) {
     if busy.swap(true, Ordering::SeqCst) { return; }
     let started = Instant::now();
     let mut heap = vec![b];
@@ -399,12 +403,21 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
         let (prev, last_height) = (last_["onceki"].as_str().unwrap_or("").to_string(), last_["yukseklik"].as_i64().unwrap_or(-1));
         if ask(&main_, Query::StateKnown(prev.clone())) { break; }
         let drop_it = |m: &Arc<AtomicBool>| m.store(false, Ordering::SeqCst);
+        // our chain has the entry checkpoint and this one leaves it below: nothing of it could be taken
+        if pin.as_ref().map_or(false, |(height, _, reached)| *reached && last_height <= height + 1) { let _ = main_.send(Event::Path { peer, path: None }); drop_it(&busy); return; }
         if last_height - 1 <= floor_ || !lower_hex(&prev, 64) || heap.len() > 5_000_000 || (from_public && started.elapsed() > Duration::from_secs(600)) { drop_it(&busy); return; }
         match peer_json(&format!("{}/block/{}", peer, prev), 3000) {
             // the hash with a finality records field (v2) or without it (as before); add_block decides which one the height needs
             Some(x) if x["hash"].as_str() == Some(prev.as_str()) && (crate::chain::block_hash(&x) == prev || block_hash_legacy(&x) == prev) && x["yukseklik"].as_i64() == Some(last_height - 1) => heap.push(x),
             _ => { drop_it(&busy); return; }
         }
+    }
+    // the entry checkpoint is not in our chain yet: nothing of this chain is taken before it is known to contain that block
+    if let Some((height, hash, false)) = pin {
+        let path = crate::pin::path_to(&heap, height, &hash);
+        let found = path.is_some();
+        let _ = main_.send(Event::Path { peer: peer.clone(), path });
+        if !found { busy.store(false, Ordering::SeqCst); return; }
     }
     for (i, y) in heap.into_iter().enumerate().rev() {
         let fetched_from = (i > 0 || b_fetched).then(|| peer.clone());
@@ -617,7 +630,8 @@ impl Node {
             Err("unknown-parent") if sender.is_some() => {
                 let floor_ = (self.height() - self.z.config.state_depth.unwrap_or(300)).max(self.z.finalized_height);
                 let (main_, busy, peer, b) = (self.main_.clone(), if from_public { self.busy_public.clone() } else { self.busy.clone() }, sender.unwrap().to_string(), b.clone());
-                std::thread::spawn(move || sync_chain(main_, busy, peer, b, fetched, floor_, from_public));
+                let pin = self.z.pin.as_ref().map(|p| (p.height, p.hash.clone(), !self.z.awaits_pin()));
+                std::thread::spawn(move || sync_chain(main_, busy, peer, b, fetched, floor_, from_public, pin));
                 Some("unknown-parent".into())
             }
             Err(n) => Some(n.to_string()),
@@ -748,14 +762,15 @@ impl Node {
         for e in l { self.broadcast("/evidence", fin::evidence_record(&e), None); }
     }
     /// a peer that served blocks of an ignored branch leaves the list until a restart
-    fn refuse_peer(&mut self, peer: &str) {
+    fn refuse_peer(&mut self, peer: &str) { self.refuse_peer_for(peer, "served blocks of an ignored branch") }
+    fn refuse_peer_for(&mut self, peer: &str, why: &str) {
         let mut set = self.peer_set.lock().unwrap();
         let known = set.contains(peer);
         set.refuse(peer);
         *self.peers.lock().unwrap() = set.all();
         drop(set);
         trusted_peers().lock().unwrap().retain(|x| x != peer);
-        if known { self.write_(&format!("PEER REMOVED (served blocks of an ignored branch) {}", peer)); }
+        if known { self.write_(&format!("PEER REMOVED ({}) {}", why, peer)); }
     }
     /// a vote seen (received, or inside a block): if it forms a slashable pair with an earlier vote of the same member, the
     /// evidence goes to the pool and to peers
@@ -837,7 +852,7 @@ impl Node {
     /// Current job for this reward address. Renewed when the tip or the pending txs change, or after 20 s (so the block time does not go stale).
     fn mining_job(&mut self, reward: &str) -> Option<Value> {
         let height = self.height() + 1;
-        if !self.z.rx_on(height) || self.halted.is_some() || !self.clock.may_produce() { return None; }
+        if !self.z.rx_on(height) || self.halted.is_some() || !self.clock.may_produce() || self.z.awaits_pin() { return None; }
         if let Some((no, queue, t)) = self.mining_last.get(reward) {
             if let Some((_, tip, work)) = self.mining_jobs.get(no) { if *tip == self.z.tip && *queue == self.z.pending.len() && t.elapsed() < Duration::from_secs(20) { return Some(work.clone()); } }
         }
@@ -1242,6 +1257,7 @@ impl Node {
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
                 let warnings: Vec<String> = self.peer_warnings.iter().cloned().chain(self.rule_notes.lock().unwrap().lines()).chain(self.final_claims.lines(local_time())).collect();
                 if !warnings.is_empty() { st["peerWarnings"] = json!(warnings); }          // only while there is something to warn about
+                if let Some(p) = &self.z.pin { st["entryCheckpoint"] = json!({ "height": p.height, "hash": p.hash, "reached": !self.z.awaits_pin() }); }          // only with an entry checkpoint (pin.rs)
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
                 st["version"] = crate::version::PROGRAM.into();
                 st["peerVersionClaims"] = crate::version::PEERS.lock().unwrap().of(&self.peers.lock().unwrap());          // what they say, not checked
@@ -1644,8 +1660,25 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     false
 }
 
+/// A peer's public /rules, read before this node has any (setup.rs); the caller checks them against a hash
+pub fn read_rules(peer: &str) -> Option<Value> { read_rules_plain(peer, 3000) }
 /// Runs the node; does not return (runs until the process exits).
-pub fn run(o: HashMap<String, String>) {
+pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shipped()) }
+/// `run` with a given catalogue and keys. The program itself only ever passes `Trust::shipped()`.
+pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
+    let refuse = |why: String| -> ! { println!("{} {} (node not starting)", clock_text(), why); std::process::exit(3) };
+    // join.json (join.rs): options kept by `jjnet setup`, and the entry checkpoint. Without the file nothing changes.
+    let mut record = match o.get("data").map(|v| crate::join::Record::load(std::path::Path::new(v))) { Some(Ok(r)) => r, Some(Err(e)) => refuse(e), None => None };
+    if let Some(r) = &record { r.fill(&mut o); }
+    // --join <name>: the catalogue gives the rules hash, and its seeds can serve the rules
+    let mut rule_seeds: Vec<String> = Vec::new();
+    if let Some(n) = o.get("join").cloned() {
+        let n = match trust.open(&n) { Ok(n) => n, Err(e) => refuse(e) };
+        if let Some(h) = o.get("rules-hash").filter(|h| **h != n.rules_hash) { refuse(format!("RULES HASH MISMATCH: the network '{}' has rules hash {}, --rules-hash says {}", n.name, n.rules_hash, h)); }
+        o.insert("rules-hash".into(), n.rules_hash.clone());
+        rule_seeds = n.seeds.clone();
+    }
+    let checkpoint_file = match o.get("checkpoint-file").map(std::fs::read_to_string) { Some(Ok(t)) => Some(t), Some(Err(e)) => refuse(format!("CHECKPOINT REFUSED: cannot read {}: {}", o["checkpoint-file"], e)), None => None };
     let number = |name: &str, otherwise: i64| o.get(name).and_then(|x| x.parse::<f64>().ok()).map(|x| x as i64).unwrap_or(otherwise);
     let port = number("port", 7803) as u16;
     let name = o.get("name").cloned().unwrap_or_else(|| format!("r{}", port));
@@ -1750,6 +1783,7 @@ pub fn run(o: HashMap<String, String>) {
     if let (Some(d), Some(v)) = (&rules_file, data.as_ref()) { crate::wire::migrate_legacy_rules(v, d); }
     let chain_file = data.as_ref().map(|v| v.join("zincir.jsonl"));
     let mut rules: Value = json!({});
+    let entry;
     let file_text = match rules_file.as_ref().map(std::fs::read_to_string) {
         Some(Ok(t)) => Some(t),
         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => { println!("{} {} RULES FILE BROKEN: cannot read rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); }
@@ -1758,7 +1792,8 @@ pub fn run(o: HashMap<String, String>) {
     {
         use crate::rules::{Given, Start};
         let chain_exists = chain_file.as_ref().map(|d| d.exists()).unwrap_or(false);
-        let given = Given { file: file_text.as_deref(), hash: o.get("rules-hash").map(|s| s.as_str()), network: wanted_network.as_deref(), create: o.contains_key("block-time") && !chain_exists, peers: &peers, rounds: if chain_exists && !o.contains_key("rules-hash") { 1 } else { 6 } };
+        let rule_sources: Vec<String> = peers.iter().chain(rule_seeds.iter().filter(|s| !peers.contains(s))).cloned().collect();
+        let given = Given { file: file_text.as_deref(), hash: o.get("rules-hash").map(|s| s.as_str()), network: wanted_network.as_deref(), create: o.contains_key("block-time") && !chain_exists, peers: &rule_sources, rounds: if chain_exists && !o.contains_key("rules-hash") { 1 } else { 6 } };
         let start = match crate::rules::load(&given, |e| read_rules_plain(e, 3000), || std::thread::sleep(Duration::from_secs(1))) { Ok(x) => x, Err(e) => { println!("{} {} {} (node not starting)", clock_text(), name, e); std::process::exit(3); } };
         let (mut save, mut source) = (false, "rules.json");
         match start {
@@ -1789,6 +1824,9 @@ pub fn run(o: HashMap<String, String>) {
                 }
             }
         }
+        // a known network: its first start needs a signed checkpoint or the explicit option; nothing is written before that is settled
+        let empty = chain_file.as_ref().and_then(|d| std::fs::metadata(d).ok()).map_or(true, |m| m.len() == 0);
+        entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty, now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
         // a rules file of another network is not left behind: the name is checked before it is written
         if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = std::fs::write(d, crate::rules::canonical(&rules)) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); } } }
         println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);
@@ -1805,7 +1843,7 @@ pub fn run(o: HashMap<String, String>) {
     // wallet gateway key: renewed at each start and written to the data dir. Only the wallet window on this computer reads it; sites cannot.
     let gateway_key = hex::encode(crate::services::random32());
     if let Some(v) = &data { let _ = std::fs::write(v.join("kapi-anahtari.txt"), &gateway_key); }
-    let seeds = crate::peers::seed_list(&rules, o.get("seeds").map(|s| s.as_str()));
+    let seeds = crate::peers::seed_list(&rules, Some(&[o.get("seeds").cloned().unwrap_or_default(), entry.seeds.join(",")].join(",")));
     let block_time_ms = rules.get("blockTime").and_then(|v| v.as_f64()).unwrap_or(crate::chain::BLOCK_TIME);
     let stall_warn_ms = if o.contains_key("stall-warn") { number("stall-warn", 0).max(1).saturating_mul(1000) } else { ((30.0 * block_time_ms) as i64).max(600_000) };
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data,
@@ -1834,6 +1872,14 @@ pub fn run(o: HashMap<String, String>) {
     // final block or, without v2 finality, below tip - E
     d.z.allow_deep_reorg = o.get("allow-deep-reorg").map(|k| k != "0").unwrap_or(false);
     d.z.checkpoint = o.get("finality-checkpoint").filter(|h| lower_hex(h, 64)).cloned();
+    for n in &entry.notes { d.write_(n); }
+    // the checkpoint (or the decision to start without one) is kept in join.json, so that later starts know it
+    if entry.pin.is_some() || (entry.from_genesis && entry.network.is_some()) {
+        let mut r = record.take().unwrap_or_default();
+        let before = r.clone();
+        if let Some(p) = &entry.pin { r.checkpoint = Some((p.height, p.hash.clone())); } else { r.from_genesis = true; }
+        if r != before { if let Some(Err(e)) = d.data.as_ref().map(|v| r.save(v)) { refuse(e); } }
+    }
     if let Some(c) = &d.z.checkpoint { d.write_(&format!("finality checkpoint (operator decision): following only chains with block {}", &c[..12])); }
     if d.z.allow_deep_reorg { d.write_("WARNING: --allow-deep-reorg is on: the finality v2 depth rule is lifted"); }
     // chain, finality, envelopes and service records are reloaded from disk
@@ -1845,6 +1891,14 @@ pub fn run(o: HashMap<String, String>) {
     let file_lock: Option<(String, Vec<Value>)> = d.file_("kilit.json").and_then(|k| std::fs::read_to_string(k).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .map(|k| (k["ozet"].as_str().unwrap_or("").to_string(), k["imzalar"].as_array().cloned().unwrap_or_default()));
     let mut finality_loaded = false;
+    // entry checkpoint: if the chain file has its block, only that chain is loaded. If not, the file is from before the checkpoint was
+    // reached: it is loaded as it is, and from then on only the checkpoint's chain is taken
+    let mut late_pin = entry.pin.clone();
+    if let Some(text) = chain_file.as_ref().filter(|_| late_pin.is_some()).and_then(|z| std::fs::read_to_string(z).ok()) {
+        let stored: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        let path = late_pin.as_ref().and_then(|p| crate::pin::path_to(&stored, p.height, &p.hash));
+        if let (Some(path), Some(mut p)) = (path, late_pin.clone()) { p.learn(path); d.z.pin = Some(p); late_pin = None; }
+    }
     if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {
         let now_ = d.now_();
         for line_ in text.lines() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
@@ -1855,6 +1909,11 @@ pub fn run(o: HashMap<String, String>) {
             } } }
         } }
     }
+    if let Some(p) = late_pin {
+        if d.height() >= p.height { refuse(format!("{} {}", d.name, crate::join::conflict(&p, d.height()))); }
+        d.z.pin = Some(p);
+    }
+    if d.z.awaits_pin() { d.write_("the checkpoint block is not in this node's chain yet; the node does not mine until it is"); }
     if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); } } }
     if let Some(path_) = d.file_("zarflar.jsonl") {
         if let Ok(text) = std::fs::read_to_string(&path_) {
@@ -2199,6 +2258,10 @@ pub fn run(o: HashMap<String, String>) {
                 take_clock(&mut d.clock, (y, answers), &clock_file, &d.name);
                 clock_ok = true;
             }
+            Ok(Event::Path { peer, path }) => if let Some(p) = d.z.pin.as_mut() { match path {
+                Some(l) => p.learn(l),
+                None => { let why = format!("its chain does not contain the checkpoint block {} {}", p.height, &p.hash[..12]); d.refuse_peer_for(&peer, &why); }
+            } },
             Ok(Event::FinalClaim { peer, id, claim }) => {
                 if d.peers.lock().unwrap().contains(&peer) { if let Some(l) = d.final_claims.seen(&d.z, &peer, id.as_deref(), claim, local_time()) { d.write_(&format!("PEER WARNING: {}", l)); } }
             }
@@ -2217,7 +2280,7 @@ pub fn run(o: HashMap<String, String>) {
         }
         // a node whose clock has not been measured against peers does not timestamp blocks: a future-stamped block from a skewed node disturbs the difficulty (waits at most 10 s)
         // a clock beyond the correction cap (ClockGuard) stops block production until it is fixed
-        if !mine || d.halted.is_some() || !d.clock.may_produce() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
+        if !mine || d.halted.is_some() || !d.clock.may_produce() || d.z.awaits_pin() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
         // mining: in small slices; the candidate is renewed when the tip or the pending txs change
         let passed = last_tick.elapsed().as_millis() as u64;
         last_tick = Instant::now();

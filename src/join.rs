@@ -1,0 +1,233 @@
+//! Joining a known network: the catalogue compiled into the program, signed checkpoints, and what a node requires before its first start.
+//!
+//! - **Catalogue** (`assets/networks.json`): name, label, state, rules hash, seeds, checkpoint. It is part of the program, so it is as
+//!   trustworthy as the release; no option and no file adds an entry. There is no public JJ network yet, so it is empty.
+//! - **Signed checkpoint**: a small text naming one final block of one network, followed by its signature (`ssh-keygen -Y sign`,
+//!   namespace `jj-checkpoint`). Accepted only from a key in `RELEASE_KEYS`. There is no release key yet, so none is accepted.
+//! - **First start** on a catalogue network (no chain file in the data directory): refused without a valid signed checkpoint, unless
+//!   `--trust-peers-from-genesis` says that the node takes its first blocks on the word of its peers.
+//! - The block of the checkpoint becomes the entry checkpoint (`pin` module): a chain without it is never followed.
+//! - **join.json** in the data directory remembers the checkpoint, that decision, and the node options of a node made by the setup page.
+//!
+//! Networks that are not in the catalogue start exactly as before.
+use crate::pin::Pin;
+use crate::rules;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// The public keys whose checkpoints this program accepts, as in a .pub file (`ssh-ed25519 ...`). EMPTY: there is no release key yet,
+/// and then no signed checkpoint can be accepted (docs/RELEASING.md).
+pub const RELEASE_KEYS: &[&str] = &[];
+pub const NAMESPACE: &str = "jj-checkpoint";
+/// the explicit way to start on a catalogue network without a signed checkpoint
+pub const FROM_GENESIS: &str = "trust-peers-from-genesis";
+/// a checkpoint older than this is still used, with a warning
+pub const OLD_AFTER_DAYS: i64 = 30;
+const FILE: &str = "join.json";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NetworkState { Open, Planned, Closed }
+impl NetworkState {
+    pub fn text(self) -> &'static str { match self { NetworkState::Open => "open", NetworkState::Planned => "planned", NetworkState::Closed => "closed" } }
+}
+#[derive(Debug, Clone)]
+pub struct Network {
+    pub name: String,
+    pub label: String,
+    pub state: NetworkState,
+    /// empty only while the network is planned
+    pub rules_hash: String,
+    pub seeds: Vec<String>,
+    /// the checkpoint file's text
+    pub checkpoint: Option<String>,
+}
+/// What this program knows: its catalogue and the keys it accepts checkpoints from. The program uses `shipped`; tests make their own and
+/// hand it to the same functions. Nothing on the command line, in the environment or in a file changes it.
+#[derive(Debug, Clone, Default)]
+pub struct Trust { pub networks: Vec<Network>, pub keys: Vec<String> }
+impl Trust {
+    pub fn shipped() -> Trust {
+        Trust::parse(include_str!("../assets/networks.json"), RELEASE_KEYS).expect("assets/networks.json is checked by tests/join_rules.rs")
+    }
+    pub fn parse(text: &str, keys: &[&str]) -> Result<Trust, String> {
+        let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut networks: Vec<Network> = Vec::new();
+        for n in v["networks"].as_array().ok_or("no list of networks")? {
+            const KEYS: [&str; 6] = ["name", "label", "state", "rulesHash", "seeds", "checkpoint"];
+            let o = n.as_object().ok_or("an entry is not an object")?;
+            if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) { return Err(format!("unknown key '{}'", k)); }
+            let text = |k: &str| n[k].as_str().map(String::from).ok_or(format!("'{}' is missing", k));
+            let name = text("name")?;
+            if !name_ok(&name) { return Err(format!("bad network name '{}'", name)); }
+            if networks.iter().any(|x| x.name == name) { return Err(format!("'{}' is listed twice", name)); }
+            let state = match text("state")?.as_str() { "open" => NetworkState::Open, "planned" => NetworkState::Planned, "closed" => NetworkState::Closed, s => return Err(format!("{}: unknown state '{}'", name, s)) };
+            let rules_hash = n["rulesHash"].as_str().unwrap_or("").to_string();
+            if !hash_ok(&rules_hash) && !(rules_hash.is_empty() && state == NetworkState::Planned) { return Err(format!("{}: bad rulesHash", name)); }
+            let seeds: Vec<String> = match n["seeds"].as_array() { Some(l) => l.iter().map(|s| s.as_str().map(String::from)).collect::<Option<_>>(), None => None }.ok_or(format!("{}: bad seeds", name))?;
+            if crate::peers::seed_list(&json!({ "seeds": seeds }), None).len() != seeds.len() { return Err(format!("{}: a seed is not http://host:port, or is listed twice", name)); }
+            let checkpoint = match &n["checkpoint"] { Value::Null => None, Value::String(s) => Some(s.clone()), _ => return Err(format!("{}: bad checkpoint", name)) };
+            networks.push(Network { label: text("label")?, name, state, rules_hash, seeds, checkpoint });
+        }
+        if let Some(k) = keys.iter().find(|k| crate::sshsig::public_key(k).is_none()) { return Err(format!("not an Ed25519 public key: {}", k)); }
+        Ok(Trust { networks, keys: keys.iter().map(|k| k.to_string()).collect() })
+    }
+    /// the entry of an open network, for joining it by name
+    pub fn open(&self, name: &str) -> Result<&Network, String> {
+        let Some(n) = self.networks.iter().find(|n| n.name == name) else {
+            let known: Vec<&str> = self.networks.iter().filter(|n| n.state == NetworkState::Open).map(|n| n.name.as_str()).collect();
+            return Err(format!("UNKNOWN NETWORK: '{}' is not in the list of this program ({})", name, if known.is_empty() { "the list has no network to join yet: there is no public JJ network".into() } else { format!("it knows: {}", known.join(", ")) }));
+        };
+        if n.state != NetworkState::Open { return Err(format!("NETWORK NOT OPEN: '{}' is {}", name, n.state.text())); }
+        Ok(n)
+    }
+}
+/// a network name, by the rule of --network
+pub fn name_ok(a: &str) -> bool { !a.is_empty() && a.len() <= 32 && a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') }
+pub fn hash_ok(h: &str) -> bool { h.len() == 64 && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
+
+/// One final block of one network, as the release key signed it
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint { pub network: String, pub rules: String, pub height: i64, pub hash: String, pub date: String }
+impl Checkpoint {
+    /// the signed text, byte for byte
+    pub fn text(&self) -> String { format!("jj-checkpoint 1\nnetwork {}\nrules {}\nheight {}\nblock {}\ndate {}\n", self.network, self.rules, self.height, self.hash, self.date) }
+    fn parse(text: &str) -> Option<Checkpoint> {
+        let l: Vec<&str> = text.lines().collect();
+        let value = |i: usize, name: &str| l.get(i)?.strip_prefix(name)?.strip_prefix(' ').map(String::from);
+        let c = Checkpoint { network: value(1, "network")?, rules: value(2, "rules")?, height: value(3, "height")?.parse().ok()?, hash: value(4, "block")?, date: value(5, "date")? };
+        // one spelling only: the text must be exactly the one these fields give
+        (c.text() == text && name_ok(&c.network) && hash_ok(&c.rules) && hash_ok(&c.hash) && c.height > 0 && day_number(&c.date).is_some()).then_some(c)
+    }
+    /// A checkpoint file: the text, then the SSH signature block. Err: why it is not accepted.
+    pub fn verify(file: &str, keys: &[String]) -> Result<Checkpoint, String> {
+        if file.len() > 8192 { return Err("CHECKPOINT REFUSED: the file is too large to be a checkpoint".into()); }
+        let (text, signature) = file.split_at(file.find(crate::sshsig::BEGIN).ok_or("CHECKPOINT REFUSED: it has no signature")?);
+        crate::sshsig::verify(signature, text.as_bytes(), NAMESPACE, keys).map_err(|e| format!("CHECKPOINT REFUSED: {}", e))?;
+        Checkpoint::parse(text).ok_or("CHECKPOINT REFUSED: the signed text is not a checkpoint this program understands".into())
+    }
+    pub fn age_days(&self, now_ms: i64) -> i64 { (now_ms.div_euclid(86_400_000) - day_number(&self.date).unwrap_or(0)).max(0) }
+}
+/// YYYY-MM-DD as days since 1970-01-01; None if there is no such day
+fn day_number(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) { return None; }
+    let (y, m, d): (i64, i64, i64) = (s[..4].parse().ok()?, s[5..7].parse().ok()?, s[8..].parse().ok()?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let last = match m { 2 => 28 + leap as i64, 4 | 6 | 9 | 11 => 30, 1..=12 => 31, _ => return None };
+    if y < 1970 || d < 1 || d > last { return None; }
+    let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    Some(365 * y2 + y2 / 4 - y2 / 100 + y2 / 400 + (153 * m2 + 2) / 5 + d - 1 - 719_468)
+}
+
+/// join.json. It is the operator's own file, like the chain file beside it, so nothing in it is signed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Record {
+    /// height and hash of the entry checkpoint this node started with, or a higher one it took later
+    pub checkpoint: Option<(i64, String)>,
+    /// the operator chose to start without one
+    pub from_genesis: bool,
+    /// node options of a node made by `jjnet setup`, used where the command line does not say otherwise (only those in `KEPT`)
+    pub node: Vec<(String, String)>,
+}
+/// the node options join.json may carry
+pub const KEPT: [&str; 3] = ["port", "peers", "mine"];
+impl Record {
+    /// Ok(None): no such file
+    pub fn load(dir: &Path) -> Result<Option<Record>, String> {
+        let text = match std::fs::read_to_string(dir.join(FILE)) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None), Err(e) => return Err(format!("JOIN FILE BROKEN: cannot read {}: {}", FILE, e)) };
+        Record::parse(&text).map(Some).ok_or(format!("JOIN FILE BROKEN: {} in the data directory is not readable; it names the checkpoint of this node. Restore it", FILE))
+    }
+    fn parse(text: &str) -> Option<Record> {
+        let v: Value = serde_json::from_str(text).ok().filter(|v: &Value| v.is_object())?;
+        let checkpoint = match &v["checkpoint"] {
+            Value::Null => None,
+            c => Some((c["height"].as_i64().filter(|h| *h > 0)?, c["hash"].as_str().filter(|h| hash_ok(h))?.to_string())),
+        };
+        let node = KEPT.iter().filter_map(|k| v["node"][*k].as_str().map(|x| (k.to_string(), x.to_string()))).collect();
+        Some(Record { checkpoint, from_genesis: v["fromGenesis"].as_bool().unwrap_or(false), node })
+    }
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let node: serde_json::Map<String, Value> = self.node.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let v = json!({ "checkpoint": self.checkpoint.as_ref().map(|(h, x)| json!({ "height": h, "hash": x })), "fromGenesis": self.from_genesis, "node": node });
+        std::fs::write(dir.join(FILE), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| format!("cannot write {}: {}", FILE, e))
+    }
+    /// fills in the options the command line does not give
+    pub fn fill(&self, o: &mut HashMap<String, String>) {
+        for (k, v) in &self.node { if !o.contains_key(k) { o.insert(k.clone(), v.clone()); } }
+    }
+}
+
+/// what a starting node knows, once it has its rules
+pub struct Given<'a> {
+    pub rules: &'a Value,
+    /// content of the --checkpoint-file
+    pub file: Option<&'a str>,
+    /// --trust-peers-from-genesis
+    pub from_genesis: bool,
+    pub record: Option<&'a Record>,
+    /// the data directory has a chain already: not a first start
+    pub chain_exists: bool,
+    pub now_ms: i64,
+}
+/// what follows from it
+#[derive(Debug, Default, PartialEq)]
+pub struct Entry {
+    pub pin: Option<Pin>,
+    /// no checkpoint: the operator trusts the peers for the first blocks
+    pub from_genesis: bool,
+    /// seeds of the catalogue entry
+    pub seeds: Vec<String>,
+    /// the entry's name
+    pub network: Option<String>,
+    /// for the start log and the setup page
+    pub notes: Vec<String>,
+}
+/// Decides whether the node may start, and with which entry checkpoint. Err: it must not start.
+pub fn entry(trust: &Trust, g: &Given) -> Result<Entry, String> {
+    let hash = rules::hash(g.rules);
+    let known = trust.networks.iter().find(|n| n.rules_hash == hash);
+    let named = rules::network(g.rules);
+    if known.is_none() && !g.chain_exists {
+        if let Some(n) = trust.networks.iter().find(|n| n.name == named) {
+            return Err(format!("OTHER RULES: these rules name the network '{}', but their hash is {} and the known network of that name has {}; use its rules, or another name for a network of your own", n.name, hash, if n.rules_hash.is_empty() { "none yet" } else { &n.rules_hash }));
+        }
+    }
+    let mut e = Entry { seeds: known.map(|n| n.seeds.clone()).unwrap_or_default(), network: known.map(|n| n.name.clone()), ..Entry::default() };
+    let check = |text: &str| -> Result<Checkpoint, String> {
+        let c = Checkpoint::verify(text, &trust.keys)?;
+        let name = known.map(|n| n.name.as_str()).unwrap_or(if named.is_empty() { &c.network } else { named });
+        if c.rules != hash || c.network != name { return Err(format!("CHECKPOINT REFUSED: it is for the network '{}' with rules hash {}; this node's rules have {}", c.network, c.rules, hash)); }
+        Ok(c)
+    };
+    let mut found: Vec<(i64, String, String)> = Vec::new();
+    let mut add = |c: Checkpoint, from: &str| {
+        let age = c.age_days(g.now_ms);
+        let old = if age > OLD_AFTER_DAYS { format!(". It is {} days old: the blocks after it rest on the peers, so ask for a newer one if you can", age) } else { String::new() };
+        found.push((c.height, c.hash.clone(), format!("entry checkpoint {} {}, signed {} ({}): only chains with this block are followed{}", c.height, &c.hash[..12], c.date, from, old)));
+    };
+    // a file the operator names must be good; a bad entry in the catalogue is a missing one
+    if let Some(text) = g.file { add(check(text)?, "from the checkpoint file"); }
+    let mut missing = "the network's entry in this program has none".to_string();
+    if let Some(text) = known.and_then(|n| n.checkpoint.as_ref()) { match check(text) { Ok(c) => add(c, "built into this program"), Err(why) => missing = why } }
+    if let Some((h, x)) = g.record.and_then(|r| r.checkpoint.clone()) { let note = format!("entry checkpoint {} {} (from {}): only chains with this block are followed", h, &x[..12], FILE); found.push((h, x, note)); }
+    // the highest one counts: an older checkpoint never replaces a newer one
+    found.sort_by_key(|x| -x.0);
+    if let Some((h, x, note)) = found.first().cloned() {
+        if let Some(other) = found.iter().find(|y| y.0 == h && y.1 != x) { return Err(format!("CHECKPOINT CONFLICT: two checkpoints name different blocks at height {}: {} and {}. Ask the people who run the network before starting", h, x, other.1)); }
+        e.pin = Some(Pin::new(h, &x));
+        e.notes.push(note);
+        return Ok(e);
+    }
+    let chosen = g.from_genesis || g.record.map_or(false, |r| r.from_genesis);
+    if known.is_some() && !g.chain_exists {
+        if !chosen { return Err(format!("CHECKPOINT MISSING: the first start on '{}' needs a signed checkpoint ({}). Give one with --checkpoint-file <file>, or start from the first block and trust your peers with --{}", e.network.as_deref().unwrap_or(""), missing, FROM_GENESIS)); }
+        e.notes.push(format!("NO CHECKPOINT (--{}): this node trusts its peers to show it the right chain", FROM_GENESIS));
+    }
+    e.from_genesis = chosen;
+    Ok(e)
+}
+/// The text of the refusal when the stored chain is another one than the checkpoint's
+pub fn conflict(pin: &Pin, tip: i64) -> String {
+    format!("CHECKPOINT CONFLICT: the chain in this data directory reaches height {} and does not contain the checkpoint block {} {}. It is another chain. Ask the people who run the network; to follow the checkpoint, move zincir.jsonl out of the directory (keep kimlik.json and oy-kaydi.jsonl)", tip, pin.height, pin.hash)
+}

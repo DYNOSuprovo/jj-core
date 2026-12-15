@@ -719,6 +719,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             for (name, value) in [("port", "7801"), ("name", "miner"), ("difficulty", "16")] { o.entry(name.into()).or_insert_with(|| value.into()); }
             // without peers it makes its own chain; with peers it joins theirs, and --block-time would make another one (rules.rs)
             if !o.contains_key("peers") && !o.contains_key("rules-hash") { for (name, value) in [("block-time", "60"), ("fee-height", "1")] { o.entry(name.into()).or_insert_with(|| value.into()); } }
+            o.entry("mine".into()).or_insert_with(|| "1".into());          // also in a directory whose join.json says that the node does not mine
             o.insert("reward".into(), reward);
             o.insert("data".into(), data_dir);
             crate::node::run(o);

@@ -965,6 +965,8 @@ pub struct Chain {
     /// operator decision after a CONFLICTING FINALITY halt (`--finality-checkpoint <hash>`): from that block's height on, only
     /// chains containing it are considered at all (by the fork choice and by the conflict check). None: no checkpoint.
     pub checkpoint: Option<String>,
+    /// the entry checkpoint (`pin` module): up to its height only that block and its ancestors are taken. None: no such rule.
+    pub pin: Option<crate::pin::Pin>,
     /// TESTS ONLY (tests/finality_v2_chain.rs): the tip rule before review #47 (most work, limited by the depth rule) instead of
     /// `v2_choice`, to show that it stalls finality. Nothing in the node, the CLI or the rules file sets it; it is a public field
     /// only because integration tests cannot see `cfg(test)` items. Never set it anywhere else.
@@ -1014,7 +1016,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new() };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new() };
         let mut d = State::empty();
         // a new network with finality v2 from block 1: its root is the start checkpoint
         if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Rc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
@@ -1058,6 +1060,7 @@ impl Chain {
         let v2_here = full(b.get("yukseklik")).map(|h| self.config.v2_on(h)).unwrap_or(false);
         if (if v2_here { block_hash(b) } else { block_hash_legacy(b) }) != hash { return Err("hash"); }
         let height_field = full(b.get("yukseklik")).ok_or("height")?;
+        if !self.pin_allows(height_field, &hash) { return Err("checkpoint"); }          // the entry checkpoint only (`pin` module)
         if self.config.block_limit_height.map(|h| height_field >= h).unwrap_or(false)
             && (txs(b).len() as i64 > self.config.param("blockMaxTxs", height_field) || b.to_string().len() as i64 > self.config.param("blockMaxBytes", height_field)) { return Err("too-large"); }
         let timed = self.timed(height_field);
@@ -1116,6 +1119,7 @@ impl Chain {
         self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
         self.states.insert(hash.clone(), Rc::new(d));
         self.height_.insert(hash.clone(), height_field);
+        if let Some(p) = self.pin.as_mut().filter(|p| p.hash == hash) { p.reached(); }
         self.work.insert(hash.clone(), total_work);
         self.state_order.push_back((height_field, hash.clone()));
         if self.config.finality_v2_height.is_some() && !self.old_tip_rule && (self.finality_v2(&hash).is_some() || self.finality_v2(&self.tip).is_some()) {
@@ -1267,6 +1271,13 @@ impl Chain {
             }
         }
         fin::evidence_per_voter(&votes)
+    }
+    /// the entry checkpoint is set and its block is not in the chain yet: the node has nothing to mine on
+    pub fn awaits_pin(&self) -> bool { self.pin.as_ref().map_or(false, |p| !self.blocks.contains_key(&p.hash)) }
+    /// may a block that is not stored yet enter the chain? Once the checkpoint block is stored, so are all its ancestors: no other block
+    /// up to its height is needed
+    fn pin_allows(&self, height: i64, hash: &str) -> bool {
+        self.pin.as_ref().map_or(true, |p| height > p.height || (self.awaits_pin() && p.allows(height, hash)))
     }
     /// with an operator checkpoint: a block below the checkpoint's height, or a block whose chain contains the checkpoint
     fn keeps_checkpoint(&self, h: &str) -> bool {
