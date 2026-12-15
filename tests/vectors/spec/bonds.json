@@ -1,0 +1,19 @@
+{
+"about": "`slash`: in the block at height 1500, bondUnbondBlocks 2880. `grace`: bondHeight 1000, finalityEpochBlocks 720, bondGraceEpochs 2, bondGraceMax 8, finalityMinMembers 3.",
+"slash": [
+{"bond":1000000000,"bondSlashBps":5000,"bondSlashRewardBps":500,"toMiner":25000000,"burned":475000000,"left":500000000,"returnsAt":4380},
+{"bond":1000000001,"bondSlashBps":5000,"bondSlashRewardBps":500,"toMiner":25000000,"burned":475000001,"left":500000000,"returnsAt":4380},
+{"bond":3,"bondSlashBps":5000,"bondSlashRewardBps":5000,"toMiner":1,"burned":1,"left":1,"returnsAt":4380},
+{"bond":1,"bondSlashBps":1,"bondSlashRewardBps":5000,"toMiner":0,"burned":1,"left":0,"returnsAt":4380},
+{"bond":999999999,"bondSlashBps":3333,"bondSlashRewardBps":777,"toMiner":25897410,"burned":307402590,"left":666699999,"returnsAt":4380},
+{"bond":7,"bondSlashBps":10000,"bondSlashRewardBps":0,"toMiner":0,"burned":7,"left":0,"returnsAt":4380}
+],
+"grace": [
+{"snapshot":1440,"bondedCandidates":9,"graceEnds":false},
+{"snapshot":2439,"bondedCandidates":9,"graceEnds":false},
+{"snapshot":2440,"bondedCandidates":2,"graceEnds":false},
+{"snapshot":2440,"bondedCandidates":3,"graceEnds":true},
+{"snapshot":6759,"bondedCandidates":2,"graceEnds":false},
+{"snapshot":6760,"bondedCandidates":0,"graceEnds":true}
+]
+}

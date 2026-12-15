@@ -1,0 +1,29 @@
+{
+"about": "`taken`: nameCommitHeight 1000, nameGraceBlocks 10080. `free`: judged at height 5001.",
+"price": [
+{"name":"a","price":50000000000,"leastDepositAt1000Bps":5000000000,"leastDepositAt3Bps":15000000},
+{"name":"jj","price":10000000000,"leastDepositAt1000Bps":1000000000,"leastDepositAt3Bps":3000000},
+{"name":"abc","price":2000000000,"leastDepositAt1000Bps":200000000,"leastDepositAt3Bps":600000},
+{"name":"abcd","price":500000000,"leastDepositAt1000Bps":50000000,"leastDepositAt3Bps":150000},
+{"name":"abcde","price":100000000,"leastDepositAt1000Bps":10000000,"leastDepositAt3Bps":30000},
+{"name":"a-long-name","price":100000000,"leastDepositAt1000Bps":10000000,"leastDepositAt3Bps":30000}
+],
+"commitment": [
+{"text":"JJ isim|jj|000102030405060708090a0b0c0d0e0f|302a300506032b6570032100802caa305e6266ba88c7f1d79cbe08e3e9d7e71eb64891dec1c275c5ce3399d2","hash":"179da218c6be6ad81f96ec08442901603f4367e156b932d4786a80a7b02f50b0"},
+{"text":"JJ isim|jj|000102030405060708090a0b0c0d0e0f|302a300506032b6570032100ab1a5fd434fc1670bfaf4be9596089b143726042b719e0ac9f7aadaaa6a3f405","hash":"02fbea757b3fc9e87ce8a3b49e67171803e80e7be9a59bc583b503006987d9ec"}
+],
+"taken": [
+{"expiry":999,"height":999,"taken":true},
+{"expiry":999,"height":1000,"taken":false},
+{"expiry":1000,"height":1000,"taken":true},
+{"expiry":1000,"height":11080,"taken":true},
+{"expiry":1000,"height":11081,"taken":false}
+],
+"free": [
+{"registeredAt":5000,"previousEnd":4000,"commitment":4500,"freeAtCommitment":true},
+{"registeredAt":5000,"previousEnd":4000,"commitment":4000,"freeAtCommitment":false},
+{"registeredAt":5000,"previousEnd":4000,"commitment":4001,"freeAtCommitment":true},
+{"registeredAt":5000,"previousEnd":4000,"commitment":5000,"freeAtCommitment":false},
+{"registeredAt":5000,"previousEnd":4000,"commitment":4999,"freeAtCommitment":true}
+]
+}

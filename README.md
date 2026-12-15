@@ -13,6 +13,8 @@ consensus rules, the node, the wallet and the end-to-end tests.
 - Some field names are Turkish, because the project started in Turkish and existing data
   is signed over those names. Each one is listed with its meaning in [`src/wire.rs`](src/wire.rs) and
   [`PROTOCOL.md`](PROTOCOL.md). Everything else is in English.
+- [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md): the rules of the chain, complete enough for a second implementation, with test vectors in
+  [`tests/vectors/spec`](tests/vectors/spec). [`PROTOCOL.md`](PROTOCOL.md) is the entry point and the list of names.
 - [`THREAT_MODEL.md`](THREAT_MODEL.md): what JJ protects, against whom, what it does not protect, and the accepted risks.
 - [`SECURITY.md`](SECURITY.md): how to report a vulnerability privately.
 
@@ -34,6 +36,7 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | `src/supervisor.rs` | Keeps a node and its helper jobs running. |
 | `src/wire.rs` | Every fixed protocol name, with its English meaning. |
 | `src/bin/` | `jjnet` (node and wallet in one program) and small tools. |
+| `docs/SPECIFICATION.md` | The consensus rules in words, with test vectors in `tests/vectors/spec`. |
 | `tests/` | Rust tests and the end-to-end suites (`tests/e2e`, Node.js). |
 | `third_party/RandomX` | RandomX by tevador, BSD-3-Clause, built from source. |
 
@@ -83,12 +86,11 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   The order of the steps is in [`docs/UPGRADING.md`](docs/UPGRADING.md), "Activating finality v2". Give every operator a `rules.json` with
   `"finalityV2Start": { "height": S, "hash": "<hash of block S>" }`, and a FUTURE
   `"finalityV2Height": H`, far enough ahead for everyone to restart (days). `"strictBlockHeight"` must be at or below H: if the network does
-  not have it yet, set it to the same H. A node refuses rules without it. From H on a chain without block S is invalid. Peers of this release or later without the new keys stay connected until H; older ones drop out at once. Do the same on a new
+  not have it yet, set it to the same H. (What the rules demand: [specification](docs/SPECIFICATION.md), 9.3 and 10.2.) Peers of this release or later without the new keys stay connected until H; older ones drop out at once. Do the same on a new
   network once it has members. `--finality-v2-height 1` starts a new test chain with finality from its first block, but such a chain
   has no members at first: its first final comes after about 4 epochs and is RECOVERY, and forks from that time keep the limits of RECOVERY.
-- When a node has itself verified two branches with conflicting finals, it looks at the lowest final of each branch above their fork.
-  If only the other branch's was a RECOVERY one, the node ignores that branch and goes on, with a warning in the log and in `/status`
-  (`finalityV2.ignoredBranches`). In every other case it stops as CONFLICTING FINALITY. The message shows the total work of both
+- When a node has itself verified two branches with conflicting finals, it either ignores the other branch, with a warning in the log and in `/status`
+  (`finalityV2.ignoredBranches`), or stops as CONFLICTING FINALITY: [specification](docs/SPECIFICATION.md), section 14. The message shows the total work of both
   branches for information; the decision does not use it. Slashing evidence found in the two branches is submitted in all cases.
   A new node has no chain of its own to compare with: if the first peers it meets serve such a branch it may take that one first and stop
   when it learns the other. Start it with `--peers` you trust. `--finality-checkpoint` excludes nothing until its block is loaded; a signed checkpoint does (docs/JOINING.md).
@@ -135,10 +137,8 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 - Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
   `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
   `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
-- `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule. From `finalityV2Height` on a node never switches
-  below max(its highest final block, tip - `finalityEpochBlocks`): the other chain must contain that final block and share the
-  block E below the tip, unless it contains that final block, has a higher final, and none of its finals above ours is
-  RECOVERY. Use the flag only as a deliberate operator decision, for example to follow a
+- `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule ([specification](docs/SPECIFICATION.md), 13.3), which keeps a node from leaving its highest
+  final block or more than an epoch of its chain. Use the flag only as a deliberate operator decision, for example to follow a
   chain chosen after a CONFLICTING FINALITY halt; it applies to that node only and is not a consensus rule.
 - **After a long partition.** Block by block a node follows forks down to `stateDepth` (300 blocks by default). When a peer claims a final block that
   conflicts with the node's own, or one above it while its own final stands still, the node warns, naming the peer (log, `/status` `peerWarnings`
@@ -147,8 +147,8 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   votes, syncs and serves as always; it needs memory for a second copy of the chain (the blocks themselves included, unlike the node's own chain), and about the processor time of a restart. If everything verifies,
   the usual rules decide: the node follows the other chain (and replaces its chain file in one step), ignores it, or stops with CONFLICTING
   FINALITY. A peer whose chain or claim does not verify is dropped.
-- **The limit W.** A node never revisits a final older than W (2 epochs, about a day); conflicts within W are judged by the rule above. A branch that
-  forks below an older final is refused with a warning, without a halt, and a node whose own last final is older than W does not follow another chain
+- **The limit W** (2 epochs, about a day; specification, section 14). A branch that
+  forks below a final older than W is refused with a warning, without a halt, and a node whose own last final is older than W does not follow another chain
   by itself. So two sides that both finalized (through RECOVERY) and meet again later than W stay split, with a warning. Near the limit one node may halt
   and another only warn, because their clocks and the moment they see the branch differ. In all these cases find out from operators you trust which chain is
   right, and restart the nodes on the other one with `--finality-checkpoint <a block hash on the right chain, above the fork>`: the node then loads

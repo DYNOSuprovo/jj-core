@@ -1,0 +1,23 @@
+{
+"about": "A JSON text as it arrives, and the compact form that is signed, hashed and measured. `out` null: the text is refused.",
+"cases": [
+{"in":"{ \"b\" : 1, \"a\" : [ true, null ] }","out":"{\"b\":1,\"a\":[true,null]}"},
+{"in":"{\"a\":1,\"b\":2,\"a\":3}","out":"{\"a\":3,\"b\":2}"},
+{"in":"\"\\u00e9 \\/ \\u2028 \\ud83d\\ude00\"","out":"\"é /   😀\""},
+{"in":"\"\\u0000\\u001f\\b\\t\\n\\f\\r\\\"\\\\\"","out":"\"\\u0000\\u001f\\b\\t\\n\\f\\r\\\"\\\\\""},
+{"in":"\"\\u007f\"","out":"\"\""},
+{"in":"9007199254740991","out":"9007199254740991"},
+{"in":"18446744073709551615","out":"18446744073709551615"},
+{"in":"-1","out":"-1"},
+{"in":"0","out":"0"},
+{"in":"5.0","out":"5.0"},
+{"in":"1e3","out":"1000.0"},
+{"in":"[1,]","out":null},
+{"in":"01","out":null},
+{"in":"+1","out":null},
+{"in":"1.","out":null},
+{"in":"NaN","out":null},
+{"in":"\"\\ud800\"","out":null},
+{"in":"[1] 2","out":null}
+]
+}
