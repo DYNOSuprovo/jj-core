@@ -535,6 +535,35 @@ Node settings only; no consensus effect (`src/peers.rs`).
   proof: it never halts the node or changes its tip or votes.
 - `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no seeds, no announcements.
 
+## What a node checks before it keeps and passes on
+
+Node behaviour only; no consensus effect.
+
+- **Finality signatures, v1** (`POST /finality`, and `/finality-votes` of peers). A signature for a block the node has is kept and passed on
+  only if the signer is a member for that block (message score in the state before the block at or above the threshold) and the signature
+  over `kilit|<hash>` is valid. If the block is not there yet, a valid signature waits and is judged when the block arrives; until then
+  it is not passed on. Waiting signatures are limited (`src/early_sigs.rs`): members at the node's tip have room of their own, for 64
+  missing blocks each; all other addresses share room for 128 blocks with 128 signatures each, oldest block out first. A signature that
+  found no room comes back with `/finality-votes` once its block is final.
+- **Time of mail and messages.** With `kimden` (node to node) `zaman` is the time the record was first seen, so its lifetime (30 days for
+  mail, 7 for messages) does not start again at every node. A time later than the receiving node's clock becomes the time of arrival;
+  a record past its lifetime is refused (`expired`). Without `kimden` the node sets the time itself. The time is not part of what makes
+  two copies the same record (tag and envelope are), so nodes may hold different times for one mail. A mail in `hizmet.jsonl` with a
+  future time gets the time of the first start that finds it, as a second line for the same mail; the corrected line counts.
+
+## Web pages and the main port
+
+The main port is bound to 127.0.0.1, but a page in a browser on the same computer can send requests to it. The node therefore:
+
+- refuses (403) every `POST` that carries an `Origin` or `Referer` header, whatever the path. Programs, peers and the wallet send neither. The
+  one exception is `/bind` from the node's own bridge page (`/bridge`): both headers must name the host the request was sent to;
+- sends no `access-control-allow-origin` with `/status`, `/confirmed` and `/wallet-requests`, so a page of another origin cannot read them;
+- refuses (403) these three, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
+  computer (DNS rebinding). Accepted: an IP address, `localhost`, `<name>.localhost`, the name in `--address`, or no `Host` at all.
+
+Other reads hold public network data and keep `access-control-allow-origin: *`. The site gateway has its own rule (a site's request must
+come from that site's page), and the public port serves anyone, without `access-control-allow-origin` on `/status` and `/confirmed`.
+
 ## Node-to-node transport (Noise)
 
 Transport only; no consensus effect (`src/p2p.rs`, design note `core-notlar/NOISE-DESIGN.md`).

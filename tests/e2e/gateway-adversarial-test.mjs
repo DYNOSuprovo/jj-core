@@ -125,9 +125,9 @@ try {
     await gateway(SP, 'GET', '/status', undefined, HOST),
     await gateway(SP, 'POST', '/tx', { tx: { tur: 'para' } }, HOST, ORIGIN),
   ];
-  const mainCuzdan = await post(D + '/.jj/cuzdan', { is: 'kimlik' }, { 'content-type': 'application/json', origin: ORIGIN });
+  const mainCuzdan = await post(D + '/.jj/cuzdan', { is: 'kimlik' }, { 'content-type': 'application/json', origin: ORIGIN }), mainPlain = await post(D + '/.jj/cuzdan', { is: 'kimlik' });
   await sleep(2500);
-  check('the gateway port is not the node API: /pay, /wallet-result, /wallet-requests, /status, /tx through a site\'s host return no node data and move nothing; /.jj/cuzdan does not exist on the node port', through.every((r) => !(r.body && typeof r.body === 'object' && (Array.isArray(r.body) || 'sonuc' in r.body || 'tamam' in r.body || 'bakiye' in r.body))) && (await balance(attacker.address)) === 0 && mainCuzdan.code === 404 && (await pending()).length === 0, JSON.stringify(through.map((r) => [r.code, r.text.slice(0, 40)])));
+  check('the gateway port is not the node API: /pay, /wallet-result, /wallet-requests, /status, /tx through a site\'s host return no node data and move nothing; /.jj/cuzdan does not exist on the node port, which refuses a page (403) before looking', through.every((r) => !(r.body && typeof r.body === 'object' && (Array.isArray(r.body) || 'sonuc' in r.body || 'tamam' in r.body || 'bakiye' in r.body))) && (await balance(attacker.address)) === 0 && mainCuzdan.code === 403 && mainPlain.code === 404 && (await pending()).length === 0, JSON.stringify(through.map((r) => [r.code, r.text.slice(0, 40)])));
   const bob0 = await balance(inB), seq0 = await seqOf(inA), unapproved = await ask({ is: 'ode', kime: jjB, miktar: '1' });
   await sleep(3500);
   const midway = (await poll(unapproved.body?.no)).body;
@@ -136,6 +136,12 @@ try {
   const thief = wallet(), csrf = await post(D + '/pay', JSON.stringify({ al: thief.address, miktar: 1e8 }), { 'content-type': 'text/plain;charset=UTF-8', origin: ORIGIN });
   await sleep(3500);
   check('a site page cannot make the node pay: a cross-site text/plain POST to the node port\'s /pay moves no JJ (#6)', (await balance(thief.address)) === 0, JSON.stringify({ answer: csrf.body, got: await balance(thief.address) }));
+  // the same holds for everything else on that port: a page posts nothing and reads no address or balance
+  const simple = { 'content-type': 'text/plain;charset=UTF-8', origin: ORIGIN };
+  const fromPage = await Promise.all([['/tx', { tx: { tur: 'para' } }], ['/peer', { kimden: 'http://127.0.0.1:9' }], ['/bind', { bag: {} }], ['/mail', {}], ['/finality', {}]].map(([p, b]) => post(D + p, JSON.stringify(b), simple)));
+  const corsOf = async (p) => (await fetch(D + p, { headers: { origin: ORIGIN } })).headers.get('access-control-allow-origin');
+  const cors = [await corsOf('/status'), await corsOf('/confirmed'), await corsOf('/tip')];
+  check('a site page cannot post to the node port (403 for /tx, /peer, /bind, /mail, /finality), and /status and /confirmed carry no CORS header (/tip does)', fromPage.every((r) => r.code === 403) && cors[0] === null && cors[1] === null && cors[2] === '*', JSON.stringify([fromPage.map((r) => r.code), cors]));
   console.log('         (waiting for the unapproved payment to time out, 13 s)');
   await sleep(13000);
   const timedOut = (await poll(unapproved.body?.no)).body;
