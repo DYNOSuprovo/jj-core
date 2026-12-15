@@ -264,9 +264,9 @@ pub fn decide(mode: Mode, answer: Answer, pin: PinState) -> Action {
         },
         Answer::OldPeer => match (mode, pin) {
             (Mode::Off, _) => Action::Plain,
-            (Mode::Require, _) => Action::Refuse("plain-peer"),
+            (Mode::Require, PinState::None) => Action::Refuse("plain-peer"),
             (Mode::Prefer, PinState::None) => Action::Plain,
-            (Mode::Prefer, _) => Action::Refuse("downgrade"),
+            (_, _) => Action::Refuse("downgrade"),          // it spoke Noise before, so it is not an old node; it stays in the peer list
         },
     }
 }
@@ -366,7 +366,9 @@ pub enum Outcome { Response(Vec<u8>), Plain, Refused }
 /// the upgrade request a node sends
 pub fn upgrade_request(host: &str) -> String { format!("GET /p2p HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: {}\r\n\r\n", host, UPGRADE) }
 pub const UPGRADE_RESPONSE: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: jj-noise/1\r\n\r\n";
-/// How a response head answers an upgrade: 101 with our Upgrade token, an old node (a 4xx: it does not know /p2p), or a failure.
+/// How a response head answers an upgrade: 101 with our Upgrade token, an old node (404 on its main port, 403 on its public port:
+/// it does not know /p2p), or a failure. Any other code says nothing about the age of the node: 429 is a node whose connection limit
+/// is reached, 503 one that is still opening.
 pub fn classify_upgrade_answer(head: &str) -> Answer {
     let mut lines = head.lines();
     let status: u16 = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -374,7 +376,7 @@ pub fn classify_upgrade_answer(head: &str) -> Answer {
         let up = head.lines().skip(1).any(|l| l.split_once(':').map(|(a, v)| a.trim().eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case(UPGRADE)).unwrap_or(false));
         return if up { Answer::Upgraded } else { Answer::Failed };
     }
-    if (400..500).contains(&status) { Answer::OldPeer } else { Answer::Failed }
+    if status == 404 || status == 403 { Answer::OldPeer } else { Answer::Failed }
 }
 /// Sends one HTTP request to `url` (http://host:port) over Noise. Plain: the peer is an old node and the rules allow plain HTTP
 /// (the caller then sends it in plain); Refused: nothing may be sent to it now (logged and counted).
