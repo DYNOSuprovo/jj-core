@@ -1,0 +1,8 @@
+{
+"about": "Each row of `blocks`: height, `zaman`, the `is` that the block needs.",
+"chains": [
+{"what":"window 20","window":20,"blockTime":60000,"initialWork":100,"timedHeight":2,"blocks":[[2,1060000,100],[3,1120000,100],[4,1180000,100],[5,1240000,100],[6,1300000,100],[7,1360000,100]]},
+{"what":"window 4, uneven times","window":4,"blockTime":60000,"initialWork":100,"timedHeight":2,"blocks":[[2,1060000,100],[3,1060001,100],[4,1060002,100],[5,1060003,100],[6,1060004,400],[7,1060005,700],[8,1560005,1300],[9,2160005,300],[10,3060005,169],[11,3121239,154],[12,3181238,120],[13,3182472,46],[14,3242472,31]]},
+{"what":"window 2: never enough blocks","window":2,"blockTime":60000,"initialWork":100,"timedHeight":2,"blocks":[[2,1060000,100],[3,1120000,100],[4,1180000,100],[5,1240000,100],[6,1300000,100]]}
+]
+}

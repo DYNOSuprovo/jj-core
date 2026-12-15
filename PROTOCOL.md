@@ -1,16 +1,27 @@
-# JJ protocol names
+# JJ protocol
+
+The entry point to everything that two JJ programs have to agree on.
+
+| Where | What |
+|---|---|
+| [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md) | **the consensus rules**, complete and readable from start to end: data types, blocks, proof of work, transactions, rewards, names, probers, finality, bonds, every key of the rules file, every parameter; then the choice between chains and the exchange of blocks |
+| [`tests/vectors/spec`](tests/vectors/spec) | test vectors for it, made by the real code |
+| this file: names | every fixed Turkish name with its English meaning |
+| this file: the other sections | what a node does beyond the rules (which peers, what it keeps and passes on), services, the encrypted transport, reasons for the default values |
 
 JJ started as a Turkish project. Some names are part of data that is already signed, hashed or stored on the running
 chain, so they cannot change: if they did, existing signatures, addresses and proofs of work would no longer verify.
 These names are listed below with their English meaning. The same tables are in [`src/wire.rs`](src/wire.rs), which is
-the source; this file is generated from it.
+the source; `tests/spec_documents.rs` fails if a name of it is missing here.
+
+The sections after the names say what they are: **consensus** (then it only points to the specification), **node** (a node's own behaviour or setting) or **network** (what programs have to
+agree on to talk to each other, without effect on which blocks are valid).
 
 ## How signing and hashing use them
 
-- **Transactions.** A transaction is a JSON object. Its signature covers the JSON text of the object without the `imza`
-  (signature) field: keys, key order and values exactly as written. That is why the field names below cannot change.
-- **Blocks.** The block hash is computed over a separate object with one-letter keys (`y`, `o`, `k`, `n`, `z`, `t`, `d`,
-  `s`, `i`, and `v` for the finality records field `oylar` from `finalityV2Height` on), so block field names do not enter
+- **Transactions.** A transaction is a JSON object. Its signature covers the compact JSON text of the object without the `imza`
+  (signature) field: keys, key order and values as they are, white space and escapes normalized ([specification](docs/SPECIFICATION.md), 2.2 and 2.3). That is why the field names below cannot change.
+- **Blocks.** The block hash is computed over a separate object with one-letter keys (specification, 3.3), so block field names do not enter
   the hash. They are still the storage and exchange format.
 - **Names of other networks.** Binding a name from another network signs a text with that network's wallet, so the text is
   fixed too.
@@ -38,21 +49,16 @@ Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niye
 
 ## Finality records
 
-From `finalityV2Height` on a block may carry the field `oylar`: a non-empty array of finality records, hashed whole as key
-`v` of the hash object (after `i`). Before that height a rules file with `finalityV2Height` refuses blocks that carry the field
-(`oylar-height`); without the key the field is outside the hash and ignored, as before. Records are applied every `oy` first,
-then every `kanit`, each in array order. The forms are exact (no other fields; every value a string):
+Consensus: the forms, the vote text and all checks are in the [specification](docs/SPECIFICATION.md), section 10.
 
-- `{"tur":"oy","adres":<member>,"oy":<vote text>,"imza":<signature of the vote text>}`
-- `{"tur":"kanit","adres":<member>,"oy1":<vote text>,"imza1":..,"oy2":<vote text>,"imza2":..}`
+| Name | Meaning |
+|---|---|
+| `oy` | finality vote record (one signed vote) |
+| `kanit` | slashing evidence record (two signed votes of one member) |
 
-The vote text is `kilit2|<root>|<target height>|<target hash>|<source height>|<source hash>`: exactly six fields, heights in plain
-decimal, hashes as 64 lowercase hex characters. `<root>` is the chain root, the `onceki` of the network's first block:
-sha256 of `JJ ag <name>` on a named network, `0` on the unnamed one. A vote for another root is refused (`oy-root`), and so is evidence
-with one (`kanit-root`); a block carrying either is invalid. A node also refuses to vote with a vote log that has an entry for another
-root. Finality v2 has only been active on test networks, so the earlier text without the root is not accepted anywhere and
-there is no transition.
+Finality v2 has only been active on test networks. The earlier vote text without the chain root is not accepted anywhere, and there is no transition.
 
+**A node and its own votes** (node). A node refuses to vote with a vote log that has an entry for another root.
 `GET /votes-of?voter=<address>` returns the `oy` records a node holds for one voter, highest target first, at most 64. A node that
 lost its vote log, or starts from a backup of it, reads its own votes back this way and from the blocks. It signs nothing until it
 has a justified source above B + 2E, where B is the highest of: its stored blocks after the sync, the peers' tips (one whose blocks
@@ -60,11 +66,6 @@ nobody delivers counts at most 2E above the stored blocks), and the targets of i
 another's target is neither a double nor a surrounding vote with it. This is a rule of the node, not of consensus (`src/votelog.rs`). B
 is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`. If B + 2E is below
 `finalityV2Height`, no vote can exist yet and the node votes as soon as B is set.
-
-| Name | Meaning |
-|---|---|
-| `oy` | finality vote record (one signed vote) |
-| `kanit` | slashing evidence record (two signed votes of one member) |
 
 ## Bonded membership
 
@@ -84,33 +85,11 @@ until a block more than 2E above the restore is justified):
 
 "Stops for good" concerns finality only: blocks go on, and it ends when an operator steps in (README, "Restoring a node").
 
+From `bondHeight` on finality members put up a bond. Consensus: `uye-ol`, `uye-cik`, slashing, the grace and the return are in the [specification](docs/SPECIFICATION.md), section 11. What follows from the rules:
 
-From `bondHeight` on (needs `finalityV2Height` at or below it) finality members put up a bond. Without the key nothing below applies.
-
-- `uye-ol`: `{"tur":"uye-ol","gon":<identity>,"sira":..,"ucret":..,"imza":..}`. Locks exactly `bondAmount` from the sender's balance.
-  The sender is the node identity that signs the votes. One bond per identity. Errors: `bond-exists`; `bond-excluded` for an identity
-  with a `kanit` on the chain, which can never bond.
-- `uye-cik`: the same fields. Starts unbonding; `bondUnbondBlocks` later, at the end of that block, the bond returns to the
-  balance without another transaction. Errors: `no-bond`, `bond-unbonding`.
-- Both pay a fee of at least `minFee` to the miner. On a named network they carry `ag` like every transaction.
 - **Weight.** Every member counts as one, whatever the bond.
-- **Entry.** A candidate needs a locked bond and a `mesaj` score of at least 0.6. A bond counts from the first epoch snapshot at or
-  after its block.
-- **Leaving.** A member that sent `uye-cik`, was slashed, or has no bond is out of the set at the next snapshot, outside the change
-  limit. The limit still holds for joins and for leaves through score or inactivity. If many members leave at once, finality
-  stops until the set has enough members that vote; it does not go on with members that have nothing at stake.
-- **Time.** An identity that sends `uye-cik` in block h is a member up to h + 2E - 2 at the latest (the request right after a snapshot).
-  The bond is locked until h + 4E at the earliest, so evidence always has at least W = 2E blocks after the last height of membership.
-- **Slashing.** A `kanit` against an identity with a bond, locked or unbonding, is accepted whether or not the identity is in a set and
-  whatever chain its votes were for. It takes `bondSlashBps` of the bond once: `bondSlashRewardBps` of that goes to the miner of the
-  block (to the balance, not in `odeme`), the rest is burned. The rest of the bond unbonds normally, counted from the slash if the
-  bond was locked. In the block in which a bond returns, evidence comes first. One block later it is too late by design: such
-  evidence at most excludes the identity, under the membership condition that also holds without bonds.
-- **Grace.** For `bondGraceEpochs` epochs after `bondHeight` scores alone decide the sets. At the first snapshot after that with at
-  least `finalityMinMembers` bonded candidates the bond becomes necessary; with fewer, the grace goes on epoch by epoch, up to
-  `bondGraceMax` epochs after `bondHeight`. Then it ends in any case, and a set that is too small finalizes nothing until enough members
-  have bonded. The grace never comes back.
-- **Supply.** Supply = balances + locked name deposits + bonds (locked and unbonding).
+- **Leaving.** Members without a locked bond leave outside the change limit. If many leave at once, finality stops until the set has enough members that vote; it does not go on with
+  members that have nothing at stake.
 - **What a bond does not cover.** After its bond is back an identity can still sign votes for the old heights at which it was a
   member. A node that has seen a final block never follows a chain without it; a node that is new or was offline for longer than W
   needs a recent block from a source it trusts, as without bonds.
@@ -128,94 +107,12 @@ From `bondHeight` on (needs `finalityV2Height` at or below it) finality members 
 
 ## Prober records
 
-Probers (rules keys `probers` and `proberSchedule`: the last entry at or below a height wins, before the first one `probers` applies; a key
-listed twice counts once) write what they found into the chain. A result is: prober, node, work kind, good or failed. Below
-`proberRecordHeight` every result is a transaction of its own, from that height on a prober writes all results of a round into one record.
-Both pay no fee.
+Consensus: scores, single results (`deneme`), compact records (`denemeler`) and the nodes a prober has given up are in the [specification](docs/SPECIFICATION.md), section 7.
 
-### Scores
-
-Every result moves one score `p`, an IEEE 754 double, with exactly these operations in this order: `p = p * 0.9 + x`, where `x` is 0.1 for a good and
-0.0 for a failed result. A score that does not exist yet starts at 0.5 from `scoreHeight` on, at 0.7 below it.
-
-- Below `proberSetHeight` there is one score per work kind and node, for all probers together.
-- From `proberSetHeight` on there is one per work kind, node and prober. The effective score of a node is the lower median over the probers allowed at the
-  height: their values sorted, the one at index `(n - 1) / 2` rounded down, with the start value for a prober that has none. A node without a value of any
-  allowed prober has no score.
-- At the first such height, before the transactions of the block, every allowed prober gets the old single score of each node as its own. Later a prober that
-  is new at a height (compared with the height before) gets, also before the transactions, the effective score of the height before for every node
-  that has one. At the end of a block the values of probers that are not allowed at its height are removed.
-
-A node counts for a share of the reward, and with `mesaj` as a finality candidate, with an effective score of at least 0.6.
-
-### Single results (`deneme`), below `proberRecordHeight`
-
-`{"tur":"deneme","gon":<prober>,"dugum":<node>,"is":<work kind>,"basari":<true|false>,"sira":<sequence number>,"ag":<network>,"imza":<signature>}`, with the
-general rules for transactions (from `feeHeight` on at most 700 UTF-16 units, no other fields). From `proberRecordHeight` on this kind is invalid (`kind`).
-There is no transition: single results that wait in a queue at that point can enter no block any more. The prober notices and sends their content in a record.
-
-### Compact records (`denemeler`), from `proberRecordHeight` on
-
-```json
-{"tur":"denemeler","gon":"<prober>","liste":"<32 hex>","sonuc":"<2 hex per node>","yeni":"<90 hex per new node>","sira":17,"ag":"<network>","imza":"<128 hex>"}
-```
-
-**The list.** The state keeps a list of nodes for each prober. A node's number is its place in that list, from 0. Only the prober's own records
-add to its list, so no prober can move or use up the numbers of another one, and two probers that meet a new node at the same time do not disturb each other.
-
-| Field | Content |
-|---|---|
-| `gon` | address of the prober, 88 lower-case hex characters |
-| `liste` | the list this record was written for, as it is before this record: the first 32 characters of the lower-case hex SHA-256 of `JJ dugum listesi\|` followed by all addresses of the list in order, without separators. A record signed for another list can so never give a result to the wrong node, for example after a reorg |
-| `sonuc` | one byte per numbered node as two lower-case hex characters, from number 0 on. The last byte is not `00`; nodes behind it have no result. Empty if no numbered node has one |
-| `yeni` | nodes that are not in the list: address and byte, 90 characters each, by ascending address, each address once. The byte is not `00`. Empty if there are none |
-| `sira` | the prober's next sequence number, an integer without fraction or exponent |
-| `ag` | the network's name; on a named network always present (also below `networkSigHeight`), on the unnamed one never |
-
-The byte of a node: two bits per work kind, from the highest: `mesaj`, `site`, `mail`, `isim`. `00` not tested, `01` failed, `10` good, `11` is invalid. Example:
-`mesaj` good, `site` failed, `mail` not tested, `isim` good is binary `10 01 00 10`, hex `92`.
-
-**There is one way to write a record.** It is invalid (`format`) unless it has exactly these fields in exactly this order, with the types and forms above, at least one
-result, and at most `2 * proberNodesMax + 2000` bytes as compact JSON (measured like a block, see Block size). The 700 characters of other transactions do not apply to it.
-
-**Checks** (any failure makes the transaction, and a block with it, invalid; the order only decides which name is reported): the form (`format`), the network's name
-(`network`), the sender is an allowed prober at the height (`unauthorized`), the signature (`sig`), the sequence number (`seq`), **no other record of this prober in the same
-block** (`probe-twice`), `liste` fits the list, `sonuc` is not longer than it and no address of `yeni` is in it (`probe-list`), and with the new nodes the list has at most
-`proberNodesMax` entries (`probe-full`; only checked if there are new nodes).
-
-**Effect.** The same as single results of the prober, applied in this order: the numbered nodes by number, then the new ones as they stand in `yeni`; for each node
-`mesaj`, `site`, `mail`, `isim`. Each result moves a score of its own, so the order does not change any value. New nodes are appended to
-the list in the order of `yeni`.
-
-**Nodes a prober has given up.** The state also keeps for each prober the number of its records (the first one is 1) and the height of the first, and for each node of its list the
-height and the number of the prober's last record with a result for it, of any kind. After the results of a record of prober P, at height `h` and with number `c`, a node X leaves the list, and
-**P's scores for X of all kinds are deleted**, when both hold, with X's remembered height `s` and number `n`:
-
-- `h - s >= proberNodeIdle`, and
-- `c - n >= proberNodeIdleRounds`: so many records of P, this one included, came after the last one with a result for X.
-
-The other nodes move up and keep their order. This happens only with a record of P and only to P's own scores. A prober that is silent deletes nothing, however long, and after
-its return nothing goes before it has written that many records.
-
-P can have scores for nodes that never came into its list: from single results below `proberRecordHeight`, or copied when it joined. They count as last tested in
-P's first record: with the first record of P for which `h - first height >= proberNodeIdle` and `c - 1 >= proberNodeIdleRounds`, all scores of P for nodes that are not in its list
-(after the step above) are deleted. That is needed once; afterwards P has scores only for nodes of its list.
-
-What a deletion means for the effective score follows from "Scores": P counts with the start value 0.5 for X as long as another allowed prober has a score for it. When nobody has one,
-X has no effective score and no entry in the state. 0.5 is below 0.6, so a deletion can take a node out of the members and the reward, and can never bring one in. The
-payouts of a block come from the state of its parent, so the share ends with the block after the deletion. A node that is tested again starts at 0.5.
-
-**Order of events in a block at height h:**
-
-1. Scores of probers that are new at `h` (above).
-2. The transactions; with each record its results, its new nodes, then what its prober has given up.
-3. Lists (with their counts) and scores of probers that are not allowed at `h` are removed. A prober that comes back starts with an empty list.
+There is no transition at `proberRecordHeight`: single results that wait in a queue at that point can enter no block any more. The prober notices and sends their content in a record.
 
 **Limits.** With the default of 5000 nodes a record has at most 12,000 bytes: 5000 numbered nodes (10,349 bytes), or about 129 new ones. A prober that starts
 with more new nodes needs several blocks for its first round. The lists hold at most `proberNodesMax` entries per allowed prober.
-
-**Rules that go with the key.** The rules are refused unless `proberSetHeight` is at or below `proberRecordHeight`, and, at every height where `blockLimitHeight` is in force,
-the largest records of all allowed probers together are at most a quarter of `blockMaxBytes`. `strictBlockHeight` is not needed: the records are signed as a whole.
 
 **Relay** (node behaviour, not a block validity rule). A record is taken into the queue also when the queue is full, and nothing pushes it out. Per prober only one can wait,
 because a second one cannot enter the same block. A node reads `POST /tx` bodies of up to 48 KB for it; for any other transaction the limit stays 8 KB. Records that a reorg takes out of several blocks all stay in the queue.
@@ -243,7 +140,7 @@ The prober does not have to trust this answer: a record for a wrong list is refu
 | `JJ ag {}` | root hash input of a named network |
 | `kilit\|{}` | finality vote text, signed by a finality member |
 | `kilit2\|{}\|{}\|{}\|{}\|{}` | finality v2 vote text (chain root, target height, target hash, source height, source hash), signed by a member |
-| `JJ dugum listesi\|{}` | digest input of a prober's node list (see "Prober records") |
+| `JJ dugum listesi\|{}` | digest input of a prober's node list (specification, 7.4) |
 | `JJ RandomX tohum 0` | RandomX key of the first epoch |
 | `jj posta kutusu` | HMAC label that derives a mailbox key from the seed |
 | `jj-zarf` | HKDF label of the envelope key |
@@ -264,6 +161,8 @@ The prober does not have to trust this answer: a record for a wrong list is refu
 
 ## Envelope plaintext (padding)
 
+Network: between wallets. Envelopes never enter the chain.
+
 A mail or message envelope keeps its four fields (`gecici`, `iv`, `etiket`, `icerik`); no field marks the version. The
 version is the first byte of the encrypted plaintext, so only the recipient sees it:
 
@@ -280,6 +179,8 @@ node settings (`wallet::Padding`, node `--mail-envelope-max` / `--message-envelo
 envelopes never enter the chain. A wallet older than format 1 cannot open a padded envelope.
 
 ## Epoch mailboxes and capabilities
+
+Network: between wallets, through nodes.
 
 A mailbox manifest body may carry `caps`: a list of at most 8 short names (1-16 lower-case letters or digits). An older manifest
 without it still verifies, and an older node stores and relays a manifest with it unchanged (the field is inside the signed body).
@@ -310,6 +211,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 
 ## Wallet gateway (used by published pages)
 
+Network: between a page and the node that serves it.
+
 | Name | Meaning |
 |---|---|
 | `/.jj/cuzdan` | wallet requests (POST) and results (GET /<no>) |
@@ -321,6 +224,16 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 |---|---|
 | `istek` | ask the wallet for a job |
 | `dogrula` | verify a signature |
+
+Jobs a page can ask for (`jj.istek({ is: <job> })`):
+
+| Name | Meaning |
+|---|---|
+| `kimlik` | identity |
+| `mail-oku` | read mail |
+| `mail-gonder` | send mail |
+| `ode` | pay |
+| `imzala` | sign |
 
 | Name | Meaning |
 |---|---|
@@ -341,6 +254,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `anahtar` | bad wallet key |
 
 ## Data-directory files
+
+Node.
 
 | Name | Meaning |
 |---|---|
@@ -375,6 +290,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 
 ## Supervisor config (`bekci.json`)
 
+Node.
+
 | Name | Meaning |
 |---|---|
 | `kapi` | control port |
@@ -391,7 +308,17 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 
 ## JSON field names
 
-These names are used in transaction and block bodies, data files, the keystore, messages between nodes and the HTTP API.
+These names are used in transaction and block bodies, data files, the keystore, messages between nodes and the HTTP API. Some have different meanings in different objects:
+
+| Name | In a block | In a transaction | Elsewhere |
+|---|---|---|---|
+| `is` | required work | work kind of a `deneme` | a job of the wallet gateway |
+| `odul` | | reward address of a `bag` | an amount |
+| `isim` | | a kind, the field with the name, and a work kind | a name |
+| `bag` | | a kind | the binding of a name of another network |
+| `oy` | | | a kind of finality record and the field with its vote text |
+| `t` | | | a time; in `hizmet.jsonl` the kind of the record |
+| `ozet` | | commitment hash | a block hash or file hash |
 
 | Name | Meaning |
 |---|---|
@@ -485,9 +412,7 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `kaynak` | source |
 | `kazan` | miner |
 | `kazanAdres` | miner address |
-| `kazanAdresSon1000` | miner addresses of the last 1000 blocks |
 | `kazdigi` | mined count |
-| `kazmaGucu` | mining power |
 | `kdf` | key derivation |
 | `kelimeGecerli` | mnemonic valid |
 | `kelimeler` | mnemonic |
@@ -581,7 +506,7 @@ These names are used in transaction and block bodies, data files, the keystore, 
 
 ## Rules file
 
-`rules.json` uses English keys. A data directory from before the rename has `kural.json`. The node converts it once
+`rules.json` uses English keys. Every key with its type, unit, default and effect, and the combinations that are refused: [specification](docs/SPECIFICATION.md), section 9. A data directory from before the rename has `kural.json`. The node converts it once
 at startup and leaves the old file in place:
 
 | Name | Meaning |
@@ -632,11 +557,10 @@ A node starts with, in this order:
 3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
 
 Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
-(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A data directory that has a chain but no
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A `rules.json` with a malformed value does not start (`RULES INVALID`, with the key and what it needs). A data directory that has a chain but no
 `rules.json` does not start either, whatever a peer serves, unless `--rules-hash` is given.
 
-**Canonical form and hash.** The canonical form is the rules object as compact JSON, by the rule that measures a block (see
-Block size): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is
+**Canonical form and hash.** The canonical form is the rules object as compact JSON (specification, 2.2): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is
 what `serde_json::Value::to_string` produces. The hash is the SHA-256 of these bytes, in lower-case hex. White space in the file
 does not change it; key order does. The node prints it at start (`rules hash: ...`) and shows it in `/status` as `rulesHash`.
 
@@ -748,6 +672,8 @@ Node behaviour only; no consensus effect.
 
 ## Balance of one address
 
+Network: the HTTP API.
+
 `GET /balance/<address>`, on the main and the public port. `<address>` is the 88-digit hex form (as in `/seq/<address>`); anything else
 gets 400 `{ "hata": "address" }`. The answer is below 400 bytes whatever the number of addresses:
 
@@ -766,6 +692,8 @@ of both on the public port.** Programs that read the balance of known addresses 
 (403 on their public port).
 
 ## Web pages and the main port
+
+Node.
 
 The main port is bound to 127.0.0.1, but a page in a browser on the same computer can send requests to it. The node therefore:
 
@@ -836,14 +764,10 @@ Transport only; no consensus effect (`src/p2p.rs`).
 
 ## Block size
 
-From `blockLimitHeight` on, a block may hold at most `blockMaxTxs` transactions (default 1000), and its size is at most `blockMaxBytes` bytes (default 1,000,000; see Parameters). The size
-is the length in bytes of the block object as compact JSON:
-- no spaces;
-- object keys in the order the block carries them;
-- strings escaped as JSON requires, non-ASCII characters written as UTF-8 bytes (not `\u` escapes);
-- integers written in plain decimal.
+**Blocks above 256 KB are not pushed** (node). A node reads at most 262,144 bytes of a `POST /block`, whatever `blockMaxBytes` says. It refuses a larger one (`too-large`) and fetches the block when it sees the peer's new tip, so such a block spreads more
+slowly. The log says so at most once in 10 minutes: `BLOCK TOO LARGE TO BE PUSHED`, with the size and the number of further ones. An operator who raises `blockMaxBytes` or `blockMaxTxs`, or sees this line often, should know that the limit does not follow them.
 
-This is what `serde_json::Value::to_string` produces, and another implementation must produce the same bytes.
+Consensus: [specification](docs/SPECIFICATION.md), 2.2 (compact form), 3.4 (what is measured) and 3.5 (strict form).
 
 From `strictBlockHeight` on, a block contains only the fields the block hash covers (plus, inside `txler`, transaction
 bodies, which their signatures cover). The measured bytes are therefore all hashed or signed content: a copy inflated with
@@ -851,7 +775,7 @@ extra fields is rejected by the strict form before its size matters.
 
 ## Timestamp games and the node clock
 
-No consensus rule changes here; this records what the time rules allow (measured by `tests/time_games.rs`, a model of 3000
+The time rules are in the [specification](docs/SPECIFICATION.md), 4.2 and 4.4. This section records what they allow (measured by `tests/time_games.rs`, a model of 3000
 blocks with a fixed hash rate; work relative to the equilibrium).
 
 | Game | Untimed rule | Timed, before `timeHeight` (2 h ahead) | Timed, from `timeHeight` (3 min ahead) |
@@ -881,64 +805,34 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 "params": [{ "height": 120000, "values": { "blockMaxTxs": 2000 } }]
 ```
 
+How a schedule is read and which ones are refused: [specification](docs/SPECIFICATION.md), section 9. Where each value is used: section 12 there. The tables here say why the defaults are what they are.
+
 - A value applies to blocks at heights at or above its entry. Earlier blocks are always checked with the value of their own height.
-- An entry that does not name a parameter keeps the earlier value.
-- Each entry is exactly `{ "height": <integer >= 0>, "values": { <at least one name> } }`. Two entries at the same height are not allowed, because which one wins would depend on file order.
 - A rules file with a malformed entry, a duplicate height, an unknown name, a non-integer, or a value outside the allowed range is refused at start (`rules invalid`). The node does not run with it.
 - Values are always integers. Ratios are in basis points (1/100 of a percent).
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|
 | `blockMaxTxs` | 1000 | txs per block | 1 to 100000 | `blockLimitHeight` | 5x the largest block seen on the private chain (200 txs), small enough that a block verifies in well under a second. |
-| `blockMaxBytes` | 1000000 | bytes of compact block JSON | 10000 to 100000000 | `blockLimitHeight` | 12x the largest block seen (78603 bytes), and the size a slow link still relays within one block interval. |
+| `blockMaxBytes` | 1000000 | bytes of compact block JSON | 10000 to 100000000 | `blockLimitHeight` | 12x the largest block seen (78602 bytes), and the size a slow link still relays within one block interval. |
 | `nameCommitMinAge` | 3 | blocks | 1 to 10000 | `nameCommitHeight` | A reveal needs its commitment this deep, so a name seen in the queue cannot be answered with a fresh commitment in the next blocks. |
 | `nameCommitMaxAge` | 1440 | blocks | 2 to 1000000 | `nameCommitHeight` | About one day: an unrevealed commitment's deposit burns after this, so keeping a standing ambush costs a deposit per day. |
 | `nameDepositBps` | 1000 | basis points of the name price | 0 to 10000 | `nameCommitHeight` | 10%: a day of ambush costs a tenth of the price (about 36 times the price per year); more would reveal the price class, less would make ambushes cheap. |
 | `nameCommitsPerSender` | 20 | open commitments | 1 to 1000 | `nameCommitHeight` | Bounds cheap commitment piling by one sender. |
 | `nameGraceBlocks` | 10080 | blocks | 0 to 1000000 | `nameCommitHeight` (names expiring at or after it) | About a week after expiry in which the name still resolves and only its owner can renew it. |
-
 | `proberNodesMax` | 5000 | nodes in the list of one prober | 1 to 20000 | `proberRecordHeight` | Far above what the payout list of a block has room for; it bounds the state, and with it the size of a record (2 bytes per node and 2000 more). |
 | `proberNodeIdle` | 10080 | blocks | 1 to 1000000 | `proberRecordHeight` | About a week without a result of a prober, after which that prober's scores for the node are deleted. In normal operation this is the limit that decides: a week is 672 rounds at 900 s, 2016 at 300 s. |
-| `proberNodeIdleRounds` | 50 | records of the prober | 2 to 100000 | `proberRecordHeight` | The time must have passed in the prober's own work too. It decides after a silence: a prober that returns after weeks needs 50 records (12.5 hours at 900 s, 4 at 300 s) before anything goes. More than the 45 records that a first round with a full list of new nodes can take. Not 1, or the first record after a silence would delete. |
+| `proberNodeIdleRounds` | 50 | records of the prober | 2 to 100000 | `proberRecordHeight` | The time must have passed in the prober's own work too. It decides after a silence: a prober that returns after weeks needs 50 records (12.5 hours at 900 s, 4 at 300 s) before anything goes. More than the 39 records that a first round with a full list of new nodes takes (5000 nodes, about 129 in a record). Not 1, or the first record after a silence would delete. |
 
-The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, raising `nameCommitMaxAge` to 1,000,000 from some height X while an older ownership ended with the old grace of 10,081 blocks would allow that: a registration lasts at least 525,600 + grace blocks, which is less than a 1,000,000-block window, so the answer could be wrong. Such a schedule is refused at start.
+The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, a `nameCommitMaxAge` of 1,000,000 from some height on, together with a grace of 10,080 blocks for an earlier ownership, would allow that: a registration lasts at least 525,600 blocks and its grace, which is less than a window of 1,000,000 blocks, so the answer could be wrong. Such a schedule is refused at start.
 
-Finality v2 (rules key `finalityV2Height`; see CONSENSUS-FIXES section 4 for the reasons). When the key is set, the rules are
-refused unless the start checkpoint is given as below, `strictBlockHeight` is set at or below `finalityV2Height`, `finalityEpochBlocks` > `stateDepth`, `finalityInactivityBlocks` >= `finalityEpochBlocks`,
-`finalitySpanEpochs` >= 2 at every height, and `finalityEpochBlocks` and `finalitySpanEpochs` do not change after
-`finalityV2Height` - 1.
+Finality v2 (rules key `finalityV2Height`, H). Start checkpoint, epochs and member sets: specification, section 10.
 
-**Start checkpoint S.** With H = `finalityV2Height` > 1 the rules need `finalityV2Start`: `{ "height": S, "hash": <64 lower-case hex> }` with
-1 <= S < H, exactly these two fields. From H on a block whose chain does not contain that block is invalid (`v2-start`); below H such a
-chain is valid but a node with these rules never takes it as its tip. With H = 1 the key must be absent: S is the network's root, height
-0 (source hash `0` in a vote on the unnamed network). S is justified and final without votes; the blocks between S and H become final
-only under a voted final. A vote's target must be at or above H (`oy-target`); its source is S or a justified block at or above H.
-
-A node warns in its log and in `/status` `finalityV2.startWarning` (from the moment S is loaded) when the state of S has fewer than
+A node warns in its log and in `/status` `finalityV2.startWarning` (from the moment the start checkpoint is loaded) when the state of that block has fewer than
 `finalityMinMembers` members, with the number, and always when H is 1.
 
-**Epochs** count from H. The member set of an epoch comes from the state of its snapshot block:
-
-| Epoch | Heights | Snapshot |
-|---|---|---|
-| 0 | H to H + E - 1 | S |
-| 1 | H + E to H + 2E - 1 | S |
-| e >= 2 | H + eE to H + (e + 1)E - 1 | H + (e - 1)E |
-
-**Who goes first when the change limit applies.** At most delta identities join and at most delta leave per epoch (from epoch 2 on; epochs 0
-and 1 take every candidate at S). The order at a snapshot is by rank, the lowest first:
-
-`rank = sha256(snapshot block hash || address)`
-
-over 152 ASCII bytes: the 64 lower-case hex characters of the hash, then the 88 lower-case hex characters of the address. Ranks compare as
-32-byte big-endian numbers. Once bonds are required, joiners go by the height of their bond first (the block of `uye-ol`) and by rank among
-bonds of one block; leavers always go by rank alone. Whoever still waits is ranked anew at the next snapshot. Only the miner of the
-snapshot block can influence ranks, by discarding blocks it has found, at a full proof of work each. The rules
-require `strictBlockHeight` at or below `finalityV2Height` because without the strict form one RandomX proof of work has more than one
-block hash (the nonce spelled `5` or `5.0`).
-
-Inactivity applies at a snapshot once its window of L blocks lies at or after H, and the RECOVERY distance of a final whose previous final
-is S counts from H.
+Who goes first when the change limit applies follows from a hash of the snapshot block and the address, so nobody knows it before that block exists. Only the miner of the
+snapshot block can influence it, by discarding blocks it has found, at a full proof of work each.
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|
@@ -951,18 +845,7 @@ is S counts from H.
 | `finalityMinMembers` | 3 | members | 1 to 1000 | `finalityV2Height` | A smaller set counts as empty (no supermajority). |
 | `finalityActivityPerBlock` | 16 | records per block | 0 to 1000 | `finalityV2Height` | Activity votes of candidates per block: about 7.5 KB, far more slots than candidates need. |
 
-**Conflicting finals** (`finality::resolve_conflicts`; node behaviour, not a block validity rule). **A node never revisits a final older than W;
-conflicts within W are judged by the halt rule.** W = 2E, the time evidence has to reach a bond. A final is older than W when the block that
-decided it lies more than W blocks below the node's tip, or is older than W block times by the node's clock. A branch that forks below such a
-final is refused (`settled`), block by block and as a whole, with a warning and without a halt. Within W a node that has verified two branches with
-conflicting finals judges each by its lowest final above the fork, and by nothing after it:
-
-| ours | the other | the node |
-|---|---|---|
-| normal | RECOVERY | ignores the other branch, warns, goes on |
-| normal | normal | halts: more than 1/3 of a common member set signed conflicting votes |
-| RECOVERY | RECOVERY | halts |
-| RECOVERY | normal | halts; an operator decides |
+**Conflicting finals** (`finality::resolve_conflicts`; node). Which branch a node refuses or ignores, and when it halts: [specification](docs/SPECIFICATION.md), section 14.
 
 An ignored branch is remembered by the block that decided its lowest final above the fork (at most 1000, in memory). Blocks on it are
 refused with `ignored-branch` before any validation and are neither passed on nor served, and a peer from which the node fetched one is
@@ -981,9 +864,7 @@ After an attempt without a result the identity is asked again after 10 minutes, 
 required work and proof of work of all blocks, then the state at the fork (the node's own stored blocks replayed) and full validation, then the claim. Refused if
 the fork, or the node's own highest final, is older than W, unless a checkpoint orders it.
 
-Bonded membership (rules key `bondHeight`; see "Bonded membership" above). When the key is set, the rules are refused unless
-`finalityV2Height` <= `bondHeight` and, from `bondHeight` on, `bondUnbondBlocks` >= 4 x `finalityEpochBlocks` and
-`bondGraceEpochs` <= `bondGraceMax` at every height.
+Bonded membership (rules key `bondHeight`): specification, section 11.
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|

@@ -1,6 +1,6 @@
 //! The part of /metrics.json that comes from the whole chain (kinds of transactions, fees, miners, days), as running totals. They follow the tip: a block
 //! that joins is added, one that is left in a reorg is taken back, so a request never goes through the chain. Public information, nothing depends on it.
-use crate::chain::{name_price, Chain};
+use crate::chain::{full, name_price, Chain};
 use crate::services::write_address;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -21,12 +21,12 @@ impl Part {
         let mut p = Part { hash: hash.to_string(), height: head.height_field, time: head.time_, work: head.work, ..Part::default() };
         let Some(b) = b else { return p };
         p.miner = b["kazan"].as_str().unwrap_or("").to_string();
-        p.printed = b["odeme"].as_object().map_or(0, |o| o.values().filter_map(|v| v.as_i64()).sum());
+        p.printed = b["odeme"].as_object().map_or(0, |o| o.values().filter_map(|v| full(Some(v))).sum());
         for t in b["txler"].as_array().map(|l| l.as_slice()).unwrap_or(&[]) {
             let kind = t["tur"].as_str().unwrap_or("?");
             p.txs += 1;
             match p.kinds.iter_mut().find(|k| k.0 == kind) { Some(k) => k.1 += 1, None => p.kinds.push((kind.to_string(), 1)) }
-            if kind == "para" || kind == "devir" || kind == "isim-niyet" { p.fee += t["ucret"].as_i64().unwrap_or(0); }
+            if kind == "para" || kind == "devir" || kind == "isim-niyet" { p.fee += full(t.get("ucret")).unwrap_or(0); }
             if kind == "isim" { p.burned += t["isim"].as_str().filter(|i| !i.is_empty()).map(name_price).unwrap_or(0); }
         }
         p

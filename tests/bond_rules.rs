@@ -142,7 +142,7 @@ fn bond_unbond_and_the_return() {
     assert_eq!(n.refused(&bond_tx(&a, MIN_FEE - 1, 0, None)), "fee");
     assert_eq!(n.refused(&unbond_tx(&a, MIN_FEE, 0, None)), "no-bond");
     assert_eq!(n.refused(&bond_tx(&acct(60), MIN_FEE, 0, None)), "balance");
-    assert_eq!(n.refused(&a.signed(vec![("tur", json!("uye-ol")), ("gon", json!(a.address)), ("sira", json!(0)), ("ucret", json!(1.5))])), "fee");
+    assert_eq!(n.refused(&a.signed(vec![("tur", json!("uye-ol")), ("gon", json!(a.address)), ("sira", json!(0)), ("ucret", json!(1.5))])), "format", "the queue takes plain integers only");
     n.send(&t);
     let share = |n: &Net, from: i64| n.balance(&a.address) - from;       // node shares also arrive: compare with an equal member
     let peer = acct(101).address;
