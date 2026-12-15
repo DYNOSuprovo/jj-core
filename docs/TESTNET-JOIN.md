@@ -29,7 +29,7 @@ You need 64-bit Linux (Ubuntu 24.04, Debian 13 or newer) or Windows on an Intel 
    that keeps one processor core busy.
 4. `http://127.0.0.1:7801/status` shows `yukseklik` (your height) and `rulesHash`. The height should grow by about one a minute once it has caught up.
 
-Next time the same command in the same directory is enough. A start takes longer the longer the chain is, because every block is checked again.
+Next time the same command in the same directory is enough. A start reads the whole chain, which takes some seconds to minutes. Do not edit or copy the files in between: then the node checks the whole chain in full again, which can take an hour.
 A simpler way to join (`jjnet setup`) is planned.
 
 ## Wallet

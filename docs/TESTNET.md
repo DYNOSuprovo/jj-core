@@ -102,7 +102,8 @@ Every operator gives the others a way to be reached that does not depend on the 
 7. **The other nodes,** one after the other. `PEERS` holds the line that `start` printed on the nodes before (`<identity>@http://<host>:<port>`):
    the identity in front protects the first contact. Then add the new nodes to `PEERS` of the first one. At least two machines of two operators mine.
 8. **Probers.** `PROBE_NODES` lists every node with an open port, the same list on all three. Then `setup.sh firewall`, `firewall-keep`, `start`.
-   A node reaches the threshold after three good rounds, 45 minutes with the default interval.
+   The interval is 300 s in this phase: a new node reaches the threshold with its third good round, after about 10 minutes, and a dead one falls
+   below it after about 25.
 9. **Watch** from a machine outside (see "Monitoring") for two days before the announcement.
 10. **Announce:** name, rules hash, addresses with identities, the hash of the program, the link to `TESTNET-JOIN.md`, the sentences in bold
     at the top about who runs everything, that coins are worthless and the network may be reset. In the same change correct the places that say there is no public network: `README.md`,
@@ -124,7 +125,8 @@ least 3 operators (or by the project alone, as a rehearsal that does not count):
 4. Every operator: `sudo bash ops/testnet/server/update.sh to --rules rules-v2.json --rules-hash <hash>`, one node at a time, all of them more
    than 1440 blocks (a day) before H. Joining people need the new file too; without it they are on a chain of their own from H on.
 5. A day before H, `watch.py` with all nodes: one rules hash, no node that withholds its votes. If one is missing, publish a file with a later H.
-6. After H: the first voted final, then new finals all the time.
+6. After H: the first voted final, then new finals all the time. Then the prober operators set `PROBE_INTERVAL=900` and run `setup.sh` again: member sets
+   change only every 12 hours now, and the chain grows more slowly.
 
 ## Phase 3: bonds
 
@@ -256,7 +258,8 @@ a new RandomX key every 40 blocks; about 105 blocks and 1,680 transactions. Memo
 | Empty block | about 450 bytes | 0.6 MB a day |
 | Mining | 30 hashes per second and thread | one thread keeps one processor fully busy. Nothing in the node lowers its priority on Linux |
 | Processor without mining | about 5 % of one core at 20 times the block rate | small (estimate: 1 to 2 %) |
-| Start | 17 to 33 ms per block: **the node checks every block again** | 25 to 50 s per day of chain; after 90 days 40 to 70 minutes on this laptop, on a small server more (estimate) |
+| Ordinary start | 0.3 ms per block at 5 nodes, 0.9 ms with the votes of finality v2. The proof of work of blocks this node verified before is not computed again (`verified-chain.json`) | after 90 days under 1 minute, with votes 2 minutes, on a small server more (estimate) |
+| Start with a full check: the first one after a restore, after the chain file was changed by anything but the node, or with `--recheck` | 17 to 33 ms per block more | 25 to 50 s per day of chain; after 90 days 40 to 70 minutes on this laptop, on a small server more (estimate). Plan for it in the restore drill |
 | Sent | 1.8 kB/s with 4 peers without transactions, plus about 14 times the new bytes of the chain | about 0.2 GB a day with 4 peers; 10 to 50 GB a month with more peers and people who join (estimate) |
 
 Growth with three probers (estimate from the numbers above, without other transactions):
@@ -265,8 +268,9 @@ Growth with three probers (estimate from the numbers above, without other transa
 |---|---|---|---|---|
 | 900 s (default) | 5 | 3 MB | 19 MB | about 115 |
 | 900 s | 10 | 5 MB | 34 MB | about 65 |
+| 300 s (phase 1) | 5 | 8 MB (estimate) | 48 MB more than at 900 s | about 45 |
 | 300 s | 10 | 15 MB | 92 MB | about 24 |
-| 20 s (the program's own default) | 5 | 105 MB | 660 MB | 3 |
+| 20 s (the program's earlier default) | 5 | 105 MB | 660 MB | 3 |
 
 So for one node:
 

@@ -22,9 +22,10 @@ MINING_THREADS=1
 MINING_RATE=3000
 
 # prober only: the public addresses of all nodes to test, comma-separated, and the seconds between two rounds. Every result is a
-# transaction in every node's memory and on every disk: do not go below 900 without reading docs/TESTNET.md, "What a server needs"
+# transaction in every node's memory and on every disk (docs/TESTNET.md, "What a server needs"). 300 until finality v2 is active, so that a
+# dead node stops counting after 25 minutes; 900 after that
 PROBE_NODES=
-PROBE_INTERVAL=900
+PROBE_INTERVAL=300
 
 # The port of SSH on this machine, and from where it may be reached: addresses or networks, comma-separated. Empty: from everywhere
 SSH_PORT=22

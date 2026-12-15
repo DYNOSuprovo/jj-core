@@ -80,7 +80,7 @@ switch_program() { run ln -sfnT "releases/$1" "$PROGRAMS/$2.new"; run mv -T "$PR
 
 status_of() { curl -fsS -m 10 http://127.0.0.1:7801/status; }
 field() { python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1"; }
-wait_for_node() {                           # until the node has read its chain. It checks every block again, which takes about 30 to 60 s per day of chain
+wait_for_node() {                           # until the node has read its chain. After an update that is under a minute; a full check (restored or edited file) takes 30 to 60 s per day of chain
   [ "$DRY" = 0 ] || { note "(would wait until the node answers)"; return 0; }
   local code silent=0 n=0
   while :; do
