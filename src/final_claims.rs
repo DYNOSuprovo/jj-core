@@ -20,7 +20,7 @@ pub enum Kind { Conflicting, Higher }
 
 /// the `final` field of a peer's /tip answer (None: absent or malformed)
 pub fn parse(tip: &Value) -> Option<Checkpoint> {
-    let (h, x) = (tip["final"]["height"].as_i64()?, tip["final"]["hash"].as_str()?);
+    let (h, x) = (crate::chain::full(tip["final"].get("height"))?, tip["final"]["hash"].as_str()?);
     (h > 0 && x.len() == 64 && x.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))).then(|| Checkpoint::new(h, x))
 }
 /// our highest final, if the tip has v2 data

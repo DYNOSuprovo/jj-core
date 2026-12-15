@@ -1,5 +1,5 @@
 //! Service rules: address encoding (jj1...), work stamps, site manifests, mailbox manifests, node identity.
-use crate::chain::{sig_valid, work_ok, sha};
+use crate::chain::{full, sig_valid, work_ok, sha};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -21,10 +21,6 @@ fn lower_hex(s: &str) -> bool {
 /// is this an 88-char on-chain address (ed25519 public key)
 pub fn is_address(s: &str) -> bool {
     s.len() == 88 && s.starts_with(SPKI) && lower_hex(s)
-}
-fn full(v: Option<&Value>) -> Option<i64> {
-    let x = v?.as_f64()?;
-    if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0 { Some(x as i64) } else { None }
 }
 
 // ---------------------------------------------------------------- address encoding: jj1... (Bech32m, BIP-350)

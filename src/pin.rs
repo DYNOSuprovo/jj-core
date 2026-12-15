@@ -8,7 +8,7 @@
 //! Why `Chain::checkpoint` (--finality-checkpoint) is not enough for a new node: it is asked in the fork choice between branches that are
 //! already loaded. While the checkpoint block is not loaded it excludes nothing, and without finality v2 it is not asked at all. A
 //! new node could settle on another chain first and throw away the states it needs to leave it.
-use crate::chain::{block_hash, block_hash_legacy};
+use crate::chain::{block_hash, block_hash_legacy, height_of};
 use crate::chain_file::Lines;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -61,7 +61,7 @@ pub struct Aside(HashMap<String, (String, i64, f64)>);
 impl Aside {
     /// Block `b`, refused with `why`. `work`: total work up to its parent on the chain, if the chain has it. True: it belongs to such a branch.
     pub fn note(&mut self, b: &Value, why: &str, parent_work: Option<f64>, own_work: f64) -> bool {
-        let (Some(hash), Some(prev), Some(h)) = (b["hash"].as_str(), b["onceki"].as_str(), b["yukseklik"].as_i64()) else { return false };
+        let (Some(hash), Some(prev), Some(h)) = (b["hash"].as_str(), b["onceki"].as_str(), height_of(b)) else { return false };
         let below = match self.0.get(prev) { Some(x) if why == "unknown-parent" || why == "checkpoint" => Some(x.2), _ if why == "checkpoint" => Some(parent_work.unwrap_or(0.0)), _ => None };
         if let Some(w) = below { self.0.insert(hash.to_string(), (prev.to_string(), h, w + own_work)); }
         below.is_some()
@@ -93,7 +93,7 @@ fn path_with<'a>(mut block: impl FnMut(&str) -> Option<Cow<'a, Value>>, height: 
     let (mut path, mut at, mut h) = (Vec::new(), hash.to_string(), height);
     while let Some(b) = block(&at) {
         // with the finality records field or without it, as in the sync; add_block decides which one the height needs
-        if b["yukseklik"].as_i64() != Some(h) || (block_hash(&b) != at && block_hash_legacy(&b) != at) { break; }
+        if height_of(&b) != Some(h) || (block_hash(&b) != at && block_hash_legacy(&b) != at) { break; }
         path.push(std::mem::replace(&mut at, b["onceki"].as_str().unwrap_or("").to_string()));
         h -= 1;
     }

@@ -1,0 +1,18 @@
+{
+"about": "`bytes`: true good, false failed, null not tested. chain-probers.json has records in blocks.",
+"list": ["302a300506032b65700321002bab4127aa8d4620f9a487e6e93294daf589207f157a7b3991fb752d3f05d32b","302a300506032b6570032100a57bc0d08e9611b0792c6ab313590e0951d0c0ec2d0d23e612c0c9a043ba23db","302a300506032b65700321001ad966432ecec041cf14722e627bae218a6ae21fa453c9aeb83a3e2e4ffadfd3"],
+"digestText": "JJ dugum listesi|302a300506032b65700321002bab4127aa8d4620f9a487e6e93294daf589207f157a7b3991fb752d3f05d32b302a300506032b6570032100a57bc0d08e9611b0792c6ab313590e0951d0c0ec2d0d23e612c0c9a043ba23db302a300506032b65700321001ad966432ecec041cf14722e627bae218a6ae21fa453c9aeb83a3e2e4ffadfd3",
+"digest": "19ca94ecb06e8276734113f37364643f",
+"emptyListDigest": "036a2210009a0e393a7cb3506e61ff32",
+"bytes": [
+{"byte":"92","mesaj":true,"site":false,"mail":null,"isim":true},
+{"byte":"00","mesaj":null,"site":null,"mail":null,"isim":null},
+{"byte":"aa","mesaj":true,"site":true,"mail":true,"isim":true},
+{"byte":"55","mesaj":false,"site":false,"mail":false,"isim":false},
+{"byte":"80","mesaj":true,"site":null,"mail":null,"isim":null},
+{"byte":"01","mesaj":null,"site":null,"mail":null,"isim":false}
+],
+"record": "{\"tur\":\"denemeler\",\"gon\":\"302a300506032b65700321006e894442745518985355e5a495cf3826d6016af8b299bbd25422e2572d59fce8\",\"liste\":\"19ca94ecb06e8276734113f37364643f\",\"sonuc\":\"8092\",\"yeni\":\"302a300506032b657003210021536bfe19dd4e7f32974c81b188872d3583965a5922694ac0e08230f4156c9040\",\"sira\":3,\"imza\":\"38973768932638387837d62f2742e2eafdc117a24598b1644164877dcee2647cf31bdc799129a3b3a6d2be66c31a3081b507d0c6bf1d04199233afc31e7bc104\"}",
+"invalidBecauseOfTheLastByte": "{\"tur\":\"denemeler\",\"gon\":\"302a300506032b65700321006e894442745518985355e5a495cf3826d6016af8b299bbd25422e2572d59fce8\",\"liste\":\"19ca94ecb06e8276734113f37364643f\",\"sonuc\":\"809200\",\"yeni\":\"302a300506032b657003210021536bfe19dd4e7f32974c81b188872d3583965a5922694ac0e08230f4156c9040\",\"sira\":3,\"imza\":\"9fd662fffc978d5cc849408620ecdae16853c427a193ad1464d957fb6a4f72655dd6a0fc122e2cec04b4b5f969aa6fb10e584cef0aeb26843586ca7ef104d000\"}",
+"sizeLimitFor5000Nodes": 12000
+}

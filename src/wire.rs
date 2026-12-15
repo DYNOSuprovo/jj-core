@@ -69,8 +69,6 @@ pub const DATA_FIELDS: &[(&str, &str)] = &[
     ("ad", "name"),
     ("bos", "free"),
     ("fiyat", "price"),
-    ("kazmaGucu", "mining power"),
-    ("kazanAdresSon1000", "miner addresses of the last 1000 blocks"),
     ("adres", "address"),
     ("adresKutu", "address's mailbox"),
     ("adresler", "addresses"),

@@ -93,7 +93,7 @@ fn main() {
     let mut new_work = |z: &Chain, candidates: &mut HashMap<u64, (Value, String)>| -> Work {
         counter += 1;
         let (b, work) = z.candidate(&miner, 50, now_());
-        let height = b["yukseklik"].as_i64().unwrap_or(0);
+        let height = jj_core::chain::height_of(&b).unwrap_or(0);
         let key = z.rx_key(&z.tip, height).expect("key not found");
         let target = u64::MAX / work.unwrap_or(1).max(1) as u64;
         let i = Work { no: counter, data: hex::encode(rx_blob(&b, v2, 0)), seed: hex::encode(key), target: hex::encode(target.to_le_bytes()), height, algo: if v2 { "rx/2" } else { "rx/0" } };
@@ -125,7 +125,7 @@ fn main() {
             Ok(Outbox { no, nonce, result: incoming_result, raw_: incoming_raw, response }) => {
                 // --prune: for the first rejected results, print the miner's value next to our own computation
                 if prune > 0 { if let Some((candidate, tip)) = candidates.get(&no) { if *tip == z.tip {
-                    let height = candidate["yukseklik"].as_i64().unwrap_or(0);
+                    let height = jj_core::chain::height_of(&candidate).unwrap_or(0);
                     let key = z.rx_key(&z.tip, height).unwrap();
                     let data = rx_blob(candidate, v2, nonce);
                     let our = z.rx_value(&key, &data, v2);
