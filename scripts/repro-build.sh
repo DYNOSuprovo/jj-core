@@ -86,7 +86,7 @@ if [ -n "$out" ]; then
   cp "$one" "$out/$name$exe"
   {   # what the compiler pin does not cover
     echo "commit: $commit"; echo "sha256: $h1"; echo "$compiler"
-    if [ "$system" = linux ]; then (. /etc/os-release; echo "system: $PRETTY_NAME"); gcc --version | head -1; ld --version | head -1; ldd --version | head -1; echo "openssl: $(pkg-config --modversion openssl)"
+    if [ "$system" = linux ]; then (. /etc/os-release; echo "system: $PRETTY_NAME"); for t in gcc ld ldd; do "$t" --version | sed -n 1p; done; echo "openssl: $(pkg-config --modversion openssl)"
     else
       # cc and rustc choose the newest Visual Studio tools by themselves; these are the ones that were there
       vs="$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Microsoft Visual Studio/Installer/vswhere.exe"

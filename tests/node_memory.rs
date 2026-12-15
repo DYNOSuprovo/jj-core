@@ -49,8 +49,9 @@ fn make(dir: &Path, blocks: i64, votes: bool) {
         }
         let work = b["is"].as_i64();
         if z.rx_on(h) { z.rx_find(&mut b, work.unwrap(), 0, 1 << 32).unwrap(); } else { find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); }
+        // the start checkpoint: a real network reads its hash from the chain
+        if votes && h == 40 { z.config.finality_v2_start.as_mut().unwrap().1 = b["hash"].as_str().unwrap().into(); k["finalityV2Start"]["hash"] = b["hash"].clone(); }
         z.add_block(&b, i64::MAX).unwrap_or_else(|e| panic!("block {}: {}", h, e));
-        if votes && h == 40 { z.config.finality_v2_start.as_mut().unwrap().1 = z.tip.clone(); k["finalityV2Start"]["hash"] = json!(z.tip); }
         writeln!(file, "{}", b).unwrap();
     }
     if votes { assert!(z.finality_v2_tip().unwrap().branch.highest_final().height > blocks - 5, "no finality in the chain"); }
