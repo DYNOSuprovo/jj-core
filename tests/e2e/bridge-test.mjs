@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
 import { writeAddress } from './lib/address.mjs';
 import { siteManifest } from './lib/mailbox.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -65,7 +66,7 @@ try {
   const w1 = wallet(), w2 = wallet(), j1 = writeAddress(w1.address), j2 = writeAddress(w2.address);
   setOwner('test.eth', a1); setOwner('second.eth', a1);
   start(A, ['--eth-rpc', RPC, '--bind-renew', '2']); await ready(A);
-  start(B, ['--peers', u(A), '--eth-rpc', RPC, '--bind-renew', '2']); start(C, ['--peers', u(A)]); await ready(B); await ready(C);
+  start(B, ['--peers', u(A), ...await joinArgs(u(A)), '--eth-rpc', RPC, '--bind-renew', '2']); start(C, ['--peers', u(A), ...await joinArgs(u(A))]); await ready(B); await ready(C);
   // A pushes a new binding only to peers it already knows. B lists A at start, but A learns about B only when B announces
   // itself, so wait for that before binding; otherwise the push misses B and the spread check measures the poll interval.
   const known = await until(async () => { const p = await get(u(A) + '/peers'); return Array.isArray(p) && p.some((x) => String(x).includes(':' + B)); }, 20000);
@@ -192,7 +193,7 @@ try {
   const tb2 = signed(s1, 'target.eth', j1, Date.now() + 1000);
   check("the JJ tombstone is scoped: the owner can still point the name to another JJ address; the replayed record to the removed address is refused", (await post(u(A) + '/bind', { bag: tb }))?.hata === 'tombstone' && (await post(u(A) + '/bind', { bag: tb2 }))?.tamam === true);
   // a node joining later receives the tombstones together with the bindings
-  start(D, ['--peers', u(A), '--eth-rpc', RPC, '--bind-renew', '2']); await ready(D);
+  start(D, ['--peers', u(A), ...await joinArgs(u(A)), '--eth-rpc', RPC, '--bind-renew', '2']); await ready(D);
   const dj = await until(async () => (await tombsOn(D)).some((t) => t.isim === 'gone.eth') && (await get(u(D) + '/bind/aged.eth'))?.adres === w1.address, 20000);
   check(`a node joining later took the signed tombstones and the bindings from its peer, including the old but valid one (${(dj / 1000).toFixed(1)} s)`, dj >= 0);
   const rd = await post(u(D) + '/bind', { bag: og });

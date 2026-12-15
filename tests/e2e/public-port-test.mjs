@@ -11,6 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { wallet, transferTx, UNIT } from './lib/protocol.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -55,7 +56,7 @@ try {
   check('the faucet still answers on the main port (this machine only) (the node\'s own account is empty: "balance")', faucet && 'sonuc' in faucet, JSON.stringify(faucet));
 
   console.log('2) a node that cannot be reached (like one behind a home router)');
-  start(B, ['--peers', u(PUB), '--mine', '0']); await ready(B);
+  start(B, ['--peers', u(PUB), ...await joinArgs(u(A)), '--mine', '0']); await ready(B);
   const es = await until(async () => { const [a, b] = [await get(u(A) + '/tip'), await get(u(B) + '/tip')]; return a && b && a.yukseklik > 5 && Math.abs(a.yukseklik - b.yukseklik) <= 1; }, 60000);
   check(`B, knowing only the public port, caught up with the chain (${(es / 1000).toFixed(1)} s)`, es >= 0, JSON.stringify([await get(u(A) + '/tip'), await get(u(B) + '/tip')]));
   const seq = (await get(u(A) + '/seq/' + w.address))?.sira ?? 0;

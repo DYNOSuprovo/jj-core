@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
 import { writeAddress } from './lib/address.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -53,7 +54,7 @@ try {
   setOwner('other-root.sol', a1, { parent: OTHER });          // a record whose parent is not the .sol root: unexpected (the root is part of the address)
 
   start(A, ['--sol-rpc', SRPC, '--bind-renew', '2']); await ready(A);
-  start(B, ['--peers', u(A), '--sol-rpc', SRPC, '--bind-renew', '2']); start(C, ['--peers', u(A)]); await ready(B); await ready(C);
+  start(B, ['--peers', u(A), ...await joinArgs(u(A)), '--sol-rpc', SRPC, '--bind-renew', '2']); start(C, ['--peers', u(A), ...await joinArgs(u(A))]); await ready(B); await ready(C);
   // A pushes a new binding only to peers it already knows; A learns about B only when B announces itself. Wait for that,
   // so the spread check below measures the push, not the poll interval.
   const known = await until(async () => { const p = await get(u(A) + '/peers'); return Array.isArray(p) && p.some((x) => String(x).includes(':' + B)); }, 20000);

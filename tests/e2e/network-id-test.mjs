@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, sign, UNIT } from './lib/protocol.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -110,13 +111,13 @@ try {
   const [sA, sB] = [await firstBlock(A), await firstBlock(B)];
   check('both networks move on their own chain; their first blocks did not change', (await height(A)) >= yA + 3 && (await height(B)) >= yB + 3 && sA?.onceki === root('test-1') && sB?.onceki === '0', JSON.stringify([await height(A), await height(B)]));
 
-  // C: a new node of the same network (--network test-1, peer A): takes the rules from its peer, catches up with the chain
-  start(C, ['--network', 'test-1', '--peers', u(A), '--mine', '0']); await ready(C);
+  // C: a new node of the same network (--network test-1, peer A): takes the rules with the given hash from its peer, catches up with the chain
+  start(C, ['--network', 'test-1', '--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']); await ready(C);
   const ys = await until(async () => { const t = await tip(A); return !!(await get(u(C) + '/block/' + t)); }, 40000);
   check(`a new node of the same network caught up with the chain (${(ys / 1000).toFixed(1)} s)`, ys >= 0 && (await get(u(C) + '/rules'))?.network === 'test-1', 'C height ' + (await height(C)));
 
-  // D: a node asking for another named network takes rules from A: the network does not match, it does NOT start (exit code 3)
-  const d = start(D, ['--network', 'test-2', '--peers', u(A), '--mine', '0']);
+  // D: a node asking for another named network takes A's rules by hash: the network does not match, it does NOT start (exit code 3)
+  const d = start(D, ['--network', 'test-2', '--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']);
   const dk = await Promise.race([d.done, sleep(20000).then(() => 'still-running')]);
   check('a node asking for another network name did not start when the peer\'s rules did not match (exit 3, "NETWORK MISMATCH")', dk === 3 && /NETWORK MISMATCH/.test(outputs.get(D)), 'exit ' + dk + ' ' + outputs.get(D).slice(-200));
   procs.delete(D);

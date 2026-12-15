@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, transferTx, UNIT } from './lib/protocol.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -44,6 +45,7 @@ try {
     start(7871, 'node-a', ['--mine', '0']);
     check('node A opened with the chain copy', await ready(7871, 240000));
     const a0 = await get(u(7871) + '/status');
+    // no --rules-hash here: JJ_TEST_CHAIN is the legacy network, whose nodes join this way (src/rules.rs)
     start(7872, 'node-b', ['--peers', u(7871), '--mine', '0']);
     await ready(7872);
     const ms = await until(async () => (await get(u(7872) + '/tip'))?.tepe === a0.tepe, 180000);
@@ -78,7 +80,7 @@ try {
   const reward = wallet(), w = wallet(), x = wallet();
   start(7874, 'node-d', ['--block-time', '2', '--difficulty', '12', '--fee-height', '1', '--finality-min', '2', '--peers', u(7875)]);
   await ready(7874);
-  let e = start(7875, 'node-e', ['--peers', u(7874), '--reward', reward.address, '--difficulty', '12']);
+  let e = start(7875, 'node-e', ['--peers', u(7874), ...await joinArgs(u(7874)), '--reward', reward.address, '--difficulty', '12']);
   check('node E took the rules from node D and opened', await ready(7875) && (await get(u(7875) + '/rules'))?.timedHeight === 1);
   const ys = await until(async () => { const [d, r] = [await get(u(7874) + '/tip'), await get(u(7875) + '/tip')]; return d && r && d.yukseklik >= 14 && d.tepe === r.tepe; }, 120000);
   const chain = await get(u(7874) + '/chain') || [], minedByE = chain.filter((b) => b.kazan === reward.address).length;
@@ -96,7 +98,7 @@ try {
   check('node rejected a tx with a wrong sequence number and one with a broken signature', r2?.sonuc === 'seq' && r3?.sonuc === 'sig', `${r2?.sonuc} ${r3?.sonuc}`);
   check('node gives the next sequence number correctly', (await get(u(7875) + '/seq/' + w.address))?.sira === 1);
   // a fresh node syncs only from E (short chain)
-  start(7876, 'node-f', ['--mine', '0', '--peers', u(7875)]);
+  start(7876, 'node-f', ['--mine', '0', '--peers', u(7875), ...await joinArgs(u(7875))]);
   await ready(7876);
   const fs = await until(async () => { const [f, r] = [await get(u(7876) + '/tip'), await get(u(7875) + '/tip')]; return f && r && f.yukseklik >= r.yukseklik - 1 && f.yukseklik > 10; }, 60000);
   check('a fresh node F synced the chain only from node E', fs >= 0, `F height ${(await get(u(7876) + '/tip'))?.yukseklik}`);

@@ -20,6 +20,8 @@ pbkdf2 = { version = "0.12", default-features = false }
 hmac = "0.12"
 hkdf = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+# node-to-node transport: Noise_XX_25519_ChaChaPoly_SHA256 only (see DEPENDENCIES.md); exact version, pure-Rust primitives
+snow = { version = "=0.10.3", default-features = false, features = ["std", "use-curve25519", "use-chacha20poly1305", "use-sha2", "use-getrandom"] }
 unicode-normalization = "0.1"
 
 [build-dependencies]
