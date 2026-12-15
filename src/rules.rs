@@ -55,6 +55,8 @@ fn facts(rules: &Value) -> BTreeMap<(Option<i64>, &str), Vec<&Value>> {
 /// Compares a peer's rules with ours as they apply at `tip`. A difference in force (no height, or a height at or below the tip)
 /// drops the peer; one that only starts above the tip does not, until the tip reaches it. Between two legacy rule sets
 /// only keys with a height count: their other keys may differ, as before, and a node without any rules yet (`{}`) is not judged.
+/// This decides only whom a node keeps as a peer. What a peer announces never makes its blocks valid, whether it says `{}` or repeats our own rules:
+/// every block is checked with this node's rules (`Chain::add_block`).
 pub fn compare(ours: &Value, theirs: &Value, tip: i64) -> Verdict {
     if network(ours) != network(theirs) { return Verdict::Drop(format!("other network): network '{}', ours '{}'", network(theirs), network(ours))); }
     let legacy = is_legacy(ours) && is_legacy(theirs);
