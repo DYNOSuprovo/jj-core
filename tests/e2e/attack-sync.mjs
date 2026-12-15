@@ -32,7 +32,8 @@ const postPublic = (body, source) => new Promise((resolve) => { const b = Buffer
 const post = async (url, body) => { try { const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(20000) }); return await r.json(); } catch { return null; } };
 const height = async (port) => (await get(u(port) + '/tip')).j?.yukseklik ?? -1;
 const until = async (cond, timeout) => { const t = Date.now(); while (Date.now() - t < timeout) { if (await cond()) return Date.now() - t; await sleep(400); } return -1; };
-const start = (port, extra) => { const d = join(tmp, 'v' + port); mkdirSync(d, { recursive: true }); const s = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', d, '--difficulty', '8', '--block-time', '1', '--randomx-height', '3', '--randomx-initial-work', '40', '--discovery-interval', '2', ...extra], { stdio: 'ignore' }); procs.push(s); return s; };
+// Nodes run with --p2p-encryption off: the attacker servers speak plain HTTP like an old node (see p2p-encryption-test.mjs for Noise).
+const start = (port, extra) => { const d = join(tmp, 'v' + port); mkdirSync(d, { recursive: true }); const s = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', d, '--difficulty', '8', '--block-time', '1', '--randomx-height', '3', '--randomx-initial-work', '40', '--discovery-interval', '2', '--p2p-encryption', 'off', ...extra], { stdio: 'ignore' }); procs.push(s); return s; };
 const w = wallet();
 const fakeBlock = (prev, h, extra = {}) => { const b = { yukseklik: h, onceki: prev, kazan: w.address, nonce: randomBytes(3).readUIntBE(0, 3), txler: [], odeme: { [w.address]: 1 }, zaman: Date.now(), is: 40, ...extra }; b.hash = blockHash(b); return b; };
 // is S keeping up with M: over a period, while M advances, does S advance too

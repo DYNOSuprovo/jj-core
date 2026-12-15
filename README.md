@@ -51,7 +51,10 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 - `--block-time` (in seconds) is only needed when the data directory is new. The node writes the chain's rules to
   `rules.json` there.
 - The node mines by default; `--mine 0` turns mining off. `--reward <address>` sets where block rewards go.
-- More nodes join with `--peers http://127.0.0.1:7801` and the same `--network`.
+- More nodes join with `--peers http://127.0.0.1:7801`, the same `--network`, and the network's rules: either a copy of
+  `rules.json` in the new data directory, or `--rules-hash <hash>`, which takes exactly that file from a peer. The first node
+  prints the hash at start and shows it in `/status` as `rulesHash`. With neither, a joining node does not start. Get the hash
+  from someone you trust, not from the peer itself. `--block-time` makes a new chain; do not use it to join one.
 - Finality v2 (rules key `finalityV2Height`): a member node signs votes on its own, keeps every signed vote in
   `oy-kaydi.jsonl` (written and fsynced before the vote is sent; with a broken log it does not vote), and gossips votes and
   slashing evidence (`POST /vote`, `/evidence`). `/status` has a `finalityV2` part; `/confirmed` reports the highest "kilit"

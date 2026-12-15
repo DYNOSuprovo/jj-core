@@ -18,6 +18,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { UNIT } from './lib/protocol.mjs';
 import { readAddress } from './lib/address.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -160,7 +161,7 @@ try {
   const bob = W.bob, carol = W.carol, mallory = W.mallory, rcp = (net) => W['rcp-' + net.key];
   check('wallets created (sender bob, one recipient per network, carol, mallory)', Object.values(W).every((w) => /^[0-9a-f]{88}$/.test(w.hex)), JSON.stringify(Object.values(W).map((w) => w.jj)));
   start(A, [...rpcOpts(7720), '--bind-renew', '2', '--block-time', '1', '--reward', bob.hex]); await ready(A);
-  start(B, ['--peers', u(A), ...rpcOpts(7725), '--bind-renew', '2', '--mine', '0']); await ready(B);
+  start(B, ['--peers', u(A), ...await joinArgs(u(A)), ...rpcOpts(7725), '--bind-renew', '2', '--mine', '0']); await ready(B);
   for (const w of [carol, mallory, ...NETS.map(rcp)]) await cli(w.ks, u(A), 'msg-read');       // every recipient announces its mailbox on the network
   const boxes = await until(async () => (await Promise.all([carol, mallory, ...NETS.map(rcp)].map((w) => get(u(B) + '/mailbox-of/' + w.hex)))).every(Boolean), 30000);
   const funded = await until(async () => (await balanceOn(B, bob.hex)) >= 15 * UNIT, 120000);
@@ -320,7 +321,7 @@ try {
     const [xe, xeAddr] = tool('gen').split(' '), [xs, xsAddr] = tool('gen-sol').split(' ');
     for (const c of ['eth', 'polygon', 'base', 'kaia']) { ML[c].mode = 'lie'; ML[c].liar = xeAddr; }
     ML.sol.mode = 'lie'; ML.sol.liar = xsAddr;
-    start(L, ['--peers', u(A), ...rpcOpts(7730), '--bind-renew', '2', '--mine', '0']); await ready(L);
+    start(L, ['--peers', u(A), ...await joinArgs(u(A)), ...rpcOpts(7730), '--bind-renew', '2', '--mine', '0']); await ready(L);
     for (const net of [NET.eth, NET.sol]) {
       const name = nameOf(net, 'pay-' + net.key);
       const x = await post(u(L) + '/bind', { bag: sign(net, net.kind === 'sol' ? xs : xe, name, mallory.jj, Date.now()) });
@@ -336,7 +337,7 @@ try {
     procs.get(L).kill(); await sleep(1500);
     // the same lying endpoint as one of three (the other two honest): the majority decides, the attacker's record is refused
     const triple = (c) => [ML[c].port, MA[c].port, MB[c].port].map(u).join(',');
-    start(L, ['--peers', u(A), '--eth-rpc', triple('eth'), '--polygon-rpc', triple('polygon'), '--base-rpc', triple('base'), '--kaia-rpc', triple('kaia'), '--sol-rpc', triple('sol'), '--bind-renew', '2', '--mine', '0'], 'v' + L + '-majority'); await ready(L);
+    start(L, ['--peers', u(A), ...await joinArgs(u(A)), '--eth-rpc', triple('eth'), '--polygon-rpc', triple('polygon'), '--base-rpc', triple('base'), '--kaia-rpc', triple('kaia'), '--sol-rpc', triple('sol'), '--bind-renew', '2', '--mine', '0'], 'v' + L + '-majority'); await ready(L);
     for (const net of [NET.eth, NET.sol]) {
       const name = nameOf(net, 'pay-' + net.key);
       const x = await post(u(L) + '/bind', { bag: sign(net, net.kind === 'sol' ? xs : xe, name, mallory.jj, Date.now()) });
@@ -434,7 +435,7 @@ try {
   // ---------------------------------------------------------------- a node joining later pulls the bindings by polling (F161)
   console.log('a node joining later');
   {
-    start(N, ['--peers', u(B), ...rpcOpts(7725), '--bind-renew', '2', '--mine', '0']); await ready(N);
+    start(N, ['--peers', u(B), ...await joinArgs(u(B)), ...rpcOpts(7725), '--bind-renew', '2', '--mine', '0']); await ready(N);
     await until(async () => !!(await get(u(N) + '/mailbox-of/' + carol.hex)), 30000);        // mailboxes also arrive by polling
     const names = NETS.map((net) => nameOf(net, 'pay-' + net.key));
     const got = await until(async () => (await Promise.all(names.map((n) => bindOn(N, n)))).every((x) => x?.adres === carol.hex), 30000);

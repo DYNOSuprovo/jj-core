@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { findStamp, hash, MESSAGE_BITS, MAIL_BITS } from './lib/protocol.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const JJNET = join(ROOT, 'target', 'release', 'jjnet' + (process.platform === 'win32' ? '.exe' : ''));
@@ -43,7 +44,7 @@ try {
   mkdirSync(dirOf(A), { recursive: true });
   writeFileSync(join(dirOf(A), 'hizmet.jsonl'), JSON.stringify({ t: 'mail', e: oldMail.etiket, zarf: oldMail.zarf, zaman: Date.now() - 3600000 }) + '\n');
   start(A, ['--block-time', '1', '--fee-height', '1']); await ready(A);
-  start(B, ['--peers', u(A), '--mine', '0']); await ready(B);
+  start(B, ['--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']); await ready(B);
   check('A loaded the old unstamped mail from its disk', await hasMail(A, oldMail));
   check('unstamped mail and messages are not accepted on this network (it requires a stamp)', (await post(u(A) + '/mail', newMail(false))).hata === 'stamp' && (await post(u(A) + '/envelope', newEnvelope(false))).hata === 'stamp');
 
@@ -75,7 +76,7 @@ try {
   check(`the 300 KB mail that cannot be taken is not requested again and again (B sent and received ${((t1 - t0) / 1024).toFixed(0)} KB in 14 s)`, t1 - t0 < 250 * 1024, `${t1 - t0} bytes`);
 
   // C only knows B: what B got by reconciliation also reaches C (with its stamps)
-  start(C, ['--peers', u(B), '--mine', '0']); await ready(C);
+  start(C, ['--peers', u(B), ...await joinArgs(u(B)), '--mine', '0']); await ready(C);
   const y3 = await until(() => hasAll(C, [...firstM, ...missedM], [...firstZ, ...missedZ]), 40000);
   check(`C, joining later, got everything from B; the stamp travelled from B to C (${(y3 / 1000).toFixed(1)} s)`, y3 >= 0, JSON.stringify([await fingerprint(B), await fingerprint(C)]));
   check('the fingerprints of B and C match', JSON.stringify(await fingerprint(B)) === JSON.stringify(await fingerprint(C)), JSON.stringify([await fingerprint(B), await fingerprint(C)]));
@@ -101,7 +102,7 @@ try {
   // ---------- part 2: a network without fees, many records. 800 messages (~50 per bucket: requested piece by piece) and 4 large mails (reply size limit).
   console.log('many records (D mines, E does not; no stamps required)');
   start(D, ['--block-time', '1']); await ready(D);
-  start(E, ['--peers', u(D), '--mine', '0']); await ready(E);
+  start(E, ['--peers', u(D), ...await joinArgs(u(D)), '--mine', '0']); await ready(E);
   await sleep(1500); await stop(E);
   const manyZ = [], manyM = [], mailboxes = Array.from({ length: 8 }, () => hex(12));
   for (let i = 0; i < 800; i++) manyZ.push(newEnvelope(false, mailboxes[i % 8]));

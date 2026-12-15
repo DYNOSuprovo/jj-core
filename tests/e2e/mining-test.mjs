@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, transferTx, UNIT } from './lib/protocol.mjs';
 import { writeAddress } from './lib/address.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -34,7 +35,7 @@ try {
   console.log('RandomX v' + VERSION);
   const k1 = wallet(), k2 = wallet(), k3 = wallet(), x = wallet();
   start(A, ['--block-time', '3', '--randomx-height', '1', '--randomx-version', VERSION, '--randomx-initial-work', '16', '--randomx-epoch', '4', '--randomx-lag', '1', '--mine', '0', '--stratum', '1']); await ready(A);
-  start(B, ['--peers', u(A), '--mine', '0']); await ready(B);
+  start(B, ['--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']); await ready(B);
   const rulesB = await get(u(B) + '/rules');
   check('the second node learned the RandomX rule from its peer', rulesB?.randomxHeight === 1 && String(rulesB?.randomxVersion) === VERSION, JSON.stringify(rulesB));
   const bad = await rawRequest({ id: 1, jsonrpc: '2.0', method: 'login', params: { login: 'invalid-address', pass: 'x' } });
@@ -61,7 +62,7 @@ try {
 
   // the node itself can also mine with RandomX (without the miner program)
   const w3 = wallet();
-  start(C, ['--peers', u(A), '--reward', w3.address, '--rate', '100']); await ready(C);
+  start(C, ['--peers', u(A), ...await joinArgs(u(A)), '--reward', w3.address, '--rate', '100']); await ready(C);
   const cs = await until(async () => ((await get(u(A) + '/chain')) || []).filter((b) => b.kazan === w3.address).length >= 2, 120000);
   check(`the third node mined blocks with RandomX by itself and the others accepted them (${(cs / 1000).toFixed(0)} s)`, cs >= 0);
 

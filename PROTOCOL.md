@@ -116,6 +116,8 @@ From `bondHeight` on (needs `finalityV2Height` at or below it) finality members 
 | `jj mailbox epoch` | HMAC label that derives an epoch mailbox key from the seed (input: `<account>\|<epoch>`) |
 | `jj-mail-day\|{}\|{}` | daily mail tag input of an epoch mailbox (mailbox key, UNIX day) |
 | `jj-mesaj\|{}\|{}` | message tag input |
+| `JJ noise static\n{}\n{}` | node-to-node transport: the node identity signs (network root, Noise static public key hex) |
+| `jj-noise/1\|{}` | node-to-node transport: Noise prologue (network root); also the HTTP Upgrade token `jj-noise/1` |
 
 ## Work-stamp inputs
 
@@ -210,6 +212,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `zincir.jsonl` | chain |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
+| `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
+| `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
 | `kimlik.json` | node identity key |
 | `hizmet.jsonl` | sites, mailboxes, mail, binds |
 | `zarflar.jsonl` | message envelopes |
@@ -359,6 +363,8 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `kova` | bucket |
 | `kural` | rules |
 | `kutu` | mailbox |
+| `id` | node-to-node transport binding: the node identity address |
+| `sig` | node-to-node transport binding: the identity's signature over the Noise static key |
 | `caps` | capabilities a mailbox manifest announces: "epoch1" epoch keys and daily mail tags, "pad1" padding format 1 (optional) |
 | `mailEtiketi` | mail tag |
 | `maili` | the mail |
@@ -457,6 +463,54 @@ at startup and leaves the old file in place:
 | `deneyiciler` | probers |
 | `ag` | network |
 
+Rules keys that are not consensus parameters:
+
+| Key | Meaning |
+|---|---|
+| `p2pEncryption` | default node-to-node transport mode (`off`, `prefer`, `require`); written as `require` by a new network |
+
+### Where a node's rules come from
+
+The rules decide what is valid, so **they reach a node through a release or through a file the operator puts in place, never
+unchecked over the wire** (`src/rules.rs`). A rules change means a new `rules.json` in the data directory and a restart.
+
+A node starts with, in this order:
+
+1. `rules.json` in its data directory. A broken file refuses the start. With `--rules-hash` the file must match it.
+2. `--rules-hash <hash>`: the node asks its peers for `/rules`, takes only rules with exactly this hash, and writes them to
+   `rules.json`. The connection may be plain, because the hash checks the content.
+3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
+
+Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules.
+
+**Canonical form and hash.** The canonical form is the rules object as compact JSON, by the rule that measures a block (see
+Block size): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is
+what `serde_json::Value::to_string` produces. The hash is the SHA-256 of these bytes, in lower-case hex. White space in the file
+does not change it; key order does. The node prints it at start (`rules hash: ...`) and shows it in `/status` as `rulesHash`.
+
+**Peers.** A peer's `/rules` is only compared with the node's own, as both apply at the node's current tip:
+
+- **In force:** every key without a height, every key ending in `Height` whose value is at or below the tip, and every entry of
+  `params` and `proberSchedule` (any key ending in `Schedule`) whose `height` is at or below the tip. A difference here drops the
+  peer and is logged (`PEER REMOVED (other rules)` or `(other network)`).
+- **Announced:** heights and entries above the tip. A difference only here keeps the peer. It is logged once per peer and shown in
+  `/status` `peerWarnings`: `peer announces rules from height H that this node does not have`, or the reverse, `this node has
+  rules from height H that the peer does not announce`.
+
+The comparison is repeated as the tip advances. Once the tip reaches H, the same difference is in force and drops the peer.
+
+**Planned changes.** This lets operators install a change one by one while the network stays connected. **At H the two sides
+diverge by design: every operator must upgrade before H.** A node that has not is on its own chain from H on, and the upgraded
+nodes drop it. A change that also adds or alters a key without a height (for example `minFee`, `futureLimit` or
+`randomxVersion`) is in force at once and drops peers at once, whatever height goes with it.
+
+**The legacy network is the weaker mode.** The live network from before named networks has neither `network` nor
+`p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
+takes rules of that shape from a peer over plain HTTP, unchecked, and between two legacy nodes only the network name is
+compared. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
+there too. A node given `--network` never takes this path.
+
 ## Peer selection
 
 Node settings only; no consensus effect (`src/peers.rs`).
@@ -475,6 +529,59 @@ Node settings only; no consensus effect (`src/peers.rs`).
 - **Warnings.** `/status` has `peerWarnings` (absent when empty), and the log has `PEER WARNING`, when no new block has arrived
   for `--stall-warn <s>` (default: 30 block times, at least 10 min), or when 2 or more outgoing peers are all in one group.
 - `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no seeds, no announcements.
+
+## Node-to-node transport (Noise)
+
+Transport only; no consensus effect (`src/p2p.rs`, design note `core-notlar/NOISE-DESIGN.md`).
+
+- **Pattern.** `Noise_XX_25519_ChaChaPoly_SHA256` (snow 0.10.3) and nothing else: no negotiation. Prologue
+  `jj-noise/1|<network root hash>`, so nodes of different networks fail the handshake.
+- **Upgrade on the same port.**
+  - The initiator sends `GET /p2p HTTP/1.1` with `Connection: Upgrade` and `Upgrade: jj-noise/1`.
+  - A node with encryption answers `101 Switching Protocols` (same Upgrade header), and the handshake follows on that socket.
+  - An older node, or one run with `--p2p-encryption off`, answers 404 on its main port and 403 on its public port. A node
+    still opening answers 503, which is not taken as "old".
+  - `/p2p` works on the public port; the wallet gateway port never upgrades.
+- **Binding.** The identity (`kimlik.json`) signs `JJ noise static\n<root>\n<static public key hex>`. `{ "id", "sig" }` is the
+  payload of handshake messages 2 and 3, at most 512 bytes. It is checked against the static key the handshake proved, so a
+  copied binding or one for another network is refused.
+- **Frames.** Every frame is a 2-byte big-endian length plus its bytes:
+  - at most 65,535 bytes per frame;
+  - handshake messages at most 1,024 bytes, and the whole handshake within 5 s;
+  - after the handshake, one plain HTTP/1.0 request, then its response, each as data frames (at most 65,519 plaintext
+    bytes each) ended by an empty frame;
+  - request at most 10 MB, response at most 32 MB;
+  - both sides rekey (Noise REKEY) every 64 frames in each direction;
+  - one request per connection, as with plain HTTP.
+- **Modes.** `--p2p-encryption off|prefer|require`; otherwise the rules key `p2pEncryption`; otherwise `prefer`.
+  - A network created by this binary writes `"p2pEncryption": "require"` into its rules. Test networks are created that way.
+  - `prefer` exists only for the legacy network, whose rules predate the key, during migration.
+  - A `--p2p-encryption` value weaker than the rules is allowed (tests, rollback) but logged as `P2P ENCRYPTION WEAKENED`.
+  - `off`: plain only, and `/p2p` is answered like an old node.
+  - `prefer`: an old peer (it answered 4xx to `/p2p`) is used in plain and remembered as plain for 1 hour.
+    **Known weakness:** under `prefer`, an active attacker who answers 404 in place of a peer this node has never completed a
+    handshake with gets plain HTTP to it. Once a handshake has succeeded, the peer is pinned and a 404 from it is refused
+    (`downgrade`).
+  - `require`: an old peer is refused, and dropped from the peer list. A plain request is served as a client (reads, wallet
+    POSTs), but its `kimden` never makes it a peer.
+  - In every mode, a handshake that starts but fails never falls back to plain.
+- **Pins.** After a handshake the node pins URL -> identity and identity -> static key in `peer-ids.json`, which survives
+  restarts. `--peers <identity>@http://host:port` pins up front.
+  - A known identity showing another static key is refused (`static-key-changed`). Another identity at a pinned URL is
+    refused (`identity-mismatch`). Both are logged as `P2P REFUSED`.
+  - A pin with no successful contact for 30 days is forgotten.
+  - **No key rotation in v1.** A node that loses `noise-key.json` gets a new static key, and its peers refuse it until they
+    delete its entries from their `peer-ids.json`, or until 30 days pass.
+- **Plain on purpose.**
+  - The wallet gateway port and every browser or wallet request, which are clients, not peers.
+  - The network check, when the encrypted `GET /rules` fails and the peer is not pinned: a client-style plain read, because a
+    node of another network cannot complete our handshake. The answer is only compared, never adopted. For a pinned peer only
+    the encrypted answer counts, so blocking Noise and faking a plain answer cannot get it dropped.
+  - The `GET /rules` of a node joining with `--rules-hash`: the handshake needs the network root, which follows from the rules.
+    The answer is taken only if it has that hash. (Legacy network: see "Where a node's rules come from".)
+
+  Every other request to a peer goes through `src/node/peer_http.rs`, which sends nothing before the transport is set up.
+- **`/status` `p2p`.** `{ mode, encrypted, plain, refused }`: counts of encrypted requests, plain fallbacks and refusals.
 
 ## Block size
 

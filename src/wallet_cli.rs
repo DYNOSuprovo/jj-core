@@ -716,7 +716,9 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let data_dir = pick.get("data").cloned().unwrap_or_else(|| keystore_path.parent().map(|p| p.join("zincir")).unwrap_or_default().to_string_lossy().to_string());
             println!("Mining starts. Reward address (account {}): {}\nChain data: {}\nPress Ctrl+C to stop.\n", no, write_address(&reward).unwrap_or_default(), data_dir);
             let mut o: HashMap<String, String> = pick.iter().filter(|(name, _)| !["keystore", "account", "node"].contains(&name.as_str())).map(|(a, d)| (a.clone(), d.clone())).collect();
-            for (name, value) in [("port", "7801"), ("name", "miner"), ("difficulty", "16"), ("block-time", "60"), ("fee-height", "1")] { o.entry(name.into()).or_insert_with(|| value.into()); }
+            for (name, value) in [("port", "7801"), ("name", "miner"), ("difficulty", "16")] { o.entry(name.into()).or_insert_with(|| value.into()); }
+            // without peers it makes its own chain; with peers it joins theirs, and --block-time would make another one (rules.rs)
+            if !o.contains_key("peers") && !o.contains_key("rules-hash") { for (name, value) in [("block-time", "60"), ("fee-height", "1")] { o.entry(name.into()).or_insert_with(|| value.into()); } }
             o.insert("reward".into(), reward);
             o.insert("data".into(), data_dir);
             crate::node::run(o);
