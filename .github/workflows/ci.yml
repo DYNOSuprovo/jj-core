@@ -39,6 +39,10 @@ jobs:
       - name: Rust tests
         run: cargo test --release
 
+      # fuzz/ is its own workspace, so `cargo test` never compiles it; without this a changed signature is only noticed at night
+      - name: Fuzz targets still compile
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+
       - name: Known defects (expected to fail until fixed; does not fail the build)
         continue-on-error: true
         run: cargo test --release --no-fail-fast -- --ignored --skip sweep

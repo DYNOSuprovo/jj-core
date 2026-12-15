@@ -20,9 +20,15 @@ fn miner() -> String { acct(1).address }
 fn rules(h: Option<i64>, extra: Value) -> Value {
     let mut r = json!({ "probers": [prober().address], "stateDepth": 7,
         "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } }] });
-    if let Some(h) = h { r["finalityV2Height"] = json!(h); }
+    // the start checkpoint is block 2; `put` fills its hash in
+    if let Some(h) = h { r["finalityV2Height"] = json!(h); r["strictBlockHeight"] = json!(h); if h > 1 { r["finalityV2Start"] = json!({ "height": 2, "hash": "0".repeat(64) }); } }
     if let Some(o) = extra.as_object() { for (k, v) in o { r[k] = v.clone(); } }
     r
+}
+/// `add_block`; the first block at the start checkpoint's height is made the one the rules name (a real network knows it beforehand)
+fn put(z: &mut Chain, b: &Value) -> Result<(), &'static str> {
+    if let Some(s) = z.config.finality_v2_start.as_mut().filter(|s| s.1 == "0".repeat(64) && b["yukseklik"] == s.0) { s.1 = hash_of(b); }
+    z.add_block(b, i64::MAX)
 }
 fn chain(r: &Value) -> Chain {
     let c = Config::from_rules(r, DIFF);
@@ -72,8 +78,9 @@ fn base(z: &mut Chain) -> Vec<String> {
     let root = z.root.clone();
     let b1 = block(z, &root, txs, None, &miner());
     z.add_block(&b1, i64::MAX).expect("b1");
-    let b2 = add(z, &hash_of(&b1), None).unwrap();
-    vec![hash_of(&b1), b2]
+    let b2 = block(z, &hash_of(&b1), vec![], None, &miner());
+    put(z, &b2).expect("b2");
+    vec![hash_of(&b1), hash_of(&b2)]
 }
 /// `n` empty blocks on `parent`
 fn grow(z: &mut Chain, parent: &str, n: usize) -> Vec<String> {
@@ -105,17 +112,16 @@ fn activation_sets_the_start_block_and_the_first_epoch_set() {
     let b = base(&mut z);
     assert!(z.finality_v2(&b[0]).is_none(), "below the start block: no v2 data");
     let f = fin_of(&z, &b[1]);
-    assert_eq!(f.branch.start, cp(&z, &b[1]), "start block = height finalityV2Height - 1");
+    assert_eq!(f.branch.start, cp(&z, &b[1]), "the start checkpoint the rules name");
     assert!(f.branch.is_final(&cp(&z, &b[1])) && f.branch.is_justified(&cp(&z, &b[1])));
     let m: Vec<String> = members().iter().map(|a| a.address.clone()).collect();
     assert_eq!(f.sets.init.0.iter().cloned().collect::<Vec<_>>(), { let mut x = m.clone(); x.sort(); x }, "the start block's candidates");
     // check_params interplay
     let bad = |r: Value| Config::from_rules(&r, DIFF).check_params().is_err();
-    assert!(bad(rules(Some(1), json!({}))), "finalityV2Height >= 2");
     assert!(bad(rules(Some(3), json!({ "stateDepth": 8 }))), "E > stateDepth");
-    assert!(bad(json!({ "finalityV2Height": 3, "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } },
+    assert!(bad(json!({ "strictBlockHeight": 3, "finalityV2Height": 3, "finalityV2Start": { "height": 2, "hash": "0".repeat(64) }, "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } },
         { "height": 10, "values": { "finalityEpochBlocks": 16 } }], "stateDepth": 7 })), "E cannot change after activation");
-    assert!(!bad(json!({ "finalityV2Height": 30, "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } },
+    assert!(!bad(json!({ "strictBlockHeight": 30, "finalityV2Height": 30, "finalityV2Start": { "height": 2, "hash": "0".repeat(64) }, "params": [{ "height": 0, "values": { "finalityEpochBlocks": 8, "finalityInactivityBlocks": 16 } },
         { "height": 10, "values": { "finalityEpochBlocks": 9 } }], "stateDepth": 7 })), "a change before activation is fine");
 }
 
@@ -442,7 +448,7 @@ fn byte_identical_without_the_key_and_old_blocks_valid_after_activation() {
         let mut rejected = Vec::new();
         for x in &all {
             if skip_junk && x.get(RECORDS_FIELD).is_some() { continue; }
-            if let Err(e) = z.add_block(x, i64::MAX) { rejected.push(e); }
+            if let Err(e) = put(&mut z, x) { rejected.push(e); }
         }
         (z, rejected)
     };
@@ -478,7 +484,7 @@ fn rehearsal_on_old_blocks_then_new_blocks_with_votes_advance() {
     let mut list: Vec<(i64, Value)> = old.blocks.values().map(|x| (x.height_field, x.value.clone())).collect();
     list.sort_by_key(|x| x.0);
     let mut z = chain(&rules(Some(3), json!({})));
-    for (_, x) in &list { z.add_block(x, i64::MAX).expect("old block valid after activation"); }
+    for (_, x) in &list { put(&mut z, x).expect("old block valid after activation"); }
     let tip = z.tip.clone();
     let f = fin_of(&z, &tip);
     assert_eq!((f.branch.start.height, f.branch.highest_final().height), (2, 2));
@@ -594,7 +600,7 @@ fn partition_and_merge_conflicting_finals_are_detected() {
     let mut a = chain(&rules(Some(3), json!({})));
     let common = base(&mut a);
     let mut bz = chain(&rules(Some(3), json!({})));
-    for h in &common { bz.add_block(&a.blocks[h].value.clone(), i64::MAX).unwrap(); }
+    for h in &common { put(&mut bz, &a.blocks[h].value).unwrap(); }
     let s = cp(&a, &common[1]);
     let a3 = add(&mut a, &common[1], None).unwrap();
     let ta3 = cp(&a, &a3);
@@ -611,7 +617,7 @@ fn partition_and_merge_conflicting_finals_are_detected() {
     // merge: A receives B's blocks
     for h in [&c3, &c4, &c5] { a.add_block(&bz.blocks[h].value.clone(), i64::MAX).unwrap(); }
     match a.vote_choice() {
-        Some(Err((x, y))) => assert!(fin::conflicting(&a, &x, &y), "CONFLICTING FINALITY detected"),
+        Some(Err(c)) => assert!(fin::conflicting(&a, &c.ours.first_final, &c.theirs.first_final) && c.case == fin::ConflictCase::Neither, "CONFLICTING FINALITY detected"),
         other => panic!("conflicting finals not detected: {:?}", other.map(|r| r.map(|x| x.0))),
     }
     // the double votes are evidence, and the evidence enters A's next block
@@ -739,7 +745,10 @@ fn late_scores_leave_the_first_epoch_set_empty_and_the_reason_is_named() {
     let m = members();
     let root = z.root.clone();
     let b1 = add(&mut z, &root, None).unwrap();
-    let start = add(&mut z, &b1, None).unwrap();
+    let b2 = block(&z, &b1, vec![], None, &miner());
+    put(&mut z, &b2).unwrap();
+    let start = hash_of(&b2);
+    assert!(z.v2_start_warning().is_some(), "the rules name a start block without members: allowed, with a warning");
     let reason = |z: &Chain, a: &Account| {
         let f = z.finality_v2_tip().unwrap();
         let r = fin::Rules::at(&z.config, z.height_[&z.tip] + 1);
@@ -771,23 +780,4 @@ fn late_scores_leave_the_first_epoch_set_empty_and_the_reason_is_named() {
     // sets of 1, 2 and 3 from the snapshots 8, 16 and 24: the first that counts is epoch 4's, from height 32 on
     assert!(back.map_or(false, |h| (32..40).contains(&h)), "finality starts with the first set of three: {:?}", back);
     assert_eq!(reason(&z, &m[0]).1, None);
-}
-
-/// Two miners find the start block (finalityV2Height - 1) at the same time. With an unpinned start each of the two is final on its own
-/// branch by definition, so a node that has both sees conflicting finals and halts, whatever its vote log says. An ordinary
-/// one-block fork at that height is enough; one block earlier or later it does no harm. Only a start block fixed in the rules ends this.
-#[test]
-fn a_fork_at_an_unpinned_start_block_halts_every_node_that_sees_both() {
-    for (at, halts) in [(1, false), (2, true), (3, false)] {
-        let mut z = chain(&rules(Some(3), json!({})));
-        let root = z.root.clone();
-        let line = [vec![root.clone()], base(&mut z), vec![]].concat();
-        let b3 = add(&mut z, &line[2], None).unwrap();
-        let line = [line, vec![b3]].concat();
-        let other = add_by(&mut z, &line[at - 1], None, &acct(3).address).unwrap();
-        assert_ne!(other, line[at]);
-        let choice = z.vote_choice().unwrap();
-        assert_eq!(choice.is_err(), halts, "fork at {}", at);
-        if let Err((a, b)) = choice { assert_eq!((a.height, b.height), (2, 2)); }
-    }
 }

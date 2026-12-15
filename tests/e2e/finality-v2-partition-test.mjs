@@ -3,7 +3,8 @@
 // with --discovery 0, so its peer list stays exactly --peers (the first discovery round would otherwise copy the relays' peer
 // lists within a second and connect the members directly), and killing relays cuts the network:
 //   2/2  {A,B} | {C,D}: kill X and Z (Y keeps C-D)          3/1  {A,B,C} | {D}: kill Y and Z (X keeps A,B-C)
-// Small test-chain values: E = 40, L = 40, K = 2, stateDepth 30, finalityV2Height 20, one block per second; partitions last
+// Small test-chain values: E = 40, L = 40, K = 2, stateDepth 30, one block per second; finality v2 starts from a block of the
+// running chain at a future height H (lib/finality-start.mjs); partitions last
 // well under E blocks. Scenarios:
 //   1. 2/2 for less than E: no side finalizes (2 of 4 < 2/3), blocks keep flowing; after the merge finality resumes on one
 //      chain and all agree.
@@ -18,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
+import { pinFinalityStart } from './lib/finality-start.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -31,7 +33,8 @@ const post = async (url, body) => { try { const r = await fetch(url, { method: '
 const D = (port) => 'http://127.0.0.1:' + port;
 const until = async (condition, s) => { for (let i = 0; i < s * 4; i++) { if (await condition()) return true; await sleep(250); } return false; };
 
-const H = 20, E = 40;
+const E = 40;
+let H = 0;                                        // finalityV2Height, set once the start block is known
 const [A, B, C, Dd, X, Y, Z] = [7743, 7744, 7745, 7746, 7747, 7748, 7749];
 const MEMBERS = [A, B, C, Dd];
 const PEERS = { [A]: [B, X, Z], [B]: [A, X, Z], [C]: [X, Y], [Dd]: [Y, Z], [X]: [A, B, C], [Y]: [C, Dd], [Z]: [A, B, Dd] };
@@ -40,7 +43,7 @@ const rewards = new Map(MEMBERS.map((p) => [p, wallet().address]));
 const start = (port) => {
   const relay = !MEMBERS.includes(port);
   const args = ['--port', String(port), '--name', 'p' + port, '--peers', PEERS[port].map(D).join(','), '--difficulty', '12', '--rate', '3000', '--prober', proberAddress,
-    '--data', join(temp, 'd' + port), '--block-time', '1', '--finality-v2-height', String(H), '--finality-epoch-blocks', String(E),
+    '--data', join(temp, 'd' + port), '--block-time', '1', '--finality-epoch-blocks', String(E),
     '--finality-inactivity-blocks', String(E), '--finality-span-epochs', '2', '--state-depth', '30', '--discovery', '0'];
   if (relay) args.push('--mine', '0'); else args.push('--reward', rewards.get(port));
   const p = spawn(NODE, args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -66,6 +69,9 @@ try {
   for (const p of [X, Y, Z, ...MEMBERS]) start(p);
   await until(async () => (await status([...MEMBERS, X, Y, Z])).every((s) => s), 30);
   const pr = spawn(JJNET, ['prober', '--nodes', MEMBERS.map(D).join(','), '--key', proberKey, '--interval', '2'], { stdio: 'ignore' }); processes.set('prober', pr);
+  const pin = await pinFinalityStart({ ports: [X, Y, Z, ...MEMBERS], members: MEMBERS, get, url: D, dataDir: (p) => join(temp, 'd' + p), stop, start });
+  if (!pin) throw new Error('the start block could not be set');
+  H = pin.H;
   let st = [];
   const up = await until(async () => { st = await status(MEMBERS); return st.every((s) => s?.finalityV2?.active && fin(s) >= H + 3 && s.finalityV2.epochSetSize === 4); }, 70);
   check(`start: four members, v2 finality on every node (finals ${st.map(fin)})`, up, JSON.stringify(st.map((s) => s?.finalityV2)));

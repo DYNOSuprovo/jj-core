@@ -10,7 +10,8 @@
 //   break with it off and hold with it on; `permanent_loss_*` shows finality coming back after K epochs (recovery path).
 // - The seeded random simulator (module `sim` below): forks, partitions, delays, Byzantine voters below 1/3 of every set,
 //   a vote-withholding miner, membership churn at the delta limit with a backlog, forks around epoch boundaries, permanent
-//   loss, long partitions with recovery on both sides, and a liveness smoke test. `sim_sweep_large` is #[ignore]: run manually
+//   loss, long partitions with recovery on both sides, and a liveness smoke test. `sim_halt_rule_*` runs scenarios that must
+//   produce conflicting finals and checks the halt rule on them. `sim_sweep_large` is #[ignore]: run manually
 //   with `cargo test --release --test finality_sim -- --ignored --nocapture`.
 //
 // - Bonded membership (bondHeight): the same simulator with bonds per block (`Setup::bonds`), entries, exits, slashing, and the
@@ -95,11 +96,11 @@ impl World {
         let start_h = 0;
         let m = if c.height == start_h { self.wanted[&self.start].clone() } else {
             let e = c.height / r.epoch_blocks + 1;          // the epoch whose snapshot this is
-            let prev_h = snapshot_height(e - 1, r.epoch_blocks, start_h);
+            let prev_h = r.snapshot(e - 1, start_h);
             let prev = self.tree.checkpoint(self.tree.ancestor_at(&c.hash, prev_h).unwrap()).unwrap();
             let st = self.state_at(&c.hash, r);
-            let w = wanted_set(&self.wanted[&c.hash], st.excluded(), st.last_votes(), c.height, start_h, r);
-            next_epoch_set(&self.set(&prev, r), &w, r)
+            let w = wanted_set(&self.wanted[&c.hash], st.excluded(), st.last_votes(), c.height, r);
+            next_epoch_set(&self.set(&prev, r), &w, &c.hash, r)
         };
         self.memo_set.borrow_mut().insert((Self::key(r), c.hash.clone()), m.clone());
         m
@@ -141,9 +142,9 @@ impl Outcome {
 fn relevant_sets(w: &World, tip: &str, r: &Rules) -> Vec<(MemberSet, String)> {
     let st = w.state(tip, r);
     if r.checks.finality_sets { return st.finals().iter().map(|x| (w.set(x, r), w.name(x))).collect(); }
-    let top = epoch_of(st.tip.height, r.epoch_blocks);
+    let top = r.epoch(st.tip.height);
     (0..=top).map(|e| {
-        let h = snapshot_height(e, r.epoch_blocks, 0);
+        let h = r.snapshot(e, 0);
         let c = w.tree.checkpoint(w.tree.ancestor_at(&st.tip.hash, h).unwrap()).unwrap();
         (w.set(&c, r), format!("S({}) on {}", e, tip))
     }).collect()
@@ -168,7 +169,7 @@ fn report(name: &str, o: &Outcome) {
     println!("{}: conflicts {:?}, slashable {}, worst {} of {} ({})", name, o.conflicts, o.slashable.len(), o.worst.0, o.worst.1, o.worst.2);
 }
 /// version 4 with a given E; delta = max(1, n/4)
-fn v4(e: i64) -> Rules { Rules { epoch_blocks: e, inactivity_blocks: 2 * e.min(BIG), min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
+fn v4(e: i64) -> Rules { Rules { first: 0, epoch_blocks: e, inactivity_blocks: 2 * e.min(BIG), min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
 /// the span rule off: only the endpoint epochs' sets (the design before K1)
 fn endpoints(e: i64) -> Rules { with(e, Checks { span: false, ..Checks::ALL }) }
 /// the stall rule off (no RECOVERY marks), and with it the span rule off too
@@ -192,8 +193,8 @@ fn claim_holds(w: &World, tips: &[&str], r: &Rules) -> bool {
             while lo < hi { let mid = (lo + hi + 1) / 2; if w.tree.ancestor_at(&a.hash, mid) == w.tree.ancestor_at(&b.hash, mid) { lo = mid; } else { hi = mid - 1; } }
             let f = lo;
             if si.recovery_after(f) || sj.recovery_after(f) { continue; }
-            let slashed = (0..=epoch_of(f, r.epoch_blocks) + 1).filter(|e| snapshot_height(*e, r.epoch_blocks, 0) <= f).any(|e| {
-                let h = snapshot_height(e, r.epoch_blocks, 0);
+            let slashed = (0..=r.epoch(f) + 1).filter(|e| r.snapshot(*e, 0) <= f).any(|e| {
+                let h = r.snapshot(e, 0);
                 let m = w.set(&w.tree.checkpoint(w.tree.ancestor_at(&a.hash, h).unwrap()).unwrap(), r);
                 3 * m.0.iter().filter(|x| bad.contains(*x)).count() > m.len()
             });
@@ -634,7 +635,7 @@ fn branch_specific_set() -> World {
 fn branch_specific_epoch_set_holds_with_the_stall_rule() {
     let w = branch_specific_set();
     let r = Rules { inactivity_blocks: 1000, ..v4(8) };
-    let size_and = |tip: &str, e: i64| { let st = w.state(tip, &r); let h = snapshot_height(e, 8, 0); w.set(&w.tree.checkpoint(w.tree.ancestor_at(&st.tip.hash, h).unwrap()).unwrap(), &r) };
+    let size_and = |tip: &str, e: i64| { let st = w.state(tip, &r); let h = r.snapshot(e, 0); w.set(&w.tree.checkpoint(w.tree.ancestor_at(&st.tip.hash, h).unwrap()).unwrap(), &r) };
     assert_eq!(size_and("40", 3), size_and("40'", 3), "S(3) shared");
     assert_ne!(size_and("40", 4), size_and("40'", 4), "S(4) differs per branch");
     let (s1, s2) = (w.state("40", &r), w.state("40'", &r));
@@ -762,12 +763,12 @@ fn deadlock(r: &Rules, n: i64) -> (World, String) {
 
 #[test]
 fn permanent_loss_finality_returns_after_k_epochs() {
-    let base = Rules { epoch_blocks: 8, inactivity_blocks: 8, ..v4(8) };
+    let base = Rules { first: 0, epoch_blocks: 8, inactivity_blocks: 8, ..v4(8) };
     let ends = Rules { checks: Checks { span: false, ..Checks::ALL }, ..base };
     for (name, rules, resumes) in [("span rule", base, true), ("endpoint sets", ends, false)] {
         let (w, tip) = deadlock(&rules, 60);
         let st = w.state(&tip, &rules);
-        let size = |e: i64| { let h = snapshot_height(e, 8, 0); w.set(&w.tree.checkpoint(w.tree.ancestor_at(&st.tip.hash, h).unwrap()).unwrap(), &rules).len() };
+        let size = |e: i64| { let h = rules.snapshot(e, 0); w.set(&w.tree.checkpoint(w.tree.ancestor_at(&st.tip.hash, h).unwrap()).unwrap(), &rules).len() };
         // m4 and m5 stay candidates (their score does not drop here) but never vote again, so they stay out
         assert_eq!((size(0), size(1), size(2), size(3), size(4), size(5), size(7)), (6, 6, 6, 5, 4, 4, 4), "{}", name);
         println!("{}: highest final {}, highest justified {}, escape {:?}", name, st.highest_final().height, st.highest_justified().height, st.first_escape.as_ref().map(|(l, h)| (l.source.height, l.target.height, *h)));
@@ -781,7 +782,7 @@ fn permanent_loss_finality_returns_after_k_epochs() {
             assert_eq!(st.lock(first.height + 1), Lock::Final);
             assert!(first.height <= 4 * 8, "back within K epochs after the stall");
             let (l, at) = st.first_escape.clone().expect("the span escape was used");
-            assert_eq!((l.source.height, epoch_of(l.target.height, 8)), (1, 3), "first link through the recovery path: 1 -> epoch 3");
+            assert_eq!((l.source.height, rules.epoch(l.target.height)), (1, 3), "first link through the recovery path: 1 -> epoch 3");
             assert!(at <= 4 * 8 + 1, "back within K epochs after the stall");
             for i in 3..at { assert!(w.state(&i.to_string(), &rules).highest_final().height == 0, "stalled before {}", at); }
         } else {
@@ -863,6 +864,21 @@ mod sim {
         pub second_network: bool,
         /// one honest node loses its newest votes and starts again
         pub restore: Option<Restore>,
+        /// a coordinated scenario in which the Byzantine members produce conflicting finals on purpose (they do not act otherwise)
+        pub conflict: Option<Scenario>,
+    }
+    /// The conflict generators for the halt rule (`judge_conflict`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Scenario {
+        /// a partition; more than 1/3 of the members vote on both sides, and both sides finalize normally
+        DoubleVote,
+        /// the same, and after the second side has finalized they stop voting there for E blocks and then go on: that side gets a RECOVERY
+        /// final on top of its normal ones
+        LaterRecovery,
+        /// fewer than 1/3 vote only on a branch of their own, where inactivity removes everyone else
+        SilentMinority,
+        /// as SilentMinority, with the fork inside a public stall of more than E blocks
+        ForkInStall,
     }
     /// The floor a restored node votes above.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -883,11 +899,11 @@ mod sim {
         pub fn base(name: &str, seed: u64) -> Setup {
             Setup { name: name.into(), seed, honest: 6, spare: 0, byz: 1, rules: rules(10), ticks: 500, p_block: 0.3, max_delay: 3,
                 partitions: vec![], random_partitions: 0, max_partition: 0, crash: vec![], withholder: 0.0, churn: 0.0,
-                big_change: None, boundary_forks: false, byz_activity: 0.5, bonds: None, second_network: false, restore: None }
+                big_change: None, boundary_forks: false, byz_activity: 0.5, bonds: None, second_network: false, conflict: None, restore: None }
         }
     }
     /// version 4 with E, L = 2E, K = 3, delta = max(1, n/4), at least 3 members
-    pub fn rules(e: i64) -> Rules { Rules { epoch_blocks: e, inactivity_blocks: 2 * e, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
+    pub fn rules(e: i64) -> Rules { Rules { first: 0, epoch_blocks: e, inactivity_blocks: 2 * e, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
 
     struct Blk { hash: String, parent: Option<usize>, height: i64, wanted: MemberSet }
     #[derive(Clone, Copy, PartialEq)]
@@ -896,7 +912,7 @@ mod sim {
     struct Node {
         known: Vec<bool>, leaves: BTreeSet<usize>, orphans: Vec<usize>,
         votes_by_height: BTreeMap<i64, Vec<usize>>, known_votes: HashSet<usize>,
-        own: Vec<Link>, last_target: i64, floor: i64, tip: usize, halted: bool, detected: bool, fresh: bool,
+        own: Vec<Link>, last_target: i64, floor: i64, tip: usize, halted: bool, halt_case: Option<ConflictCase>, ignored: usize, detected: bool, fresh: bool,
     }
 
     /// The result of one run.
@@ -966,6 +982,15 @@ mod sim {
         /// per block, with bonds: the bonds of its state and the epoch sets of its branch, as the chain keeps them
         bonds: Vec<Bonds>, esets: Vec<EpochSets>, bond_breaks: Vec<String>, slashed: usize, returned: usize, refused: usize,
         saved: Option<(Vec<bool>, Vec<Link>)>, restored: Restored,
+        // conflict scenarios
+        /// per block: 0 before the fork, 1 the public side (side_a of the partition), 2 the other side
+        side_of: Vec<u8>,
+        /// the votes of a Byzantine member per side (a double voter keeps two consistent logs)
+        logs: BTreeMap<(usize, u8), Vec<Link>>,
+        /// the other side's tip once the branch has started; its messages are held back while `hold`
+        private: Option<usize>, hold: bool, held: Vec<(usize, Kind)>, late: bool, resumed: bool,
+        /// what every honest node concluded, by the blocks that decided the two first finals; and how often a later look differed
+        verdicts: RefCell<BTreeMap<(String, String), ConflictCase>>, pub flips: RefCell<usize>, pub looks: RefCell<usize>,
     }
 
     impl Sim {
@@ -991,7 +1016,8 @@ mod sim {
             let mut sim = Sim { r: s.rules, rng, accts, addrs, byz, tree: MapTree::new(), blocks: vec![], by_hash: HashMap::new(), states: vec![],
                 set_memo: RefCell::new(HashMap::new()), precond: RefCell::new((true, None)), delta_ok: RefCell::new(true),
                 votes: vec![], by_voter: HashMap::new(), evidence: vec![], queue: BTreeMap::new(), seq: 0,
-                nodes: (0..total_nodes).map(|_| Node { floor: -1, ..Node::default() }).collect(), parts, withholder_node, now: 0, report_ft: vec![], report_ht: vec![], big_done: false, activity_records: 0, bonds: vec![Bonds::default()], esets: vec![], bond_breaks: vec![], saved: None, restored: Restored::default(), slashed: 0, returned: 0, refused: 0, s };
+                nodes: (0..total_nodes).map(|_| Node { floor: -1, ..Node::default() }).collect(), parts, withholder_node, now: 0, report_ft: vec![], report_ht: vec![], big_done: false, activity_records: 0, bonds: vec![Bonds::default()], esets: vec![], bond_breaks: vec![], saved: None, restored: Restored::default(), slashed: 0, returned: 0, refused: 0,
+                side_of: vec![0], logs: BTreeMap::new(), private: None, hold: false, held: vec![], late: s.seed % 2 == 0, resumed: false, verdicts: RefCell::new(BTreeMap::new()), flips: RefCell::new(0), looks: RefCell::new(0), s };
             let h0 = sha(&format!("sim-start-{}", sim.s.seed));
             sim.tree.add(&h0, None, 0);
             sim.by_hash.insert(h0.clone(), 0);
@@ -1014,13 +1040,13 @@ mod sim {
             if let Some(m) = self.set_memo.borrow().get(&b) { return m.clone(); }
             let h = self.blocks[b].height;
             let m = if h == 0 { self.blocks[0].wanted.clone() } else if self.s.bonds.is_some() { self.esets[b].get(&self.cp(b), &self.r) } else {
-                let e = h / self.r.epoch_blocks + 1;
-                let prev_h = snapshot_height(e - 1, self.r.epoch_blocks, 0);
+                let e = self.r.epoch(h) + 1;
+                let prev_h = self.r.snapshot(e - 1, 0);
                 let prev = self.by_hash[self.tree.ancestor_at(&self.blocks[b].hash, prev_h).unwrap()];
                 let st = &self.states[b];
-                let w = wanted_set(&self.blocks[b].wanted, st.excluded(), st.last_votes(), h, 0, &self.r);
+                let w = wanted_set(&self.blocks[b].wanted, st.excluded(), st.last_votes(), h, &self.r);
                 let before = self.set_for(prev);
-                let next = next_epoch_set(&before, &w, &self.r);
+                let next = next_epoch_set(&before, &w, &self.blocks[b].hash, &self.r);
                 let d = change_limit(before.len(), &self.r);
                 let (joins, leaves) = (next.0.iter().filter(|a| !before.contains(a)).count(), before.0.iter().filter(|a| !next.contains(a)).count());
                 if joins > d || leaves > d { *self.delta_ok.borrow_mut() = false; }
@@ -1073,7 +1099,7 @@ mod sim {
             self.bonds.push(b);
             self.esets.push(sets);
             let e = self.r.epoch_blocks;
-            let strict = |k: i64| self.esets[idx].bonded_from.map_or(false, |s| epoch_of(k, e) > s / e);
+            let strict = |k: i64| self.esets[idx].bonded_from.map_or(false, |s| self.r.epoch(k) > self.r.epoch(s));
             let mut breaks = Vec::new();
             if strict(h) { for a in &self.epoch_set_at(idx, h).0 {
                 if !self.bonds[idx].holds(a) { breaks.push(format!("seed {}: {} counted at {} without a bond", self.s.seed, self.short(a), h)); }
@@ -1089,7 +1115,7 @@ mod sim {
             self.bond_breaks.extend(breaks);
         }
         fn epoch_set_at(&self, tip: usize, height: i64) -> MemberSet {
-            let h = snapshot_height(epoch_of(height, self.r.epoch_blocks), self.r.epoch_blocks, 0);
+            let h = self.r.snapshot(self.r.epoch(height), 0);
             self.set_for(self.by_hash[self.tree.ancestor_at(&self.blocks[tip].hash, h).unwrap()])
         }
 
@@ -1099,8 +1125,10 @@ mod sim {
             self.parts.iter().enumerate().find(|(_, p)| p.start <= t && t < p.end).map(|(k, p)| (k, p.side_a[i]))
         }
         fn send(&mut self, from: usize, kind: Kind) {
+            let hold = self.hold && self.is_byz(from);
+            if hold { self.held.push((from, kind)); }
             for to in 0..self.nodes.len() {
-                if to == from { continue; }
+                if to == from || (hold && !self.is_byz(to)) { continue; }
                 let mut at = self.now + self.rng.range(1, self.s.max_delay);
                 if let (Some((k, a)), Some((k2, b))) = (self.side(from, self.now), self.side(to, self.now)) {
                     if k == k2 && a != b { at = at.max(self.parts[k].end + self.rng.range(1, self.s.max_delay)); }
@@ -1151,19 +1179,137 @@ mod sim {
             let leaves: Vec<usize> = self.nodes[i].leaves.iter().copied().collect();
             let input: Vec<(Checkpoint, &BranchState)> = leaves.iter().map(|l| (self.cp(*l), &self.states[*l])).collect();
             let work = |c: &Checkpoint| c.height as f64;
-            match honest_fork_choice(&self.tree, &input, &work) {
-                Ok((k, j)) => { let tip = leaves[k]; self.nodes[i].tip = tip; Some((tip, j)) }
-                Err(_) => {
+            let mut ignored = 0;
+            let ours = &self.states[self.nodes[i].tip];
+            if self.s.conflict.is_some() && self.is_honest(i) {
+                let l = match resolve_conflicts(&self.tree, &input, Some(ours)) { Ok(l) => l.into_iter().map(|x| x.1).collect(), Err(c) => vec![*c] };
+                for c in &l { self.look(c); }
+                ignored = l.iter().filter(|c| !c.case.halts()).count();
+            }
+            let choice = honest_fork_choice(&self.tree, &input, &work, Some(ours));
+            self.nodes[i].ignored = self.nodes[i].ignored.max(ignored);
+            match choice {
+                Ok(x) => { let (k, j) = x.expect("the own tip is eligible"); let tip = leaves[k]; self.nodes[i].tip = tip; Some((tip, j)) }
+                Err(c) => {
+                    if !self.nodes[i].halted { self.nodes[i].halt_case = Some(c.case); }
                     self.nodes[i].detected = true;
                     if self.is_honest(i) { self.nodes[i].halted = true; }
                     None
                 }
             }
         }
+        /// records a verdict; the same two deciding blocks must always give the same one
+        fn look(&self, c: &Conflict) {
+            *self.looks.borrow_mut() += 1;
+            let key = (c.ours.decided.hash.clone(), c.theirs.decided.hash.clone());
+            if *self.verdicts.borrow_mut().entry(key).or_insert(c.case) != c.case { *self.flips.borrow_mut() += 1; }
+        }
+
+        // ---- conflict scenarios
+        const PUBLIC_STALL: i64 = 40;                        // height at which the honest members stop voting (ForkInStall)
+        fn muted(&self, h: i64) -> bool { self.s.conflict == Some(Scenario::ForkInStall) && (Self::PUBLIC_STALL..Self::PUBLIC_STALL + self.r.epoch_blocks + 6).contains(&h) }
+        fn byz_ids(&self) -> std::ops::Range<usize> { self.n_honest()..self.n_honest() + self.s.byz }
+        /// an honest-looking vote of member `i` for block `b`, consistent with its own log of that side (and with what it voted before the fork)
+        fn side_vote(&mut self, i: usize, b: usize, side: u8) {
+            if self.blocks[b].height < self.r.first { return; }
+            let mut own = self.nodes[i].own.clone();
+            own.extend(self.logs.get(&(i, side)).cloned().unwrap_or_default());
+            if let Some(l) = honest_vote("0", &own, &self.cp(b), &self.states[b].highest_justified()) {
+                self.logs.entry((i, side)).or_default().push(l.clone());
+                self.cast(i, l, None);
+            }
+        }
+        /// the honest fork choice among the leaves of one side only
+        fn top_of(&self, i: usize, side: u8) -> Option<usize> {
+            let l: Vec<usize> = self.nodes[i].leaves.iter().copied().filter(|l| self.side_of[*l] == side).collect();
+            if l.is_empty() { return None; }
+            let input: Vec<(Checkpoint, &BranchState)> = l.iter().map(|x| (self.cp(*x), &self.states[*x])).collect();
+            honest_fork_choice(&self.tree, &input, &|c| c.height as f64, None).ok().flatten().map(|(k, _)| l[k])
+        }
+        fn scenario_act(&mut self, i: usize, sc: Scenario) {
+            match sc {
+                Scenario::DoubleVote | Scenario::LaterRecovery => {
+                    let sides = [self.top_of(i, 1), self.top_of(i, 2)];
+                    if sides == [None, None] { self.honest_act(i); return; }
+                    for (k, b) in sides.into_iter().enumerate() { if let Some(b) = b {
+                        if k == 1 && sc == Scenario::LaterRecovery && !self.resumed && self.states[b].highest_final().height > self.fork_of(b) {
+                            if self.blocks[b].height - self.states[b].highest_final().height <= self.r.epoch_blocks + 1 { continue; }
+                            self.resumed = true;
+                        }
+                        self.side_vote(i, b, k as u8 + 1);
+                    } }
+                }
+                // before their branch starts they behave honestly; after that they vote only there (`private_step`)
+                Scenario::SilentMinority | Scenario::ForkInStall => if self.private.is_none() { self.honest_act(i) },
+            }
+        }
+        /// the last block before the side of `b` began
+        fn fork_of(&self, mut b: usize) -> i64 { while self.side_of[b] != 0 { b = self.blocks[b].parent.unwrap(); } self.blocks[b].height }
+        /// one tick of the minority's own branch: start it, vote, mine, and publish (as it grows, or complete)
+        fn private_step(&mut self, sc: Scenario) {
+            let first = self.n_honest();
+            let start = if sc == Scenario::ForkInStall { Self::PUBLIC_STALL + 4 } else { 30 + (self.s.seed % 11) as i64 };
+            if self.private.is_none() {
+                let tip = self.nodes[first].tip;
+                if self.blocks[tip].height < start || self.byz_ids().any(|i| !self.knows(i, tip)) { return; }
+                self.hold = true;
+                self.private = Some(tip);
+            }
+            let tip = self.private.unwrap();
+            if self.side_of[tip] == 2 { for i in self.byz_ids() { if self.knows(i, tip) { self.side_vote(i, tip, 2); } } }
+            if self.rng.chance(self.s.p_block) {
+                let b = self.mine(first, tip, false);
+                self.side_of[b] = 2;
+                self.private = Some(b);
+            }
+            let tip = self.private.unwrap();
+            // held back until the public chain has a final above the fork (before that it is only one more fork at the tip that honest nodes
+            // may follow), and in half of the runs until it has its own
+            let own = self.states[tip].highest_final().height > self.fork_of(tip);
+            if self.hold && (own || !(self.late || sc == Scenario::ForkInStall)) && self.states[self.nodes[0].tip].highest_final().height > self.fork_of(tip) + 2 {
+                self.hold = false;
+                for (from, kind) in std::mem::take(&mut self.held) { self.send(from, kind); }
+            }
+        }
+        /// After the run: the verdict for every later tip of either branch against the first and the last conflicting tip of the other, from
+        /// both sides. Returns (looks, the cases seen from the public side, the cases seen from the other side).
+        pub fn every_look(&self) -> (usize, Vec<ConflictCase>, Vec<ConflictCase>) {
+            let top = |side: u8| (0..self.blocks.len()).filter(|b| if side == 2 { self.side_of[*b] == 2 } else { self.side_of[*b] != 2 }).max_by_key(|b| (self.states[*b].highest_final().height, self.blocks[*b].height)).unwrap();
+            let (a, b) = (top(1), top(2));
+            let f = self.fork_height(&self.cp(a), &self.cp(b));
+            let chain = |mut x: usize| { let mut l = vec![]; while self.blocks[x].height > f { if self.states[x].first_final_above(f).is_some() { l.push(x); } x = self.blocks[x].parent.unwrap(); } l };
+            let (la, lb) = (chain(a), chain(b));
+            if la.is_empty() || lb.is_empty() { return (0, vec![], vec![]); }
+            let (mut n, mut pa, mut pb) = (0, vec![], vec![]);
+            let pairs = la.iter().flat_map(|x| [(*x, lb[0]), (*x, lb[lb.len() - 1])]).chain(lb.iter().flat_map(|y| [(la[0], *y), (la[la.len() - 1], *y)]));
+            for (x, y) in pairs {
+                n += 2;
+                let p = judge_conflict(&self.tree, &self.states[x], &self.states[y]).expect("conflict").case;
+                let q = judge_conflict(&self.tree, &self.states[y], &self.states[x]).expect("conflict").case;
+                if !pa.contains(&p) { pa.push(p); }
+                if !pb.contains(&q) { pb.push(q); }
+            }
+            (n, pa, pb)
+        }
+        /// the height of the last block before the other side began
+        pub fn fork(&self) -> i64 { self.fork_of((0..self.blocks.len()).find(|b| self.side_of[*b] == 2).expect("the other side never began")) }
+        pub fn honest_halts(&self) -> Vec<Option<ConflictCase>> { (0..self.n_honest()).map(|i| self.nodes[i].halt_case.filter(|_| self.nodes[i].halted)).collect() }
+        pub fn honest_ignoring(&self) -> usize { (0..self.n_honest()).filter(|i| self.nodes[*i].ignored > 0).count() }
+        /// the lowest of the honest nodes' highest finals, and the height of the highest public block
+        pub fn honest_progress(&self) -> (i64, i64) {
+            ((0..self.n_honest()).map(|i| self.states[self.nodes[i].tip].highest_final().height).min().unwrap(), (0..self.blocks.len()).filter(|b| self.side_of[*b] != 2).map(|b| self.blocks[b].height).max().unwrap())
+        }
+        /// does the other side have a RECOVERY final above its fork
+        pub fn other_side_recovered(&self) -> bool { (0..self.blocks.len()).any(|b| self.side_of[b] == 2 && self.states[b].recovery_after(self.fork_of(b))) }
+        /// per honest node: the members against whom it holds slashing evidence
+        pub fn honest_evidence(&self) -> Vec<usize> {
+            (0..self.n_honest()).map(|i| evidence_per_voter(self.nodes[i].known_votes.iter().map(|v| &self.votes[*v])).iter().filter(|e| check_evidence(e).is_ok()).count()).collect()
+        }
         fn honest_act(&mut self, i: usize) {
             if self.nodes[i].halted { return; }
             let (tip, j) = match self.choose(i) { Some(x) => x, None => return };
             let th = self.blocks[tip].height;
+            if self.muted(th) || th < self.r.first { return; }          // votes target blocks from H on
             // members vote; so do candidates that are not members yet (their records count as activity only)
             if !self.epoch_set_at(tip, th).contains(&self.addrs[i]) && !self.is_candidate(tip, &self.addrs[i]) { return; }
             if j.height <= self.nodes[i].floor { return; }
@@ -1300,6 +1446,8 @@ mod sim {
             };
             self.activity_records += act;
             self.states.push(st);
+            let own_side = self.side(miner, self.now).map_or(0, |(_, a)| if a { 1 } else { 2 });
+            self.side_of.push(if self.side_of[parent] != 0 || self.s.conflict.is_none() { self.side_of[parent] } else { own_side });
             self.bond_end(parent, idx, txs, &ein);
             self.learn_block(miner, idx);
             self.send(miner, Kind::Block(idx));
@@ -1353,11 +1501,12 @@ mod sim {
             for i in 0..self.nodes.len() {
                 if !self.nodes[i].fresh || !self.alive(i) { continue; }
                 self.nodes[i].fresh = false;
-                if self.is_honest(i) { self.honest_act(i); } else if self.is_byz(i) { self.byz_act(i); } else { let _ = self.choose(i); }
+                if self.is_honest(i) { self.honest_act(i); } else if let Some(sc) = self.s.conflict { self.scenario_act(i, sc); } else if self.is_byz(i) { self.byz_act(i); } else { let _ = self.choose(i); }
             }
-            // mine
+            if let Some(sc @ (Scenario::SilentMinority | Scenario::ForkInStall)) = self.s.conflict { self.private_step(sc); }
+            // mine (in a conflict scenario only the honest nodes mine here)
             if self.rng.chance(self.s.p_block) {
-                let alive: Vec<usize> = (0..self.n_honest() + self.s.byz).filter(|i| self.alive(*i) && !self.nodes[*i].halted).collect();
+                let alive: Vec<usize> = (0..self.n_honest() + self.s.byz).filter(|i| self.alive(*i) && !self.nodes[*i].halted && (self.s.conflict.is_none() || self.is_honest(*i))).collect();
                 if let Some(w) = self.withholder_node.filter(|_| self.rng.chance(self.s.withholder)) {
                     let parent = self.choose(w).map(|x| x.0).unwrap_or(self.nodes[w].tip);
                     self.mine(w, parent, true);
@@ -1434,12 +1583,12 @@ mod sim {
                     let pairs: BTreeSet<&String> = self.evidence.iter().filter(|(p, q)| [p, q].iter().any(|v| self.votes[**v].link.target.height > f)).map(|(p, _)| &self.votes[*p].voter).collect();
                     let m = self.epoch_set_at(d, f);
                     let reach = m.0.iter().filter(|y| pairs.contains(y) && (self.bonds[d].holds(y) || self.states[d].excluded().contains(*y))).count();
-                    if self.esets[d].bonded_from.map_or(false, |s| epoch_of(f, self.r.epoch_blocks) > s / self.r.epoch_blocks) && reach * 3 <= m.len() {
+                    if self.esets[d].bonded_from.map_or(false, |s| self.r.epoch(f) > self.r.epoch(s)) && reach * 3 <= m.len() {
                         rep.bond_breaks.push(format!("seed {}: conflict with {} (fork {}): only {} of {} can be slashed", self.s.seed, x.height, f, reach, m.len()));
                     }
                 } }
-                let common = (0..=epoch_of(f, self.r.epoch_blocks) + 1).filter(|e| snapshot_height(*e, self.r.epoch_blocks, 0) <= f).any(|e| {
-                    let m = self.set_for(self.by_hash[self.tree.ancestor_at(&a.hash, snapshot_height(e, self.r.epoch_blocks, 0)).unwrap()]);
+                let common = (0..=self.r.epoch(f) + 1).filter(|e| self.r.snapshot(*e, 0) <= f).any(|e| {
+                    let m = self.set_for(self.by_hash[self.tree.ancestor_at(&a.hash, self.r.snapshot(e, 0)).unwrap()]);
                     3 * m.0.iter().filter(|x| slashers.contains(*x)).count() > m.len()
                 });
                 if common { rep.by_slashing += 1; continue; }
@@ -1584,6 +1733,84 @@ fn sim_sweep_large() {
     }
     println!("sweep: {} of 300 runs met the precondition, {} conflicting pairs in total (each explained by RECOVERY or by more than 1/3 slashable)", pre, conflicts);
 }
+
+// ---------------------------------------------------------------- the halt rule: runs that produce conflicting finals on purpose
+
+/// One run of a conflict scenario. It fails if the run produced no conflict, if any later look at the conflict gave another verdict, or
+/// if the honest nodes did not do what the case demands. `first`: H, with the start checkpoint at 0; above 0 the fork must lie between them. Returns the number of conflicting final pairs and of looks.
+fn conflict_run(sc: sim::Scenario, seed: u64, first: i64) -> (usize, usize) {
+    use sim::Scenario::*;
+    let mut s = sim::Setup::base(&format!("{:?}", sc), seed);
+    s.conflict = Some(sc);
+    s.p_block = 0.4;
+    s.max_delay = 1 + (seed % 3) as i64;
+    let double = matches!(sc, DoubleVote | LaterRecovery);
+    if double {
+        // 8 of 12 vote on both sides: 10 of 12 on each side of the partition, 9 needed
+        s.rules = sim::rules(16);
+        (s.p_block, s.max_delay) = (0.2, 1 + (seed % 2) as i64);
+        (s.honest, s.byz, s.ticks) = (4, 8, if sc == DoubleVote { 460 } else { 960 });
+        s.partitions = vec![sim::Partition { start: if first > 0 { 25 } else { 60 } + (seed % 17) as i64, end: if sc == DoubleVote { 360 } else { 860 }, side_a: vec![true, true, false, false] }];
+    } else if sc == SilentMinority {
+        // 3 of 17, and 12 of the 14 others needed: a margin of two, so that forks at the tip alone do not stall the public chain for E blocks
+        // (a fork inside such a stall is the other scenario)
+        (s.honest, s.byz, s.ticks, s.p_block, s.max_delay) = (14, 3, 1100, 0.25, 1 + (seed % 2) as i64);
+        s.rules = sim::rules(12);
+    } else { (s.honest, s.byz, s.ticks) = (10, 3, 700); }               // 3 of 13
+    s.rules.first = first;
+    let (sim, r) = sim::run_sim(s);
+    check_safe(&format!("{:?} seed {}", sc, seed), &r);
+    assert!(first == 0 || sim.fork() < first, "{:?} seed {}: the fork lies between the start checkpoint and H", sc, seed);
+    assert!(r.conflicts > 0, "{:?} seed {}: the run produced no conflicting finals", sc, seed);
+    let (looks, public, other) = sim.every_look();
+    let (want_public, want_other) = match sc {
+        DoubleVote | LaterRecovery => (ConflictCase::Neither, ConflictCase::Neither),
+        SilentMinority => (ConflictCase::OnlyTheirs, ConflictCase::OnlyOurs),
+        ForkInStall => (ConflictCase::Both, ConflictCase::Both),
+    };
+    assert!(looks > 0 && *sim.looks.borrow() > 0, "{:?} seed {}: the conflict was never looked at", sc, seed);
+    assert_eq!((public, other), (vec![want_public], vec![want_other]), "{:?} seed {}: one verdict for every later tip", sc, seed);
+    assert_eq!(*sim.flips.borrow(), 0, "{:?} seed {}: no node changed its verdict", sc, seed);
+    let halts = sim.honest_halts();
+    if sc == SilentMinority {
+        assert!(halts.iter().all(|h| h.is_none()) && sim.honest_ignoring() == halts.len(), "seed {}: every honest node ignores the branch, none halts: {:?}", seed, halts);
+        let (lowest, top) = sim.honest_progress();
+        assert!(top - lowest < 24 && lowest > 150, "seed {}: finality goes on (final {}, top {})", seed, lowest, top);
+    } else { assert!(halts.iter().all(|h| *h == Some(want_public)), "{:?} seed {}: every honest node halts: {:?}", sc, seed, halts); }
+    assert_eq!(sim.other_side_recovered(), sc != DoubleVote, "{:?} seed {}", sc, seed);
+    let ev = sim.honest_evidence();
+    if double { assert!(ev.iter().all(|n| n * 3 > 12), "{:?} seed {}: evidence against more than 1/3 on both sides: {:?}", sc, seed, ev); }
+    else { assert!(ev.iter().all(|n| *n == 0), "{:?} seed {}: nobody signed a slashable pair: {:?}", sc, seed, ev); }
+    let looks = looks + *sim.looks.borrow();
+    (r.conflicts, looks)
+}
+fn conflict_sweep(seeds: std::ops::RangeInclusive<u64>) {
+    for sc in [sim::Scenario::DoubleVote, sim::Scenario::SilentMinority, sim::Scenario::ForkInStall, sim::Scenario::LaterRecovery] {
+        let (mut conflicts, mut looks) = (0, 0);
+        for seed in seeds.clone() { let (c, l) = conflict_run(sc, seed, 0); conflicts += c; looks += l; }
+        println!("CONFLICTS {:?}: {} conflicting final pairs in {} runs, {} verdicts", sc, conflicts, seeds.clone().count(), looks);
+    }
+}
+/// Forks between the start checkpoint S and H: both branches count epochs 0 and 1 with the set of S, so double voting on both sides is
+/// still slashable, and a minority's branch still goes through RECOVERY.
+fn start_gap_sweep(seeds: std::ops::RangeInclusive<u64>) {
+    for (sc, first) in [(sim::Scenario::DoubleVote, 20), (sim::Scenario::LaterRecovery, 20), (sim::Scenario::SilentMinority, 60)] {
+        let mut conflicts = 0;
+        for seed in seeds.clone() { conflicts += conflict_run(sc, seed, first).0; }
+        println!("CONFLICTS {:?}, fork between S and H = {}: {} conflicting final pairs in {} runs", sc, first, conflicts, seeds.clone().count());
+    }
+}
+#[test]
+fn sim_forks_between_the_start_and_h() { start_gap_sweep(1..=6); }
+#[test]
+#[ignore]
+fn sim_forks_between_the_start_and_h_sweep_large() { start_gap_sweep(1..=60); }
+#[test]
+fn sim_halt_rule_fixed_seeds() { conflict_sweep(1..=6); }
+/// Run manually, like `sim_sweep_large`
+#[test]
+#[ignore]
+fn sim_halt_rule_sweep_large() { conflict_sweep(1..=100); }
 
 /// The fixed seeds with bonds (see `sim::bonded_setup`): the same claim, and the bond invariants of `Sim::bond_end` at every block.
 #[test]
@@ -1922,7 +2149,7 @@ fn restored_world(forgotten_to: i64, same_chain: bool, e: i64, tip_rule: bool) -
     }
     let choose = |w: &World, tip: &str| {
         let st = w.state(tip, &r);
-        let (_, j) = honest_fork_choice(&w.tree, &[(w.cp(tip), &st)], &|c| c.height as f64).unwrap();
+        let (_, j) = honest_fork_choice(&w.tree, &[(w.cp(tip), &st)], &|c| c.height as f64, Some(&st)).unwrap().unwrap();
         (w.cp(tip), j)
     };
     let sign = |w: &World, own: &[Link], tip: &str| { let (t, j) = choose(w, tip); honest_vote("0", own, &t, &j) };
@@ -1939,7 +2166,7 @@ fn restored_world(forgotten_to: i64, same_chain: bool, e: i64, tip_rule: bool) -
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(LOG_FILE), backup.iter().map(|l| vote_log_line(l) + "\n").collect::<String>()).unwrap();
     let mut log = VoteLog::open(Some(&dir), &a[0].address, "0", tip_rule).0;
-    log.synced(synced, 0, e, false);
+    log.synced(synced, 0, e, false, 1);
     let floor = match log.guard() { Guard::Floor(_, f) => *f, _ => synced };
     let (mut first, mut pairs) = (0, 0);
     for h in synced..=n {

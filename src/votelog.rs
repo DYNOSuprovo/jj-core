@@ -25,6 +25,9 @@
 //! after the sync), what the peers report (a height whose blocks nobody delivers counts for at most 2E above the stored ones, so
 //! a lying peer delays but cannot silence), and the targets of this identity's votes found in blocks or returned by peers. The
 //! node votes only from a source above the floor B + 2E. Votes as a candidate (activity) are the same signed text and wait too.
+//! Votes target blocks from finalityV2Height H on; their source may be the start checkpoint S, far below H, and there are none between
+//! the two. So with B + 2E below H no vote can be forgotten, and the quarantine ends at the sync. It has to: the first source every
+//! member votes from is S, which is never above the floor, so members that were all quarantined below H would wait for each other.
 //! What remains: a forgotten vote more than 2E above everything seen. Nothing local can exclude it.
 //!
 //! A disk image brings an old log AND its marker back. The marker also holds the highest recent tip seen, so a start that finds the
@@ -385,14 +388,18 @@ impl VoteLog {
     pub fn quarantine(&self) -> Option<(&str, Option<i64>)> {
         match &self.guard { Guard::Open => None, Guard::Waiting(w) => Some((w, None)), Guard::Floor(w, f) => Some((w, Some(f + 1))) }
     }
-    /// The node has synced: the floor is set once (a later start keeps it). Returns what to tell the operator.
-    pub fn synced(&mut self, stored: i64, reported: i64, epoch_blocks: i64, single_peer: bool) -> Option<String> {
+    /// The node has synced: the floor is set once (a later start keeps it), or the quarantine ends because no vote can exist up to the
+    /// floor (`first_target`: finalityV2Height, the lowest target of any vote). Returns what to tell the operator.
+    pub fn synced(&mut self, stored: i64, reported: i64, epoch_blocks: i64, single_peer: bool, first_target: i64) -> Option<String> {
         let mut why = match &self.guard { Guard::Waiting(w) if self.broken.is_none() => w.clone(), _ => return None };
         if single_peer && !why.contains(SINGLE_PEER) { why = format!("{} ({})", why, SINGLE_PEER); }
         self.seen = Some(stored);
         let own = self.votes.iter().map(|l| l.target.height).max().unwrap_or(0);
-        self.guard = Guard::Floor(why, floor_of(stored, reported, own, epoch_blocks));
+        let floor = floor_of(stored, reported, own, epoch_blocks);
+        let none = floor < first_target;
+        self.guard = if none { Guard::Open } else { Guard::Floor(why, floor) };
         if !self.write_marker() { self.broken = Some("vote log marker not writable".into()); }
+        if none && self.broken.is_none() { return Some(format!("finality vote quarantine over: finality starts at {}, more than 2E above everything seen ({}), so no vote can be missing from the log", first_target, floor - 2 * epoch_blocks)); }
         Some(format!("finality votes withheld: {}", self.text()))
     }
 }
