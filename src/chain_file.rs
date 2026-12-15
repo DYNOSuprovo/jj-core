@@ -2,6 +2,7 @@
 //! CONFLICTING FINALITY halt.
 //! A new version is written beside the old one, fsynced, and renamed over it, so the name always leads to one complete version.
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -131,6 +132,29 @@ pub fn recover(path: &Path) -> Result<String, String> {
         new.commit()
     })().map_err(fail)?;
     Ok(format!("{}: {} at byte {}. Lines 1 to {} are kept; the damaged file is now {}. Start the node again: it fetches the missing blocks from its peers", path.display(), why, offset, line - 1, aside.display()))
+}
+
+/// Stored blocks the chain did not take while the file was read. Most are no reason to worry: a block stored twice, a side branch that is now older than
+/// W or ignored, a side branch whose root is gone. What matters is a block ABOVE the tip after the last line: the chain should have gone on
+/// there. That is damage which `check` cannot see (a changed digit, a missing line), other rules, or a wrong clock. Once the node has fetched the
+/// blocks again they are further down in the file and the tip is above the old lines, so later starts say nothing.
+#[derive(Default)]
+pub struct Refused { aside: HashSet<String>, odd: Vec<(usize, &'static str, i64)> }
+impl Refused {
+    /// Line `line` (from 1) holds block `b`, refused with `why`. `parent`: the height of its parent, if the chain has it; `tip`: the height now.
+    pub fn note(&mut self, line: usize, b: &Value, why: &'static str, parent: Option<i64>, tip: i64) {
+        let settled = why == "settled" || why == "ignored-branch" || (why == "unknown-parent" && b["onceki"].as_str().map_or(false, |p| self.aside.contains(p)));
+        if settled { if let Some(h) = b["hash"].as_str() { self.aside.insert(h.to_string()); } }
+        // the parent says where a block belongs; its own height may be the damaged part
+        if !settled && why != "exists" { self.odd.push((line, why, parent.map(|h| h + 1).or(b["yukseklik"].as_i64()).unwrap_or(tip + 1))); }
+    }
+    /// after the last line: one warning, or nothing
+    pub fn warning(&self, tip: i64) -> Option<String> {
+        let above: Vec<_> = self.odd.iter().filter(|(_, _, h)| *h > tip).collect();
+        let (line, why, height) = above.first()?;
+        let why = if *why == "unknown-parent" { "its parent is not in the file before it" } else { why };
+        Some(format!("WARNING: CHAIN FILE: {} stored blocks are not used, the first at line {} (height {}): {}. The chain from the file ends at height {}; the node goes on from there and fetches the rest from peers. Causes: damage in the file, other rules than before, or a wrong clock", above.len(), line, height, why, tip))
+    }
 }
 
 // ---------------------------------------------------------------- the stored halt (data directory, finality-halt.json)

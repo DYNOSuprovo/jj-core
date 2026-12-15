@@ -62,3 +62,7 @@ jobs:
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then echo "failed suites:$failed"; exit 1; fi
+
+      # ports 8200, 8201, 8210 and 8211, used by no suite above
+      - name: Recovery drill (docs/UPGRADING.md; two local nodes, about 1 minute)
+        run: node scripts/recovery-drill.mjs run --program target/release/jjnet

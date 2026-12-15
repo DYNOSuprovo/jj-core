@@ -143,7 +143,11 @@ impl Node {
         if let Err(e) = self.z.attach(v.branch) { self.resync_note(&format!("the verified chain of {} is refused: {}", peer, e)); return Err(()); }
         let adopted = self.z.tip == tip.hash;
         if adopted {
-            if let Some(Err(e)) = file.map(|x| x.commit()) { self.write_(&format!("WARNING: the chain file could not be replaced: {}. This run follows the new chain, a restart starts from the old one and resyncs again", e)); }
+            match file.map(|x| x.commit()) {
+                Some(Err(e)) => self.write_(&format!("WARNING: the chain file could not be replaced: {}. This run follows the new chain, a restart starts from the old one and resyncs again", e)),
+                Some(Ok(())) => self.appends.borrow_mut().replaced("zincir.jsonl"),
+                None => {}
+            }
             self.resync_note(&format!("{} blocks above height {} taken from {}; the tip is now {} {}", count, v.fork, peer, tip.height, &tip.hash[..10]));
         }
         if self.stored_halt.is_some() { self.check_stored_halt(); }

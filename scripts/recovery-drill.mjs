@@ -5,8 +5,8 @@
 //       nothing. Run it after a crash and on every backup you rely on. NOTE: the node deals with it by itself, or you should know it.
 //       PROBLEM: you have to act. Exit code 0: no problem, 1: problems. It checks form and links, not the rules: for those use verify-chain.
 //   node scripts/recovery-drill.mjs run --program <jjnet>
-//       plays the cases on two throwaway local nodes (ports 7640, 7641 and 7650, 7651; temporary folder): a damaged chain file, a
-//       missing rules file, a restored backup. Exit code 1 if a node does not behave as documented; known weak points print as GAP.
+//       plays the cases on two throwaway local nodes (ports 8200, 8201 and 8210, 8211; temporary folder): a damaged chain file, a
+//       missing rules file, a restored backup. Exit code 1 if a node does not behave as documented.
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -58,7 +58,7 @@ function check(dir, wantedHash) {
       if (typeof b.hash !== 'string' || !Number.isInteger(b.yukseklik) || (b.yukseklik === 1 ? root !== null && b.onceki !== root : !known.has(b.onceki))) { odd.push(l.n); continue; }
       known.add(b.hash); top = Math.max(top, b.yukseklik); last = l.n;
     }
-    if (odd.length) problems.push(`zincir.jsonl: no parent before it: line ${some(odd)}. The node skips such blocks WITHOUT a word and fetches them from peers (harmless if the same heights follow again further down)`);
+    if (odd.length) problems.push(`zincir.jsonl: no parent before it: line ${some(odd)}. The node does not use such blocks, warns, and fetches them from peers (harmless if the same heights follow again further down)`);
     info.push(`a node reaches height ${top} at most from this file (${all.length} lines, the last usable one is ${last})`);
   }
   if (!has('kimlik.json')) problems.push('kimlik.json is missing: the node starts with a NEW identity');
@@ -84,7 +84,7 @@ function check(dir, wantedHash) {
 
 // ---------------------------------------------------------------- run: two throwaway nodes
 async function run(program) {
-  const [A, B] = [7640, 7641], temp = mkdtempSync(join(tmpdir(), 'jj-drill-')), procs = new Map();
+  const [A, B] = [8200, 8201], temp = mkdtempSync(join(tmpdir(), 'jj-drill-')), procs = new Map();
   const sleep = (ms) => new Promise((c) => setTimeout(c, ms));
   const u = (port) => 'http://127.0.0.1:' + port;
   const get = async (port, p) => { try { const r = await fetch(u(port) + p, { signal: AbortSignal.timeout(4000) }); return r.ok ? await r.json() : null; } catch { return null; } };
@@ -149,8 +149,10 @@ async function run(program) {
 
     d = damaged('a line in the middle is gone', (b) => middle(b, () => null));
     must('`check` finds it', check(d, hash).problems.some((x) => x.includes('no parent')));
-    const quiet = await recovers(d, 5);
-    if (/CHAIN FILE|skipped/i.test(quiet)) console.log('  ok    the log says that blocks were skipped'); else console.log('  GAP   the node starts lower and the log does not say why');
+    const warned = await recovers(d, 5);
+    must('the log says once from which line on blocks are not used', warned.split('WARNING: CHAIN FILE').length === 2 && /the first at line 6 /.test(warned), warned.slice(0, 900));
+    const later = start(B, d, net); await readyHeight(later); await stop(B);
+    must('a later start does not warn again: the blocks are back', !/WARNING: CHAIN FILE/.test(later.log), later.log.slice(0, 900));
 
     console.log('rules file missing');
     d = copy('no-rules'); rmSync(join(d, 'rules.json'));

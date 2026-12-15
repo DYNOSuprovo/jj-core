@@ -513,6 +513,8 @@ struct Node {
     rules_on_disk: bool,
     /// the last thing that happened with a deep resync, for /status
     resync_last: Option<Value>,
+    /// the files written by `add` that cannot be written at the moment
+    appends: std::cell::RefCell<crate::appends::Appends>,
     data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
     /// v1 finality signatures: for blocks this node has, only checked signatures of their members · for others, see early_sigs.rs ·
     /// members by the state before the block (a small memory; `members_after`)
@@ -557,8 +559,9 @@ impl Node {
     fn now_(&self) -> i64 { self.local() + self.clock.diff }
     fn write_(&self, m: &str) { println!("{} {} {}", clock_text(), self.name, m); }
     fn file_(&self, name: &str) -> Option<PathBuf> { self.data.as_ref().map(|v| v.join(name)) }
+    /// one line to a file of the data directory that only grows; what happens when the disk refuses: appends.rs
     fn add(&self, name: &str, line_: &Value) {
-        if let Some(d) = self.file_(name) { if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d) { let _ = f.write_all(format!("{}\n", line_).as_bytes()); } }
+        if let Some(d) = self.file_(name) { if let Some(m) = self.appends.borrow_mut().add(name, &mut crate::appends::InFile(d), &line_.to_string()) { self.write_(&m); } }
     }
     /// a block, tx or service record goes to everyone except the peer it came from
     fn broadcast(&self, path_: &str, mut body: Value, except: Option<&str>) {
@@ -1458,6 +1461,8 @@ impl Node {
                 let warnings: Vec<String> = self.peer_warnings.iter().cloned().chain(self.rule_notes.lock().unwrap().lines()).chain(self.final_claims.lines(local_time())).collect();
                 if !warnings.is_empty() { st["peerWarnings"] = json!(warnings); }          // only while there is something to warn about
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
+                let disk = self.appends.borrow().warnings();
+                if !disk.is_empty() { st["diskWarnings"] = json!(disk); }          // only while a file cannot be written
                 st["version"] = crate::version::PROGRAM.into();
                 st["peerVersionClaims"] = crate::version::PEERS.lock().unwrap().of(&self.peers.lock().unwrap());          // what they say, not checked
                 own_only(j(200, st))
@@ -2073,7 +2078,7 @@ pub fn run(o: HashMap<String, String>) {
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false };
+        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default() };
 
     // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
     {
@@ -2125,14 +2130,16 @@ pub fn run(o: HashMap<String, String>) {
     let mut finality_loaded = false;
     if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {
         let now_ = d.now_();
-        for line_ in text.lines() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
-            let _ = d.z.add_block(&b, now_);
+        let mut refused = crate::chain_file::Refused::default();
+        for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
+            if let Err(why) = d.z.add_block(&b, now_) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_.get(p).copied()), d.height()); }
             d.file_high = d.file_high.max(b["yukseklik"].as_i64().unwrap_or(0));
             if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
                 finality_loaded = true;
                 for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); }
             } } }
         } }
+        if let Some(m) = refused.warning(d.height()) { d.write_(&m); }
     }
     if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); } } }
     if let Some(path_) = d.file_("zarflar.jsonl") {
@@ -2569,7 +2576,7 @@ mod tests {
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false }
+            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default() }
     }
     fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
 
@@ -2740,6 +2747,26 @@ mod tests {
         // and a peer that still has it under a later time does not bring it back
         post(&mut d, "/mail", json!({ "etiket": TAG, "zarf": mail(1), "zaman": local_time(), "kimden": "http://127.0.0.1:9" }));
         assert_eq!(d.mail_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// a service file that cannot be written: the node goes on and says so in /status; chain_add and the others go through the same `add`
+    #[test]
+    fn a_file_that_cannot_be_written_is_in_status_and_the_node_goes_on() {
+        let dir = std::env::temp_dir().join(format!("jj-disk-warning-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("zincir.jsonl")).unwrap();                 // a folder in the place of the file
+        let mut d = test_node(mpsc::channel().0);
+        let status = |d: &mut Node| -> Value { serde_json::from_slice(&d.request("GET", "/status", b"").body).unwrap() };
+        d.data = Some(dir.clone());
+        assert!(status(&mut d).get("diskWarnings").is_none());
+        d.add("zincir.jsonl", &json!({}));
+        d.add("zincir.jsonl", &json!({}));
+        let w = status(&mut d)["diskWarnings"].clone();
+        assert!(w[0].as_str().unwrap().contains("cannot write zincir.jsonl") && w[0].as_str().unwrap().contains("2 lines not stored") && !w.to_string().contains("jj-disk-warning"), "{w}");
+        std::fs::remove_dir(dir.join("zincir.jsonl")).unwrap();
+        d.add("zincir.jsonl", &json!({}));
+        assert!(status(&mut d).get("diskWarnings").is_none() && std::fs::read_to_string(dir.join("zincir.jsonl")).unwrap() == "{}\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
