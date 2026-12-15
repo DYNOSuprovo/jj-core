@@ -2,6 +2,9 @@
 //! Commands: create · restore [--file <path>] · mnemonic · address [no] [--internal 1] · balance · send <recipient> <JJ>
 //!           name-register <name> [--deposit <JJ>] · names · name-transfer <name> <to> · mailbox-open · msg-send <recipient> "<message>" · msg-read
 //!           mail-send <recipient> "<subject>" "<text>" · mail-read · site-publish <folder or html> · page-write "<title>" "<text>" · mine
+//!           bond --identity <kimlik.json> · unbond --identity <kimlik.json>   (finality membership of a node, rules `bondHeight`)
+//! `--identity <file>`: sign with a node's identity key instead of a keystore account (bond, unbond, send). The bond is taken from and
+//! returns to the identity's own balance: send JJ to its address first, and send what comes back on with `send --identity`.
 //! Options: --keystore <file> (default %USERPROFILE%\JJ\cuzdan.json, or under JJ_DATA) · --node <address> · --port <port> · --account <no>
 //! Recipient: jj1... address, .jj name (alice or alice.jj) or another network's name bound to JJ (example.eth).
 //! SECRET RULE: the password and the words are never written on the command line; the password is asked (hidden in the terminal) or piped in.
@@ -332,6 +335,12 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         if k["adresler"][no as usize].as_str() != Some(h.address.as_str()) { return Err("the derived address does not match the keystore (no such account in the keystore, or the keystore is broken)".into()); }
         Ok((t, h))
     };
+    // --identity <file>: a node's identity key (`kimlik.json` in its data directory). A missing file is an error, never a new identity.
+    let node_identity = || -> Outcome<Account> {
+        let p = pick.get("identity").filter(|p| !p.is_empty()).map(PathBuf::from).ok_or("--identity <the node's kimlik.json> is needed: the bond belongs to the identity that votes")?;
+        if !p.exists() { return Err(format!("no identity file: {}", p.display())); }
+        Ok(account_from_seed(crate::services::Identity::from_file(&p)?.seed()))
+    };
     // announces our own encrypted mailbox on the network if it is not announced yet
     // announces our current epoch mailbox (with its capabilities) if it is not announced yet; returns the epoch keys still within
     // retention and the old mailbox key (both derived from the seed, see the honest note in wallet.rs)
@@ -411,7 +420,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let amount = remaining.get(2).and_then(|x| x.replace(',', ".").parse::<f64>().ok()).map(|x| (x * UNIT as f64).round() as i64).unwrap_or(0);
             if remaining.get(1).is_none() || amount <= 0 { return Err("usage: send <name or jj1... address> <JJ amount> [--account 0]".into()); }
             let recipient = find_address(&remaining[1], &node_)?;
-            let (_, h) = unlock(&mut input)?;
+            let h = if pick.contains_key("identity") { node_identity()? } else { unlock(&mut input)?.1 };
             let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
             let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
             let at_least = if rules_r["feeHeight"].as_i64().unwrap_or(0) != 0 { rules_r["minFee"].as_i64().unwrap_or(MIN_FEE) } else { 0 };      // on a network with the fee rule every transfer pays a small fee (it goes to the block's miner)
@@ -635,6 +644,33 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             }
             if l.is_empty() { println!("You have no name yet. Type a name, enter your password, register it."); }
         }
+        "bond" | "unbond" => {           // finality membership of a node: lock the network's bond for its identity, or ask for it back
+            let h = node_identity()?;
+            let rules_r = get_json(&format!("{}/rules", node_)).ok_or_else(unreachable_)?;
+            let next = tip_height(&node_)? + 1;
+            let b = match crate::bond::BondRules::at(&Config::from_rules(&rules_r, 0), next) {
+                Some(b) => b,
+                None => return Err(match rules_r["bondHeight"].as_i64().filter(|x| *x != 0) { Some(x) => format!("bonds start at height {} (next block: {})", x, next), None => "this network has no bonds".into() }),
+            };
+            let fee = rules_r["minFee"].as_i64().unwrap_or(MIN_FEE);
+            let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
+            let network = network_name(&node_)?;
+            let tx = if command == "bond" { bond_tx(&h, fee, seq, network.as_deref()) } else { unbond_tx(&h, fee, seq, network.as_deref()) };
+            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": tx })).ok_or_else(unreachable_)?;
+            if !r["sonuc"].is_null() {
+                return Err(format!("node rejected it: {}", match r["sonuc"].as_str().unwrap_or("") {
+                    "balance" => format!("the identity {} needs {} JJ", write_address(&h.address).unwrap_or_default(), jj(fee + if command == "bond" { b.amount } else { 0 })),
+                    "bond-exists" => "this identity already has a bond (locked or unbonding)".into(),
+                    "bond-excluded" => "this identity was excluded by evidence of a voting offence; it can never bond".into(),
+                    "no-bond" => "this identity has no bond".into(),
+                    "bond-unbonding" => "this identity is already unbonding".into(),
+                    _ => r["sonuc"].to_string(),
+                }));
+            }
+            let me = write_address(&h.address).unwrap_or_default();
+            if command == "bond" { println!("bond sent: {} JJ locked for {}  (fee {} JJ; in the next block). The node joins the members when its score is high enough.", jj(b.amount), me, jj(fee)); }
+            else { println!("unbonding sent for {}  (fee {} JJ; in the next block). The bond returns to this address {} blocks later. Keep the node running and its vote log safe until then: evidence still slashes the bond.", me, jj(fee), b.unbond_blocks); }
+        }
         "name-transfer" => {             // transfer a name to someone else: the expiry stays, a small fee is paid; site, mail and message address move to the new owner
             let raw_ = remaining.get(1).map(|x| x.trim().to_lowercase()).unwrap_or_default();
             let name_ = raw_.strip_suffix(".jj").unwrap_or(&raw_).to_string();
@@ -687,7 +723,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             o.insert("data".into(), data_dir);
             crate::node::run(o);
         }
-        _ => return Err("commands: create · restore · mnemonic · address · balance · send · name-register · names · name-transfer · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
+        _ => return Err("commands: create · restore · mnemonic · address · balance · send · name-register · names · name-transfer · bond · unbond · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
     }
     Ok(())
 }

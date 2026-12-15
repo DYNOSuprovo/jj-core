@@ -60,7 +60,7 @@ const cutIsReal = async (name, a, b) => {
   check(`${name}: precondition, the two sides' tips diverge within 10 s`, apart);
   return crossing.length === 0 && apart;
 };
-const parseVote = (text) => { const [, ht, t, hs, s] = text.split('|'); return { ht: +ht, t, hs: +hs, s }; };
+const parseVote = (text) => { const [, root, ht, t, hs, s] = text.split('|'); return { root, ht: +ht, t, hs: +hs, s }; };
 
 try {
   for (const p of [X, Y, Z, ...MEMBERS]) start(p);
@@ -109,7 +109,7 @@ try {
   const mine = voteLog(A);
   const last = parseVote(mine[mine.length - 1]);
   const other = 'ab'.repeat(32) === last.t ? 'cd'.repeat(32) : 'ab'.repeat(32);
-  const text = `kilit2|${last.ht}|${other}|${last.hs}|${last.s}`;
+  const text = `kilit2|${last.root}|${last.ht}|${other}|${last.hs}|${last.s}`;
   const r = await post(D(B) + '/vote', { adres: address, oy: text, imza: edSign(null, Buffer.from(text), privateKey).toString('hex') });
   check('the second vote of A (same target height, another target) is posted to B', r !== null, JSON.stringify(r));
   const excluded = await until(async () => { st = await status([B, C, Dd]); return st.every((s) => s?.finalityV2?.epochSetSize === 3); }, 75);

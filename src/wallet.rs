@@ -481,6 +481,13 @@ pub fn name_tx(h: &Account, name_: &str, seq: i64, network: Option<&str>) -> Val
 pub fn transfer_tx(h: &Account, name_: &str, get_json: &str, fee: i64, seq: i64, network: Option<&str>) -> Value {
     h.signed(add_network(vec![("tur", json!("devir")), ("gon", json!(h.address)), ("isim", json!(name_)), ("al", json!(get_json)), ("ucret", json!(fee)), ("sira", json!(seq))], network))
 }
+/// Bonded finality membership (from `bondHeight` on): `uye-ol` locks the network's `bondAmount` for this identity, `uye-cik` starts the
+/// unbonding. The sender must be the identity that signs the node's votes.
+pub fn bond_tx(h: &Account, fee: i64, seq: i64, network: Option<&str>) -> Value { member_tx(h, "uye-ol", fee, seq, network) }
+pub fn unbond_tx(h: &Account, fee: i64, seq: i64, network: Option<&str>) -> Value { member_tx(h, "uye-cik", fee, seq, network) }
+fn member_tx(h: &Account, kind: &str, fee: i64, seq: i64, network: Option<&str>) -> Value {
+    h.signed(add_network(vec![("tur", json!(kind)), ("gon", json!(h.address)), ("sira", json!(seq)), ("ucret", json!(fee))], network))
+}
 /// Random salt for a name commitment: 16 bytes as 32 lowercase hex chars
 pub fn new_name_salt() -> String {
     hex::encode(&random32()[..16])

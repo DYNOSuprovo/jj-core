@@ -18,7 +18,7 @@ the source; this file is generated from it.
 
 ## Record kinds
 
-Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`) and service record kinds
+Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `uye-ol`, `uye-cik`) and service record kinds
 (`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`).
 
 | Name | Meaning |
@@ -27,6 +27,8 @@ Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niye
 | `isim` | name registration |
 | `isim-niyet` | name commitment (commit-reveal: hash of name, salt and sender, with a locked deposit) |
 | `devir` | name transfer |
+| `uye-ol` | become a finality member: lock the bond (from bondHeight on) |
+| `uye-cik` | leave the finality members: start unbonding (from bondHeight on) |
 | `bag` | bind a node identity to a reward address |
 | `bag-sil` | remove a bind |
 | `kutu` | mailbox announcement |
@@ -43,10 +45,51 @@ then every `kanit`, each in array order. The forms are exact (no other fields; e
 - `{"tur":"oy","adres":<member>,"oy":<vote text>,"imza":<signature of the vote text>}`
 - `{"tur":"kanit","adres":<member>,"oy1":<vote text>,"imza1":..,"oy2":<vote text>,"imza2":..}`
 
+The vote text is `kilit2|<root>|<target height>|<target hash>|<source height>|<source hash>`: exactly six fields, heights in plain
+decimal, hashes as 64 lowercase hex characters. `<root>` is the chain root, the `onceki` of the network's first block:
+sha256 of `JJ ag <name>` on a named network, `0` on the unnamed one. A vote for another root is refused (`oy-root`), and so is evidence
+with one (`kanit-root`); a block carrying either is invalid. A node also refuses to vote with a vote log that has an entry for another
+root. Finality v2 has not been active on any live network, so the earlier text without the root is not accepted anywhere and
+there is no transition.
+
 | Name | Meaning |
 |---|---|
 | `oy` | finality vote record (one signed vote) |
 | `kanit` | slashing evidence record (two signed votes of one member) |
+
+## Bonded membership
+
+From `bondHeight` on (needs `finalityV2Height` at or below it) finality members put up a bond. Without the key nothing below applies.
+
+- `uye-ol`: `{"tur":"uye-ol","gon":<identity>,"sira":..,"ucret":..,"imza":..}`. Locks exactly `bondAmount` from the sender's balance.
+  The sender is the node identity that signs the votes. One bond per identity. Errors: `bond-exists`; `bond-excluded` for an identity
+  with a `kanit` on the chain, which can never bond.
+- `uye-cik`: the same fields. Starts unbonding; `bondUnbondBlocks` later, at the end of that block, the bond returns to the
+  balance without another transaction. Errors: `no-bond`, `bond-unbonding`.
+- Both pay a fee of at least `minFee` to the miner. On a named network they carry `ag` like every transaction.
+- **Weight.** Every member counts as one, whatever the bond.
+- **Entry.** A candidate needs a locked bond and a `mesaj` score of at least 0.6. A bond counts from the first epoch snapshot at or
+  after its block.
+- **Leaving.** A member that sent `uye-cik`, was slashed, or has no bond is out of the set at the next snapshot, outside the change
+  limit. The limit still holds for joins and for leaves through score or inactivity. If many members leave at once, finality
+  stops until the set has enough members that vote; it does not go on with members that have nothing at stake.
+- **Time.** An identity that sends `uye-cik` in block h is a member up to h + 2E - 2 at the latest (the request right after a snapshot).
+  The bond is locked until h + 4E at the earliest, so evidence always has at least W = 2E blocks after the last height of membership.
+- **Slashing.** A `kanit` against an identity with a bond, locked or unbonding, is accepted whether or not the identity is in a set and
+  whatever chain its votes were for. It takes `bondSlashBps` of the bond once: `bondSlashRewardBps` of that goes to the miner of the
+  block (to the balance, not in `odeme`), the rest is burned. The rest of the bond unbonds normally, counted from the slash if the
+  bond was locked. In the block in which a bond returns, evidence comes first. One block later it is too late by design: such
+  evidence at most excludes the identity, under the membership condition that also holds without bonds.
+- **Grace.** For `bondGraceEpochs` epochs after `bondHeight` scores alone decide the sets. At the first snapshot after that with at
+  least `finalityMinMembers` bonded candidates the bond becomes necessary; with fewer, the grace goes on epoch by epoch, up to
+  `bondGraceMax` epochs after `bondHeight`. Then it ends in any case, and a set that is too small finalizes nothing until enough members
+  have bonded. The grace never comes back.
+- **Supply.** Supply = balances + locked name deposits + bonds (locked and unbonding).
+- **What a bond does not cover.** After its bond is back an identity can still sign votes for the old heights at which it was a
+  member. A node that has seen a final block never follows a chain without it; a node that is new or was offline for longer than W
+  needs a recent block from a source it trusts, as without bonds.
+- **One identity on two networks.** Votes name the chain root, so honest votes on two networks are evidence on neither. This needs
+  different network names: two networks with the same name, or two unnamed ones, have the same root.
 
 ## Probe work kinds
 
@@ -65,7 +108,7 @@ then every `kanit`, each in array order. The forms are exact (no other fields; e
 | `JJ baglama\nisim: {}\nadres: {}\nzaman: {}` | name-bridge binding text, signed by an external wallet (Ethereum, Solana) |
 | `JJ ag {}` | root hash input of a named network |
 | `kilit\|{}` | finality vote text, signed by a finality member |
-| `kilit2\|{}\|{}\|{}\|{}` | finality v2 vote text (target height, target hash, source height, source hash), signed by a member |
+| `kilit2\|{}\|{}\|{}\|{}\|{}` | finality v2 vote text (chain root, target height, target hash, source height, source hash), signed by a member |
 | `JJ RandomX tohum 0` | RandomX key of the first epoch |
 | `jj posta kutusu` | HMAC label that derives a mailbox key from the seed |
 | `jj-zarf` | HKDF label of the envelope key |
@@ -613,6 +656,19 @@ refused unless `finalityV2Height` >= 2, `finalityEpochBlocks` > `stateDepth`, `f
 | `finalityChangeBps` | 2500 | basis points of the set size | 0 to 10000 | `finalityV2Height` | delta = max(min, n/4): at most delta members join AND at most delta leave per epoch (up to 2 delta changes). |
 | `finalityChangeMin` | 1 | members | 0 to 1000 | `finalityV2Height` | delta is at least one, so small sets can still change. |
 | `finalityMinMembers` | 3 | members | 1 to 1000 | `finalityV2Height` | A smaller set counts as empty (no supermajority). |
-| `finalityActivityPerBlock` | 16 | records per block | 0 to 1000 | `finalityV2Height` | Activity votes of candidates per block: about 5.6 KB, far more slots than candidates need. |
+| `finalityActivityPerBlock` | 16 | records per block | 0 to 1000 | `finalityV2Height` | Activity votes of candidates per block: about 7.5 KB, far more slots than candidates need. |
+
+Bonded membership (rules key `bondHeight`; see "Bonded membership" above). When the key is set, the rules are refused unless
+`finalityV2Height` <= `bondHeight` and, from `bondHeight` on, `bondUnbondBlocks` >= 4 x `finalityEpochBlocks` and
+`bondGraceEpochs` <= `bondGraceMax` at every height.
+
+| Name | Default | Unit | Range | Active from | Why this default |
+|---|---|---|---|---|---|
+| `bondAmount` | 1000000000 | units (10 JJ) | 1 to 100000000000000 | `bondHeight` | A test-network amount: enough to lose, small enough for every tester. The running chain sets no `bondHeight`. A bond keeps the amount it was locked with when the parameter changes. |
+| `bondUnbondBlocks` | 2880 | blocks | 8 to 100000000 (at least 4E with the key) | `bondHeight` | 4E: membership lasts up to 2E - 2 blocks after `uye-cik`, then W = 2E remains for evidence. Fixed for a bond when its unbonding starts. |
+| `bondSlashBps` | 5000 | basis points of the bond | 1 to 10000 | `bondHeight` | Half: a double vote by mistake (a restored backup) hurts but does not ruin, and it still deters. |
+| `bondSlashRewardBps` | 500 | basis points of the slashed part | 0 to 5000 | `bondHeight` | 5%: a reason to include evidence. At most half, so a member that mines the evidence against itself still loses. |
+| `bondGraceEpochs` | 2 | epochs | 0 to 1000 | `bondHeight` | Time to bond before the bond is required. |
+| `bondGraceMax` | 8 | epochs | 0 to 1000 | `bondHeight` | A hard end: with too few bonds finality stops instead of resting on scores for ever. |
 
 Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.

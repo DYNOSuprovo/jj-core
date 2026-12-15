@@ -13,7 +13,12 @@
 //   loss, long partitions with recovery on both sides, and a liveness smoke test. `sim_sweep_large` is #[ignore]: run manually
 //   with `cargo test --release --test finality_sim -- --ignored --nocapture`.
 //
+// - Bonded membership (bondHeight): the same simulator with bonds per block (`Setup::bonds`), entries, exits, slashing, and the
+//   invariant that after the grace nobody counts without a bond and every bond outlasts membership by W = 2E; and a deterministic
+//   mass exit (`mass_exit_*`) that breaks with delta-limited leaves and holds with the rule.
+//
 // Run: cargo test --release --test finality_sim -- --nocapture
+use jj_core::bond::{BondRules, BondView, Bonds};
 use jj_core::chain::sha;
 use jj_core::finality::*;
 use jj_core::wallet::{account_from_seed, Account};
@@ -63,7 +68,7 @@ impl World {
         for n in names { self.block(n, &p, members); p = n.to_string(); }
     }
     fn cp(&self, name: &str) -> Checkpoint { self.tree.checkpoint(&sha(name)).expect(name) }
-    fn link(&self, s: &str, t: &str) -> Link { Link::new(self.cp(s), self.cp(t)) }
+    fn link(&self, s: &str, t: &str) -> Link { Link::new("0", self.cp(s), self.cp(t)) }
     /// `who` sign (s -> t); the votes go to the pool and, as `oy` records, into block `carrier`
     fn vote(&mut self, carrier: &str, who: &[&Account], s: &str, t: &str) {
         let l = self.link(s, t);
@@ -96,7 +101,7 @@ impl World {
     fn state_at(&self, hash: &str, r: &Rules) -> BranchState {
         if let Some(s) = self.memo_state.borrow().get(&(Self::key(r), hash.to_string())) { return s.clone(); }
         let st = match self.tree.parent(hash) {
-            None => BranchState::start(self.tree.checkpoint(hash).unwrap()),
+            None => BranchState::start("0", self.tree.checkpoint(hash).unwrap()),
             Some(p) => {
                 let before = self.state_at(p, r);
                 let c = self.tree.checkpoint(hash).unwrap();
@@ -294,7 +299,7 @@ fn sarmal_2_holds_in_version_4() {
 
 /// The literal version-3 spec line: double vote = same target height AND different targets.
 fn narrow_slashable(a: &Link, b: &Link) -> bool {
-    (a.target.height == b.target.height && a.target != b.target) || surrounds(a, b) || surrounds(b, a)
+    a.root == b.root && (a.target.height == b.target.height && a.target != b.target) || surrounds(a, b) || surrounds(b, a)
 }
 
 /// X signs (1 -> 2) on branch 1 and (0 -> 2) on branch 2: same target, other source. Shown under version 3 (where it was found):
@@ -690,7 +695,7 @@ fn final_snapshot_rule_lets_a_lagging_branch_keep_an_old_set() {
         let mut path = vec![sha(tip)];
         while let Some(x) = w.tree.parent(path.last().unwrap()) { path.push(x.to_string()); }
         path.reverse();
-        let mut out = vec![BranchState::start(w.cp("0"))];
+        let mut out = vec![BranchState::start("0", w.cp("0"))];
         for x in &path[1..] {
             let c = w.tree.checkpoint(x).unwrap();
             let next = out.last().unwrap().extend(&w.tree, &c, w.recs.get(x).map(|v| v.as_slice()).unwrap_or(&[]), &[], sets, r).unwrap();
@@ -804,6 +809,21 @@ mod sim {
     #[derive(Clone, Debug)]
     pub struct Partition { pub start: i64, pub end: i64, pub side_a: Vec<bool> }
 
+    /// Bonded membership in a run: everyone in `start` bonds in block 1 (bondHeight 1)
+    #[derive(Clone, Debug)]
+    pub struct BondSetup {
+        pub rules: BondRules,
+        /// nodes without a bond at first
+        pub unbonded: Vec<usize>,
+        /// (height, node, join): the `uye-ol` / `uye-cik` in the block at that height, on every branch
+        pub ops: Vec<(i64, usize, bool)>,
+        /// probability per block that an honest node, and that a Byzantine node, leaves or (without a bond) tries to bond
+        pub churn: f64,
+    }
+    pub fn bonds(e: i64) -> BondSetup {
+        BondSetup { rules: BondRules { height: 1, amount: 1000, unbond_blocks: 4 * e, slash_bps: 5000, reward_bps: 500, grace_epochs: 1, grace_max: 3 }, unbonded: vec![], ops: vec![], churn: 0.0 }
+    }
+
     #[derive(Clone, Debug)]
     pub struct Setup {
         pub name: String,
@@ -830,12 +850,17 @@ mod sim {
         pub boundary_forks: bool,
         /// probability that a Byzantine member acts on a new block (equivocation, random links, surround attempts, withholding)
         pub byz_activity: f64,
+        /// bonded membership (None: the rules without bondHeight)
+        pub bonds: Option<BondSetup>,
+        /// every honest vote is followed by a vote of the same identity for ANOTHER network, same heights, other blocks; everyone
+        /// here sees those votes too and miners offer them as votes and as evidence
+        pub second_network: bool,
     }
     impl Setup {
         pub fn base(name: &str, seed: u64) -> Setup {
             Setup { name: name.into(), seed, honest: 6, spare: 0, byz: 1, rules: rules(10), ticks: 500, p_block: 0.3, max_delay: 3,
                 partitions: vec![], random_partitions: 0, max_partition: 0, crash: vec![], withholder: 0.0, churn: 0.0,
-                big_change: None, boundary_forks: false, byz_activity: 0.5 }
+                big_change: None, boundary_forks: false, byz_activity: 0.5, bonds: None, second_network: false }
         }
     }
     /// version 4 with E, L = 2E, K = 3, delta = max(1, n/4), at least 3 members
@@ -885,6 +910,12 @@ mod sim {
         pub slashable: usize,
         /// activity records included in blocks
         pub activity_records: usize,
+        /// broken bond invariants: counted without a bond, a bond returned within W of membership, an excluded identity in a set, a
+        /// conflict whose slashable votes no longer reach a bond
+        pub bond_breaks: Vec<String>,
+        /// slashed bonds and returned bonds over all branches, refused attempts of a slashed identity to bond, and the epoch sets
+        /// computed with the bond required
+        pub slashed: usize, pub returned: usize, pub refused: usize, pub bonded_sets: usize,
     }
 
     pub struct Sim {
@@ -903,6 +934,8 @@ mod sim {
         report_ht: Vec<(i64, i64)>,
         big_done: bool,
         activity_records: usize,
+        /// per block, with bonds: the bonds of its state and the epoch sets of its branch, as the chain keeps them
+        bonds: Vec<Bonds>, esets: Vec<EpochSets>, bond_breaks: Vec<String>, slashed: usize, returned: usize, refused: usize,
     }
 
     impl Sim {
@@ -928,12 +961,13 @@ mod sim {
             let mut sim = Sim { r: s.rules, rng, accts, addrs, byz, tree: MapTree::new(), blocks: vec![], by_hash: HashMap::new(), states: vec![],
                 set_memo: RefCell::new(HashMap::new()), precond: RefCell::new((true, None)), delta_ok: RefCell::new(true),
                 votes: vec![], by_voter: HashMap::new(), evidence: vec![], queue: BTreeMap::new(), seq: 0,
-                nodes: (0..total_nodes).map(|_| Node::default()).collect(), parts, withholder_node, now: 0, report_ft: vec![], report_ht: vec![], big_done: false, activity_records: 0, s };
+                nodes: (0..total_nodes).map(|_| Node::default()).collect(), parts, withholder_node, now: 0, report_ft: vec![], report_ht: vec![], big_done: false, activity_records: 0, bonds: vec![Bonds::default()], esets: vec![], bond_breaks: vec![], slashed: 0, returned: 0, refused: 0, s };
             let h0 = sha(&format!("sim-start-{}", sim.s.seed));
             sim.tree.add(&h0, None, 0);
             sim.by_hash.insert(h0.clone(), 0);
+            sim.esets.push(EpochSets::start(0, wanted.clone()));
             sim.blocks.push(Blk { hash: h0.clone(), parent: None, height: 0, wanted });
-            sim.states.push(BranchState::start(Checkpoint::new(0, &h0)));
+            sim.states.push(BranchState::start("0", Checkpoint::new(0, &h0)));
             for i in 0..total_nodes { sim.learn_block(i, 0); }
             sim
         }
@@ -947,7 +981,7 @@ mod sim {
         fn set_for(&self, b: usize) -> MemberSet {
             if let Some(m) = self.set_memo.borrow().get(&b) { return m.clone(); }
             let h = self.blocks[b].height;
-            let m = if h == 0 { self.blocks[0].wanted.clone() } else {
+            let m = if h == 0 { self.blocks[0].wanted.clone() } else if self.s.bonds.is_some() { self.esets[b].get(&self.cp(b), &self.r) } else {
                 let e = h / self.r.epoch_blocks + 1;
                 let prev_h = snapshot_height(e - 1, self.r.epoch_blocks, 0);
                 let prev = self.by_hash[self.tree.ancestor_at(&self.blocks[b].hash, prev_h).unwrap()];
@@ -967,6 +1001,60 @@ mod sim {
             }
             self.set_memo.borrow_mut().insert(b, m.clone());
             m
+        }
+        /// is `a` a candidate in the state of block `b` (score, and a bond once the grace is over)
+        fn is_candidate(&self, b: usize, a: &str) -> bool {
+            self.blocks[b].wanted.contains(a) && (self.s.bonds.is_none() || self.esets[b].bonded_from.is_none() || self.bonds[b].is_locked(a))
+        }
+        /// the bonds after the `uye-ol` / `uye-cik` of a block at `height` on `parent`
+        fn bond_txs(&mut self, parent: usize, height: i64) -> Bonds {
+            let mut b = self.bonds[parent].clone();
+            let set = match &self.s.bonds { Some(x) => x.clone(), None => return b };
+            let n = self.n_honest() + self.s.byz;
+            let mut ops: Vec<(usize, bool)> = set.ops.iter().filter(|o| o.0 == height).map(|o| (o.1, o.2)).collect();
+            if height == set.rules.height { ops.extend((0..n).filter(|i| !set.unbonded.contains(i)).map(|i| (i, true))); }
+            if set.churn > 0.0 {
+                if self.rng.chance(set.churn) {
+                    let i = self.rng.below(self.n_honest());
+                    let honest_locked = (0..self.n_honest()).filter(|i| b.is_locked(&self.addrs[*i])).count();
+                    if !b.holds(&self.addrs[i]) { ops.push((i, true)); } else if honest_locked > 2 * self.s.byz + 3 { ops.push((i, false)); }
+                }
+                if self.s.byz > 0 && self.rng.chance(set.churn) { let i = self.n_honest() + self.rng.below(self.s.byz); ops.push((i, !b.holds(&self.addrs[i]))); }
+            }
+            for (i, join) in ops {
+                let a = self.addrs[i].clone();
+                if !join { let _ = b.unbond(&a, height, &set.rules); }
+                else if self.states[parent].excluded().contains(&a) { self.refused += 1; }              // `bond-excluded`
+                else { let _ = b.bond(&a, set.rules.amount, height); }
+            }
+            b
+        }
+        /// after the records of block `idx` went in: the epoch sets, the slashing, the returns; then the invariants
+        fn bond_end(&mut self, parent: usize, idx: usize, txs: Bonds, ev: &[Evidence]) {
+            let set = match &self.s.bonds { Some(x) => x.clone(), None => { self.bonds.push(txs); let e = self.esets[parent].clone(); self.esets.push(e); return; } };
+            let h = self.blocks[idx].height;
+            let view = BondView { rules: set.rules, before: &self.bonds[parent], after: &txs };
+            let sets = self.esets[parent].after_block_with(h, &self.blocks[idx].wanted, &self.states[idx], &self.r, Some(&view)).unwrap_or_else(|| self.esets[parent].clone());
+            let mut b = txs;
+            for e in ev { if b.slash(e.voter(), h, &set.rules).is_some() { self.slashed += 1; } }
+            let back = b.release(h);
+            self.bonds.push(b);
+            self.esets.push(sets);
+            let e = self.r.epoch_blocks;
+            let strict = |k: i64| self.esets[idx].bonded_from.map_or(false, |s| epoch_of(k, e) > s / e);
+            let mut breaks = Vec::new();
+            if strict(h) { for a in &self.epoch_set_at(idx, h).0 {
+                if !self.bonds[idx].holds(a) { breaks.push(format!("seed {}: {} counted at {} without a bond", self.s.seed, self.short(a), h)); }
+            } }
+            for (a, _) in &back { for k in (h - 2 * e + 1).max(0)..=h {
+                if strict(k) && self.epoch_set_at(idx, k).contains(a) { breaks.push(format!("seed {}: the bond of {} is back at {}, a member at {}", self.s.seed, self.short(a), h, k)); }
+            } }
+            if h % e == 0 && self.esets[idx].bonded_from.is_some() {
+                let s = self.set_for(idx);
+                for a in &s.0 { if self.states[idx].excluded().contains(a) { breaks.push(format!("seed {}: excluded {} in the set of snapshot {}", self.s.seed, self.short(a), h)); } }
+            }
+            self.returned += back.len();
+            self.bond_breaks.extend(breaks);
         }
         fn epoch_set_at(&self, tip: usize, height: i64) -> MemberSet {
             let h = snapshot_height(epoch_of(height, self.r.epoch_blocks), self.r.epoch_blocks, 0);
@@ -1045,11 +1133,17 @@ mod sim {
             let (tip, j) = match self.choose(i) { Some(x) => x, None => return };
             let th = self.blocks[tip].height;
             // members vote; so do candidates that are not members yet (their records count as activity only)
-            if !self.epoch_set_at(tip, th).contains(&self.addrs[i]) && !self.blocks[tip].wanted.contains(&self.addrs[i]) { return; }
-            if let Some(link) = honest_vote(&self.nodes[i].own, &self.cp(tip), &j) {
+            if !self.epoch_set_at(tip, th).contains(&self.addrs[i]) && !self.is_candidate(tip, &self.addrs[i]) { return; }
+            if let Some(link) = honest_vote("0", &self.nodes[i].own, &self.cp(tip), &j) {
                 self.nodes[i].own.push(link.clone());
                 self.nodes[i].last_target = th;
+                let (s, t) = (link.source.clone(), link.target.clone());
                 self.cast(i, link, None);
+                if self.s.second_network {
+                    let root = sha("JJ ag other");
+                    self.cast(i, Link::new(&root, s.clone(), Checkpoint::new(t.height, &sha(&format!("other-{}", t.hash)))), None);
+                    self.cast(i, Link::new(&root, s, t), None);             // even the very same blocks
+                }
             }
         }
         fn byz_act(&mut self, i: usize) {
@@ -1062,7 +1156,7 @@ mod sim {
                     let near: Vec<usize> = leaves.iter().copied().filter(|l| self.blocks[*l].height + 2 >= top).take(3).collect();
                     for l in near {
                         let j = self.states[l].highest_justified();
-                        if j.height < self.blocks[l].height { let c = self.cp(l); self.cast(i, Link::new(j, c), None); }
+                        if j.height < self.blocks[l].height { let c = self.cp(l); self.cast(i, Link::new("0", j, c), None); }
                     }
                 }
                 1 => {
@@ -1074,7 +1168,7 @@ mod sim {
                         let sh = self.rng.range(0, th - 1);
                         let s = self.by_hash[self.tree.ancestor_at(&self.blocks[t].hash, sh).unwrap()];
                         let (sc, tc) = (self.cp(s), self.cp(t));
-                        self.cast(i, Link::new(sc, tc), None);
+                        self.cast(i, Link::new("0", sc, tc), None);
                     }
                 }
                 2 => {
@@ -1082,7 +1176,7 @@ mod sim {
                     if let Some((tip, _)) = self.choose(i) {
                         let js = self.states[tip].justified();
                         let s = js[self.rng.below(js.len().min(3))].clone();
-                        if s.height < self.blocks[tip].height { let c = self.cp(tip); self.cast(i, Link::new(s, c), None); }
+                        if s.height < self.blocks[tip].height { let c = self.cp(tip); self.cast(i, Link::new("0", s, c), None); }
                     }
                 }
                 3 => {
@@ -1091,13 +1185,13 @@ mod sim {
                         if j.height < self.blocks[tip].height {
                             let later = if self.rng.chance(0.5) { -1 } else { self.now + self.rng.range(5, 5 * self.r.epoch_blocks) };
                             let c = self.cp(tip);
-                            self.cast(i, Link::new(j, c), Some(later));
+                            self.cast(i, Link::new("0", j, c), Some(later));
                         }
                     }
                 }
                 _ => {
                     if let Some((tip, j)) = self.choose(i) {
-                        if j.height < self.blocks[tip].height { let c = self.cp(tip); self.cast(i, Link::new(j, c), None); }
+                        if j.height < self.blocks[tip].height { let c = self.cp(tip); self.cast(i, Link::new("0", j, c), None); }
                     }
                 }
             }
@@ -1124,9 +1218,20 @@ mod sim {
                 }
             }
             let known = &self.nodes[miner].known_votes;
-            let ev: Vec<Evidence> = self.evidence.iter().filter(|(a, b)| known.contains(a) && known.contains(b))
+            // a hostile miner also offers pairs of votes across the two networks, and pairs of the other network
+            let mut ev: Vec<Evidence> = Vec::new();
+            if self.s.second_network {
+                for a in self.by_voter.values() {
+                    let l: Vec<&Vote> = a.iter().rev().take(6).map(|v| &self.votes[*v]).collect();
+                    for (x, y) in l.iter().flat_map(|x| l.iter().map(move |y| (*x, *y))) {
+                        if x.link.target.height == y.link.target.height && x.link != y.link { ev.push(Evidence { first: x.clone(), second: y.clone() }); }
+                    }
+                }
+            }
+            let own: Vec<Evidence> = self.evidence.iter().filter(|(a, b)| known.contains(a) && known.contains(b))
                 .filter(|(a, _)| !pst.excluded().contains(&self.votes[*a].voter)).take(4)
                 .map(|(a, b)| Evidence { first: self.votes[*a].clone(), second: self.votes[*b].clone() }).collect();
+            ev.extend(own);
             // the state wants: the parent's, with churn
             let mut wanted = self.blocks[parent].wanted.clone();
             let honest_wanted: Vec<String> = (0..self.n_honest()).map(|k| self.addrs[k].clone()).filter(|a| wanted.contains(a)).collect();
@@ -1145,18 +1250,20 @@ mod sim {
             let hash = sha(&format!("sim-{}-{}", self.s.seed, idx));
             self.tree.add(&hash, Some(&self.blocks[parent].hash), height);
             self.by_hash.insert(hash.clone(), idx);
+            let txs = self.bond_txs(parent, height);
             self.blocks.push(Blk { hash: hash.clone(), parent: Some(parent), height, wanted });
-            let (st, act) = {
+            let (st, act, ein) = {
                 let sets = |c: &Checkpoint| self.set_for(self.by_hash[&c.hash]);
-                let pw = &self.blocks[parent].wanted;
-                let candidate = |a: &str| pw.contains(a);
-                let (st, vin, _) = self.states[parent].extend_filtered_with(&self.tree, &Checkpoint::new(height, &hash), &cand, &ev, &sets, &self.r, &candidate).expect("child");
+                let candidate = |a: &str| self.is_candidate(parent, a);
+                let bonded = |a: &str| self.bonds[parent].holds(a);
+                let (st, vin, ein) = self.states[parent].extend_bonded(&self.tree, &Checkpoint::new(height, &hash), &cand, &ev, &sets, &self.r, &candidate, &bonded, false).expect("child");
                 // records that did not enter the tally are activity records
                 let act = vin.iter().filter(|v| !st.tally().get(&v.link).map_or(false, |x| x.contains(&v.voter))).count();
-                (st, act)
+                (st, act, ein)
             };
             self.activity_records += act;
             self.states.push(st);
+            self.bond_end(parent, idx, txs, &ein);
             self.learn_block(miner, idx);
             self.send(miner, Kind::Block(idx));
             idx
@@ -1250,6 +1357,15 @@ mod sim {
                 // (b) a RECOVERY finalization decided after the fork on either branch
                 if self.states[*da].recovery_after(f) || self.states[*db].recovery_after(f) { rep.by_recovery += 1; continue; }
                 // (a) more than 1/3 of a common epoch set (snapshot at or below the fork) slashable
+                // with bonds: on both branches those votes still reach a bond, or have already
+                if self.s.bonds.is_some() { for (d, x) in [(*da, b), (*db, a)] {
+                    let pairs: BTreeSet<&String> = self.evidence.iter().filter(|(p, q)| [p, q].iter().any(|v| self.votes[**v].link.target.height > f)).map(|(p, _)| &self.votes[*p].voter).collect();
+                    let m = self.epoch_set_at(d, f);
+                    let reach = m.0.iter().filter(|y| pairs.contains(y) && (self.bonds[d].holds(y) || self.states[d].excluded().contains(*y))).count();
+                    if self.esets[d].bonded_from.map_or(false, |s| epoch_of(f, self.r.epoch_blocks) > s / self.r.epoch_blocks) && reach * 3 <= m.len() {
+                        rep.bond_breaks.push(format!("seed {}: conflict with {} (fork {}): only {} of {} can be slashed", self.s.seed, x.height, f, reach, m.len()));
+                    }
+                } }
                 let common = (0..=epoch_of(f, self.r.epoch_blocks) + 1).filter(|e| snapshot_height(*e, self.r.epoch_blocks, 0) <= f).any(|e| {
                     let m = self.set_for(self.by_hash[self.tree.ancestor_at(&a.hash, snapshot_height(e, self.r.epoch_blocks, 0)).unwrap()]);
                     3 * m.0.iter().filter(|x| slashers.contains(*x)).count() > m.len()
@@ -1285,12 +1401,20 @@ mod sim {
             rep.delta_ok = *self.delta_ok.borrow();
             rep.slashable = slashers.len();
             rep.activity_records = self.activity_records;
+            rep.bond_breaks.extend(self.bond_breaks.iter().cloned());
+            (rep.slashed, rep.returned, rep.refused) = (self.slashed, self.returned, self.refused);
+            rep.bonded_sets = (0..self.esets.len()).filter(|b| self.blocks[*b].height % self.r.epoch_blocks == 0 && self.esets[*b].bonded_from.is_some()).count();
             rep
         }
         /// members of the epoch set at the top of the heaviest chain
         pub fn top_set(&self) -> MemberSet {
             let top = (0..self.blocks.len()).max_by_key(|b| self.blocks[*b].height).unwrap();
             self.epoch_set_at(top, self.blocks[top].height)
+        }
+        /// is node `i` in the set counted at `height` on the heaviest chain
+        pub fn member_at(&self, i: usize, height: i64) -> bool {
+            let top = (0..self.blocks.len()).max_by_key(|b| self.blocks[*b].height).unwrap();
+            self.epoch_set_at(self.by_hash[self.tree.ancestor_at(&self.blocks[top].hash, height).unwrap()], height).contains(&self.addrs[i])
         }
         pub fn addr(&self, i: usize) -> String { self.addrs[i].clone() }
     }
@@ -1325,6 +1449,19 @@ mod sim {
         s.byz_activity = 0.3 + 0.5 * (g.below(3) as f64) / 2.0;
         s
     }
+    /// `random_setup` with bonds: everyone bonds at first, then honest and Byzantine nodes leave and bond again at random
+    pub fn bonded_setup(seed: u64) -> Setup {
+        let mut s = random_setup(seed);
+        let mut g = Rng::new(seed.wrapping_mul(104_729));
+        let e = s.rules.epoch_blocks;
+        s.name = "bonded".into();
+        s.ticks = 900;                                         // 4E blocks of unbonding have to fit
+        let mut b = bonds(e);
+        b.churn = [0.02, 0.05][g.below(2)];
+        b.rules.grace_epochs = g.below(3) as i64;
+        s.bonds = Some(b);
+        s
+    }
     pub fn summary(r: &Report) -> String {
         format!("blocks {}, top {}, final kilit {} (any {}), conflicts {} (recovery {}, slashing {}), violations {}, escape breaks {}, recovery {}, escape {}, precondition {}, detected {}, slashable {}, activity {}",
             r.blocks, r.top, r.final_kilit, r.final_any, r.conflicts, r.by_recovery, r.by_slashing, r.violations.len(), r.escape_breaks.len(), r.recovery, r.escape, r.precondition, r.detected, r.slashable, r.activity_records)
@@ -1338,6 +1475,9 @@ fn check_safe(name: &str, r: &sim::Report) {
     if let Some(n) = &r.precondition_note { println!("  precondition broken: {}", n); }
     for v in &r.violations { println!("DESIGN FAILURE\n{}", v); }
     for v in &r.escape_breaks { println!("INVARIANT BROKEN: {}", v); }
+    if r.bonded_sets > 0 { println!("  bonds: {} sets with bonds required, {} slashed, {} returned, {} refused re-entries", r.bonded_sets, r.slashed, r.returned, r.refused); }
+    for v in r.bond_breaks.iter().take(10) { println!("BOND INVARIANT BROKEN: {}", v); }
+    assert!(r.bond_breaks.is_empty(), "{}: a bond invariant is broken", name);
     assert!(r.violations.is_empty(), "{}: conflicting finals that meet neither condition of the claim (see the trace above)", name);
     assert!(r.escape_breaks.is_empty(), "{}: a non-RECOVERY final rests on a span-escape link", name);
 }
@@ -1369,6 +1509,181 @@ fn sim_sweep_large() {
         conflicts += r.conflicts;
     }
     println!("sweep: {} of 300 runs met the precondition, {} conflicting pairs in total (each explained by RECOVERY or by more than 1/3 slashable)", pre, conflicts);
+}
+
+/// The fixed seeds with bonds (see `sim::bonded_setup`): the same claim, and the bond invariants of `Sim::bond_end` at every block.
+#[test]
+fn sim_bonded_fixed_seeds() {
+    let (mut sets, mut slashed, mut returned, mut refused) = (0, 0, 0, 0);
+    for seed in 1..=12u64 {
+        let r = sim::run(sim::bonded_setup(seed));
+        check_safe(&format!("bonded seed {}", seed), &r);
+        if r.precondition && !r.recovery { assert_eq!(r.conflicts, 0, "seed {}: no conflicting finals at all", seed); }
+        assert_eq!(r.conflicts, r.by_recovery + r.by_slashing);
+        sets += r.bonded_sets; slashed += r.slashed; returned += r.returned; refused += r.refused;
+    }
+    assert!(sets > 50 && slashed > 0 && returned > 0 && refused > 0, "entries, exits, slashing and refused re-entries all happened");
+}
+
+#[test]
+#[ignore]
+fn sim_bonded_sweep_large() {
+    let (mut conflicts, mut slashed, mut returned) = (0, 0, 0);
+    for seed in 1..=300u64 {
+        let r = sim::run(sim::bonded_setup(seed));
+        check_safe(&format!("bonded seed {}", seed), &r);
+        conflicts += r.conflicts; slashed += r.slashed; returned += r.returned;
+    }
+    println!("bonded sweep: {} conflicting pairs (each explained), {} slashed, {} returned", conflicts, slashed, returned);
+}
+
+#[test]
+fn sim_one_identity_on_two_networks() {
+    // all honest nodes also vote on another network at the same heights: nobody is slashable or slashed here, and finality goes on
+    let mut s = sim::Setup::base("two networks", 110);
+    s.byz = 0;
+    s.ticks = 400;
+    s.second_network = true;
+    s.bonds = Some(sim::bonds(10));
+    let r = sim::run(s);
+    check_safe("two networks", &r);
+    assert_eq!((r.slashed, r.conflicts), (0, 0));
+    assert!(r.final_kilit + 3 * 10 >= r.top && r.top > 80);
+}
+
+#[test]
+fn sim_bonded_mass_exit() {
+    // 6 honest, 1 Byzantine, E = 10. Everyone sends uye-cik in block 61, right after snapshot 60: members up to 79, bonds back at 101.
+    // Finality stops and nothing conflicting is final; they bond again in block 120 and finality returns.
+    let mut s = sim::Setup::base("mass exit", 107);
+    s.ticks = 1100;
+    let mut b = sim::bonds(10);
+    for i in 0..7 { b.ops.push((61, i, false)); b.ops.push((120, i, true)); }
+    s.bonds = Some(b);
+    let (sim, r) = sim::run_sim(s);
+    check_safe("mass exit", &r);
+    assert!(r.returned >= 6 && r.conflicts == r.by_slashing + r.by_recovery);
+    // the final height by the top height: stopped from 80 on, back at the end
+    let final_when = |h: i64| { let t = r.height_over_time.iter().find(|(_, y)| *y >= h).unwrap().0; r.finality_over_time.iter().find(|(x, _)| *x >= t).unwrap().1 };
+    println!("final at height 79: {}, 120: {}, end: {} of {}", final_when(79), final_when(120), r.final_any, r.top);
+    assert!(final_when(120) <= 81, "liveness drops: no finality without bonded members");
+    assert!(r.final_any + 3 * 10 >= r.top && r.recovery, "back after new bonds, through RECOVERY");
+    assert!(sim.top_set().len() >= 6);
+}
+
+#[test]
+fn sim_bonded_exit_right_after_a_snapshot() {
+    // the latest membership a request allows: block 61 after snapshot 60, member up to 79, bond back at 101 >= 79 + 2E. And the
+    // earliest: block 60 itself, out from 70 on. Finality goes on with the other five.
+    let mut s = sim::Setup::base("exit after a snapshot", 108);
+    s.honest = 7;
+    s.ticks = 700;
+    let mut b = sim::bonds(10);
+    b.ops = vec![(61, 0, false), (60, 1, false)];
+    s.bonds = Some(b);
+    let (sim, r) = sim::run_sim(s);
+    check_safe("exit after a snapshot", &r);
+    let top = sim.top_set();
+    assert!(!top.contains(&sim.addr(0)) && !top.contains(&sim.addr(1)) && r.returned >= 2);
+    assert!(sim.member_at(0, 79) && !sim.member_at(0, 80) && sim.member_at(1, 69) && !sim.member_at(1, 70));
+    assert!(r.final_any + 3 * 10 >= r.top && r.conflicts == 0);
+}
+
+#[test]
+fn sim_bonded_slashed_member_never_returns() {
+    // a very active Byzantine member, and a spare that bonds late: the Byzantine one is slashed, tries to bond again and never gets in
+    let mut s = sim::Setup::base("slashed", 109);
+    s.spare = 1;
+    s.byz_activity = 0.9;
+    s.ticks = 900;
+    let mut b = sim::bonds(10);
+    b.unbonded = vec![6];
+    b.ops = (50..250).step_by(5).map(|h| (h, 7, true)).chain([(40, 6, true)]).collect();
+    s.bonds = Some(b);
+    s.churn = 0.1;                                              // gives the spare its score
+    let (sim, r) = sim::run_sim(s);
+    check_safe("slashed", &r);
+    assert!(r.slashed > 0 && r.returned > 0 && r.refused > 5 && !sim.top_set().contains(&sim.addr(7)));
+    assert!(r.final_any + 3 * 10 >= r.top);
+}
+
+// ---------------------------------------------------------------- a mass exit, deterministic
+
+/// A chain as `Chain` keeps it (`ChainFinality` and `Bonds` per block). `rule` off: leaves of unbonded members are delta-limited.
+#[derive(Clone)]
+struct BondChain { f: ChainFinality, bonds: Bonds, rule: bool, score: MemberSet }
+impl BondChain {
+    fn bond_rules() -> BondRules { BondRules { height: 1, amount: 1000, unbond_blocks: 32, slash_bps: 5000, reward_bps: 500, grace_epochs: 0, grace_max: 0 } }
+    /// the next block, in which every voter votes (parent's parent -> parent) and `leave` sends uye-cik; `evidence` as the miner has it
+    fn step(&self, tree: &mut MapTree, name: &str, voters: &[Account], leave: &[&Account], evidence: &[Evidence], r: &Rules) -> Result<BondChain, &'static str> {
+        let br = Self::bond_rules();
+        let tip = self.f.branch.tip.clone();
+        let block = Checkpoint::new(tip.height + 1, &sha(name));
+        let votes: Vec<Vote> = tree.parent(&tip.hash).map(|p| Link::new("0", Checkpoint::new(tip.height - 1, p), tip.clone())).into_iter()
+            .flat_map(|l| voters.iter().map(move |a| Vote { voter: a.address.clone(), sig: a.sign_(l.text().as_bytes()), link: l.clone() })).collect();
+        if tree.height(&block.hash).is_none() { tree.add(&block.hash, Some(&tip.hash), block.height); }
+        let mut after = self.bonds.clone();
+        if block.height == 1 { for a in &self.score.0 { after.bond(a, br.amount, 1).unwrap(); } }
+        for a in leave { after.unbond(&a.address, block.height, &br).unwrap(); }
+        let holds = |a: &str| self.bonds.holds(a);
+        let (votes, _) = self.f.select(tree, &votes, &[], r, &MemberSet::default(), &holds);
+        let view = BondView { rules: br, before: &self.bonds, after: &after };
+        let cands = if self.rule { self.score.clone() } else { MemberSet(self.score.0.intersection(&after.locked()).cloned().collect()) };
+        let f = self.f.extend_with_bonds(tree, &block, &votes, evidence, r, &MemberSet::default(), &cands, self.rule.then_some(&view))?;
+        for e in evidence { after.slash(e.voter(), block.height, &br); }
+        after.release(block.height);
+        Ok(BondChain { f, bonds: after, rule: self.rule, score: self.score.clone() })
+    }
+}
+
+/// 12 bonded members, E = 8, delta = 3; all send uye-cik in block 25 (right after snapshot 24). Their bonds return in block 57. The same
+/// keys then finalize two branches. With delta-limited leaves six of them still are the set in epoch 7, without a bond: conflicting
+/// finals for free. With the rule the set is empty from epoch 5 on. While they still are members (fork at 34) they can do it,
+/// but every one of them is slashable on both branches.
+#[test]
+fn mass_exit_conflicting_finals_always_cost_bonds() {
+    let m = group(160, 12);
+    let r = Rules { inactivity_blocks: BIG, ..v4(8) };
+    let all = set_of(&m.iter().collect::<Vec<_>>());
+    let run = |rule: bool, fork: i64| {
+        let mut tree = MapTree::new();
+        tree.add(&sha("0"), None, 0);
+        let mut c = BondChain { f: ChainFinality::start("0", Checkpoint::new(0, &sha("0")), all.clone()), bonds: Bonds::default(), rule, score: all.clone() };
+        let leave: Vec<&Account> = m.iter().collect();
+        for h in 1..=fork { c = c.step(&mut tree, &h.to_string(), &m, if h == 25 { &leave } else { &[] }, &[], &r).unwrap(); }
+        let (mut a, mut b) = (c.clone(), c);
+        for i in 0..5 { a = a.step(&mut tree, &format!("a{}", i), &m, &[], &[], &r).unwrap(); b = b.step(&mut tree, &format!("b{}", i), &m, &[], &[], &r).unwrap(); }
+        let (x, y) = (a.f.branch.highest_final(), b.f.branch.highest_final());
+        let conflict = conflicting(&tree, &x, &y) && !a.f.branch.recovery_after(fork) && !b.f.branch.recovery_after(fork);
+        (conflict, a, b, tree)
+    };
+    let (conflict, a, b, _) = run(false, 58);
+    assert!(conflict && a.bonds.0.is_empty() && b.bonds.0.is_empty(), "without the rule: conflicting finals, nothing left to slash");
+    let (conflict, a, _, _) = run(true, 58);
+    assert!(!conflict && a.f.branch.highest_final().height < 41, "with the rule nobody is left to finalize");
+    // as members (blocks up to 39) they can, at the price of their bonds: the evidence enters both branches
+    let (conflict, a, b, mut tree) = run(true, 33);
+    assert!(conflict);
+    let on = |c: &BondChain, h: i64, t: &MapTree| Checkpoint::new(h, t.ancestor_at(&c.f.branch.tip.hash, h).unwrap());
+    let links = [&a, &b].map(|c| Link::new("0", on(c, 34, &tree), on(c, 35, &tree)));
+    let sign = |x: &Account, l: &Link| Vote { voter: x.address.clone(), sig: x.sign_(l.text().as_bytes()), link: l.clone() };
+    let ev: Vec<Evidence> = m.iter().map(|x| Evidence { first: sign(x, &links[0]), second: sign(x, &links[1]) }).collect();
+    for (c, name) in [(&a, "a"), (&b, "b")] {
+        let next = c.step(&mut tree, &format!("{}-evidence", name), &m, &[], &ev, &r).unwrap();
+        assert!(next.bonds.0.len() == 12 && next.bonds.0.values().all(|x| x.amount == 500 && x.until == Some(57)), "all slashed on {}", name);
+        // up to the block of the return, for someone who left the set long ago; one block later it is too late, by design
+        let mut c = c.clone();
+        while c.f.branch.tip.height < 55 { let n = format!("{}{}", name, c.f.branch.tip.height + 1); c = c.step(&mut tree, &n, &[], &[], &[], &r).unwrap(); }
+        let late = |c: &BondChain, tree: &MapTree| c.f.check_evidence(tree, &ev[0], &r, &|a| c.bonds.holds(a));
+        assert_eq!(late(&c, &tree), Ok(()));
+        c = c.step(&mut tree, &format!("{}-56", name), &[], &[], &[], &r).unwrap();
+        assert!(c.bonds.holds(&m[0].address) && late(&c, &tree).is_ok(), "block 57 can still carry it");
+        c = c.step(&mut tree, &format!("{}-57", name), &[], &[], &[], &r).unwrap();
+        assert!(c.bonds.0.is_empty(), "returned in block 57");
+        // these sources lie in epoch 4, which is still kept in epoch 7: the record is accepted but there is nothing to slash
+        let after = c.step(&mut tree, &format!("{}-58", name), &[], &[], &ev[..1], &r).expect("valid by the membership rule");
+        assert!(after.bonds.0.is_empty() && after.f.branch.excluded().contains(&m[0].address), "block 58: it only excludes");
+    }
 }
 
 /// The span rule off in the simulator, for information (the deterministic tests above show it breaking).

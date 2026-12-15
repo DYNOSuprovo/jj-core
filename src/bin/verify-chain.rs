@@ -43,6 +43,7 @@ fn main() {
         "isimler": d.names.iter().map(|(k, v)| (k.clone(), json!({ "sahip": v.owner, "bitis": v.expiry }))).collect::<BTreeMap<_, _>>(),
     });
     let mut output = output;
+    if z.config.bond_height.is_some() { output["bonds"] = d.bonds.0.iter().map(|(a, b)| (a.clone(), json!({ "amount": b.amount, "since": b.since, "until": b.until }))).collect::<BTreeMap<_, _>>().into_iter().collect(); }
     if rehearsal.is_some() { output["finalityV2"] = kilit2.unwrap_or(Value::Null); }
     std::fs::write(&a[3], serde_json::to_string(&output).unwrap()).expect("could not write output");
     println!("rust: {} blocks accepted, rejected {:?}, height {}, {} ms", accept, ret, z.height_[&z.tip], ms);

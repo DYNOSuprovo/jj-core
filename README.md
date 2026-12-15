@@ -61,6 +61,9 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   block, and `/confirmed?h=<height>` the lock mark of one block (`open`, `kilit` or `recovery`). On CONFLICTING FINALITY the
   node stops mining and signing and says so in its log and `/status`; the operator picks the chain to follow and restarts with
   `--finality-checkpoint <a block hash on it>`. `--finality-v2-height h` sets the key on a new test chain.
+- Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
+  `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
+  `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
 - `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule. From `finalityV2Height` on a node never switches
   below max(its highest final block, tip - `finalityEpochBlocks`): the other chain must contain that final block and share the
   block E below the tip, unless it contains that final block, has a higher final, and none of its finals above ours is

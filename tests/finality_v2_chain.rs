@@ -61,7 +61,7 @@ fn add_by(z: &mut Chain, parent: &str, records: Option<Vec<Value>>, who: &str) -
 }
 fn cp(z: &Chain, h: &str) -> Checkpoint { Checkpoint::new(z.height_[h], h) }
 fn vote(a: &Account, s: &Checkpoint, t: &Checkpoint) -> Vote {
-    let l = Link::new(s.clone(), t.clone());
+    let l = Link::new("0", s.clone(), t.clone());
     Vote { voter: a.address.clone(), sig: a.sign_(l.text().as_bytes()), link: l }
 }
 fn votes(who: &[&Account], s: &Checkpoint, t: &Checkpoint) -> Vec<Value> { who.iter().map(|a| vote_record(&vote(a, s, t))).collect() }
@@ -632,7 +632,7 @@ fn honest_round(z: &mut Chain, m: &[Account], own: &mut [Vec<Link>]) {
     if let Some(Ok((tip, j))) = z.vote_choice() {
         let t = cp(z, &tip);
         for (a, log) in m.iter().zip(own.iter_mut()) {
-            if let Some(l) = fin::honest_vote(log, &t, &j) {
+            if let Some(l) = fin::honest_vote(&z.root, log, &t, &j) {
                 log.push(l.clone());
                 let v = Vote { voter: a.address.clone(), sig: a.sign_(l.text().as_bytes()), link: l };
                 let _ = z.add_vote(v);

@@ -3,6 +3,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use crate::bond::{BondRules, BondView, Bonds};
 use crate::finality::{self as fin, BlockTree};
 use crate::randomx::{work_value, Light};
 use std::cell::RefCell;
@@ -69,6 +70,17 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     ("finalityActivityPerBlock", 16, 0, 1000),
     ("finalityInactivityBlocks", 1440, 2, 1_000_000),
     ("finalityMinMembers", 3, 1, 1000),
+    // Bonded membership (`bond` module; read only from bondHeight on). bondAmount: what `uye-ol` locks, in units, the same for
+    // everyone. bondUnbondBlocks: from `uye-cik` (or a slash) to the return; `check_params` requires at least 4E (membership lasts up
+    // to 2E - 2 blocks after the request, then W = 2E for evidence). bondSlashBps: the part of a bond a `kanit` takes;
+    // bondSlashRewardBps: the part of that for the miner (at most half: a member that mines its own evidence must still lose).
+    // bondGraceEpochs / bondGraceMax: epochs after bondHeight in which scores alone decide the sets, at least / at most.
+    ("bondAmount", 10 * UNIT, 1, 1_000_000 * UNIT),
+    ("bondUnbondBlocks", 2880, 8, 100_000_000),
+    ("bondSlashBps", 5000, 1, 10_000),
+    ("bondSlashRewardBps", 500, 0, 5000),
+    ("bondGraceEpochs", 2, 0, 1000),
+    ("bondGraceMax", 8, 0, 1000),
 ];
 const SAFE: f64 = 9_007_199_254_740_991.0;
 const SPKI: &str = "302a300506032b6570032100";
@@ -206,6 +218,9 @@ pub struct Config {
     /// finality version 4 (`finality` module) from this height on; the start block is the block at this height - 1. Not wired
     /// yet: only `check_params` reads it.
     pub finality_v2_height: Option<i64>,
+    /// bonded finality membership (`bond` module) from this height on: the tx kinds `uye-ol` and `uye-cik`, slashing by `kanit`, and
+    /// after a grace only bonded candidates in the epoch sets. Needs finalityV2Height at or below it.
+    pub bond_height: Option<i64>,
     /// parameter schedule (rules `params`: [{ height, values: { name: value } }]), sorted by height; see PARAMS
     pub params: Vec<(i64, Map<String, Value>)>,
     /// first problem found in the shape of `params` while loading (reported by `check_params`; such rules are refused)
@@ -278,6 +293,7 @@ impl Config {
             block_limit_height: height("blockLimitHeight"),
             strict_block_height: height("strictBlockHeight"),
             finality_v2_height: height("finalityV2Height"),
+            bond_height: height("bondHeight"),
             params: params_of(k).0,
             params_error: params_of(k).1,
         }
@@ -327,6 +343,15 @@ impl Config {
             for h in std::iter::once(0).chain(self.params.iter().map(|(h, _)| *h)) {
                 if self.param("finalitySpanEpochs", h) < 2 { return Err(format!("params: finalitySpanEpochs must be at least 2 (height {}): a normal link spans up to two epochs", h)); }
                 if self.param("finalityInactivityBlocks", h) < self.param("finalityEpochBlocks", h) { return Err(format!("params: finalityInactivityBlocks must be at least finalityEpochBlocks (height {})", h)); }
+            }
+        }
+        // bonds: the bond must outlast membership by W = 2E wherever it can start unbonding (see the `bond` module)
+        if let Some(b) = self.bond_height {
+            if !self.finality_v2_height.map(|f| f <= b).unwrap_or(false) { return Err(format!("bondHeight {} needs finalityV2Height at or below it", b)); }
+            for h in std::iter::once(b).chain(self.params.iter().map(|(h, _)| *h).filter(|h| *h > b)) {
+                let (u, e) = (self.param("bondUnbondBlocks", h), self.param("finalityEpochBlocks", h));
+                if u < 4 * e { return Err(format!("params: bondUnbondBlocks {} must be at least 4 times finalityEpochBlocks {} (height {})", u, e, h)); }
+                if self.param("bondGraceEpochs", h) > self.param("bondGraceMax", h) { return Err(format!("params: bondGraceEpochs must not be above bondGraceMax (height {})", h)); }
             }
         }
         // per-prober columns need a start value below THRESHOLD: before `scoreHeight` it is 0.7, and the probers that have not
@@ -395,6 +420,9 @@ pub struct State {
     /// name commitments by (sender, hash); only filled from config.name_commit_height on. Supply = sum of balances + sum of locked deposits.
     /// Keyed by sender too: the hash covers the sender, so another sender's copy of a hash can never be revealed and must not block the owner's commitment.
     pub commits: BTreeMap<(String, String), Commit>,
+    /// bonds of finality members, locked and unbonding; only filled from config.bond_height on.
+    /// Supply = sum of balances + locked name deposits + bonds.
+    pub bonds: Bonds,
     /// finality v2 data of this block's branch (`finality::ChainFinality`): Some from the start block (finalityV2Height - 1) on,
     /// None before it and whenever finalityV2Height is not set. Kept here so that it is cloned per block like the rest of the
     /// state, follows reorgs and is pruned with the state by `prune_tree`.
@@ -443,10 +471,12 @@ pub fn name_commit_on(d: &State, config: &Config) -> bool {
     config.name_commit_height.map(|b| d.height >= b).unwrap_or(false)
 }
 /// Under the commit-reveal rule `isim` may carry `tuz` and the `isim-niyet` kind exists; before it the field lists are unchanged.
-fn allowed_fields(kind: &str, commit_on: bool) -> Option<&'static [&'static str]> {
+/// `uye-ol` and `uye-cik` exist from `bondHeight` on.
+fn allowed_fields(kind: &str, commit_on: bool, bond_on: bool) -> Option<&'static [&'static str]> {
     Some(match kind {
         "isim" if commit_on => &["tur", "gon", "isim", "sira", "tuz", "imza"],
         "isim-niyet" if commit_on => &["tur", "gon", "ozet", "depozito", "sira", "ucret", "imza"],
+        "uye-ol" | "uye-cik" if bond_on => &["tur", "gon", "sira", "ucret", "imza"],
         "para" => &["tur", "gon", "al", "miktar", "ucret", "sira", "imza"],
         "deneme" => &["tur", "gon", "dugum", "is", "basari", "sira", "imza"],
         "bag" => &["tur", "gon", "odul", "sira", "damga", "imza"],
@@ -490,8 +520,8 @@ pub fn fee_order(pending: &[Value]) -> Vec<&Value> {
     seq
 }
 pub fn tx_fee(t: &Value) -> i64 {
-    // `isim-niyet` exists only under the commit-reveal rule; before it such a tx is invalid and never reaches a block or the queue
-    match text(t.get("tur")) { Some("para") | Some("devir") | Some("isim-niyet") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
+    // `isim-niyet` exists only under the commit-reveal rule, `uye-ol` and `uye-cik` only from bondHeight on; before it such a tx is invalid and never reaches a block or the queue
+    match text(t.get("tur")) { Some("para") | Some("devir") | Some("isim-niyet") | Some("uye-ol") | Some("uye-cik") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
 }
 
 /// Applies a tx to the state. None if ok, otherwise the error name.
@@ -597,9 +627,10 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
     let t = match t.as_object() { Some(t) => t, None => return Some("sig") };
     let strict = fee_on(d, config);
     let commit_on = name_commit_on(d, config);
+    let bonds = BondRules::at(config, d.height);
     let kind = text(t.get("tur"));
     if strict {
-        let permission = match kind.and_then(|k| allowed_fields(k, commit_on)) { Some(i) => i, None => return Some("kind") };
+        let permission = match kind.and_then(|k| allowed_fields(k, commit_on, bonds.is_some())) { Some(i) => i, None => return Some("kind") };
         if t.keys().any(|k| !permission.contains(&k.as_str()) && !(k == "ag" && config.network.is_some())) || Value::Object(t.clone()).to_string().encode_utf16().count() > TX_SIZE { return Some("format"); }
     }
     // Network name: on a named network a tx carries the network name (field `ag`; the signature covers the whole body, so it covers this too).
@@ -681,6 +712,26 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             *d.balance.entry(from_.clone()).or_insert(0) -= fee + deposit;
             d.commits.insert(key, Commit { height: d.height, deposit, used: false });
         }
+        // bonded membership: the sender is the node identity that votes. `uye-ol` locks exactly bondAmount; `uye-cik` starts unbonding
+        // (the bond returns by itself, `bond_block_end`). An identity with a `kanit` on the chain never bonds (again).
+        Some(k @ ("uye-ol" | "uye-cik")) if bonds.is_some() => {
+            let rules = bonds.unwrap();
+            let fee = match full(t.get("ucret")) { Some(u) if u >= at_least => u, _ => return Some("fee") };
+            let have = *d.balance.get(&from_).unwrap_or(&0);
+            let height = d.height;
+            let cost = if k == "uye-ol" {
+                if d.finality.as_ref().map_or(false, |f| f.branch.excluded().contains(&from_)) { return Some("bond-excluded"); }
+                if d.bonds.holds(&from_) { return Some("bond-exists"); }
+                if have < rules.amount + fee { return Some("balance"); }
+                if let Err(e) = d.bonds.bond(&from_, rules.amount, height) { return Some(e); }
+                rules.amount + fee
+            } else {
+                if have < fee { return Some("balance"); }
+                if let Err(e) = d.bonds.unbond(&from_, height, &rules) { return Some(e); }
+                fee
+            };
+            *d.balance.entry(from_.clone()).or_insert(0) -= cost;
+        }
         _ => return Some("kind"),
     }
     d.seq.insert(from_, seq + 1);
@@ -753,6 +804,19 @@ fn name_commit_block_end(d: &mut State, max_age: i64) {
     let mut burned = 0i64;
     d.commits.retain(|_, c| { let keep = h - c.height <= max_age; if !keep { burned += c.deposit; } keep });
     d.supply -= burned;
+}
+
+/// End of a block from `bondHeight` on, after its finality records were accepted: every `kanit` slashes its identity's bond (the burned
+/// part leaves the supply, the reward goes to the miner's balance, outside `odeme`), then the bonds whose unbonding ends in this
+/// block return. In this order, evidence in the block of the return still slashes.
+fn bond_block_end(d: &mut State, rules: &BondRules, evidence: &[fin::Evidence], miner: &str) {
+    for e in evidence {
+        if let Some(s) = d.bonds.slash(e.voter(), d.height, rules) {
+            d.supply -= s.burned;
+            if s.reward > 0 { *d.balance.entry(miner.to_string()).or_insert(0) += s.reward; }
+        }
+    }
+    for (a, m) in d.bonds.release(d.height) { *d.balance.entry(a).or_insert(0) += m; }
 }
 
 /// The block's payout list, in the order the original JavaScript prototype writes it (work kinds in order, addresses in order within each kind, miner last).
@@ -839,6 +903,7 @@ fn tx_name(r: &'static str) -> &'static str {
         "sig" => "tx-sig", "kind" => "tx-kind", "format" => "tx-format", "seq" => "tx-seq", "amount" => "tx-amount", "recipient" => "tx-recipient", "fee" => "tx-fee", "balance" => "tx-balance",
         "unauthorized" => "tx-auth", "work" => "tx-work", "reward" => "tx-reward", "stamp" => "tx-stamp", "name-format" => "tx-name-format", "name-taken" => "tx-name-taken", "name-owner" => "tx-name-owner",
         "name-commit" => "tx-name-commit", "commit-exists" => "tx-commit-exists", "too-many-commits" => "tx-too-many-commits", "deposit-low" => "tx-deposit-low",
+        "bond-exists" => "tx-bond-exists", "bond-excluded" => "tx-bond-excluded", "no-bond" => "tx-no-bond", "bond-unbonding" => "tx-bond-unbonding",
         _ => "tx",
     }
 }
@@ -1007,8 +1072,10 @@ impl Chain {
         for (a, m) in &correct { *d.balance.entry(a.clone()).or_insert(0) += m; printing += m; }
         d.supply += printing - fees;
         if name_commit_on(&d, &self.config) { name_commit_block_end(&mut d, self.config.param("nameCommitMaxAge", height_field)); }
-        let finality = self.finality_after(&before, &d, &hash, &prev, height_field, records)?;
+        let (votes, evidence) = records.unwrap_or_default();
+        let finality = self.finality_after(&before, &d, &hash, &prev, height_field, &votes, &evidence)?;
         d.finality = finality;
+        if let Some(r) = BondRules::at(&self.config, height_field) { bond_block_end(&mut d, &r, &evidence, &miner); }
         let total_work = self.work[&prev] + if timed { work.unwrap() as f64 } else { 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) };
         self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
         self.states.insert(hash.clone(), Rc::new(d));
@@ -1035,15 +1102,16 @@ impl Chain {
     /// The finality data of a new block (state `d`, parent state `before`): None without finalityV2Height and below the start
     /// block; the start block's data at height finalityV2Height - 1; otherwise the parent's data extended with the block's
     /// records (`ChainFinality::extend`: `BranchState::extend_with` and the epoch sets). Err: a record breaks a rule.
-    fn finality_after(&self, before: &State, d: &State, hash: &str, prev: &str, height: i64, records: Option<(Vec<fin::Vote>, Vec<fin::Evidence>)>) -> Result<Option<Rc<fin::ChainFinality>>, &'static str> {
+    #[allow(clippy::too_many_arguments)]
+    fn finality_after(&self, before: &State, d: &State, hash: &str, prev: &str, height: i64, votes: &[fin::Vote], evidence: &[fin::Evidence]) -> Result<Option<Rc<fin::ChainFinality>>, &'static str> {
         let start = match self.config.finality_v2_height { Some(h) => h - 1, None => return Ok(None) };
         if height < start { return Ok(None); }
-        if height == start { return Ok(Some(Rc::new(fin::ChainFinality::start(fin::Checkpoint::new(height, hash), fin::candidates(d, &self.config))))); }
+        if height == start { return Ok(Some(Rc::new(fin::ChainFinality::start(&self.root, fin::Checkpoint::new(height, hash), fin::candidates(d, &self.config))))); }
         let parent = before.finality.as_ref().ok_or("v2-state")?;
-        let (votes, evidence) = records.unwrap_or_default();
         let tree = WithBlock { z: self, hash, prev, height };
         let rules = fin::Rules::at(&self.config, height);
-        let next = parent.extend(&tree, &fin::Checkpoint::new(height, hash), &votes, &evidence, &rules, &fin::candidates(before, &self.config), &fin::candidates(d, &self.config))?;
+        let bonds = BondRules::at(&self.config, height).map(|rules| BondView { rules, before: &before.bonds, after: &d.bonds });
+        let next = parent.extend_with_bonds(&tree, &fin::Checkpoint::new(height, hash), votes, evidence, &rules, &fin::candidates(before, &self.config), &fin::candidates(d, &self.config), bonds.as_ref())?;
         Ok(Some(Rc::new(next)))
     }
     /// The depth rule (`finality::reorg_allowed`) for switching the tip to `hash`. Always true without finalityV2Height, while the
@@ -1127,7 +1195,7 @@ impl Chain {
         let f = self.finality_v2_tip().ok_or("v2-off")?;
         if self.pending_evidence.contains(&e) { return Err("exists"); }
         if self.pending_evidence.len() >= EVIDENCE_POOL { return Err("pool-full"); }
-        f.check_evidence(self, &e, &fin::Rules::at(&self.config, height))?;
+        f.check_evidence(self, &e, &fin::Rules::at(&self.config, height), &|a| self.state().bonds.holds(a))?;
         self.pending_evidence.push(e);
         Ok(())
     }
@@ -1141,18 +1209,22 @@ impl Chain {
     }
     /// The records field for the next block on the tip: the pools in a fixed order (votes sorted, then evidence sorted by voter),
     /// what `ChainFinality::select` keeps (valid on the tip, per-block activity limit), cut to a byte budget of blockMaxBytes / 16
-    /// (62 500 bytes at 1 MB: about 170 vote records, enough for every member of a large set each block; txs keep the rest).
+    /// (62 500 bytes at 1 MB: about 130 vote records; txs keep the rest).
+    /// From `bondHeight` on evidence takes the budget first: it has only until the bond returns, while a vote left out can enter a later
+    /// block. This is the block builder's choice, not a validity rule.
     fn records_for_next(&self, height: i64) -> Vec<Value> {
         let f = match self.finality_v2_tip() { Some(f) if self.config.v2_on(height) => f, _ => return Vec::new() };
         let mut votes = self.pending_votes.clone();
         votes.sort();
         let mut evidence = self.pending_evidence.clone();
         evidence.sort_by(|a, b| (a.voter(), a.first.text(), a.second.text()).cmp(&(b.voter(), b.first.text(), b.second.text())));
-        let (v, e) = f.select(self, &votes, &evidence, &fin::Rules::at(&self.config, height), &fin::candidates(self.state(), &self.config));
+        let (v, e) = f.select(self, &votes, &evidence, &fin::Rules::at(&self.config, height), &fin::candidates(self.state(), &self.config), &|a| self.state().bonds.holds(a));
         let budget = (self.config.param("blockMaxBytes", height) / 16).max(0) as usize;
         let mut used = 0usize;
         let mut out = Vec::new();
-        for r in v.iter().map(fin::vote_record).chain(e.iter().map(fin::evidence_record)) {
+        let (votes, evidence) = (v.iter().map(fin::vote_record), e.iter().map(fin::evidence_record));
+        let records: Vec<Value> = if BondRules::at(&self.config, height).is_some() { evidence.chain(votes).collect() } else { votes.chain(evidence).collect() };
+        for r in records {
             let n = r.to_string().len() + 1;
             if used + n > budget { continue; }
             used += n;

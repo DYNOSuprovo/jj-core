@@ -10,13 +10,15 @@
 use serde_json::{Map, Value};
 use std::path::Path;
 
-/// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, isim-niyet, devir, bag, deneme) and
+/// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, isim-niyet, devir, bag, deneme, uye-ol, uye-cik) and
 /// service record kinds (`t` field in hizmet.jsonl: site, kutu, bag, bag-sil, mail).
 pub const TX_KINDS: &[(&str, &str)] = &[
     ("para", "transfer"),
     ("isim", "name registration"),
     ("isim-niyet", "name commitment (commit-reveal: hash of name, salt and sender, with a locked deposit)"),
     ("devir", "name transfer"),
+    ("uye-ol", "become a finality member: lock the bond (from bondHeight on)"),
+    ("uye-cik", "leave the finality members: start unbonding (from bondHeight on)"),
     ("bag", "bind a node identity to a reward address"),
     ("bag-sil", "remove a bind"),
     ("kutu", "mailbox announcement"),
@@ -40,7 +42,7 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("JJ baglama\nisim: {}\nadres: {}\nzaman: {}", "name-bridge binding text, signed by an external wallet (Ethereum, Solana)"),
     ("JJ ag {}", "root hash input of a named network"),
     ("kilit|{}", "finality vote text, signed by a finality member"),
-    ("kilit2|{}|{}|{}|{}", "finality v2 vote text (target height, target hash, source height, source hash), signed by a member"),
+    ("kilit2|{}|{}|{}|{}|{}", "finality v2 vote text (chain root, target height, target hash, source height, source hash), signed by a member"),
     ("JJ RandomX tohum 0", "RandomX key of the first epoch"),
     ("jj posta kutusu", "HMAC label that derives a mailbox key from the seed"),
     ("jj-zarf", "HKDF label of the envelope key"),

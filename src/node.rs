@@ -655,9 +655,10 @@ impl Node {
         if self.z.config.finality_v2_height.is_none() { return; }
         if let Some(f) = self.file_("oy-kaydi.jsonl") {
             if let Ok(text) = std::fs::read_to_string(&f) {
-                match fin::parse_vote_log(&text) {
+                match fin::parse_vote_log(&text, &self.z.root) {
                     Ok(l) => self.own_votes = l,
-                    Err(n) => { self.vote_log_ok = Err(format!("vote log broken at line {}", n)); self.write_(&format!("WARNING: finality vote log oy-kaydi.jsonl is broken at line {}: this node does NOT vote (repair or move the file away deliberately)", n)); return; }
+                    Err(fin::VoteLogError::OtherNetwork(n)) => { self.vote_log_ok = Err(format!("vote log of another network (line {})", n)); self.write_(&format!("WARNING: finality vote log oy-kaydi.jsonl has a vote for another network at line {}: this node does NOT vote (use a separate data directory per network, or move the file away deliberately)", n)); return; }
+                    Err(fin::VoteLogError::Broken(n)) => { self.vote_log_ok = Err(format!("vote log broken at line {}", n)); self.write_(&format!("WARNING: finality vote log oy-kaydi.jsonl is broken at line {}: this node does NOT vote (repair or move the file away deliberately)", n)); return; }
                 }
             }
         }
@@ -693,7 +694,7 @@ impl Node {
         }
         if !self.finality_on || self.vote_log_ok.is_err() || tip != self.z.tip || !self.z.v2_may_vote(&self.identity.address) { return; }
         let t = fin::Checkpoint::new(self.z.height_[&tip], &tip);
-        let link = match fin::honest_vote(&self.own_votes, &t, &j) { Some(l) => l, None => return };
+        let link = match fin::honest_vote(&self.z.root, &self.own_votes, &t, &j) { Some(l) => l, None => return };
         if !self.log_vote(&link) { self.write_("WARNING: could not write the finality vote log; vote not sent"); return; }
         self.own_votes.push(link.clone());
         let v = fin::Vote { voter: self.identity.address.clone(), sig: self.identity.sign_(link.text().as_bytes()), link };
@@ -733,11 +734,17 @@ impl Node {
         let set = f.epoch_set_for(&self.z, &tip, &rules);
         let (hj, hf) = (br.highest_justified(), br.highest_final());
         let gap = self.height() - br.last_finality_block();
-        json!({ "active": true, "start": br.start.height, "justified": { "height": hj.height, "hash": hj.hash }, "final": { "height": hf.height, "hash": hf.hash },
+        let mut st = json!({ "active": true, "start": br.start.height, "justified": { "height": hj.height, "hash": hj.hash }, "final": { "height": hf.height, "hash": hf.hash },
             "finalLock": lock_text(br.lock(hf.height)), "kilit": self.v2_kilit_height(), "epoch": fin::epoch_of(self.height(), rules.epoch_blocks), "epochSetSize": set.len(),
             "member": set.contains(&self.identity.address), "candidate": fin::candidates(self.z.state(), &self.z.config).contains(&self.identity.address),
             "recovery": br.lock(hf.height) == fin::Lock::Recovery, "noFinalityBlocks": gap, "warning": gap > rules.epoch_blocks / 2,
-            "halted": self.halted, "voteLog": self.vote_log_text(), "votes": self.own_votes.len(), "pendingVotes": self.z.pending_votes.len(), "checkpoint": self.z.checkpoint })
+            "halted": self.halted, "voteLog": self.vote_log_text(), "votes": self.own_votes.len(), "pendingVotes": self.z.pending_votes.len(), "checkpoint": self.z.checkpoint });
+        if self.z.config.bond_height.is_some() {              // without the key /status is unchanged
+            let d = self.z.state();
+            st["bonds"] = json!({ "count": d.bonds.0.len(), "total": d.bonds.total(), "requiredFrom": f.sets.bonded_from,
+                "own": d.bonds.get(&self.identity.address).map(|b| json!({ "amount": b.amount, "since": b.since, "until": b.until })) });
+        }
+        st
     }
     fn vote_log_text(&self) -> String { match &self.vote_log_ok { Ok(()) => "ok".into(), Err(e) => e.clone() } }
     /// the highest block shown as "kilit" on the tip's chain: the highest final whose mark is not RECOVERY
@@ -1205,6 +1212,7 @@ impl Node {
             (true, "/block") => { let r = self.block_arrived_inner(&b["blok"], sender, true, true); j(200, json!({ "sonuc": r })) }
             (true, "/vote") => {
                 let v = match fin::Vote::from_text(b["adres"].as_str().unwrap_or(""), b["oy"].as_str().unwrap_or(""), b["imza"].as_str().unwrap_or("")) { Some(v) => v, None => return error("format") };
+                if *v.link.root != *self.z.root { return j(200, json!({ "sonuc": "oy-root" })); }
                 if !v.sig_ok() { return j(200, json!({ "sonuc": "oy-signature" })); }
                 self.vote_seen(&v);
                 let r = self.z.add_vote(v.clone()).err();
