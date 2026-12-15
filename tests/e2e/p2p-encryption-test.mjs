@@ -7,8 +7,9 @@
 //            recording relay 7787, and knows R
 // Checks: the old node and the prefer node work together in plain; the require node never takes the old node as a peer but
 // serves it as a client; the bytes between two new nodes are encrypted after the /p2p upgrade (only the plain client-style
-// /rules and /time reads, which run before the transport is up or for the network check, are in clear), while the old node's
-// traffic is plain (control).
+// /rules read, at first start and for the network check, is in clear), while the old node's traffic is plain (control).
+// A relay cannot tell who connects to it, and nodes find the relay addresses in each other's /peers: the old node O would also
+// probe B's relay, in plain. So the wire between new nodes is recorded and judged BEFORE O starts, while only new nodes run.
 // Usage: node tests/e2e/p2p-encryption-test.mjs   (needs target/release/node; build with cargo build --release)
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
@@ -59,9 +60,25 @@ try {
   start(B, ['--peers', u(RELAY_B), '--mine', '0']);
   start(R, ['--peers', u(A), '--mine', '0']);
   await Promise.all([ready(B), ready(R)]);
+  const st = async (p) => (await get(u(p) + '/status'))?.p2p;
+
+  // ---------------------------------------------------------------- 0. the wire between new nodes (O is not running yet)
+  console.log('0) what a recording relay sees between new nodes');
+  const hb = await until(async () => { const [a, b] = [await get(u(A) + '/tip'), await get(u(B) + '/tip')]; return a && b && b.yukseklik >= a.yukseklik - 2 && b.yukseklik > 5; }, 60000);
+  check(`B follows A through the relay (${(hb / 1000).toFixed(1)} s)`, hb >= 0);
+  await sleep(22000);          // discovery, polling, the 15 s network check and the 20 s clock measurement all run at least once
+  check('B counted encrypted requests', ((await st(B))?.encrypted ?? 0) > 0, JSON.stringify(await st(B)));
+  const conns = recB().filter((c) => c.c2s.length > 0);          // a connection just opened has sent nothing yet
+  const firstLine = (c) => c.c2s.toString('latin1').split('\r\n')[0];
+  const upgraded = conns.filter((c) => firstLine(c) === 'GET /p2p HTTP/1.1' && c.s2c.toString('latin1').startsWith('HTTP/1.1 101'));
+  const plainOnes = conns.filter((c) => !firstLine(c).startsWith('GET /p2p '));
+  const after = (buf) => { const t = buf.toString('latin1'); const i = t.indexOf('\r\n\r\n'); return i < 0 ? '' : t.slice(i + 4); };
+  const leaks = upgraded.filter((c) => PLAIN_MARKERS.some((m) => after(c.c2s).includes(m) || after(c.s2c).includes(m)));
+  check(`new nodes: ${upgraded.length} upgraded connections, none with plaintext after the upgrade`, upgraded.length >= 5 && leaks.length === 0, `leaks ${leaks.length}`);
+  check(`new nodes: the only plain connections (${plainOnes.length}) are client-style GET /rules reads`, plainOnes.every((c) => firstLine(c) === 'GET /rules HTTP/1.0'), [...new Set(plainOnes.map(firstLine))].join(' | '));
+
   start(O, ['--peers', `${u(RELAY_O)},${u(R)}`, '--mine', '0', '--p2p-encryption', 'off']);
   check('O started', (await ready(O)) >= 0);
-  const st = async (p) => (await get(u(p) + '/status'))?.p2p;
   check('modes in /status: A prefer, B and R require (from the rules), O off', (await st(A))?.mode === 'prefer' && (await st(B))?.mode === 'require' && (await st(R))?.mode === 'require' && (await st(O))?.mode === 'off',
     JSON.stringify(await Promise.all([A, B, R, O].map(st))));
   check('O logged that it weakens the rules', /P2P ENCRYPTION WEAKENED/.test(logs.get(O)));
@@ -85,21 +102,12 @@ try {
   check('O (as a client of R and A) still has the chain', oFromR >= 0);
   check('R refused the plain peer in its logs or counters', ((await st(R))?.refused ?? 0) > 0 || /PEER DROPPED|P2P REFUSED/.test(logs.get(R)), JSON.stringify(await st(R)));
 
-  // ---------------------------------------------------------------- 3. bytes on the wire
-  console.log('3) what a recording relay sees');
-  const hb = await until(async () => { const [a, b] = [await get(u(A) + '/tip'), await get(u(B) + '/tip')]; return a && b && b.yukseklik >= a.yukseklik - 2 && b.yukseklik > 5; }, 60000);
-  check(`B follows A through the relay (${(hb / 1000).toFixed(1)} s)`, hb >= 0);
-  check('B counted encrypted requests', ((await st(B))?.encrypted ?? 0) > 0, JSON.stringify(await st(B)));
-  const conns = recB();
-  const upgraded = conns.filter((c) => c.c2s.toString('latin1').startsWith('GET /p2p HTTP/1.1') && c.s2c.toString('latin1').startsWith('HTTP/1.1 101'));
-  const plainOnes = conns.filter((c) => !c.c2s.toString('latin1').startsWith('GET /p2p '));
-  const after = (buf) => { const t = buf.toString('latin1'); const i = t.indexOf('\r\n\r\n'); return i < 0 ? '' : t.slice(i + 4); };
-  const leaks = upgraded.filter((c) => PLAIN_MARKERS.some((m) => after(c.c2s).includes(m) || after(c.s2c).includes(m)));
-  check(`B -> A: ${upgraded.length} upgraded connections, none with plaintext after the upgrade`, upgraded.length >= 5 && leaks.length === 0, `leaks ${leaks.length}`);
-  const allowedPlain = plainOnes.every((c) => /^GET \/(rules|time) HTTP\/1\.0\r\n/.test(c.c2s.toString('latin1')));
-  check(`B -> A: the only plain connections (${plainOnes.length}) are client-style GET /rules and /time reads`, allowedPlain, plainOnes.map((c) => c.c2s.toString('latin1').split('\r\n')[0]).join(' | '));
-  const oConns = recO();
-  check('control: O -> A traffic is plain (the relay sees the JSON)', oConns.some((c) => c.s2c.toString('latin1').includes('"tepe"')) && !oConns.some((c) => c.c2s.toString('latin1').startsWith('GET /p2p ')));
+  // ---------------------------------------------------------------- 3. the old node on the wire
+  console.log('3) the old node on the wire (control)');
+  // the new nodes find this relay too (O lists it in its /peers) and upgrade on it; a plain GET /tip can only be O's
+  const oPlain = recO().filter((c) => firstLine(c) === 'GET /tip HTTP/1.0' && c.s2c.toString('latin1').includes('"tepe"')), oSt = await st(O);
+  check(`control: O -> A traffic is plain: the relay reads the JSON of ${oPlain.length} GET /tip`, oPlain.length > 0);
+  check('control: O itself never used the encrypted transport', oSt?.encrypted === 0 && oSt?.refused === 0, JSON.stringify(oSt));
   check('peer-ids.json and noise-key.json were written by B', (() => { try { const p = JSON.parse(readFileSync(join(temp, 'v' + B, 'peer-ids.json'), 'utf8')); return Object.keys(p.pins).includes(u(RELAY_B)) && !!readFileSync(join(temp, 'v' + B, 'noise-key.json')); } catch { return false; } })());
 } finally {
   for (const p of procs.values()) p.kill();

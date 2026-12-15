@@ -26,7 +26,7 @@ use crate::chain::{name_end, name_taken, block_hash, block_hash_legacy, find_wor
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -255,70 +255,9 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
         i = start + height + 2;
     }
 }
-/// sends a request to `http://host:port/path`; returns (status code, body)
-fn http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> { http_via(method, url, body, duration_ms, true) }
-/// `noise`: false only for the network check (a client-style read of a peer's public /rules, which must work even when the
-/// Noise prologue, which carries the network, cannot match)
-fn http_via(method: &str, url: &str, body: Option<&str>, duration_ms: u64, noise: bool) -> Option<(u16, Vec<u8>)> {
-    let remaining = url.strip_prefix("http://")?;
-    let (server, path_) = match remaining.find('/') { Some(i) => (&remaining[..i], &remaining[i..]), None => (remaining, "/") };
-    let address = server.to_socket_addrs().ok()?.next()?;
-    if PUBLIC_MODE.load(Ordering::SeqCst) && private_address(&address.ip()) && !trusted(url) { return None; }      // announced address points into the internal network: not followed
-    let duration = Duration::from_millis(duration_ms);
-    let g = body.unwrap_or("");
-    let request = format!("{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", method, path_, server, g.len(), g);
-    // node-to-node transport (p2p.rs): the /p2p upgrade first; plain HTTP only for an old peer and only where the rules allow it
-    if let Some(ctx) = crate::p2p::context().filter(|_| noise) {
-        let base = format!("http://{}", server);
-        if ctx.pins.lock().unwrap().plan(&base, ctx.mode, local_time()) == crate::p2p::Plan::Noise {
-            match crate::p2p::request(ctx, &address, server, &base, request.as_bytes(), duration) {
-                crate::p2p::Outcome::Response(r) => {
-                    OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
-                    INCOMING.fetch_add(r.len() as u64, Ordering::Relaxed);
-                    return parse_response(&r);
-                }
-                crate::p2p::Outcome::Refused => return None,
-                crate::p2p::Outcome::Plain => {}
-            }
-        }
-    }
-    let mut b = TcpStream::connect_timeout(&address, duration).ok()?;
-    b.set_read_timeout(Some(duration)).ok()?;
-    b.set_write_timeout(Some(duration)).ok()?;
-    b.write_all(request.as_bytes()).ok()?;
-    OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
-    // response: total time limit (twice the requested duration) and 32 MB limit. A server that trickles or never ends the response cannot hold the thread.
-    let (mut response, mut part, expiry) = (Vec::new(), [0u8; 65536], std::time::Instant::now() + duration * 2);
-    loop {
-        if std::time::Instant::now() > expiry || response.len() > HTTP_RESPONSE_LIMIT { return None; }
-        match b.read(&mut part) { Ok(0) => break, Ok(n) => response.extend_from_slice(&part[..n]), Err(_) => return None }
-    }
-    INCOMING.fetch_add(response.len() as u64, Ordering::Relaxed);
-    parse_response(&response)
-}
-/// status and body of a raw HTTP response
-fn parse_response(response: &[u8]) -> Option<(u16, Vec<u8>)> {
-    let separator = response.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let start = String::from_utf8_lossy(&response[..separator]).to_string();
-    let code_: u16 = start.split_whitespace().nth(1)?.parse().ok()?;
-    let mut body = response[separator + 4..].to_vec();
-    if start.to_ascii_lowercase().contains("transfer-encoding: chunked") { body = parse_parts(&body)?; }
-    Some((code_, body))
-}
-const HTTP_RESPONSE_LIMIT: usize = 32 * 1024 * 1024;
-fn get_json(url: &str, duration_ms: u64) -> Option<Value> {
-    let (code_, body) = http("GET", url, None, duration_ms)?;
-    if (200..300).contains(&code_) { serde_json::from_slice(&body).ok() } else { None }
-}
-/// GET of public JSON as a plain client (see http_via)
-fn get_json_plain(url: &str, duration_ms: u64) -> Option<Value> {
-    let (code_, body) = http_via("GET", url, None, duration_ms, false)?;
-    if (200..300).contains(&code_) { serde_json::from_slice(&body).ok() } else { None }
-}
-fn get_binary(url: &str, duration_ms: u64) -> Option<Vec<u8>> {
-    let (code_, body) = http("GET", url, None, duration_ms)?;
-    if (200..300).contains(&code_) { Some(body) } else { None }
-}
+// node-to-node requests: node/peer_http.rs is the only way out (the plain socket code is private to it)
+mod peer_http;
+use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain};
 
 // ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
 struct Reply { code_: u16, kind: String, body: Vec<u8>, extra: Vec<(&'static str, String)> }
@@ -398,7 +337,7 @@ fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, bod
         let sender = v["kimden"].as_str().unwrap_or("");
         for x in v["eksik"].as_array().cloned().unwrap_or_default() {
             let (hash_, height) = (x["ozet"].as_str().unwrap_or(""), x["boy"].as_u64().unwrap_or(0) as usize);
-            match get_binary(&format!("{}/file/{}", sender, hash_), 15000) { Some(inner) if inner.len() == height && file_hash(&inner) == hash_ => { main_.send(Event::FileEntry(inner)).ok()?; } _ => return Some(error("missing-file")) }
+            match peer_binary(&format!("{}/file/{}", sender, hash_), 15000) { Some(inner) if inner.len() == height && file_hash(&inner) == hash_ => { main_.send(Event::FileEntry(inner)).ok()?; } _ => return Some(error("missing-file")) }
         }
     }
     Some(error("missing-file"))
@@ -454,7 +393,7 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
         if ask(&main_, Query::StateKnown(prev.clone())) { break; }
         let drop_it = |m: &Arc<AtomicBool>| m.store(false, Ordering::SeqCst);
         if last_height - 1 <= floor_ || !lower_hex(&prev, 64) || heap.len() > 5_000_000 || (from_public && started.elapsed() > Duration::from_secs(600)) { drop_it(&busy); return; }
-        match get_json(&format!("{}/block/{}", peer, prev), 3000) {
+        match peer_json(&format!("{}/block/{}", peer, prev), 3000) {
             // the hash with a finality records field (v2) or without it (as before); add_block decides which one the height needs
             Some(x) if x["hash"].as_str() == Some(prev.as_str()) && (crate::chain::block_hash(&x) == prev || block_hash_legacy(&x) == prev) && x["yukseklik"].as_i64() == Some(last_height - 1) => heap.push(x),
             _ => { drop_it(&busy); return; }
@@ -574,7 +513,7 @@ impl Node {
         for peer in self.peers.lock().unwrap().iter() {
             if Some(peer.as_str()) == except { continue; }
             let (u, g) = (format!("{}{}", peer, path_), body.to_string());
-            std::thread::spawn(move || { http("POST", &u, Some(&g), 2000); });
+            std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); });
         }
     }
     fn height(&self) -> i64 { self.z.height_[&self.z.tip] }
@@ -1711,7 +1650,7 @@ pub fn run(o: HashMap<String, String>) {
     let clock_measure = move |peers: &[String]| -> Option<(i64, usize)> {
         let local = || local_time() + clock_offset;
         let mut f: Vec<f64> = Vec::new();
-        for e in peers { let t0 = local(); if let Some(s) = get_json(&format!("{}/time", e), 3000).and_then(|r| r["saat"].as_f64()) { f.push(s - (t0 + local()) as f64 / 2.0); } }
+        for e in peers { let t0 = local(); if let Some(s) = peer_json(&format!("{}/time", e), 3000).and_then(|r| r["saat"].as_f64()) { f.push(s - (t0 + local()) as f64 / 2.0); } }
         ClockGuard::measure(&f)
     };
     // takes a measurement: applies it (capped), logs a warning or the recovery, and keeps the applied correction on disk
@@ -1721,7 +1660,6 @@ pub fn run(o: HashMap<String, String>) {
         if (clock.diff - before).abs() > 2000 { if let Some(f) = file { let _ = std::fs::write(f, json!({ "fark": clock.diff }).to_string()); } }
     };
     let mut clock_ok = peers.is_empty() || clock_file.as_ref().map(|d| d.exists()).unwrap_or(false);
-    if let Some(y) = clock_measure(&peers) { clock_ok = true; take_clock(&mut clock, y, &clock_file, &name); }
 
     // network name (--network <name>): separates a test network from the main network. On a new chain it is written into the rules; if the rules came from disk or a peer and their network
     // does not match the requested one, the node does NOT START. Without a name, whatever the rules say applies (the main network has no name).
@@ -1738,7 +1676,7 @@ pub fn run(o: HashMap<String, String>) {
             let probe = if o.contains_key("block-time") || chain_file.as_ref().map(|d| d.exists()).unwrap_or(false) || peers.is_empty() { 1 } else { 6 };
             'ask: for kind in 0..probe {
                 if kind > 0 { std::thread::sleep(Duration::from_secs(1)); }
-                for e in &peers { if let Some(k) = get_json(&format!("{}/rules", e), 3000) { rules = k; break 'ask; } }
+                for e in &peers { if let Some(k) = read_rules_plain(e, 3000) { rules = k; break 'ask; } }
             }
             let timed = rules.get("timedHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
             if !timed && o.contains_key("block-time") && !chain_file.as_ref().map(|d| d.exists()).unwrap_or(false) {
@@ -1799,6 +1737,8 @@ pub fn run(o: HashMap<String, String>) {
         d.write_(&format!("p2p encryption: {} ({})", mode.as_str(), crate::p2p::PATTERN));
         crate::p2p::install(crate::p2p::Context { mode, local, pins: Mutex::new(pins), name: d.name.clone(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) });
     }
+    // the first clock measurement, over the transport just installed and before the chain is read with now_()
+    if let Some(y) = clock_measure(&peers) { clock_ok = true; take_clock(&mut d.clock, y, &clock_file, &d.name); }
     for w in bridge.warnings() { d.write_(&w); }
     // finality v2 depth rule override (operator decision only; see README): switch to any heavier chain, even below the last
     // final block or, without v2 finality, below tip - E
@@ -1888,7 +1828,7 @@ pub fn run(o: HashMap<String, String>) {
                     let list: Vec<String> = peers0.lock().unwrap().clone();
                     for e in list {
                         // a client-style plain read: a node of another network cannot complete our Noise handshake (the network is in the prologue)
-                        let k = match get_json_plain(&format!("{}/rules", e), 2000) { Some(k) => k, None => continue };
+                        let k = match read_rules_plain(&e, 2000) { Some(k) => k, None => continue };
                         let its = k.get("network").and_then(|v| v.as_str()).unwrap_or("");
                         if its != my_network {
                             { let mut set = set0.lock().unwrap(); set.remove(&e); *peers0.lock().unwrap() = set.all(); }
@@ -1904,10 +1844,10 @@ pub fn run(o: HashMap<String, String>) {
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
                 let peer = match pick(&peers1, &mut r) { Some(e) => e, None => continue };
-                let tip = match get_json(&format!("{}/tip", peer), 3000).and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); t } None => continue };
+                let tip = match peer_json(&format!("{}/tip", peer), 3000).and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); t } None => continue };
                 if tip == root1 { continue; }
                 if busy1.load(Ordering::SeqCst) || ask(&main1, Query::BlockKnown(tip.clone())) { continue; }
-                if let Some(b) = get_json(&format!("{}/block/{}", peer, tip), 3000) { serve_block(&main1, b, Some(peer)); }
+                if let Some(b) = peer_json(&format!("{}/block/{}", peer, tip), 3000) { serve_block(&main1, b, Some(peer)); }
             }
         });
         if d.finality_on {
@@ -1917,10 +1857,10 @@ pub fn run(o: HashMap<String, String>) {
                 loop {
                     std::thread::sleep(Duration::from_millis(2000));
                     let peer = match pick(&peers2, &mut r) { Some(e) => e, None => continue };
-                    for k in get_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                    for k in peer_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                         let hash_ = match k["ozet"].as_str() { Some(o) => o.to_string(), None => continue };
                         if !ask(&main2, Query::BlockKnown(hash_.clone())) {
-                            let b = match get_json(&format!("{}/block/{}", peer, hash_), 3000) { Some(b) => b, None => continue };
+                            let b = match peer_json(&format!("{}/block/{}", peer, hash_), 3000) { Some(b) => b, None => continue };
                             if serve_block(&main2, b, Some(peer.clone())).as_deref() == Some("unknown-parent") {
                                 let t = Instant::now();       // syncing runs in another thread; wait until it finishes
                                 while (busy2.load(Ordering::SeqCst) || !ask(&main2, Query::BlockKnown(hash_.clone()))) && t.elapsed() < Duration::from_secs(120) { std::thread::sleep(Duration::from_millis(100)); }
@@ -1947,10 +1887,10 @@ pub fn run(o: HashMap<String, String>) {
                 let peer = match pick(&peers4, &mut r) { Some(e) => e, None => continue };
                 // missed mail and messages: first a short fingerprint; if equal, nothing else is asked
                 let from_us = |path_: &str| -> Value { make_request(&main4, "GET", path_, Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).unwrap_or(Value::Null) };
-                if let Some(them) = get_json(&format!("{}/mail-summary", peer), 3000) {
+                if let Some(them) = peer_json(&format!("{}/mail-summary", peer), 3000) {
                     let us = from_us("/mail-summary");
                     let different: Vec<&'static str> = ["mail", "zarf"].into_iter().filter(|t| them[*t].is_array() && them[*t] != us[*t] && checked.get(&(peer.clone(), *t, ALL_BUCKETS)) != Some(&diff_trace(&them[*t], &us[*t]))).collect();
-                    let (ok, bucket_map) = if different.is_empty() { (Value::Null, Value::Null) } else { (get_json(&format!("{}/mail-summary?bucket=1", peer), 3000).unwrap_or(Value::Null), from_us("/mail-summary?bucket=1")) };
+                    let (ok, bucket_map) = if different.is_empty() { (Value::Null, Value::Null) } else { (peer_json(&format!("{}/mail-summary?bucket=1", peer), 3000).unwrap_or(Value::Null), from_us("/mail-summary?bucket=1")) };
                     for kind in different {
                         let mut everything = ok[kind]["kova"].is_array();      // were all differing buckets checked (if so, the bucket summary for this kind is not asked again until either side changes)
                         for bucket in 0..16usize {
@@ -1959,13 +1899,13 @@ pub fn run(o: HashMap<String, String>) {
                             let (key, trace) = ((peer.clone(), kind, bucket), diff_trace(o, &bucket_map[kind]["kova"][bucket]));
                             if checked.get(&key) == Some(&trace) { continue; }
                             let identity_path = format!("/mail-ids?kind={}&bucket={:x}", kind, bucket);
-                            let theirs = match get_json(&format!("{}{}", peer, identity_path), 5000).and_then(|v| v.as_array().cloned()) { Some(l) => l, None => { everything = false; continue; } };
+                            let theirs = match peer_json(&format!("{}{}", peer, identity_path), 5000).and_then(|v| v.as_array().cloned()) { Some(l) => l, None => { everything = false; continue; } };
                             let list = |v: &Value| -> HashSet<String> { v.as_array().map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
                             let our = list(&from_us(&identity_path));
                             let missing: Vec<String> = theirs.iter().filter_map(|x| x.as_str()).filter(|k| lower_hex(k, 16) && !our.contains(*k) && !rejected.contains(*k)).map(String::from).take(2000).collect();
                             let (mut done, mut tried) = (missing.len() < 2000, Vec::new());
                             for part in missing.chunks(40) {
-                                let logs = match get_json(&format!("{}/mail-fetch?kind={}&k={}", peer, kind, part.join(",")), 8000).and_then(|v| v.as_array().cloned()) { Some(l) => l, None => { done = false; break; } };
+                                let logs = match peer_json(&format!("{}/mail-fetch?kind={}&k={}", peer, kind, part.join(",")), 8000).and_then(|v| v.as_array().cloned()) { Some(l) => l, None => { done = false; break; } };
                                 if logs.len() < part.len() { done = false; }           // partial reply: the rest in the next round
                                 for x in logs {
                                     if let Some(k) = x["k"].as_str() { tried.push(k.to_string()); }
@@ -1984,21 +1924,21 @@ pub fn run(o: HashMap<String, String>) {
                     }
                 }
                 let ours: HashMap<String, i64> = make_request(&main4, "GET", "/sites", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|x| (x["sahip"].as_str().unwrap_or("").to_string(), x["surum"].as_i64().unwrap_or(0))).collect();
-                for x in get_json(&format!("{}/sites", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                for x in peer_json(&format!("{}/sites", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                     let owner = x["sahip"].as_str().unwrap_or("");
                     if ours.get(owner).copied().unwrap_or(0) >= x["surum"].as_i64().unwrap_or(0) || !lower_hex(owner, 88) { continue; }
-                    if let Some(y) = get_json(&format!("{}/site/{}", peer, owner), 8000) { make_request(&main4, "POST", "/site", json!({ "beyan": y["beyan"], "kimden": peer }).to_string().into_bytes()); }
+                    if let Some(y) = peer_json(&format!("{}/site/{}", peer, owner), 8000) { make_request(&main4, "POST", "/site", json!({ "beyan": y["beyan"], "kimden": peer }).to_string().into_bytes()); }
                 }
-                for b in get_json(&format!("{}/mailboxes-stamped", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                for b in peer_json(&format!("{}/mailboxes-stamped", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                     make_request(&main4, "POST", "/mailbox-of", object(vec![("beyan", Some(b["beyan"].clone())), ("damga", b.get("damga").cloned()), ("kimden", Some(json!(peer)))]).to_string().into_bytes());
                 }
                 if rpc4.open_() {            // name binds: those we lack or that are newer are taken after verifying them ourselves
                     let ours: HashMap<String, i64> = make_request(&main4, "GET", "/binds", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|x| (x["isim"].as_str().unwrap_or("").to_string(), x["zaman"].as_i64().unwrap_or(0))).collect();
                     // signed tombstones FIRST, so a replayed old binding that the peer still lists is already refused (a node joining later gets both)
-                    for x in get_json(&format!("{}/bind-tombs", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                    for x in peer_json(&format!("{}/bind-tombs", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                         if let Ok(t) = tomb_decode(&x) { if ask(&main4, Query::TombFresh(t.key(), t.time_)) { apply_unbind(&main4, &rpc4, &x, Some(peer.clone())); } }
                     }
-                    for x in get_json(&format!("{}/binds", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                    for x in peer_json(&format!("{}/binds", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                         let (name_, time_) = (x["isim"].as_str().unwrap_or("").to_string(), x["zaman"].as_i64().unwrap_or(0));
                         let address = x["adres"].as_str().and_then(crate::services::read_address).unwrap_or_default();
                         // cheap check first (tombstones, age): a record the node would refuse anyway costs no read of the other network
@@ -2015,7 +1955,7 @@ pub fn run(o: HashMap<String, String>) {
         std::thread::spawn(move || {
             if !discovery_on { return; }
             let mut r = Rng::new_();
-            let report = |peer: &str| { http("POST", &format!("{}/peer", peer), Some(&json!({ "kimden": self_addr5 }).to_string()), 2000); };
+            let report = |peer: &str| { peer_http("POST", &format!("{}/peer", peer), Some(&json!({ "kimden": self_addr5 }).to_string()), 2000); };
             let beginning = peers5.lock().unwrap().clone();
             for peer in beginning { report(&peer); }
             let mut first_ = true;
@@ -2026,15 +1966,15 @@ pub fn run(o: HashMap<String, String>) {
                 // few) are outgoing. Each is checked against the peer set (slots, groups) before it is probed.
                 let mut to_check: Vec<(String, Origin)> = candidates5.lock().unwrap().drain(..).map(|u| (u, Origin::Incoming)).collect();
                 let peer = pick(&peers5, &mut r);
-                if let Some(peer) = &peer { to_check.extend(get_json(&format!("{}/peers", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(|u| (u.to_string(), Origin::Outgoing))).take(20)); }
+                if let Some(peer) = &peer { to_check.extend(peer_json(&format!("{}/peers", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(|u| (u.to_string(), Origin::Outgoing))).take(20)); }
                 let fallback = set5.lock().unwrap().seed_fallback(&seeds5);
                 to_check.extend(fallback.into_iter().map(|u| (u, Origin::Outgoing)));
                 for (u, origin) in to_check {
                     if !is_peer_address(&u) || u == self_addr5 { continue; }
                     let group = group_cache.get(&u);
                     if set5.lock().unwrap().check(&u, origin, &group).is_err() { continue; }       // the lock is taken once and released immediately
-                    let alive = get_json(&format!("{}/tip", u), 2000).map(|t| t["tepe"].is_string()).unwrap_or(false);
-                    if !alive || get_json(&format!("{}/rules", u), 2000).as_ref() != Some(&rules5) { continue; }
+                    let alive = peer_json(&format!("{}/tip", u), 2000).map(|t| t["tepe"].is_string()).unwrap_or(false);
+                    if !alive || peer_json(&format!("{}/rules", u), 2000).as_ref() != Some(&rules5) { continue; }
                     { let mut set = set5.lock().unwrap(); if set.admit(&u, origin, group, local_time()).is_err() { continue; } *peers5.lock().unwrap() = set.all(); }
                     report(&u);
                 }
@@ -2049,7 +1989,7 @@ pub fn run(o: HashMap<String, String>) {
                 }
                 if let Some(peer) = peer {
                     let ours: HashSet<String> = make_request(&main5, "GET", "/pending", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|t| t["imza"].to_string()).collect();
-                    for t in get_json(&format!("{}/pending", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                    for t in peer_json(&format!("{}/pending", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                         if !ours.contains(&t["imza"].to_string()) { make_request(&main5, "POST", "/tx", json!({ "tx": t, "kimden": peer }).to_string().into_bytes()); }
                     }
                 }

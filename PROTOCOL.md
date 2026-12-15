@@ -490,7 +490,9 @@ Transport only; no consensus effect (`src/p2p.rs`, design note `core-notlar/NOIS
 - **Plain on purpose.**
   - The wallet gateway port and every browser or wallet request, which are clients, not peers.
   - The network check, a client-style plain `GET /rules`, because a node of another network cannot complete our handshake.
-  - The `/rules` and `/time` reads while a node is still starting.
+  - The first `GET /rules` of a node that has no rules yet: the network root, which the handshake needs, follows from them.
+
+  Every other request to a peer goes through `src/node/peer_http.rs`, which sends nothing before the transport is set up.
 - **`/status` `p2p`.** `{ mode, encrypted, plain, refused }`: counts of encrypted requests, plain fallbacks and refusals.
 
 ## Block size
