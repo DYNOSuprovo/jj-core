@@ -64,6 +64,8 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     // finalityActivityPerBlock N: the most activity records (votes of candidates that are not members) one block may carry.
     // finalityMinMembers: a member set smaller than this counts as empty (no supermajority at all).
     ("finalityEpochBlocks", 720, 2, 1_000_000),
+    // C, votes only every C blocks (`finality::Rules::every`): only 1 is allowed until larger values have been validated
+    ("finalityCheckpointEvery", 1, 1, 1),
     ("finalityChangeBps", 2500, 0, 10_000),
     ("finalityChangeMin", 1, 0, 1000),
     ("finalitySpanEpochs", 3, 1, 1000),
@@ -326,6 +328,7 @@ impl Config {
             if *h < 0 { return Err("params: every entry needs a non-negative integer height".into()); }
             for (name, v) in m {
                 let (_, _, lo, hi) = PARAMS.iter().find(|p| p.0 == name).ok_or_else(|| format!("params: unknown parameter '{}' at height {}", name, h))?;
+                if name == "finalityCheckpointEvery" && v.as_i64() != Some(1) { return Err(format!("params: finalityCheckpointEvery at height {} must be 1: other values are not validated", h)); }
                 match v.as_i64() { Some(x) if (*lo..=*hi).contains(&x) => {} _ => return Err(format!("params: {} at height {} must be an integer in [{}, {}]", name, h, lo, hi)) }
             }
         }

@@ -26,7 +26,7 @@ fn line(n: i64) -> MapTree {
 }
 fn b(i: i64) -> Checkpoint { cp(i, &format!("b{}", i)) }
 /// one epoch for the whole test chain unless a test sets E
-fn rules() -> Rules { Rules { first: 0, epoch_blocks: 1_000_000, inactivity_blocks: 2880, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
+fn rules() -> Rules { Rules { first: 0, epoch_blocks: 1_000_000, every: 1, inactivity_blocks: 2880, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
 
 /// Folds blocks b1..b<n> with the given records per height; returns the state after every block (index = height).
 fn run(tree: &MapTree, n: i64, recs: &BTreeMap<i64, Vec<Vote>>, sets: &Sets, r: &Rules) -> Vec<BranchState> {
@@ -184,6 +184,10 @@ fn candidates_and_supermajority() {
 fn finality_parameters() {
     let p = |n: &str| PARAMS.iter().find(|x| x.0 == n).copied().unwrap();
     assert_eq!(p("finalityEpochBlocks"), ("finalityEpochBlocks", 720, 2, 1_000_000));
+    assert_eq!(p("finalityCheckpointEvery"), ("finalityCheckpointEvery", 1, 1, 1));
+    let every = |c: i64| Config::from_rules(&json!({ "params": [{ "height": 0, "values": { "finalityCheckpointEvery": c } }] }), 1).check_params();
+    assert!(every(1).is_ok());
+    for c in [0, 2, 10] { assert!(every(c).unwrap_err().contains("not validated"), "{c}"); }
     assert_eq!(p("finalitySpanEpochs"), ("finalitySpanEpochs", 3, 1, 1000));
     assert_eq!(p("finalityActivityPerBlock"), ("finalityActivityPerBlock", 16, 0, 1000));
     assert_eq!(p("finalityChangeBps"), ("finalityChangeBps", 2500, 0, 10_000));
@@ -191,7 +195,7 @@ fn finality_parameters() {
     assert_eq!(p("finalityInactivityBlocks"), ("finalityInactivityBlocks", 1440, 2, 1_000_000));
     assert_eq!(p("finalityMinMembers"), ("finalityMinMembers", 3, 1, 1000));
     let cfg = Config::from_rules(&json!({}), 1);
-    assert_eq!(Rules::at(&cfg, 5), Rules { first: 0, epoch_blocks: 720, inactivity_blocks: 1440, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL });
+    assert_eq!(Rules::at(&cfg, 5), Rules { first: 0, epoch_blocks: 720, every: 1, inactivity_blocks: 1440, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL });
     let cfg = Config::from_rules(&json!({ "params": [{ "height": 100, "values": { "finalityInactivityBlocks": 60, "finalityMinMembers": 1, "finalityEpochBlocks": 2000 } }] }), 1);
     assert!(cfg.check_params().is_ok());
     assert_eq!(Rules::at(&cfg, 99).inactivity_blocks, 1440);
@@ -881,4 +885,14 @@ fn version_3_reports_whether_the_inactivity_rule_removed_someone() {
 fn debug_output_of_a_branch_names_its_history_without_listing_it() {
     let s = BranchState::start("0", b(0));
     assert!(format!("{:?}", s).contains("history: Some(History)"));
+}
+
+/// The rule for C > 1 (`Rules::every`), which no network can switch on: votes for other heights are refused, and finality needs the next
+/// checkpoint instead of the direct child.
+#[test]
+fn votes_at_checkpoints_only() {
+    let r = Rules { first: 0, epoch_blocks: 20, every: 5, ..rules() };
+    assert_eq!([-1, 0, 4, 5, 9, 10].map(|h| r.vote_height(h)), [None, Some(0), Some(0), Some(5), Some(5), Some(10)]);
+    let late = Rules { first: 7, ..r };
+    assert_eq!([6, 7, 11, 12].map(|h| late.vote_height(h)), [None, Some(7), Some(7), Some(12)]);
 }
