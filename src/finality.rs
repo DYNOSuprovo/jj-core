@@ -9,11 +9,15 @@
 //!   A vote for another root neither counts nor is evidence here, so one identity that votes honestly on two networks is slashable on
 //!   neither. A block with such a record is invalid (`oy-root`, `kanit-root`). No live network ran finality v2 with the earlier text
 //!   without the root, so that form is simply not a vote text: there is no compatibility path.
-//! - Epochs: `epoch_of(h) = floor(h / E)`. The set of epoch e, S(e), is computed from the state of the block at the snapshot
-//!   height `snapshot_height(e) = max((e - 1) * E, start height)` on the same chain: candidates (score), minus exclusions
+//! - Start: the start checkpoint S is one block for every branch: the network's root when H = finalityV2Height is 1, otherwise the block the
+//!   rules name (`finalityV2Start`, below H). From H on a chain without it is invalid. S is justified and final without votes. Voting,
+//!   epochs, inactivity and the RECOVERY distance count from H: a vote's target is at or above H, its source is S or at or above H.
+//! - Epochs: epoch 0 is [H, H + E), epoch e is [H + e * E, H + (e + 1) * E) (`Rules::epoch`). The set of epoch e, S(e), is computed from the
+//!   state of the snapshot block (`Rules::snapshot`): S for epochs 0 and 1, H + (e - 1) * E for e >= 2, on the same chain. (Block H
+//!   would not do for epoch 1: branches that fork between S and H have different blocks there.) The set is: candidates (score), minus exclusions
 //!   (`kanit`), minus members with no `oy` record in the L blocks ending at the snapshot (inactivity), and the change from S(e - 1)
 //!   is limited to at most delta joins AND at most delta leaves per epoch, so up to 2 delta changes (`next_epoch_set`; the
-//!   excess waits for later epochs, in address order).
+//!   excess waits for later epochs; the order is `change_order`: bond height for bonded joiners, then a hash of snapshot block and address).
 //!   From `bondHeight` on, once the grace is over, a candidate also needs a locked bond, and a member without one leaves at the
 //!   next snapshot outside the delta limit (`EpochSets::after_block_with`, `next_bonded_set`).
 //!   S(e) depends only on the chain up to the snapshot block: never on which later blocks carry votes, nor on what is final.
@@ -32,17 +36,20 @@
 //! slashable vote pairs, or at least one of the branches went through a RECOVERY-marked finalization after the fork.
 //! Honest-majority form: if fewer than 1/3 of every epoch set break the voting rules, conflicting finals need a RECOVERY
 //! finalization after the fork.
+//! The halt rule (`judge_conflict`) applies this to a conflict a node has verified itself: a branch whose first final above the fork is
+//! RECOVERY is ignored by a node whose own first final above the fork is not; every other conflict halts the node.
 //!
-//! Proof sketch (CONSENSUS-FIXES.md section 4). Let f be the fork height, A the lowest final above f on either branch, B the
+//! Proof sketch (CONSENSUS-FIXES.md section 4). Distances from a final below H count from H. Let f be the fork height, A the lowest final above f on either branch, B the
 //! lowest final above f on the other, h_A <= h_B, neither branch with a RECOVERY finalization decided after f.
 //! It does NOT assume the branches agree on finals at or below f (votes for shared blocks can sit in post-fork blocks a miner
 //! withholds). It uses only: A's own previous final P_A is <= f (A is the lowest above f) and h_A - P_A < E (not RECOVERY), so
-//! h_A < f + E and the snapshots of epoch(h_A) and epoch(h_A + 1) are at or below f: both branches have the same sets there.
+//! h_A < max(f, H) + E and the snapshots of epoch(h_A) and epoch(h_A + 1) are at or below f: both branches have the same sets there.
+//! (For f < H both epochs are 0 or 1, whose snapshot is S <= f. For f >= H the snapshot of epoch(h_A + 1) is S or at most h_A + 1 - E <= f.)
 //! Every slashable pair of the FFG case analysis falls in those epochs: a double vote at h_A or h_A + 1, or a link of B's
 //! canonical justification chain surrounding (A -> A'), which spans epoch(h_A + 1) and, not being an escape link (B is not
 //! RECOVERY), counts its set. Two supermajorities of one set share more than 1/3 of it.
 use crate::bond::BondView;
-use crate::chain::{scores, sig_valid, Config, State, THRESHOLD};
+use crate::chain::{scores, sha, sig_valid, Config, State, THRESHOLD};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -63,6 +70,8 @@ pub struct Link { pub root: Rc<str>, pub source: Checkpoint, pub target: Checkpo
 
 /// a block hash in a vote text: 64 lowercase hex characters
 fn hash_ok(s: &str) -> bool { s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
+/// the checkpoint at height 0 is the chain root, which is "0" on the unnamed network
+fn source_ok(height: &str, s: &str) -> bool { hash_ok(s) || (height == "0" && s == "0") }
 /// a chain root in a vote text: "0" (the unnamed network) or a hash
 fn root_ok(s: &str) -> bool { s == "0" || hash_ok(s) }
 /// a height in a vote text: canonical decimal (digits only, no sign, no leading zero), at most 15 digits
@@ -81,7 +90,7 @@ impl Link {
     /// heights, 64-hex hashes, and h_t > h_s (a vote whose target is not above its source can never count and is refused).
     pub fn parse(text: &str) -> Option<Link> {
         let f: Vec<&str> = text.split('|').collect();
-        if f.len() != 6 || f[0] != VOTE_TAG || !root_ok(f[1]) || !hash_ok(f[3]) || !hash_ok(f[5]) { return None; }
+        if f.len() != 6 || f[0] != VOTE_TAG || !root_ok(f[1]) || !hash_ok(f[3]) || !source_ok(f[4], f[5]) { return None; }
         let (ht, hs) = (height_of(f[2])?, height_of(f[4])?);
         if ht <= hs { return None; }
         Some(Link::new(f[1], Checkpoint::new(hs, f[5]), Checkpoint::new(ht, f[3])))
@@ -164,11 +173,6 @@ pub fn candidates(d: &State, config: &Config) -> MemberSet {
     let bonded = d.finality.as_ref().map_or(false, |f| f.sets.bonded_from.is_some());
     MemberSet(scores(d, config, "mesaj").into_iter().filter(|(a, p)| *p >= THRESHOLD && (!bonded || d.bonds.is_locked(a))).map(|(a, _)| a).collect())
 }
-/// The epoch of a block height: floor(h / E).
-pub fn epoch_of(height: i64, epoch_blocks: i64) -> i64 { height.div_euclid(epoch_blocks) }
-/// The snapshot height of an epoch: (e - 1) * E, but never below the start block (the first epochs after activation use the
-/// start block, which every branch shares and which is final).
-pub fn snapshot_height(epoch: i64, epoch_blocks: i64, start_height: i64) -> i64 { ((epoch - 1) * epoch_blocks).max(start_height) }
 /// delta: at most this many members may join AND at most this many may leave from a set of `prev_len` members to the next
 /// epoch's set, so up to 2 delta changes per epoch
 pub fn change_limit(prev_len: usize, rules: &Rules) -> usize {
@@ -176,36 +180,49 @@ pub fn change_limit(prev_len: usize, rules: &Rules) -> usize {
 }
 /// The wanted set at a snapshot: candidates minus excluded identities (`kanit` on the chain up to the snapshot) minus
 /// candidates with no `oy` record in the L blocks ending at the snapshot (heights snapshot-L+1 ..= snapshot). The inactivity
-/// part applies only once that window lies wholly after the start block. Every candidate is judged, members and non-members
+/// part applies only once that window lies wholly after H, the first height with votes. Every candidate is judged, members and non-members
 /// alike: a candidate that is not (yet) a member votes too, and its records are valid as activity (`extend_with`), so a
 /// newcomer joins once it has voted and a member removed for inactivity stays out until it votes again.
-pub fn wanted_set(candidates: &MemberSet, excluded: &BTreeSet<String>, last_vote: &BTreeMap<String, i64>, snapshot: i64, start_height: i64, rules: &Rules) -> MemberSet {
+pub fn wanted_set(candidates: &MemberSet, excluded: &BTreeSet<String>, last_vote: &BTreeMap<String, i64>, snapshot: i64, rules: &Rules) -> MemberSet {
     let l = rules.inactivity_blocks;
-    let check_inactive = snapshot - l >= start_height;
+    let check_inactive = snapshot - l >= rules.first;
     MemberSet(candidates.0.iter().filter(|a| !excluded.contains(*a)
         && !(check_inactive && last_vote.get(*a).map_or(true, |&h| h <= snapshot - l))).cloned().collect())
 }
-/// S(e) from S(e - 1) and the wanted set at the snapshot of e: at most delta of S(e - 1) \ wanted leave and at most delta of
-/// wanted \ S(e - 1) join, each in address order; the rest waits (it is still wanted at later snapshots, or not).
-pub fn next_epoch_set(prev: &MemberSet, wanted: &MemberSet, rules: &Rules) -> MemberSet {
+/// The rank of an identity in the changes of one snapshot: sha256 of 152 ASCII bytes, the snapshot block's hash (64 lower-case hex
+/// characters) followed by the address (88 lower-case hex characters), as lower-case hex. Lower ranks go first. Nobody knows a rank
+/// before the snapshot block exists, so an address cannot be made to have a good one. What remains: whoever mines the snapshot block can
+/// throw a block away and search for another one, at the cost of a full proof of work (and the reward) each time.
+pub fn change_rank(snapshot: &str, address: &str) -> String { sha(&format!("{}{}", snapshot, address)) }
+/// THE order in which the change limit lets identities in or out at a snapshot: by `since` (the bond height of joiners once bonds are
+/// required, otherwise the same for all), then by `change_rank`. It depends only on the snapshot block and the state there, so all branches
+/// that share the snapshot have the same order. Every snapshot sorts what is waiting anew.
+pub fn change_order<'a, I: IntoIterator<Item = &'a String>>(snapshot: &str, who: I, since: &dyn Fn(&str) -> i64) -> Vec<&'a String> {
+    let mut l: Vec<&String> = who.into_iter().collect();
+    l.sort_by_cached_key(|a| (since(a), change_rank(snapshot, a)));
+    l
+}
+/// S(e) from S(e - 1) and the wanted set at the snapshot of e (block hash `snapshot`): at most delta of S(e - 1) \ wanted leave and at most
+/// delta of wanted \ S(e - 1) join, each in `change_order`; the rest waits (it is still wanted at later snapshots, or not).
+pub fn next_epoch_set(prev: &MemberSet, wanted: &MemberSet, snapshot: &str, rules: &Rules) -> MemberSet {
     let delta = change_limit(prev.len(), rules);
-    let leave: Vec<&String> = prev.0.iter().filter(|a| !wanted.contains(a)).take(delta).collect();
-    let join: Vec<&String> = wanted.0.iter().filter(|a| !prev.contains(a)).take(delta).collect();
     let mut s = prev.0.clone();
-    for a in leave { s.remove(a); }
-    for a in join { s.insert(a.clone()); }
+    for a in change_order(snapshot, prev.0.difference(&wanted.0), &|_| 0).into_iter().take(delta) { s.remove(a); }
+    for a in change_order(snapshot, wanted.0.difference(&prev.0), &|_| 0).into_iter().take(delta) { s.insert(a.clone()); }
     MemberSet(s)
 }
 /// `next_epoch_set` once the bond grace is over: a member of S(e - 1) that is not in `locked` (it asked to leave, was slashed or
 /// never bonded) leaves now, outside the delta limit. Otherwise it would keep counting after its bond is back, when a double vote
 /// costs it nothing. delta (from the size of S(e - 1)) still limits the joins and the leaves of bonded members (score,
 /// inactivity). The safety argument does not use delta. `wanted` holds only identities in `locked`.
-pub fn next_bonded_set(prev: &MemberSet, wanted: &MemberSet, locked: &BTreeSet<String>, rules: &Rules) -> MemberSet {
+/// `locked`: identity -> height of its bond. Joiners go in the order of their bonds (a later bond never overtakes an earlier one),
+/// those of one height by `change_rank`; leavers by `change_rank` alone.
+pub fn next_bonded_set(prev: &MemberSet, wanted: &MemberSet, locked: &BTreeMap<String, i64>, snapshot: &str, rules: &Rules) -> MemberSet {
     let delta = change_limit(prev.len(), rules);
-    let mut s: BTreeSet<String> = prev.0.intersection(locked).cloned().collect();
-    let leave: Vec<String> = s.iter().filter(|a| !wanted.contains(a)).take(delta).cloned().collect();
-    for a in leave { s.remove(&a); }
-    s.extend(wanted.0.iter().filter(|a| !prev.contains(a)).take(delta).cloned());
+    let bonded: BTreeSet<String> = prev.0.iter().filter(|a| locked.contains_key(*a)).cloned().collect();
+    let mut s = bonded.clone();
+    for a in change_order(snapshot, bonded.difference(&wanted.0), &|_| 0).into_iter().take(delta) { s.remove(a); }
+    for a in change_order(snapshot, wanted.0.difference(&prev.0), &|a| locked.get(a).copied().unwrap_or(i64::MAX)).into_iter().take(delta) { s.insert(a.clone()); }
     MemberSet(s)
 }
 
@@ -240,6 +257,8 @@ impl Checks {
 /// The tunable values for one block, from the parameter schedule (`chain::PARAMS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rules {
+    /// H, the first height that votes can target: epochs, inactivity and the RECOVERY distance count from here
+    pub first: i64,
     /// E: `finalityEpochBlocks`
     pub epoch_blocks: i64,
     /// L: `finalityInactivityBlocks`
@@ -259,6 +278,7 @@ impl Rules {
     /// the rules for a block at `height`
     pub fn at(config: &Config, height: i64) -> Rules {
         Rules {
+            first: config.finality_v2_height.unwrap_or(0),
             epoch_blocks: config.param("finalityEpochBlocks", height),
             inactivity_blocks: config.param("finalityInactivityBlocks", height),
             min_members: config.param("finalityMinMembers", height) as usize,
@@ -269,6 +289,10 @@ impl Rules {
             checks: Checks::ALL,
         }
     }
+    /// the epoch of a height: epoch 0 is [H, H + E), and everything below H counts as epoch 0 (only the start checkpoint is asked for)
+    pub fn epoch(&self, height: i64) -> i64 { (height - self.first).max(0) / self.epoch_blocks }
+    /// the snapshot height of an epoch: the start checkpoint for epochs 0 and 1, H + (e - 1) * E from epoch 2 on
+    pub fn snapshot(&self, epoch: i64, start_height: i64) -> i64 { if epoch <= 1 { start_height } else { self.first + (epoch - 1) * self.epoch_blocks } }
 }
 
 // ---------------------------------------------------------------- block tree
@@ -507,7 +531,7 @@ pub type Sets<'a> = dyn Fn(&Checkpoint) -> MemberSet + 'a;
 pub type Candidates<'a> = dyn Fn(&str) -> bool + 'a;
 
 impl BranchState {
-    /// At activation: the start block (height finalityV2Height - 1) is justified and final (not RECOVERY).
+    /// The start checkpoint is justified and final (not RECOVERY) without votes.
     pub fn start(root: &str, start: Checkpoint) -> BranchState {
         let mut justified = BTreeMap::new();
         justified.insert(start.height, start.hash.clone());
@@ -599,7 +623,7 @@ impl BranchState {
 
     /// the snapshot block of the epoch of `height`, on the chain of `on` (a block at or above the snapshot)
     fn snapshot<T: BlockTree + ?Sized>(&self, tree: &T, on: &str, height: i64, rules: &Rules) -> Option<Checkpoint> {
-        let h = snapshot_height(epoch_of(height, rules.epoch_blocks), rules.epoch_blocks, self.start.height);
+        let h = rules.snapshot(rules.epoch(height), self.start.height);
         tree.ancestor_at(on, h).map(|x| Checkpoint::new(h, x))
     }
     /// The sets a link is counted with, and whether it goes through the span escape.
@@ -612,9 +636,9 @@ impl BranchState {
             if rules.checks.double_set { v.push(sets(&self.f2(s.height))); }
             return (v, false);
         }
-        let (es, et) = (epoch_of(s.height, rules.epoch_blocks), epoch_of(t.height, rules.epoch_blocks));
+        let (es, et) = (rules.epoch(s.height), rules.epoch(t.height));
         let set_of = |e: i64| {
-            let h = snapshot_height(e, rules.epoch_blocks, self.start.height);
+            let h = rules.snapshot(e, self.start.height);
             tree.ancestor_at(&t.hash, h).map(|x| sets(&Checkpoint::new(h, x)))
         };
         let epochs: Vec<i64> = if rules.checks.span {
@@ -626,7 +650,7 @@ impl BranchState {
 
     /// Rules of one `oy` record in the block `carrier` (whose parent is `self.tip`). Any failure makes the block invalid.
     /// - the vote is for this chain's root (`oy-root`);
-    /// - the target is a strict ancestor of the carrier, and the heights in the text are the real heights;
+    /// - the target is at or above H and a strict ancestor of the carrier, and the heights in the text are the real heights;
     /// - version 4: the target is above the branch's highest final (`oy-final`: such a vote can no longer change anything);
     /// - the source is an ancestor of the target at or above the start block;
     /// - no earlier record on the branch (or in this block) of the same voter for the same target height;
@@ -650,7 +674,7 @@ impl BranchState {
         // cheap checks first, the signature last (the order only decides which error a broken record reports)
         if v.link.root != self.root { return Err("oy-root"); }
         let (s, t) = (&v.link.source, &v.link.target);
-        if t.height > parent.height || tree.ancestor_at(&parent.hash, t.height) != Some(t.hash.as_str()) { return Err("oy-target"); }
+        if t.height < rules.first || t.height > parent.height || tree.ancestor_at(&parent.hash, t.height) != Some(t.hash.as_str()) { return Err("oy-target"); }
         if !rules.checks.finality_sets && t.height <= self.highest_final().height { return Err("oy-final"); }
         if s.height < self.start.height || tree.ancestor_at(&t.hash, s.height) != Some(s.hash.as_str()) { return Err("oy-source"); }
         if self.voted.contains(&(v.voter.clone(), t.height)) { return Err("oy-repeat"); }
@@ -660,7 +684,7 @@ impl BranchState {
         if self.link_sets(tree, &v.link, sets, &both).0.iter().any(|m| m.contains(&v.voter)) { return Ok(false); }
         if !candidate(&v.voter) { return Err("oy-member"); }
         if self.evidence.contains(&v.voter) { return Err("oy-excluded"); }
-        if self.activity.contains(&(v.voter.clone(), epoch_of(parent.height + 1, rules.epoch_blocks))) { return Err("oy-activity-repeat"); }
+        if self.activity.contains(&(v.voter.clone(), rules.epoch(parent.height + 1))) { return Err("oy-activity-repeat"); }
         Ok(true)
     }
     /// Rules of one `kanit` record in `carrier`: both votes are for this chain's root (`kanit-root`), the evidence itself
@@ -784,7 +808,7 @@ impl BranchState {
     }
     fn add_vote(&mut self, v: &Vote, h: i64, is_activity: bool, rules: &Rules) {
         self.voted.insert((v.voter.clone(), v.link.target.height), ());
-        if is_activity { self.activity.insert((v.voter.clone(), epoch_of(h, rules.epoch_blocks))); }
+        if is_activity { self.activity.insert((v.voter.clone(), rules.epoch(h))); }
         else {
             let mut voters = self.tally.get(&v.link).cloned().unwrap_or_default();
             voters.insert(v.voter.clone(), ());
@@ -798,7 +822,7 @@ impl BranchState {
     fn prune(&mut self, h: i64, rules: &Rules) {
         if rules.checks.finality_sets { return; }
         let f = self.highest_final().height;
-        let e = epoch_of(h, rules.epoch_blocks);
+        let e = rules.epoch(h);
         self.activity.retain(|(_, x)| *x >= e);
         if f == self.pruned_to { return; }                 // the window only moves when the highest final does
         self.pruned_to = f;
@@ -825,7 +849,7 @@ impl BranchState {
         (n * 3 > effective.len() * 2, reduced)
     }
     /// The mark of a checkpoint that becomes final now: RECOVERY if it is E or more blocks above the previous final of the
-    /// branch, or if its justification chain down to that previous final went through the span escape.
+    /// branch (above H, if that final is the start checkpoint below H), or if its justification chain down to that previous final went through the span escape.
     fn mark_for(&self, f: &Checkpoint, h: i64, rules: &Rules) -> FinalMark {
         let prev = self.finals.range(..f.height).next_back().map(|(x, _)| *x).unwrap_or(self.start.height);
         let mut escape = false;
@@ -835,7 +859,7 @@ impl BranchState {
             if l.source.height <= prev { break; }
             cur = l.source.height;
         }
-        FinalMark { recovery: rules.checks.stall_rule && (f.height - prev >= rules.epoch_blocks || escape), decided_at: h }
+        FinalMark { recovery: rules.checks.stall_rule && (f.height - prev.max(rules.first) >= rules.epoch_blocks || escape), decided_at: h }
     }
     fn push(&mut self, event: Event) { self.history = Some(Rc::new(History { event, prev: self.history.take() })); }
     /// Counts links until nothing changes. Each round evaluates the pending links against the same snapshot (finals, justified)
@@ -905,8 +929,8 @@ impl BranchState {
 // ---------------------------------------------------------------- epoch sets along a chain
 
 /// S(e) of the epochs a chain still needs, computed when each snapshot block is added (its state may be pruned later).
-/// S(e) for an epoch whose snapshot is the start block is `init` (the start block's wanted set); for a later snapshot
-/// (e - 1) * E it is `next_epoch_set(S(e - 1), wanted_set(...) at that block)`. Epochs older than the current one minus K + 1
+/// S(e) for an epoch whose snapshot is the start checkpoint (epochs 0 and 1) is `init` (its candidates); for a later snapshot
+/// H + (e - 1) * E it is `next_epoch_set(S(e - 1), wanted_set(...) at that block)`. Epochs older than the current one minus K + 1
 /// are dropped: no counted link can need them (a link spanning more than K epochs counts with its target epoch only).
 /// E must not change after activation (`check_params`).
 #[derive(Clone, Debug)]
@@ -921,10 +945,10 @@ impl EpochSets {
     /// S(e) for the snapshot block `c` of epoch e (the `Sets` callback of a branch). Dropped epochs: the empty set.
     pub fn get(&self, c: &Checkpoint, rules: &Rules) -> MemberSet {
         if c.height <= self.start_height { return (*self.init).clone(); }
-        self.sets.get(&(c.height / rules.epoch_blocks + 1)).map(|m| (**m).clone()).unwrap_or_default()
+        self.sets.get(&(rules.epoch(c.height) + 1)).map(|m| (**m).clone()).unwrap_or_default()
     }
     fn set_of_epoch(&self, e: i64, rules: &Rules) -> MemberSet {
-        if snapshot_height(e, rules.epoch_blocks, self.start_height) <= self.start_height { (*self.init).clone() } else { self.sets.get(&e).map(|m| (**m).clone()).unwrap_or_default() }
+        if rules.snapshot(e, self.start_height) <= self.start_height { (*self.init).clone() } else { self.sets.get(&e).map(|m| (**m).clone()).unwrap_or_default() }
     }
     /// After the block at `height` (its candidates, its branch state): if it is a snapshot block, the sets with S(e) added.
     pub fn after_block(&self, height: i64, candidates: &MemberSet, st: &BranchState, rules: &Rules) -> Option<EpochSets> {
@@ -934,20 +958,20 @@ impl EpochSets {
     /// each snapshot with the candidates that have a locked bond and no `kanit`) the set is computed from scores as before; from
     /// that snapshot on only those candidates are wanted, and members without a locked bond leave at once (`next_bonded_set`).
     pub fn after_block_with(&self, height: i64, candidates: &MemberSet, st: &BranchState, rules: &Rules, bonds: Option<&BondView>) -> Option<EpochSets> {
-        if height <= self.start_height || height % rules.epoch_blocks != 0 { return None; }
-        let e = height / rules.epoch_blocks + 1;
+        if height <= rules.first || (height - rules.first) % rules.epoch_blocks != 0 { return None; }
+        let e = rules.epoch(height) + 1;
         let prev = self.set_of_epoch(e - 1, rules);
-        let want = |c: &MemberSet| wanted_set(c, st.excluded(), st.last_votes(), height, self.start_height, rules);
+        let want = |c: &MemberSet| wanted_set(c, st.excluded(), st.last_votes(), height, rules);
         let mut out = self.clone();
         let mut next = None;
         if let Some(b) = bonds {
             // a `kanit` in this very block starts unbonding too
-            let locked: BTreeSet<String> = b.after.locked().into_iter().filter(|a| !st.excluded().contains(a)).collect();
-            let both = MemberSet(candidates.0.intersection(&locked).cloned().collect());
+            let locked: BTreeMap<String, i64> = b.after.0.iter().filter(|(a, x)| x.until.is_none() && !st.excluded().contains(*a)).map(|(a, x)| (a.clone(), x.since)).collect();
+            let both = MemberSet(candidates.0.iter().filter(|a| locked.contains_key(*a)).cloned().collect());
             if out.bonded_from.is_none() && b.rules.grace_ends(height, rules.epoch_blocks, both.len(), rules.min_members) { out.bonded_from = Some(height); }
-            if out.bonded_from.is_some() { next = Some(next_bonded_set(&prev, &want(&both), &locked, rules)); }
+            if out.bonded_from.is_some() { next = Some(next_bonded_set(&prev, &want(&both), &locked, &st.tip.hash, rules)); }
         }
-        let next = next.unwrap_or_else(|| next_epoch_set(&prev, &want(candidates), rules));
+        let next = next.unwrap_or_else(|| next_epoch_set(&prev, &want(candidates), &st.tip.hash, rules));
         out.sets.insert(e, Rc::new(next));
         out.sets = out.sets.split_off(&(e - rules.span_epochs - 1));
         Some(out)
@@ -959,7 +983,7 @@ impl EpochSets {
 #[derive(Clone, Debug)]
 pub struct ChainFinality { pub branch: BranchState, pub sets: EpochSets }
 impl ChainFinality {
-    /// The start block (height finalityV2Height - 1) of the chain with root `root`, with its state's candidates: the first epoch sets.
+    /// The start checkpoint of the chain with root `root`, with its state's candidates: the set of epochs 0 and 1.
     pub fn start(root: &str, start: Checkpoint, candidates: MemberSet) -> ChainFinality {
         ChainFinality { sets: EpochSets::start(start.height, candidates), branch: BranchState::start(root, start) }
     }
@@ -992,7 +1016,7 @@ impl ChainFinality {
     }
     /// S(epoch of `target`), the set a vote for `target` (a block on this data's chain) is counted with in its target epoch
     pub fn epoch_set_for<T: BlockTree + ?Sized>(&self, tree: &T, target: &Checkpoint, rules: &Rules) -> MemberSet {
-        let h = snapshot_height(epoch_of(target.height, rules.epoch_blocks), rules.epoch_blocks, self.branch.start.height);
+        let h = rules.snapshot(rules.epoch(target.height), self.branch.start.height);
         match tree.ancestor_at(&target.hash, h) { Some(x) => self.sets.get(&Checkpoint::new(h, x), rules), None => MemberSet::default() }
     }
     /// `select_records` for the next block on this data's tip
@@ -1089,7 +1113,8 @@ pub fn share_block_at<T: BlockTree + ?Sized>(tree: &T, a: &Checkpoint, b: &Check
 /// the chain of `candidate` (whose branch state is `candidate_state`)? Never to a chain without the current branch's highest
 /// final F. Below tip - E (the candidate does not share the current chain's block at tip - E) only when the candidate is
 /// better in finality without RECOVERY: its highest final is above F and none of its finals above F is RECOVERY. That is
-/// how the side of a partition longer than E that did not finalize follows the side that did. `allow_deep`: the operator
+/// what lets the side of a partition longer than E that did not finalize follow the side that did, once it has the other side's
+/// blocks; a running node does not load a fork deeper than stateDepth (`sync_chain`, `Chain::prune_tree`). `allow_deep`: the operator
 /// override (`--allow-deep-reorg`), which lifts all of it.
 pub fn reorg_allowed<T: BlockTree + ?Sized>(tree: &T, current: &BranchState, candidate: &Checkpoint, candidate_state: &BranchState, rules: &Rules, allow_deep: bool) -> bool {
     if allow_deep { return true; }
@@ -1101,33 +1126,171 @@ pub fn reorg_allowed<T: BlockTree + ?Sized>(tree: &T, current: &BranchState, can
 
 // ---------------------------------------------------------------- the honest member
 
-/// The honest fork choice (one function: the simulator uses it, and the node will). `leaves` are the known leaf blocks with
-/// their branch states, `work` the total work of a block.
-/// - F = the highest final checkpoint of all leaves. If some leaf's highest final conflicts with F, Err: two conflicting
-///   finals are known; the node stops voting and producing blocks (CONFLICTING FINALITY).
+/// The honest fork choice (one function for the node and the simulator). `leaves` are the known leaf blocks with their branch
+/// states, `work` the total work of a block, `ours` the branch state of the tip the node is on.
+/// - Conflicting finals are settled first (`resolve_conflicts`, the halt rule): a branch it ignores takes no further part; Err means
+///   the node stops voting and producing blocks (CONFLICTING FINALITY).
+/// - F = the highest final checkpoint of the remaining leaves.
 /// - Only leaves whose chain contains F (never switch to a branch without the final block).
 /// - J = the highest justified checkpoint of those leaves (the honest source).
 /// - Tip = the heaviest of those leaves whose OWN state has J justified (ties: smaller hash). A branch that merely contains
 ///   the block J may never be able to justify it (its voters may already have other votes at that height there), and votes
 ///   from J would not count on it.
-#[allow(clippy::type_complexity)]
-pub fn honest_fork_choice<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Checkpoint, &BranchState)], work: &dyn Fn(&Checkpoint) -> f64) -> Result<(usize, Checkpoint), (Checkpoint, Checkpoint)> {
-    honest_fork_choice_among(tree, leaves, work, &|_| true)
+pub fn honest_fork_choice<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Checkpoint, &BranchState)], work: &dyn Fn(&Checkpoint) -> f64, ours: Option<&BranchState>) -> Result<Option<(usize, Checkpoint)>, Box<Conflict>> {
+    honest_fork_choice_among(tree, leaves, work, &|_| true, ours)
 }
 /// `honest_fork_choice` where only the leaves for which `eligible(i)` holds can be chosen (a node's depth rule, its V1 final);
 /// conflicting finals are still looked for among ALL leaves. This is the one fork choice of a node: tip, next block, votes.
-#[allow(clippy::type_complexity)]
-pub fn honest_fork_choice_among<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Checkpoint, &BranchState)], work: &dyn Fn(&Checkpoint) -> f64, eligible: &dyn Fn(usize) -> bool) -> Result<(usize, Checkpoint), (Checkpoint, Checkpoint)> {
-    let better = |a: &Checkpoint, b: &Checkpoint| a.height.cmp(&b.height).then(b.hash.cmp(&a.hash));
-    let top = leaves.iter().map(|(_, s)| s.highest_final()).max_by(|a, b| better(a, b)).expect("at least one leaf");
-    if let Some((_, s)) = leaves.iter().find(|(_, s)| conflicting(tree, &top, &s.highest_final())) { return Err((top, s.highest_final())); }
-    let ok: Vec<usize> = (0..leaves.len()).filter(|i| eligible(*i)).collect();
-    let fin = ok.iter().map(|i| leaves[*i].1.highest_final()).max_by(|a, b| better(a, b)).ok_or_else(|| (top.clone(), top.clone()))?;
+/// Ok(None): no leaf that is not ignored is eligible.
+pub fn honest_fork_choice_among<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Checkpoint, &BranchState)], work: &dyn Fn(&Checkpoint) -> f64, eligible: &dyn Fn(usize) -> bool, ours: Option<&BranchState>) -> Result<Option<(usize, Checkpoint)>, Box<Conflict>> {
+    let ignored: BTreeSet<usize> = resolve_conflicts(tree, leaves, ours)?.into_iter().map(|(i, _)| i).collect();
+    let ok: Vec<usize> = (0..leaves.len()).filter(|i| !ignored.contains(i) && eligible(*i)).collect();
+    let fin = match ok.iter().map(|i| leaves[*i].1.highest_final()).max_by(higher) { Some(f) => f, None => return Ok(None) };
     let cands: Vec<usize> = ok.into_iter().filter(|i| tree.is_ancestor_or_self(&fin, &leaves[*i].0)).collect();
-    let j = cands.iter().map(|i| leaves[*i].1.highest_justified()).max_by(|a, b| better(a, b)).unwrap();
+    let j = cands.iter().map(|i| leaves[*i].1.highest_justified()).max_by(higher).unwrap();
     let tip = cands.into_iter().filter(|i| leaves[*i].1.at(&leaves[*i].1.justified, &j))
         .max_by(|a, b| work(&leaves[*a].0).total_cmp(&work(&leaves[*b].0)).then(leaves[*b].0.hash.cmp(&leaves[*a].0.hash))).unwrap();
-    Ok((tip, j))
+    Ok(Some((tip, j)))
+}
+/// by height, ties: the smaller hash is higher
+fn higher(a: &Checkpoint, b: &Checkpoint) -> std::cmp::Ordering { a.height.cmp(&b.height).then(b.hash.cmp(&a.hash)) }
+
+// ---------------------------------------------------------------- the halt rule (conflicting finals)
+
+/// One side of a conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Side {
+    /// the branch's tip when the conflict was judged
+    pub tip: Checkpoint,
+    /// its LOWEST final above the fork, and how that one became final
+    pub first_final: Checkpoint,
+    pub mark: FinalMark,
+    /// the block that decided it. Every descendant of this block has the same first final with the same mark.
+    pub decided: Checkpoint,
+}
+/// The four cases, by whether the first final above the fork is RECOVERY on our side and on the other side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictCase {
+    /// only the other side: the other branch is ignored, the node goes on
+    OnlyTheirs,
+    /// neither: more than 1/3 of a common epoch set signed slashable votes; halt
+    Neither,
+    /// both: no guarantee covers either side; halt
+    Both,
+    /// only ours: the other side has the guarantee and ours has not; halt, an operator decides
+    OnlyOurs,
+}
+impl ConflictCase {
+    pub fn halts(self) -> bool { self != ConflictCase::OnlyTheirs }
+    pub fn text(self) -> &'static str {
+        match self {
+            ConflictCase::OnlyTheirs => "only the other branch went through RECOVERY",
+            ConflictCase::Neither => "neither branch went through RECOVERY: more than 1/3 of a member set signed conflicting votes",
+            ConflictCase::Both => "both branches went through RECOVERY",
+            ConflictCase::OnlyOurs => "only this node's branch went through RECOVERY",
+        }
+    }
+}
+/// Two branches with conflicting finals. `fork`: the height of their highest common block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict { pub fork: i64, pub ours: Side, pub theirs: Side, pub case: ConflictCase }
+
+/// the height of the highest common block of two chains, walking down from both (so it costs the depth of the fork)
+fn fork_below<T: BlockTree + ?Sized>(tree: &T, a: &Checkpoint, b: &Checkpoint) -> Option<i64> {
+    let mut h = a.height.min(b.height);
+    let (mut x, mut y) = (tree.ancestor_at(&a.hash, h)?, tree.ancestor_at(&b.hash, h)?);
+    while x != y { x = tree.parent(x)?; y = tree.parent(y)?; h -= 1; }
+    Some(h)
+}
+impl BranchState {
+    /// The lowest final above `height`, with its mark. Once it exists it stays the same on every extension of the branch: a later
+    /// block finalizes only checkpoints at or above the highest final (links with a target at or below it never count).
+    pub fn first_final_above(&self, height: i64) -> Option<(Checkpoint, FinalMark)> {
+        let mut found: Option<(Checkpoint, FinalMark)> = None;
+        let mut last_block: Option<i64> = None;
+        for e in self.events() {
+            let (c, m) = match e { Event::Final(c, m) => (c, m), _ => continue };
+            // newest first: blocks before the one that decided a final at or below `height` decided nothing above it
+            if last_block.map_or(false, |b| m.decided_at < b) { break; }
+            if c.height <= height { last_block.get_or_insert(m.decided_at); }
+            else if found.as_ref().map_or(true, |(f, _)| c.height < f.height) { found = Some((c.clone(), *m)); }
+        }
+        found
+    }
+    fn side<T: BlockTree + ?Sized>(&self, tree: &T, fork: i64) -> Option<Side> {
+        let (first_final, mark) = self.first_final_above(fork)?;
+        let decided = Checkpoint::new(mark.decided_at, tree.ancestor_at(&self.tip.hash, mark.decided_at)?);
+        Some(Side { tip: self.tip.clone(), first_final, mark, decided })
+    }
+}
+/// Judges two branches whose highest finals conflict (None if they do not).
+///
+/// Each branch is judged by its LOWEST final above the fork and by nothing after it. The safety argument (module doc) uses the marks of
+/// exactly those two finals: if neither is RECOVERY, more than 1/3 of a common epoch set signed slashable votes, whatever either branch
+/// does later. "Any RECOVERY after the fork" would be a different rule: a branch could change its own verdict by stalling later, and one
+/// public RECOVERY would change the verdict on every older fork (tests/halt_rule.rs). With the first final the verdict is the same for
+/// every later tip of both branches, so nodes that look at different times agree.
+pub fn judge_conflict<T: BlockTree + ?Sized>(tree: &T, ours: &BranchState, theirs: &BranchState) -> Option<Conflict> {
+    if !conflicting(tree, &ours.highest_final(), &theirs.highest_final()) { return None; }
+    let fork = fork_below(tree, &ours.highest_final(), &theirs.highest_final())?;
+    let (a, b) = (ours.side(tree, fork)?, theirs.side(tree, fork)?);
+    let case = match (a.mark.recovery, b.mark.recovery) {
+        (false, true) => ConflictCase::OnlyTheirs,
+        (false, false) => ConflictCase::Neither,
+        (true, true) => ConflictCase::Both,
+        (true, false) => ConflictCase::OnlyOurs,
+    };
+    Some(Conflict { fork, ours: a, theirs: b, case })
+}
+/// The halt rule over all known leaves. Ok: the leaves to ignore, each with its conflict. Err: the conflict that halts the node.
+/// Every leaf is compared with `ours` first. Two other leaves can conflict with each other while our tip has no final above their fork
+/// yet: the side our tip lies on counts as ours; if it lies on neither, a branch that alone went through RECOVERY is ignored and
+/// anything else halts. Work plays no part.
+pub fn resolve_conflicts<T: BlockTree + ?Sized>(tree: &T, leaves: &[(Checkpoint, &BranchState)], ours: Option<&BranchState>) -> Result<Vec<(usize, Conflict)>, Box<Conflict>> {
+    let mut out: Vec<(usize, Conflict)> = Vec::new();
+    let mut left: Vec<usize> = Vec::new();
+    for (i, (_, s)) in leaves.iter().enumerate() {
+        match ours.and_then(|o| judge_conflict(tree, o, s)) {
+            None => left.push(i),
+            Some(c) if c.case.halts() => return Err(Box::new(c)),
+            Some(c) => out.push((i, c)),
+        }
+    }
+    while let Some(&top) = left.iter().max_by(|a, b| higher(&leaves[**a].1.highest_final(), &leaves[**b].1.highest_final())) {
+        let (i, c) = match left.iter().find_map(|i| judge_conflict(tree, leaves[top].1, leaves[*i].1).map(|c| (*i, c))) { Some(x) => x, None => break };
+        let on_side = |x: &Checkpoint| ours.map_or(false, |o| o.tip.height > c.fork && tree.ancestor_at(&o.tip.hash, c.fork + 1) == tree.ancestor_at(&x.hash, c.fork + 1));
+        // which one counts as ours: the one our tip lies on, otherwise the one that did not go through RECOVERY
+        let (mine, other) = if on_side(&c.ours.tip) { (top, i) } else if on_side(&c.theirs.tip) { (i, top) } else if c.case == ConflictCase::OnlyOurs { (i, top) } else { (top, i) };
+        let c = judge_conflict(tree, leaves[mine].1, leaves[other].1).expect("the same pair");
+        if c.case.halts() { return Err(Box::new(c)); }
+        left.retain(|x| *x != other);
+        out.push((other, c));
+    }
+    Ok(out)
+}
+/// At most one piece of slashing evidence per voter (`find_evidence` finds every pair; a long conflict has far too many).
+pub fn evidence_per_voter<'a, I: IntoIterator<Item = &'a Vote>>(votes: I) -> Vec<Evidence> {
+    let mut by_voter: BTreeMap<&str, BTreeSet<&Vote>> = BTreeMap::new();
+    for v in votes { by_voter.entry(v.voter.as_str()).or_default().insert(v); }
+    let one = |l: &BTreeSet<&Vote>| -> Option<Evidence> {
+        let mut roots: BTreeMap<&str, Vec<&Vote>> = BTreeMap::new();
+        for v in l { roots.entry(&*v.link.root).or_default().push(v); }
+        roots.into_values().find_map(|mut l| {
+            let mut at: BTreeMap<i64, &Vote> = BTreeMap::new();
+            for v in &l { match at.get(&v.link.target.height) { Some(o) if o.link != v.link => return Some(Evidence { first: (*o).clone(), second: (*v).clone() }), _ => { at.insert(v.link.target.height, v); } } }
+            // a surround: among the votes with a lower source, the highest target is above this vote's target
+            l.sort_by_key(|v| v.link.source.height);
+            let (mut outer, mut i): (Option<&Vote>, usize) = (None, 0);
+            while i < l.len() {
+                let same = l[i..].iter().take_while(|v| v.link.source.height == l[i].link.source.height).count();
+                for v in &l[i..i + same] { if let Some(o) = outer.filter(|o| surrounds(&o.link, &v.link)) { return Some(Evidence { first: o.clone(), second: (*v).clone() }); } }
+                outer = l[i..i + same].iter().copied().chain(outer).max_by_key(|v| v.link.target.height);
+                i += same;
+            }
+            None
+        })
+    };
+    by_voter.values().filter_map(one).collect()
 }
 /// The honest vote for a fork-choice result on the chain with root `root`: (J -> tip), only if the tip is above J and above every target height the member
 /// has voted for (one vote per target height), and the vote forms no slashable pair with the member's own votes (an honest

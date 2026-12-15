@@ -1,12 +1,23 @@
 //! Verifies a chain file (zincir.jsonl) from start to end and writes the resulting state as JSON.
-//! Usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty=16] [--finality-v2-height H]
-//! `--finality-v2-height H` is a rehearsal: it sets `finalityV2Height` = H in the rules before loading (H may lie in the past),
-//! so every existing block is checked with finality v2 on from H; the output then has a `finalityV2` part (start block, the first
+//! Usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty=16] [--finality-v2-height H [--finality-v2-start S]]
+//! `--finality-v2-height H` is a rehearsal: it sets `finalityV2Height` = H in the rules before loading (H may lie in the past), and
+//! `finalityV2Start` to the file's block at height S (default H - 1; of several blocks at S, the one of the chain without finality v2),
+//! and `strictBlockHeight` to H unless it is already lower, so every existing block is checked with finality v2 on from H; the output then has a `finalityV2` part (start block, the first
 //! epoch's members, highest justified and final).
 use jj_core::chain::{Config, Chain};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
+
+/// hash of the block at `height` on the chain the file ends with, loaded without finality v2
+fn block_at(file: &str, rules: &Value, difficulty: i64, height: i64) -> Option<String> {
+    let mut r = rules.clone();
+    for k in ["finalityV2Height", "finalityV2Start", "bondHeight"] { r.as_object_mut()?.remove(k); }
+    let mut z = Chain::new_(Config::from_rules(&r, difficulty));
+    for line in std::fs::read_to_string(file).ok()?.lines() { if let Ok(b) = serde_json::from_str::<Value>(line) { let _ = z.add_block(&b, i64::MAX); } }
+    use jj_core::finality::BlockTree;
+    z.ancestor_at(&z.tip, height).filter(|_| height > 0).map(String::from)
+}
 
 fn main() {
     let mut a: Vec<String> = std::env::args().collect();
@@ -15,10 +26,23 @@ fn main() {
         a.drain(i..i + 2);
         h
     });
+    let start: Option<i64> = a.iter().position(|x| x == "--finality-v2-start").map(|i| {
+        let h = a.get(i + 1).and_then(|x| x.parse().ok()).unwrap_or_else(|| { eprintln!("--finality-v2-start needs a height"); std::process::exit(2) });
+        a.drain(i..i + 2);
+        h
+    });
     if a.len() < 4 { eprintln!("usage: verify-chain <chain.jsonl> <rules.json> <output.json> [difficulty]"); std::process::exit(2); }
     let difficulty: i64 = a.get(4).and_then(|x| x.parse().ok()).unwrap_or(16);
     let mut rules: Value = serde_json::from_str(&std::fs::read_to_string(&a[2]).expect("could not read rules")).expect("rules are broken");
-    if let Some(h) = rehearsal { rules["finalityV2Height"] = h.into(); }
+    if let Some(h) = rehearsal {
+        rules["finalityV2Height"] = h.into();
+        if !rules["strictBlockHeight"].as_i64().map_or(false, |s| s != 0 && s <= h) { rules["strictBlockHeight"] = h.into(); }          // check_params needs it
+        if h > 1 {
+            let s = start.unwrap_or(h - 1);
+            let hash = block_at(&a[1], &rules, difficulty, s).unwrap_or_else(|| { eprintln!("the chain has no block at height {}", s); std::process::exit(2) });
+            rules["finalityV2Start"] = json!({ "height": s, "hash": hash });
+        }
+    }
     let mut config = Config::from_rules(&rules, difficulty);
     if let Err(e) = config.check_params() { eprintln!("rules invalid: {}", e); std::process::exit(2); }
     config.state_depth = Some(1_000_000_000);       // states are never pruned, so forks get verified too
