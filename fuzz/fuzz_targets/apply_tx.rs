@@ -11,7 +11,7 @@ use std::cell::OnceCell;
 mod common;
 
 struct Setup { base: State, configs: [Config; 2], txs: Vec<Value> }
-// State holds an Rc (finality), so the setup is per thread and leaked once instead of a static
+// The setup is per thread and leaked once instead of a static
 fn setup() -> &'static Setup {
     thread_local!(static G: OnceCell<&'static Setup> = const { OnceCell::new() });
     G.with(|g| *g.get_or_init(|| Box::leak(Box::new({

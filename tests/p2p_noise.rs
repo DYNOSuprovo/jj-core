@@ -256,7 +256,8 @@ fn downgrade_rules_table() {
     }
     assert_eq!(p2p::decide(Mode::Prefer, OldPeer, PinState::None), Plain, "prefer: an unknown old peer is used in plain");
     for pin in [PinState::Same, PinState::OtherIdentity, PinState::ChangedKey] { assert_eq!(p2p::decide(Mode::Prefer, OldPeer, pin), Refuse("downgrade"), "a pinned peer is never used in plain"); }
-    for pin in [PinState::None, PinState::Same] { assert_eq!(p2p::decide(Mode::Require, OldPeer, pin), Refuse("plain-peer")); }
+    assert_eq!(p2p::decide(Mode::Require, OldPeer, PinState::None), Refuse("plain-peer"));
+    assert_eq!(p2p::decide(Mode::Require, OldPeer, PinState::Same), Refuse("downgrade"), "it spoke Noise before: not an old node, so it is refused now but stays a peer");
     assert_eq!(p2p::decide(Mode::Off, OldPeer, PinState::None), Plain);
 }
 
@@ -272,6 +273,11 @@ fn plan_and_old_peer_memory() {
     assert_eq!(s.plan(url, Mode::Prefer, T + p2p::PLAIN_RETRY_MS + 1), Plan::Noise, "after an hour the upgrade is tried again");
     // require: refused and listed for dropping
     assert_eq!(s.on_old_peer("http://127.0.0.1:7802", Mode::Require, T), Action::Refuse("plain-peer"));
+    assert_eq!(s.refused_plain(), ["http://127.0.0.1:7802"]);
+    // a pinned peer that seems to answer like an old node is not put on the list of peers to drop
+    let known = "http://127.0.0.1:7803";
+    s.record(known, &Identity::new_().address, &[7; 32], T);
+    assert_eq!(s.on_old_peer(known, Mode::Require, T), Action::Refuse("downgrade"));
     assert_eq!(s.refused_plain(), ["http://127.0.0.1:7802"]);
     // pinned: a 404 is a downgrade, and the plain memory never applies to it
     s.record(url, &Identity::new_().address, &[1; 32], T);
@@ -344,6 +350,7 @@ fn upgrade_request_and_answers() {
     assert_eq!(p2p::classify_upgrade_answer("HTTP/1.1 404 Status\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: 15\r\nconnection: close\r\n\r\n"), Answer::OldPeer);
     assert_eq!(p2p::classify_upgrade_answer("HTTP/1.1 403 Status\r\n\r\n"), Answer::OldPeer);
     assert_eq!(p2p::classify_upgrade_answer("HTTP/1.1 503 Status\r\n\r\n"), Answer::Failed, "a node still opening is not an old node");
+    for busy in ["429 Status", "408 Status", "400 Status"] { assert_eq!(p2p::classify_upgrade_answer(&format!("HTTP/1.1 {busy}\r\ncontent-length: 0\r\n\r\n")), Answer::Failed, "{busy}: a busy node is not an old node"); }
     assert_eq!(p2p::classify_upgrade_answer("garbage"), Answer::Failed);
 }
 

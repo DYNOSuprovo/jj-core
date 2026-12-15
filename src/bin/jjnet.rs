@@ -4,6 +4,7 @@
 //!                                                          (also what `jjnet` alone does at a terminal, on a computer without a JJ folder; src/setup.rs)
 //!   jjnet mine                                             starts a mining node paying the keystore's address (no password needed)
 //!   jjnet supervisor [status|stop|backup]                  keeps the network running: starts the node and the other jobs, restarts what stops
+//!   jjnet repair-chain --data <folder>                     after "CHAIN FILE DAMAGED": keeps the part before the damage (src/chain_file.rs)
 //!   jjnet prober --nodes ... --key <file>                  sends probe jobs to nodes, writes the results to the chain
 //!   jjnet --version                                        program version and the commit it was built from
 //!   jjnet create | address | balance | send | name-register | msg-send | msg-read | mail-send | mail-read | site-publish | ...
@@ -18,6 +19,12 @@ fn main() {
         jj_core::prober::run(jj_core::node::options(a[1..].to_vec()));
         return;
     }
+    if a.first().map(|x| x == "repair-chain").unwrap_or(false) {
+        let o = jj_core::node::options(a[1..].to_vec());
+        let Some(d) = o.get("data") else { eprintln!("usage: jjnet repair-chain --data <folder of the node>   (stop the node first)"); std::process::exit(2) };
+        match jj_core::chain_file::recover(&std::path::Path::new(d).join("zincir.jsonl")) { Ok(t) => println!("{}", t), Err(e) => { eprintln!("ERROR: {}", e); std::process::exit(1) } }
+        return;
+    }
     if a.first().map(|x| x == "supervisor").unwrap_or(false) {             // keeps the network running: jjnet supervisor [status|stop|backup] (top of src/supervisor.rs)
         jj_core::supervisor::run(a[1..].to_vec());
         return;
@@ -28,7 +35,7 @@ fn main() {
     let from_pipe = std::env::var("JJ_INPUT").as_deref() == Ok("json");
     if !from_pipe && a.is_empty() && jj_core::setup::first_run() { jj_core::setup::run(&jj_core::join::Trust::shipped(), &[]); return; }
     if !from_pipe && (a.is_empty() || a[0] == "help" || a[0] == "--help") {
-        println!("JJ network\n  jjnet setup                     asks which network and folder, and starts a node (--terminal: without a browser)\n  jjnet node [options]            runs the node\n  jjnet mine                      starts a mining node paying the keystore's address\n  jjnet create                    new keystore: asks for a password, shows the 24 words once\n  jjnet restore [--file path]     rebuilds the keystore from the 24 words\n  jjnet address [account]         prints the JJ address (no password needed)\n  jjnet mnemonic                  shows the 24 words again (asks for the password)\n  jjnet balance                   balances of the accounts\n  jjnet send <to> <JJ>            sends JJ (to: jj1 address, .jj name or a bound .eth name)\n  jjnet name-register <name>      registers a .jj name · names · name-transfer <name> <to>\n  jjnet bond --identity <kimlik.json>     locks the finality bond of a node's identity · unbond --identity <kimlik.json>\n  jjnet msg-send <to> \"message\" · msg-read\n  jjnet mail-send <to> \"subject\" \"text\" · mail-read · mailbox-open\n  jjnet site-publish <folder> · page-write \"title\" \"text\"\n  options: --keystore <file> --node <address> --port <port> --account <no>\n  jjnet --version                 program version and the commit it was built from");
+        println!("JJ network\n  jjnet setup                     asks which network and folder, and starts a node (--terminal: without a browser)\n  jjnet node [options]            runs the node\n  jjnet mine                      starts a mining node paying the keystore's address\n  jjnet repair-chain --data <dir> repairs a damaged chain file (stop the node first)\n  jjnet create                    new keystore: asks for a password, shows the 24 words once\n  jjnet restore [--file path]     rebuilds the keystore from the 24 words\n  jjnet address [account]         prints the JJ address (no password needed)\n  jjnet mnemonic                  shows the 24 words again (asks for the password)\n  jjnet balance                   balances of the accounts\n  jjnet send <to> <JJ>            sends JJ (to: jj1 address, .jj name or a bound .eth name)\n  jjnet name-register <name>      registers a .jj name · names · name-transfer <name> <to>\n  jjnet bond --identity <kimlik.json>     locks the finality bond of a node's identity · unbond --identity <kimlik.json>\n  jjnet msg-send <to> \"message\" · msg-read\n  jjnet mail-send <to> \"subject\" \"text\" · mail-read · mailbox-open\n  jjnet site-publish <folder> · page-write \"title\" \"text\"\n  options: --keystore <file> --node <address> --port <port> --account <no>\n  jjnet --version                 program version and the commit it was built from");
         return;
     }
     if let Err(e) = jj_core::wallet_cli::run(a) { eprintln!("ERROR: {}", e); std::process::exit(1); }

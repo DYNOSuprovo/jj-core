@@ -1,0 +1,199 @@
+// The fee the wallet signs (src/wallet_cli.rs): what a node may decide, and when the wallet refuses.
+// Run: cargo test --release --test wallet_fee
+//
+// The wallet reads `minFee` from the node it talks to. These tests run the real program against a small fake node that asks for any fee
+// and keeps every transaction it receives. The keystore and the identity are made here, in a temporary directory.
+use jj_core::chain::{MIN_FEE, UNIT};
+use jj_core::services::Identity;
+use jj_core::wallet::{account, seed, write_keystore};
+use jj_core::wallet_cli::FEE_CAP;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const PASSWORD: &str = "throwaway password";
+
+struct Setup { dir: PathBuf, node: String, txs: Arc<Mutex<Vec<Value>>> }
+impl Drop for Setup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+
+fn answer(mut s: TcpStream, rules: &Value, owner: &str, txs: &Mutex<Vec<Value>>) -> Option<()> {
+    let (mut raw, mut part) = (Vec::new(), [0u8; 4096]);
+    let (head, body) = loop {
+        let n = s.read(&mut part).ok()?;
+        if n == 0 { return None; }
+        raw.extend_from_slice(&part[..n]);
+        let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+        let head = String::from_utf8_lossy(&raw[..end]).to_string();
+        let length: usize = head.lines().find_map(|l| l.strip_prefix("Content-Length: ")).and_then(|l| l.parse().ok()).unwrap_or(0);
+        if raw.len() >= end + 4 + length { break (head, raw[end + 4..].to_vec()); }
+    };
+    let path = head.split_whitespace().nth(1)?.to_string();
+    let reply = match path.as_str() {
+        "/rules" => rules.clone(),
+        "/tip" => json!({ "yukseklik": 10, "tepe": "00" }),
+        "/name/mine" => json!({ "sahip": owner, "bitis": 1000 }),
+        "/tx" => { txs.lock().unwrap().push(serde_json::from_slice::<Value>(&body).ok()?["tx"].clone()); json!({ "sonuc": null }) }
+        p if p.starts_with("/seq/") => json!({ "sira": 0 }),
+        p if p.starts_with("/name/") => json!({ "sahip": null }),
+        _ => json!([]),
+    }.to_string();
+    s.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}", reply.len(), reply).as_bytes()).ok()
+}
+fn setup(min_fee: i64) -> Setup {
+    static NO: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("jj-wallet-fee-{}-{}", std::process::id(), NO.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let words = jj_core::wallet::new_mnemonic();
+    std::fs::write(dir.join("keystore.json"), write_keystore(&words, PASSWORD, 1).unwrap().to_string()).unwrap();
+    Identity::from_file(&dir.join("identity.json")).unwrap();
+    let owner = account(&seed(&words, ""), 0).address;
+    let rules = json!({ "feeHeight": 1, "minFee": min_fee, "transferHeight": 1, "nameCommitHeight": 1, "strictBlockHeight": 1, "finalityV2Height": 1, "bondHeight": 1 });
+    let (listener, txs) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Mutex::new(Vec::new())));
+    let node = format!("http://{}", listener.local_addr().unwrap());
+    let seen = txs.clone();
+    std::thread::spawn(move || for s in listener.incoming().flatten() { answer(s, &rules, &owner, &seen); });
+    Setup { dir, node, txs }
+}
+struct Out { ok: bool, stdout: String, stderr: String }
+impl Setup {
+    fn program(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+        c.env("JJ_DATA", &self.dir).env_remove("JJ_INPUT").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c
+    }
+    fn finish(&self, mut c: Command, input: &str) -> Out {
+        let mut p = c.spawn().unwrap();
+        p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = p.wait_with_output().unwrap();
+        Out { ok: o.status.success(), stdout: String::from_utf8_lossy(&o.stdout).into(), stderr: String::from_utf8_lossy(&o.stderr).into() }
+    }
+    fn run(&self, args: &[&str]) -> Out {
+        let mut c = self.program();
+        c.args(args).arg("--keystore").arg(self.dir.join("keystore.json")).args(["--node", &self.node]);
+        if args.contains(&"bond") || args.contains(&"unbond") { c.arg("--identity").arg(self.dir.join("identity.json")); }
+        self.finish(c, &format!("{PASSWORD}\nyes\nyes\n"))
+    }
+    /// the way the desktop window calls the program: one JSON record on stdin
+    fn run_json(&self, words: &[&str], options: &[(&str, &str)]) -> Out {
+        let mut c = self.program();
+        c.env("JJ_INPUT", "json");
+        let mut o = json!({ "node": self.node, "keystore": self.dir.join("keystore.json").to_string_lossy() });
+        for (k, v) in options { o[*k] = json!(v); }
+        self.finish(c, &json!({ "parola": PASSWORD, "kalan": words, "sec": o }).to_string())
+    }
+    fn fees(&self) -> Vec<i64> { self.txs.lock().unwrap().iter().map(|t| t["ucret"].as_i64().unwrap()).collect() }
+}
+fn recipient() -> String { jj_core::services::write_address(&account(&[7u8; 64], 0).address).unwrap() }
+/// every command that pays a fee, as typed on the command line
+fn paying(to: &str) -> Vec<Vec<&str>> {
+    vec![vec!["send", to, "1"], vec!["name-transfer", "mine", to], vec!["name-register", "alice"], vec!["bond"], vec!["unbond"]]
+}
+const PAY_JOB: &str = r#"{"is":"ode","kime":"RECIPIENT","miktar":1,"ucret":900000000,"fee":900000000}"#;
+
+#[test]
+fn a_huge_fee_from_the_node_is_refused_by_every_command() {
+    let (s, to) = (setup(50 * UNIT), recipient());
+    for args in paying(&to) {
+        let o = s.run(&args);
+        assert_eq!(s.fees(), Vec::<i64>::new(), "{args:?} signed the node's fee");
+        assert!(!o.ok, "{args:?}");
+        assert!(o.stderr.contains("ERROR: the node asks for a network fee of 50,00 JJ") && o.stderr.contains("--fee 50"), "{args:?}: {}", o.stderr);
+        assert!(!s.dir.join("name-commits.json").exists(), "no commitment is kept for a refused fee");
+    }
+    // a page's payment request, in the form the window sends it; the request cannot name a fee itself
+    let o = s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[]);
+    assert_eq!(s.fees(), Vec::<i64>::new(), "the payment request signed the node's fee");
+    assert!(!o.ok && o.stderr.contains("ERROR: the node asks for a network fee of 50,00 JJ"), "{}", o.stderr);
+}
+
+#[test]
+fn up_to_the_cap_nothing_is_asked_and_one_unit_above_it_is_refused() {
+    let to = recipient();
+    for fee in [MIN_FEE, FEE_CAP] {
+        let s = setup(fee);
+        for args in paying(&to) { s.run(&args); }
+        s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[]);
+        assert_eq!(s.fees(), vec![fee; 6]);
+    }
+    let s = setup(FEE_CAP + 1);
+    assert!(!s.run(&["send", &to, "1"]).ok);
+    assert_eq!(s.fees(), Vec::<i64>::new());
+}
+
+#[test]
+fn a_fee_the_user_passed_is_paid_in_every_command() {
+    let (s, to) = (setup(50 * UNIT), recipient());
+    for mut args in paying(&to) { args.extend(["--fee", "60"]); s.run(&args); }
+    s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[("fee", "60")]);
+    assert_eq!(s.fees(), vec![60 * UNIT; 6]);
+}
+
+#[test]
+fn a_fee_below_the_nodes_minimum_is_raised_only_up_to_the_cap_and_never_silently() {
+    let to = recipient();
+    let s = setup(50 * UNIT);
+    let o = s.run(&["send", &to, "1", "--fee", "49"]);
+    assert_eq!(s.fees(), Vec::<i64>::new(), "raised above the cap");
+    assert!(!o.ok && o.stderr.contains("you chose 49,00 JJ"), "{}", o.stderr);
+    let s = setup(MIN_FEE);
+    let o = s.run(&["send", &to, "1", "--fee", "0,0005"]);
+    assert_eq!(s.fees(), vec![MIN_FEE]);
+    assert!(o.ok && o.stderr.contains("0,0005 JJ") && o.stderr.contains("0,001 JJ"), "{}", o.stderr);
+    assert_eq!(o.stdout.lines().filter(|l| l.starts_with("sent: 1,00 JJ -> ") && l.ends_with("  (fee 0,001 JJ)  (processed in the next block)")).count(), 1, "{}", o.stdout);
+}
+
+#[test]
+fn a_fee_that_is_not_an_amount_is_an_error() {
+    let (s, to) = (setup(MIN_FEE), recipient());
+    for bad in ["abc", "-1", "inf", "nan", "1.234,5", ""] {
+        let o = s.run(&["send", &to, "1", "--fee", bad]);
+        assert!(!o.ok && o.stderr.contains("ERROR: --fee must be a JJ amount"), "{bad:?}: {}", o.stderr);
+    }
+    assert_eq!(s.fees(), Vec::<i64>::new());
+}
+
+/// The question itself, at a pseudo-terminal: only "yes" pays.
+#[cfg(unix)]
+#[test]
+fn at_a_terminal_the_wallet_asks_and_only_yes_pays() {
+    use std::os::fd::FromRawFd;
+    let to = recipient();
+    for (word, paid) in [("no", vec![]), ("yes", vec![50 * UNIT])] {
+        let s = setup(50 * UNIT);
+        let (mut m, mut t) = (0, 0);
+        assert_eq!(unsafe { libc::openpty(&mut m, &mut t, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0, "openpty");
+        let (mut master, slave) = unsafe { (std::fs::File::from_raw_fd(m), std::fs::File::from_raw_fd(t)) };
+        let mut c = s.program();
+        c.args(["send", &to, "1", "--node", &s.node, "--keystore"]).arg(s.dir.join("keystore.json"));
+        c.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+        let mut child = c.spawn().unwrap();
+        drop(c);       // the last copies of the terminal's other end: reading stops when the program ends
+        let (mut screen, mut part, mut typed) = (String::new(), [0u8; 1024], 0);
+        while let Ok(n) = master.read(&mut part) {
+            if n == 0 { break; }
+            screen.push_str(&String::from_utf8_lossy(&part[..n]));
+            for (no, (question, reply)) in [("Keystore password: ", PASSWORD), ("Type yes to pay a fee of 50,00 JJ: ", word)].iter().enumerate() {
+                if typed == no && screen.contains(question) { master.write_all(format!("{reply}\n").as_bytes()).unwrap(); typed += 1; }
+            }
+        }
+        assert_eq!(child.wait().unwrap().success(), word == "yes", "{screen}");
+        assert_eq!((typed, s.fees()), (2, paid), "{screen}");
+    }
+}
+
+#[test]
+fn plain_http_to_another_machine_gives_a_warning_on_stderr_only() {
+    let s = setup(MIN_FEE);
+    let o = s.run(&["names"]);
+    assert!(o.ok && o.stderr.is_empty(), "loopback: {}", o.stderr);
+    let mut c = s.program();
+    // a port that is not one: the address is never looked up or contacted
+    c.args(["names", "--node", "http://192.0.2.1:99999", "--keystore"]).arg(s.dir.join("keystore.json"));
+    let o = s.finish(c, "");
+    assert!(o.stderr.starts_with("WARNING: ") && o.stderr.contains("including the fee"), "{}", o.stderr);
+    assert!(!o.stdout.contains("WARNING"), "{}", o.stdout);
+}

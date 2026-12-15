@@ -162,11 +162,11 @@ pub fn plan(trust: &Trust, c: &Choice, fetch: &dyn Fn(&str) -> Option<Value>) ->
             }
         };
         if let Err(e) = crate::chain::Config::from_rules(&k, 16).check_params() { return problem(field, format!("This program cannot follow these rules: {}", e)); }
-        entry = match join::entry(trust, &join::Given { rules: &k, file: None, from_genesis: c.from_genesis, record: None, chain_exists: false, now_ms: now_ms() }) { Ok(e) => e, Err(e) => return problem("fromGenesis", e) };
+        entry = match join::entry(trust, &join::Given { rules: &k, file: None, from_genesis: c.from_genesis, record: None, chain_exists: false, now_ms: now_ms() }) { Ok(e) => e, Err(e) if e.starts_with("CHECKPOINT MISSING") => return problem("fromGenesis", "There is no valid signed checkpoint for this network in this program. A newer release may have one."), Err(e) => return problem(field, e) };
         let name = entry.network.clone().unwrap_or_else(|| rules::network(&k).to_string());
         line("Network", if name.is_empty() { "The rules give it no name.".into() } else { name }, false);
         match &entry.pin {
-            Some(p) => line("Checkpoint", format!("Block {} ({}), signed by the release key. A chain without this block is never followed.", p.height, p.hash), false),
+            Some(p) => line("Checkpoint", format!("Block {}, signed by the release key. A chain without this block is never followed. Its hash: {}", p.height, p.hash), false),
             None => line("Checkpoint", "None. Your node checks every block, but only the nodes it talks to can show it which chain is the right one. Use addresses from people you trust.".into(), true),
         }
         line("Blocks", "Every block is checked on this computer, from the first one on.".into(), false);
@@ -276,7 +276,7 @@ impl Page {
                 let Some(n) = &self.started else { return refused(409, "not-started") };
                 let s = crate::client::get_json(&format!("http://127.0.0.1:{}/status", n.port));
                 self.seen |= s.is_some();
-                answer(200, json!({ "port": n.port, "dir": n.dir, "command": n.command, "node": s.map(|s| json!({ "height": s["yukseklik"], "peers": s["esSayisi"], "rulesHash": s["rulesHash"], "checkpoint": s["entryCheckpoint"] })) }))
+                answer(200, json!({ "port": n.port, "dir": n.dir, "command": n.command, "node": s.map(|s| json!({ "rulesHash": s["rulesHash"], "checkpoint": s["entryCheckpoint"] })) }))
             }
             "/api/close" => { self.closed = self.started.is_none(); answer(200, json!({})) }
             _ => refused(404, "path"),

@@ -2,7 +2,8 @@
 // Five member nodes A B C D I (8110-8114, gateways 8120-8124). A B C are linked directly. D and I reach A, and A reaches them, only
 // through small TCP links in this process (8130-8133); cutting the links makes three sides without stopping any node:
 //   {A,B,C}: 3 of 5, they mine          {D}: mines alone          {I}: --mine 0, so its tip stays at the cut
-// Every node runs with --discovery 0. Test-chain values: H = 40, E = 40, L = 40, K = 2, stateDepth 30, one block per second.
+// Every node runs with --discovery 0. Test-chain values: E = 40, L = 40, K = 2, stateDepth 30, one block per second;
+// finality v2 starts from a block of the running chain at a future height H (lib/finality-start.mjs).
 //
 // What the rules say (src/finality.rs, README "--allow-deep-reorg"):
 //   1. During the cut nobody finalizes at first: 3 of 5 is not more than 2/3. Members without a vote record for L blocks leave the
@@ -11,7 +12,8 @@
 //   2. Links back, no restart. I: its fork point is within E of its own tip, so the normal depth rule applies and it follows A B C, through
 //      the RECOVERY final. D: the fork is deeper than E, and the exception (a higher final, none of the new finals RECOVERY) does NOT hold,
 //      so D stays on its own chain. D has no final of its own above the cut, so there are no conflicting finals: nobody may halt.
-//      (stateDepth < E, so a running node also cannot load a fork that deep from a peer; both reasons give the same result here.)
+//      (D may load A's chain as a whole, src/resync.rs; that does not change the rule. Or it refuses to, because its own last final is older than
+//      W = 2E by then. Both give the same result here; finality-v2-resync-test.mjs shows the case that is followed.)
 //   3. The operator's way out for D: restart with the chain file removed, identity and vote log kept. D loads the chain of A B C, all five
 //      agree, the two lost members return to the epoch set, finals are plain "kilit" again, and no vote log holds a slashable pair.
 // CONFLICTING FINALITY would need finals on two sides; it is an error everywhere in this test.
@@ -23,6 +25,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
+import { pinFinalityStart } from './lib/finality-start.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -36,7 +39,8 @@ const U = (port) => 'http://127.0.0.1:' + port;
 /** waits until the condition holds; the limit is wall-clock time, because the requests inside can be slow */
 const until = async (condition, s) => { const end = Date.now() + s * 1000; while (Date.now() < end) { if (await condition()) return true; await sleep(250); } return false; };
 
-const H = 40, E = 40;
+const E = 40;
+let H = 0;                                        // finalityV2Height, set once the start block is known
 const [A, B, C, D, I] = [8110, 8111, 8112, 8113, 8114];
 const ALL = [A, B, C, D, I], SIDE = [A, B, C];
 const NAMES = new Map([[A, 'A'], [B, 'B'], [C, 'C'], [D, 'D'], [I, 'I']]);
@@ -69,7 +73,7 @@ const proberAddress = spawnSync(JJNET, ['prober', '--key', proberKey, '--address
 const rewards = new Map(ALL.map((p) => [p, wallet().address]));
 const start = (port, mine) => {
   const p = spawn(NODE, ['--port', String(port), '--name', NAMES.get(port), '--peers', PEERS[port].map(U).join(','), '--difficulty', '12', '--rate', '3000', '--prober', proberAddress,
-    '--data', join(temp, 'd' + port), '--reward', rewards.get(port), '--block-time', '1', '--finality-v2-height', String(H), '--finality-epoch-blocks', String(E),
+    '--data', join(temp, 'd' + port), '--reward', rewards.get(port), '--block-time', '1', '--finality-epoch-blocks', String(E),
     '--finality-inactivity-blocks', String(E), '--finality-span-epochs', '2', '--state-depth', '30', '--discovery', '0', ...(mine ? [] : ['--mine', '0'])], { stdio: ['ignore', 'pipe', 'pipe'] });
   for (const s of [p.stdout, p.stderr]) s.on('data', (d) => outputs.set(port, (outputs.get(port) || '') + d));
   processes.set(port, p);
@@ -92,6 +96,10 @@ try {
   let st = [];
   await until(async () => (await status(ALL)).every(Boolean), 40);
   processes.set('prober', spawn(JJNET, ['prober', '--nodes', ALL.map(U).join(','), '--key', proberKey, '--interval', '2'], { stdio: 'ignore' }));
+  const stop = async (ports) => { for (const p of ports) { processes.get(p)?.kill(); processes.delete(p); } await sleep(1000); };
+  const pin = await pinFinalityStart({ ports: ALL, members: ALL, get, url: U, dataDir: (p) => join(temp, 'd' + p), stop, start: (p) => start(p, p !== I) });
+  need('the start block is set and the nodes run again', pin !== null);
+  H = pin.H;
   const up = await until(async () => { st = await status(ALL); return st.every((s) => s?.finalityV2?.active && fin(s) >= H + 2 && s.finalityV2.epochSetSize === 5); }, 240);
   need(`start: five members, v2 finality on every node (finals ${st.map(fin)})`, up, brief(st));
 

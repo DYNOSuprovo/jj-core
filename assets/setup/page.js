@@ -87,6 +87,7 @@ async function check() {
 function next() {
   if (busy) return;
   clearErrors();
+  if (step < 2) $('fromGenesis').checked = false;          // that consent is asked for every time
   if (step === 0) {
     const c = choice();
     if (!c.kind) { $('e-kind').textContent = 'Choose one of these.'; return; }
@@ -115,12 +116,10 @@ async function watch() {
       const a = document.createElement('a'); a.href = 'http://127.0.0.1:' + r.port + '/metrics'; a.textContent = 'Open the live page of your node';
       const c = r.node.checkpoint;
       rows($('run'), [
-        { what: 'Block', text: String(r.node.height) },
-        ...(c ? [{ what: 'Checkpoint', text: c.reached ? 'Block ' + c.height + ' is in your chain.' : 'Waiting for block ' + c.height + '. Nothing else is accepted before it.' }] : []),
-        { what: 'Peers', text: String(r.node.peers) },
+        ...(c ? [{ what: 'Checkpoint', text: c.reached ? 'Block ' + c.height + ' is in your chain.' : 'The node now looks for a chain with block ' + c.height + '. It takes no other.' }] : []),
         { what: 'Rules hash', text: r.node.rulesHash },
         { what: 'Folder', text: r.dir },
-        { what: 'Numbers', node: a },
+        { what: 'Progress', node: a },
       ]);
       return;
     }
@@ -161,6 +160,7 @@ $('next').addEventListener('click', next);
 $('back').addEventListener('click', () => { if (!busy) { clearErrors(); $('live').textContent = ''; show(step - 1); } });
 for (const f of ['f0', 'f1']) $(f).addEventListener('submit', (e) => { e.preventDefault(); next(); });
 for (const f of ['f0', 'f1']) $(f).addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.matches('input:not([type=file])')) { e.preventDefault(); next(); } });
+$('f0').addEventListener('change', () => { $('e-kind').textContent = ''; });
 $('fromGenesis').addEventListener('change', () => { if ($('fromGenesis').checked) work('Checking', check); });
 $('rulesFile').addEventListener('change', async () => {
   const f = $('rulesFile').files[0];

@@ -77,6 +77,20 @@ fn send(ctx: Option<&Context>, method: &str, url: &str, body: Option<&str>, dura
 /// sends a request to a peer, `http://host:port/path`; returns (status code, body)
 pub(super) fn peer_http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> { send(p2p::context(), method, url, body, duration_ms) }
 pub(super) fn peer_json(url: &str, duration_ms: u64) -> Option<Value> { json_of(peer_http("GET", url, None, duration_ms)) }
+/// GET over Noise only, with the identity that answered (None: no Noise answer, whatever the mode allows otherwise)
+pub(super) fn peer_json_noise(url: &str, duration_ms: u64) -> Option<(Value, String)> { json_noise(p2p::context()?, url, duration_ms) }
+fn json_noise(ctx: &Context, url: &str, duration_ms: u64) -> Option<(Value, String)> {
+    if ctx.mode == p2p::Mode::Off { return None; }
+    let (server, path_, address) = target(url)?;
+    let base = format!("http://{}", server);
+    let request = request_text("GET", server, path_, "");
+    let Outcome::Response(r) = p2p::request(ctx, &address, server, &base, request.as_bytes(), Duration::from_millis(duration_ms)) else { return None };
+    OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
+    INCOMING.fetch_add(r.len() as u64, Ordering::Relaxed);
+    // the handshake of this very request has just pinned the identity, or proved that it is the pinned one
+    let id = ctx.pins.lock().unwrap().pinned_id(&base)?.to_string();
+    Some((json_of(parse_response(&r))?, id))
+}
 pub(super) fn peer_binary(url: &str, duration_ms: u64) -> Option<Vec<u8>> {
     let (code_, body) = peer_http("GET", url, None, duration_ms)?;
     if (200..300).contains(&code_) { Some(body) } else { None }
@@ -91,6 +105,8 @@ pub(super) fn read_rules_plain(peer: &str, duration_ms: u64) -> Option<Value> {
     if path_ != "/rules" { return None; }
     json_of(exchange_plain(&address, &request_text("GET", server, path_, ""), Duration::from_millis(duration_ms)))
 }
+/// The same read for the setup (setup.rs), which checks the rules against a hash, or shows theirs, before a node exists
+pub fn read_rules(peer: &str) -> Option<Value> { read_rules_plain(peer, 3000) }
 /// A peer's /rules for the running check (rules.rs compare), over Noise. A plain answer counts only for a peer that never
 /// completed a handshake (and is not pinned by the operator): otherwise someone on the path could block Noise, fake a plain
 /// answer and get a good peer dropped. None: nothing to compare now.
@@ -144,6 +160,17 @@ mod tests {
         let l = seen.lock().unwrap();
         assert_eq!(l.len(), CALLS.len());
         assert!(l.iter().all(|x| x == "GET /p2p HTTP/1.1"), "{l:?}");
+    }
+    #[test]
+    fn a_noise_only_read_never_falls_back_and_names_the_identity() {
+        let (url, seen) = old_node();
+        for mode in [Mode::Prefer, Mode::Require] { assert!(json_noise(&ctx(mode), &format!("{url}/tip"), 3000).is_none()); }
+        assert!(seen.lock().unwrap().iter().all(|x| x == "GET /p2p HTTP/1.1"), "nothing in plain, also where the mode allows it");
+        assert!(json_noise(&ctx(Mode::Off), &format!("{url}/tip"), 3000).is_none() && seen.lock().unwrap().len() == 2);
+        let (url, _, plain) = peer_on_a_hostile_path(r#"{"tepe":"x"}"#, r#"{"tepe":"fake"}"#);
+        let c = ctx(Mode::Prefer);
+        let (v, id) = json_noise(&c, &format!("{url}/tip"), 3000).unwrap();
+        assert!(v["tepe"] == "x" && Some(id.as_str()) == c.pins.lock().unwrap().pinned_id(&url) && plain.lock().unwrap().is_empty());
     }
     #[test]
     fn before_the_transport_is_installed_nothing_is_sent() {

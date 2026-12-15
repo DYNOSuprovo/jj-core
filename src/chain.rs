@@ -8,7 +8,7 @@ use crate::finality::{self as fin, BlockTree};
 use crate::randomx::{work_value, Light};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub const UNIT: i64 = 100_000_000;
 /// text of a signature a site requests through the wallet gateway. Tx and manifest signatures start with JSON, so they cannot collide with this text; the signature is bound to the site.
@@ -450,7 +450,7 @@ pub struct State {
     /// finality v2 data of this block's branch (`finality::ChainFinality`): Some from the start checkpoint on, None before it, on a chain
     /// without it, and whenever finalityV2Height is not set. It holds the first member set, so the state of the start block need not be kept. Kept here so that it is cloned per block like the rest of the
     /// state, follows reorgs and is pruned with the state by `prune_tree`.
-    pub finality: Option<Rc<fin::ChainFinality>>,
+    pub finality: Option<Arc<fin::ChainFinality>>,
 }
 impl State {
     pub fn empty() -> State {
@@ -944,7 +944,7 @@ pub struct Chain {
     /// chain root: the `onceki` field of the first block. "0" on the unnamed network, `root_hash(name)` on a named one.
     pub root: String,
     pub blocks: HashMap<String, Block>,
-    pub states: HashMap<String, Rc<State>>,
+    pub states: HashMap<String, Arc<State>>,
     pub height_: HashMap<String, i64>,
     pub work: HashMap<String, f64>,
     pub tip: String,
@@ -983,9 +983,16 @@ pub struct Chain {
     ignored_blocks: HashSet<String>,
     /// conflicts that newly ignored a branch, for the node to report (and submit evidence for); taken with `take_ignored`
     ignored_new: Vec<fin::Conflict>,
+    /// branches refused as older than W that were reported already (the blocks that decided their first final)
+    settled_seen: VecDeque<String>,
+    /// the network clock as of the last block (None when a past chain is verified with i64::MAX): the age of a final is measured with it too
+    clock: Option<i64>,
 }
 /// at most this many ignored branches are remembered
 pub const IGNORED_BRANCHES: usize = 1_000;
+/// A verified branch that leaves this chain at the parent of its first block: its blocks, lowest first, and the states of the last ones
+/// (the tip's included).
+pub struct Branch { pub blocks: Vec<Value>, pub states: Vec<(String, Arc<State>)> }
 /// at most this many votes / evidence records wait in the pools (a node's memory bound; more are refused with "pool-full")
 pub const VOTE_POOL: usize = 20_000;
 pub const EVIDENCE_POOL: usize = 1_000;
@@ -1016,11 +1023,11 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new() };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None };
         let mut d = State::empty();
         // a new network with finality v2 from block 1: its root is the start checkpoint
-        if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Rc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
-        z.states.insert(root.clone(), Rc::new(d));
+        if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Arc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
+        z.states.insert(root.clone(), Arc::new(d));
         z.height_.insert(root.clone(), 0);
         z.work.insert(root, 0.0);
         z
@@ -1051,8 +1058,10 @@ impl Chain {
         let total: f64 = l[..n].iter().map(|x| x.1 as f64).sum();
         16f64.max((total * target / duration + 0.5).floor())
     }
-    /// Verifies and adds a block. `now_`: network clock (ms); i64::MAX when verifying a past chain.
-    pub fn add_block(&mut self, b: &Value, now_: i64) -> Result<(), &'static str> {
+    /// What a block says by itself, without its parent: hash, form, size, records, and the proof of work of an untimed block. Returns its
+    /// hash, height, parent and finality records.
+    #[allow(clippy::type_complexity)]
+    fn check_form(&self, b: &Value) -> Result<(String, i64, String, Option<(Vec<fin::Vote>, Vec<fin::Evidence>)>), &'static str> {
         let hash = text(b.get("hash")).ok_or("hash")?.to_string();
         if self.blocks.contains_key(&hash) { return Err("exists"); }
         // finality v2 on at this height: the records field is part of the block (hashed, allowed in the strict form). Off (and
@@ -1073,26 +1082,59 @@ impl Chain {
             let z = b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
             if !(z >= self.config.difficulty as f64) || !work_ok(&hash, z as i64) { return Err("bad-pow"); }
         }
-        let prev = text(b.get("onceki")).ok_or("unknown-parent")?.to_string();
-        if self.is_ignored(&prev) { return Err("ignored-branch"); }          // finality v2 only: the halt rule ignored this branch
-        let before = self.states.get(&prev).ok_or("unknown-parent")?.clone();
-        if height_field != self.height_[&prev] + 1 { return Err("height"); }
-        let (mut time_, mut work) = (None, None);
-        if timed {
-            let (z, i) = match (full(b.get("zaman")), full(b.get("is"))) { (Some(z), Some(i)) => (z, i), _ => return Err("rules") };
-            if let Some(parent_) = self.blocks.get(&prev) { if let Some(parent_time) = parent_.time_ { if z <= parent_time { return Err("time-behind"); } } }
-            let ahead = if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT };
-            if z > now_.saturating_add(ahead) { return Err("time-ahead"); }
-            if i as f64 != self.next_work(&prev) { return Err("bad-pow"); }
-            if self.rx_on(height_field) {
-                let nonce = match full(b.get("nonce")) { Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32, _ => return Err("rules") };
-                let key = self.rx_key(&prev, height_field).ok_or("unknown-parent")?;
+        Ok((hash, height_field, text(b.get("onceki")).ok_or("unknown-parent")?.to_string(), records))
+    }
+    /// What a block says about its place after `prev` (a known block): height, time, required work and the proof of work. `known`: the
+    /// proof of work was checked before (our own stored blocks), so the RandomX value is not computed again. Returns time and work.
+    fn check_place(&self, b: &Value, hash: &str, height_field: i64, prev: &str, now_: i64, known: bool) -> Result<(Option<i64>, Option<i64>), &'static str> {
+        if height_field != self.height_[prev] + 1 { return Err("height"); }
+        if !self.timed(height_field) { return Ok((None, None)); }
+        let (z, i) = match (full(b.get("zaman")), full(b.get("is"))) { (Some(z), Some(i)) => (z, i), _ => return Err("rules") };
+        if let Some(parent_) = self.blocks.get(prev) { if let Some(parent_time) = parent_.time_ { if z <= parent_time { return Err("time-behind"); } } }
+        let ahead = if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT };
+        if z > now_.saturating_add(ahead) { return Err("time-ahead"); }
+        if i as f64 != self.next_work(prev) { return Err("bad-pow"); }
+        if self.rx_on(height_field) {
+            let nonce = match full(b.get("nonce")) { Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32, _ => return Err("rules") };
+            if !known {
+                let key = self.rx_key(prev, height_field).ok_or("unknown-parent")?;
                 let v2 = self.config.randomx_version == 2;
-                if !rx_enough(&self.rx_value(&key, &rx_blob_with(b, v2, nonce, v2_here), v2), i) { return Err("bad-pow"); }
-            } else if !work_enough(&hash, i) { return Err("bad-pow"); }
-            time_ = Some(z);
-            work = Some(i);
-        }
+                if !rx_enough(&self.rx_value(&key, &rx_blob_with(b, v2, nonce, self.config.v2_on(height_field)), v2), i) { return Err("bad-pow"); }
+            }
+        } else if !work_enough(hash, i) { return Err("bad-pow"); }
+        Ok((Some(z), Some(i)))
+    }
+    fn total_work(&self, b: &Value, prev: &str, work: Option<i64>) -> f64 {
+        self.work.get(prev).copied().unwrap_or(0.0) + match work { Some(i) => i as f64, None => 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) }
+    }
+    /// Takes a block without checking it and without a state: the blocks a header check starts from (`resync`)
+    pub(crate) fn put_header(&mut self, b: &Value) {
+        let (hash, prev, h) = (text(b.get("hash")).unwrap_or("").to_string(), text(b.get("onceki")).unwrap_or("").to_string(), full(b.get("yukseklik")).unwrap_or(0));
+        let (time_, work) = if self.timed(h) { (full(b.get("zaman")), full(b.get("is"))) } else { (None, None) };
+        let total = self.total_work(b, &prev, work);
+        self.work.insert(hash.clone(), total);
+        self.height_.insert(hash.clone(), h);
+        self.blocks.insert(hash, Block { value: b.clone(), height_field: h, prev, time_, work });
+    }
+    /// Checks everything a block shows without its parent's state (form, place in the chain, proof of work) and takes it, stateless
+    pub(crate) fn add_header(&mut self, b: &Value, now_: i64) -> Result<(), &'static str> {
+        let (hash, height_field, prev, _) = self.check_form(b)?;
+        if !self.blocks.contains_key(&prev) && prev != self.root { return Err("unknown-parent"); }
+        self.check_place(b, &hash, height_field, &prev, now_, false)?;
+        self.put_header(b);
+        Ok(())
+    }
+    /// Verifies and adds a block. `now_`: network clock (ms); i64::MAX when verifying a past chain.
+    pub fn add_block(&mut self, b: &Value, now_: i64) -> Result<(), &'static str> { self.add_block_with(b, now_, false) }
+    /// `add_block` for a block whose proof of work was checked before; everything else is checked as always
+    pub(crate) fn add_known_block(&mut self, b: &Value, now_: i64) -> Result<(), &'static str> { self.add_block_with(b, now_, true) }
+    fn add_block_with(&mut self, b: &Value, now_: i64, known: bool) -> Result<(), &'static str> {
+        if now_ != i64::MAX { self.clock = Some(now_); }
+        let (hash, height_field, prev, records) = self.check_form(b)?;
+        if self.is_ignored(&prev) { return Err("ignored-branch"); }          // finality v2 only: the halt rule ignored this branch
+        if prev != self.tip && !self.leads_to_pin(height_field) && self.settled_fork(&prev).is_some() { return Err("settled"); }          // finality v2 only: older than W
+        let before = self.states.get(&prev).ok_or("unknown-parent")?.clone();
+        let (time_, work) = self.check_place(b, &hash, height_field, &prev, now_, known)?;
         let mut d = (*before).clone();
         d.height = height_field;
         begin_block(&mut d, &self.config);
@@ -1115,21 +1157,51 @@ impl Chain {
         let finality = self.finality_after(&before, &d, &hash, &prev, height_field, &votes, &evidence)?;
         d.finality = finality;
         if let Some(r) = BondRules::at(&self.config, height_field) { bond_block_end(&mut d, &r, &evidence, &miner); }
-        let total_work = self.work[&prev] + if timed { work.unwrap() as f64 } else { 2f64.powf(b.get("zorluk").and_then(|v| v.as_f64()).unwrap_or(0.0)) };
+        let total_work = self.total_work(b, &prev, work);
         self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
-        self.states.insert(hash.clone(), Rc::new(d));
+        self.states.insert(hash.clone(), Arc::new(d));
         self.height_.insert(hash.clone(), height_field);
-        if let Some(p) = self.pin.as_mut().filter(|p| p.hash == hash) { p.reached(); }
         self.work.insert(hash.clone(), total_work);
         self.state_order.push_back((height_field, hash.clone()));
-        if self.config.finality_v2_height.is_some() && !self.old_tip_rule && (self.finality_v2(&hash).is_some() || self.finality_v2(&self.tip).is_some()) {
+        if self.pin.as_ref().map_or(false, |p| p.hash == hash) { self.pin_reached(&hash); }
+        self.choose_after(&hash, total_work);
+        self.prune_tree();
+        Ok(())
+    }
+    /// the fork choice after the block `hash` joined the tree
+    fn choose_after(&mut self, hash: &str, total_work: f64) {
+        if self.config.finality_v2_height.is_some() && !self.old_tip_rule && (self.finality_v2(hash).is_some() || self.finality_v2(&self.tip).is_some()) {
             self.ignore_branches();
-            self.v2_retip(&hash, total_work);
-        } else if self.off_start(&hash) && !self.off_start(&self.tip) {
+            self.v2_retip(hash, total_work);
+        } else if self.off_start(hash) && !self.off_start(&self.tip) {
             // below H: a chain that has another block at the start checkpoint's height is never taken, whatever its work ...
-        } else if self.off_start(&self.tip) && self.states[&hash].finality.is_some() && self.is_finalized(&hash) {
-            self.switch_tip(&hash);          // ... and is left for one that has the checkpoint
-        } else if total_work > self.work[&self.tip] && self.is_finalized(&hash) && self.v2_switch_allowed(&hash) { self.switch_tip(&hash); }
+        } else if self.off_start(&self.tip) && self.states[hash].finality.is_some() && self.is_finalized(hash) {
+            self.switch_tip(hash);          // ... and is left for one that has the checkpoint
+        } else if total_work > self.work[&self.tip] && self.is_finalized(hash) && self.v2_switch_allowed(hash) { self.switch_tip(hash); }
+    }
+    /// Takes a branch that was verified elsewhere, block by block, with this chain's rules (`resync::attempt`), and then chooses as after
+    /// any block: `resolve_conflicts`, the depth rule, the tip. Err: its first block's parent is not known here (nothing changed).
+    /// Err("settled"): the fork lies below a final of ours older than W, unless the branch holds the operator's checkpoint.
+    /// Err("checkpoint"): the branch does not contain the entry checkpoint (`pin` module).
+    pub fn attach(&mut self, branch: Branch) -> Result<(), &'static str> {
+        let Some(last) = branch.blocks.last().and_then(|b| text(b.get("hash"))).map(String::from) else { return Err("empty") };
+        let first = text(branch.blocks[0].get("onceki")).unwrap_or("");
+        if !self.height_.contains_key(first) || !branch.states.iter().any(|(h, _)| *h == last) { return Err("unknown-parent"); }
+        if self.is_ignored(first) { return Err("ignored-branch"); }
+        let chosen = |c: &String| self.height_.contains_key(c) || branch.blocks.iter().any(|b| text(b.get("hash")) == Some(c.as_str()));
+        // the entry checkpoint (`pin` module) holds for a whole branch as for single blocks: the branch brings that block, or goes on above it
+        let (fork, brings) = (self.height_[first], self.awaits_pin() && self.pin.as_ref().map_or(false, |p| branch.blocks.iter().any(|b| text(b.get("hash")) == Some(p.hash.as_str()) && full(b.get("yukseklik")) == Some(p.height))));
+        if !brings && self.pin.as_ref().map_or(false, |p| self.awaits_pin() || fork < p.height) { return Err("checkpoint"); }
+        if !brings && !self.checkpoint.as_ref().map_or(false, chosen) && self.settled_fork(first).is_some() { return Err("settled"); }
+        for b in &branch.blocks { if !self.blocks.contains_key(text(b.get("hash")).unwrap_or("")) { self.put_header(b); } }
+        for (h, d) in branch.states {
+            if self.states.contains_key(&h) { continue; }
+            self.state_order.push_back((self.height_[&h], h.clone()));
+            self.states.insert(h, d);
+        }
+        let total = self.work[&last];
+        if brings { self.pin_reached(&last); }
+        self.choose_after(&last, total);
         self.prune_tree();
         Ok(())
     }
@@ -1149,16 +1221,16 @@ impl Chain {
     /// records (`ChainFinality::extend`: `BranchState::extend_with` and the epoch sets; no records below H).
     /// Err: a record breaks a rule, or "v2-start": from H on the chain must contain the start checkpoint.
     #[allow(clippy::too_many_arguments)]
-    fn finality_after(&self, before: &State, d: &State, hash: &str, prev: &str, height: i64, votes: &[fin::Vote], evidence: &[fin::Evidence]) -> Result<Option<Rc<fin::ChainFinality>>, &'static str> {
+    fn finality_after(&self, before: &State, d: &State, hash: &str, prev: &str, height: i64, votes: &[fin::Vote], evidence: &[fin::Evidence]) -> Result<Option<Arc<fin::ChainFinality>>, &'static str> {
         let (first, (start, start_hash)) = match (self.config.finality_v2_height, self.config.v2_start(&self.root)) { (Some(h), Some(s)) => (h, s), _ => return Ok(None) };
         if height < start { return Ok(None); }
-        if height == start && hash == start_hash { return Ok(Some(Rc::new(fin::ChainFinality::start(&self.root, fin::Checkpoint::new(height, hash), fin::candidates(d, &self.config))))); }
+        if height == start && hash == start_hash { return Ok(Some(Arc::new(fin::ChainFinality::start(&self.root, fin::Checkpoint::new(height, hash), fin::candidates(d, &self.config))))); }
         let parent = match before.finality.as_ref() { Some(p) => p, None if height < first => return Ok(None), None => return Err("v2-start") };
         let tree = WithBlock { z: self, hash, prev, height };
         let rules = fin::Rules::at(&self.config, height);
         let bonds = BondRules::at(&self.config, height).map(|rules| BondView { rules, before: &before.bonds, after: &d.bonds });
         let next = parent.extend_with_bonds(&tree, &fin::Checkpoint::new(height, hash), votes, evidence, &rules, &fin::candidates(before, &self.config), &fin::candidates(d, &self.config), bonds.as_ref())?;
-        Ok(Some(Rc::new(next)))
+        Ok(Some(Arc::new(next)))
     }
     /// The depth rule (`finality::reorg_allowed`) for switching the tip to `hash`. Always true without finalityV2Height, while the
     /// tip is below the start block, and when the block simply extends the tip.
@@ -1223,7 +1295,7 @@ impl Chain {
         // a tip that is not on the operator's checkpoint chain no longer limits the switch (the operator decided)
         let tip_off_checkpoint = !self.keeps_checkpoint(&self.tip);
         let eligible = |i: usize| leaves[i] == self.tip || (self.is_finalized(&leaves[i]) && (tip_off_checkpoint || self.v2_switch_allowed(&leaves[i])));
-        fin::honest_fork_choice_among(self, &input, &work, &eligible, self.own_branch()).map(|x| x.map(|(i, j)| (leaves[i].clone(), j))).transpose()
+        fin::honest_fork_choice_among(self, &input, &work, &eligible, self.ours(&self.settled()).as_ref()).map(|x| x.map(|(i, j)| (leaves[i].clone(), j))).transpose()
     }
     /// the leaves that take part in the fork choice: with v2 data, on the operator's checkpoint chain, not ignored; and the tip
     fn v2_leaves(&self) -> Vec<String> {
@@ -1236,12 +1308,50 @@ impl Chain {
     }
     /// the tip's branch, the one the halt rule calls ours (None once an operator's checkpoint excludes it)
     fn own_branch(&self) -> Option<&fin::BranchState> { self.finality_v2(&self.tip).filter(|_| self.keeps_checkpoint(&self.tip)).map(|f| &f.branch) }
+    fn ours<'a>(&'a self, settled: &'a Option<fin::Checkpoint>) -> Option<fin::Ours<'a>> { self.own_branch().map(|branch| fin::Ours { branch, settled: settled.as_ref() }) }
+    /// W = 2E at the tip
+    fn window_w(&self) -> i64 { 2 * self.config.param("finalityEpochBlocks", self.height_[&self.tip]) }
+    /// Our highest final that was decided more than W = 2E ago: its deciding block lies more than W blocks below our tip, or is older than W
+    /// block times by the clock. A node never revisits it: no branch that forks below it is judged, followed or loaded.
+    pub fn settled(&self) -> Option<fin::Checkpoint> {
+        let ours = self.own_branch()?;
+        let w = self.window_w();
+        let mut by = self.height_[&self.tip] - w - 1;
+        if let Some(now) = self.clock {
+            let old = now.saturating_sub((w as f64 * self.config.block_time.unwrap_or(BLOCK_TIME)) as i64);
+            let mut x = self.tip.as_str();
+            while let Some(b) = self.blocks.get(x).filter(|b| b.height_field > by) {
+                match b.time_ { Some(t) if t < old => { by = b.height_field; break; } Some(_) => x = &b.prev, None => break }
+            }
+        }
+        ours.final_decided_by(by)
+    }
+    /// The one test for a fork that is too old, for single blocks (`add_block`) and for whole branches (`resync`, `attach`): the settled final
+    /// that the chain of the known block `parent` does not contain. None: the fork may be looked at.
+    pub fn settled_fork(&self, parent: &str) -> Option<fin::Checkpoint> {
+        if !self.height_.contains_key(parent) { return None; }
+        self.settled().filter(|f| !self.is_ancestor(&f.hash, parent))
+    }
+    /// The age of our highest final for a branch that goes on above it (`resync::final_age`), and W
+    pub fn own_final_age(&self, peer_tip: i64) -> Option<(i64, i64)> {
+        let f = self.own_branch()?.highest_final();
+        let time = self.blocks.get(&f.hash).and_then(|b| b.time_).filter(|_| self.clock.is_some());
+        Some((crate::resync::final_age(f.height, time, self.height_[&self.tip], peer_tip, self.clock.unwrap_or(0), self.config.block_time.unwrap_or(BLOCK_TIME)), self.window_w()))
+    }
     /// Remembers the branches the halt rule ignores now, so that they leave the fork choice and no further block on them is validated.
     fn ignore_branches(&mut self) {
         let leaves = self.v2_leaves();
         if leaves.len() < 2 { return; }
-        let found = match fin::resolve_conflicts(self, &self.branches_of(&leaves), self.own_branch()) { Ok(l) => l, Err(_) => return };          // `v2_choice` reports a halt
+        let found = match fin::resolve_conflicts(self, &self.branches_of(&leaves), self.ours(&self.settled()).as_ref()) { Ok(l) => l, Err(_) => return };          // `v2_choice` reports a halt
         for (i, c) in found {
+            if c.case == fin::ConflictCase::Settled {
+                // refused for its age, not found wrong: nothing is remembered against it; it is only reported once
+                if self.settled_seen.contains(&c.theirs.decided.hash) { continue; }
+                self.settled_seen.push_back(c.theirs.decided.hash.clone());
+                if self.settled_seen.len() > IGNORED_BRANCHES { self.settled_seen.pop_front(); }
+                self.ignored_new.push(c);
+                continue;
+            }
             let mut x = leaves[i].clone();
             while self.states.contains_key(&x) && self.height_[&x] >= c.theirs.decided.height && self.ignored_blocks.insert(x.clone()) { x = self.blocks[&x].prev.clone(); }
             if self.ignored.contains(&c.theirs.decided.hash) { continue; }
@@ -1274,10 +1384,28 @@ impl Chain {
     }
     /// the entry checkpoint is set and its block is not in the chain yet: the node has nothing to mine on
     pub fn awaits_pin(&self) -> bool { self.pin.as_ref().map_or(false, |p| !self.blocks.contains_key(&p.hash)) }
+    /// the entry checkpoint, once its block is in the chain
+    pub fn pinned(&self) -> Option<fin::Checkpoint> { self.pin.as_ref().filter(|_| !self.awaits_pin()).map(|p| fin::Checkpoint::new(p.height, &p.hash)) }
     /// may a block that is not stored yet enter the chain? Once the checkpoint block is stored, so are all its ancestors: no other block
     /// up to its height is needed
     fn pin_allows(&self, height: i64, hash: &str) -> bool {
         self.pin.as_ref().map_or(true, |p| height > p.height || (self.awaits_pin() && p.allows(height, hash)))
+    }
+    /// a block at this height that `pin_allows` took lies on the way to a checkpoint that is not reached yet: our own finals do not judge its age
+    fn leads_to_pin(&self, height: i64) -> bool { self.awaits_pin() && self.pin.as_ref().map_or(false, |p| height <= p.height) }
+    /// The checkpoint block is stored now, and `tip` is the highest new block of its chain. A chain file from before the checkpoint can have left
+    /// the tip on another branch: that branch ends here. Without its states nothing can be built on it or choose it.
+    fn pin_reached(&mut self, tip: &str) {
+        let Some(p) = self.pin.as_mut() else { return };
+        p.reached();
+        let pin = p.hash.clone();
+        if self.is_ancestor(&self.tip, &pin) { return; }
+        let other: Vec<String> = self.states.keys().filter(|h| !self.is_ancestor(h, &pin) && !self.is_ancestor(&pin, h)).cloned().collect();
+        self.switch_tip(tip);
+        for h in other { self.states.remove(&h); self.ignored_blocks.remove(&h); }
+        self.state_order.retain(|(_, h)| self.states.contains_key(h));
+        // a final of the old rule on that branch no longer holds the fork choice
+        if self.finality_tip.as_ref().map_or(false, |f| !self.is_ancestor(f, &pin)) { self.finality_tip = None; self.finalized_height = 0; }
     }
     /// with an operator checkpoint: a block below the checkpoint's height, or a block whose chain contains the checkpoint
     fn keeps_checkpoint(&self, h: &str) -> bool {

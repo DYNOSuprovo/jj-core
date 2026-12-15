@@ -6,7 +6,7 @@ block a pull request. All times are UTC; GitHub may start a scheduled run later.
 | Workflow | When | What | Runner minutes | Red means |
 |---|---|---|---|---|
 | `fuzz-nightly.yml` | daily 01:17 | every target in `fuzz/fuzz_targets`, 20 minutes each; the corpus is kept between runs | about 250 | a crash, a hang or a memory limit (or the build broke) |
-| `long-e2e.yml` | daily 03:41 | the ignored sweeps of `tests/finality_sim.rs`, and `finality-v2-long-partition-test.mjs` (a partition longer than E on real nodes) | about 15 to 20 | a sweep or a check failed |
+| `long-e2e.yml` | daily 03:41 | the ignored sweeps of `tests/finality_sim.rs`, and `finality-v2-long-partition-test.mjs` (a partition longer than E on real nodes) and `finality-v2-resync-test.mjs` (deep resync, stored halt, operator checkpoint) | about 30 | a sweep or a check failed |
 | `mutation-weekly.yml` | Sunday 04:23 | `cargo-mutants` on `src/chain.rs` and `src/finality.rs`, 6 of 48 shards; 8 weeks cover both files | about 250 | the tool or the unchanged tests failed; survivors never turn it red |
 
 ## Start a run by hand
@@ -39,7 +39,7 @@ not in a public issue, until it is fixed.
    - Crash: `cargo +nightly fuzz run <target> -- -max_total_time=3600`, longer if needed. The scheduled run's corpus is not downloadable.
      `cargo +nightly fuzz tmin <target> <file>` makes the input smaller.
    - Sweep: run the ignored sweep tests of `tests/finality_sim.rs`; the failure names the seed, and the same seed gives the same run.
-   - Long partition: `node tests/e2e/finality-v2-long-partition-test.mjs` after `cargo build --release`.
+   - Long partition, deep resync: `node tests/e2e/finality-v2-long-partition-test.mjs` or `finality-v2-resync-test.mjs` after `cargo build --release`.
    - Survivor: read its diff. Some changes cannot alter the behaviour (equivalent mutants); those need no test.
 2. Not security-relevant (a survivor, a test problem): a public issue with the link to the run, the commit and what was expected.
    Security-relevant: a private report first, a public issue after the fix.

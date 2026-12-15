@@ -4,7 +4,7 @@
 // Run: cargo test --release --test join_rules
 mod common;
 use common::{armor, checkpoint, trust, Dir, Key};
-use jj_core::chain::{find_work, payouts_sorted, Chain, Config};
+use jj_core::chain::{find_work, payouts_sorted, Branch, Chain, Config};
 use jj_core::join::{entry, Checkpoint, Entry, Given, NetworkState, Record, Trust, NAMESPACE, RELEASE_KEYS};
 use jj_core::pin::{path_to, Pin};
 use jj_core::services::base64_decode;
@@ -296,4 +296,72 @@ fn a_node_that_stopped_half_way_goes_on_to_the_checkpoint() {
     assert_eq!(z.add_block(&l[4], i64::MAX), Err("checkpoint"), "not before it is known to lead there");
     z.pin.as_mut().unwrap().learn(path_to(&l[4..], 8, id(&l[7])).unwrap());
     assert!(add_all(&mut z, &l[4..]).is_empty() && !z.awaits_pin() && z.tip == id(&l[9]));
+}
+/// blocks of `l` as a deep resync hands them over, with the states of the last 3
+fn branch(from: &Chain, l: &[Value]) -> Branch { Branch { blocks: l.to_vec(), states: l.iter().rev().take(3).map(|b| (id(b).to_string(), from.states[id(b)].clone())).collect() } }
+#[test]
+fn a_whole_branch_from_a_deep_resync_is_held_to_the_checkpoint_too() {
+    // common to height 3; then the right chain, and a heavier one
+    let (mut right, mut wrong) = (chain(false), chain(false));
+    let common = grow(&mut right, 3, 0, 1);
+    add_all(&mut wrong, &common);
+    let (r, w) = (grow(&mut right, 8, 0, 1), grow(&mut wrong, 8, 1, 6));
+    let node = |reached: bool| { let mut z = chain(false); add_all(&mut z, &common); if reached { add_all(&mut z, &r); } z.pin = Some(Pin::new(6, id(&r[2]))); z };
+    // not reached: only the branch that brings the block, whole
+    let mut z = node(false);
+    assert_eq!(z.attach(branch(&wrong, &w)), Err("checkpoint"));
+    let mut short = chain(false); add_all(&mut short, &common); add_all(&mut short, &r[..2]);
+    assert_eq!(z.attach(branch(&short, &r[..2])), Err("checkpoint"), "a piece that ends below it");
+    assert_eq!((z.blocks.len(), z.tip.as_str()), (3, id(&common[2])), "nothing changed");
+    z.attach(branch(&right, &r)).unwrap();
+    assert!(!z.awaits_pin() && z.tip == id(&r[7]));
+    // reached: a branch that forks below it is refused, one above it is judged as always
+    assert_eq!(z.attach(branch(&wrong, &w)), Err("checkpoint"));
+    let mut z = node(true);
+    assert_eq!(z.attach(branch(&wrong, &w)), Err("checkpoint"));
+    let mut above = chain(false); add_all(&mut above, &common); add_all(&mut above, &r[..4]);
+    let a = grow(&mut above, 5, 1, 6);
+    z.attach(branch(&above, &a)).unwrap();
+    assert_eq!(z.tip, id(&a[4]));
+    // the operator's --finality-checkpoint on a chain without the entry checkpoint does not open the way to it
+    let mut z = node(true);
+    z.checkpoint = Some(id(&w[5]).into());
+    assert_eq!(z.attach(branch(&wrong, &w)), Err("checkpoint"));
+}
+#[test]
+fn another_branch_in_an_old_chain_file_ends_when_the_checkpoint_is_reached() {
+    // the file was written before the checkpoint existed: it follows a heavier branch from height 4 on, even final by the old rule
+    for whole in [false, true] {
+        let (mut right, mut wrong) = (chain(false), chain(false));
+        let common = grow(&mut right, 3, 0, 1);
+        add_all(&mut wrong, &common);
+        let (r, w) = (grow(&mut right, 5, 0, 1), grow(&mut wrong, 2, 1, 8));
+        let mut z = chain(false);
+        add_all(&mut z, &common); add_all(&mut z, &w);
+        z.finality_tip = Some(id(&w[0]).into()); z.finalized_height = 4;
+        z.pin = Some(Pin::new(6, id(&r[2])));
+        assert_eq!(z.tip, id(&w[1]));
+        if whole { z.attach(branch(&right, &r)).unwrap(); } else {
+            z.pin.as_mut().unwrap().learn(path_to(&r, 6, id(&r[2])).unwrap());
+            assert!(add_all(&mut z, &r[..2]).is_empty() && z.tip == id(&w[1]), "by work alone it would stay there");
+            assert!(add_all(&mut z, &r[2..]).is_empty());
+        }
+        assert_eq!((z.tip.as_str(), z.finality_tip.as_ref()), (id(&r[4]), None), "whole {whole}");
+        assert!(w.iter().all(|b| !z.states.contains_key(id(b))));
+        // nothing can be built on the other branch any more
+        let mut more = chain(false); add_all(&mut more, &common); add_all(&mut more, &w);
+        let next = grow(&mut more, 2, 1, 8);
+        assert!(add_all(&mut z, &next).len() == 2 && z.tip == id(&r[4]));
+    }
+}
+#[test]
+fn a_backup_takes_the_checkpoint_along() {
+    let d = Dir::new("backup");
+    let (from, to) = (d.0.join("a"), d.0.join("b"));
+    std::fs::create_dir_all(&from).unwrap();
+    let rec = Record { checkpoint: Some((900, "a".repeat(64))), ..Record::default() };
+    rec.save(&from).unwrap();
+    std::fs::write(from.join("zincir.jsonl"), "{}\n").unwrap();
+    jj_core::supervisor::copy_node_data(&from, &to).unwrap();
+    assert_eq!(Record::load(&to), Ok(Some(rec)));
 }

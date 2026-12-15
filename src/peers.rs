@@ -106,6 +106,14 @@ impl PeerSet {
         Ok(())
     }
     pub fn remove(&mut self, url: &str) { self.entries.retain(|e| e.url != url); self.fixed.remove(url); }
+    /// `urls` in the order in which this node trusts them to say something true: the operator's --peers, then peers it chose itself, then peers
+    /// that announced themselves; those not in the set are left out
+    pub fn by_trust(&self, urls: &[String]) -> Vec<String> {
+        let rank = |e: &Entry| if self.fixed.contains(&e.url) { 0 } else if e.origin == Origin::Outgoing { 1 } else { 2 };
+        let mut l: Vec<&Entry> = self.entries.iter().filter(|e| urls.contains(&e.url)).collect();
+        l.sort_by_key(|e| rank(e));
+        l.into_iter().map(|e| e.url.clone()).collect()
+    }
     /// removes a peer (also a fixed one) and does not admit its address again
     pub fn refuse(&mut self, url: &str) {
         self.remove(url);

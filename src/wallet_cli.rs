@@ -6,9 +6,12 @@
 //! `--identity <file>`: sign with a node's identity key instead of a keystore account (bond, unbond, send). The bond is taken from and
 //! returns to the identity's own balance: send JJ to its address first, and send what comes back on with `send --identity`.
 //! Options: --keystore <file> (default %USERPROFILE%\JJ\cuzdan.json, or under JJ_DATA) · --node <address> · --port <port> · --account <no>
+//!          --fee <JJ>: the fee of a command that pays one (send, name-register with a commitment, name-transfer, bond, unbond, a gateway payment).
+//!          The node names the minimum. Above 0.01 JJ (FEE_CAP) the wallet asks first; without a terminal it refuses unless --fee covers it.
 //! Recipient: jj1... address, .jj name (alice or alice.jj) or another network's name bound to JJ (example.eth).
 //! SECRET RULE: the password and the words are never written on the command line; the password is asked (hidden in the terminal) or piped in.
 use crate::client::{get_json, request, send_to};
+use crate::hidden_input::HiddenInput;
 use crate::wallet::*;
 use crate::services::{is_address, read_address, write_address, base64_encode, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
 use crate::chain::{name_price, min_name_deposit, sha, Config, UNIT, MIN_FEE};
@@ -75,30 +78,68 @@ fn is_bridge_name(s: &str) -> bool { crate::bridge::is_bridge_name(s) }
 
 // ---------------------------------------------------------------- input: the password is asked without echo in the terminal; piped input is read line by line
 struct Input { lines_: Option<Vec<String>>, terminal: bool }
-#[cfg(windows)]
-extern "system" {
-    fn GetStdHandle(no: u32) -> *mut std::ffi::c_void;
-    fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
-    fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
-}
 impl Input {
     fn ask(&mut self, question: &str, secret: bool) -> String {
-        if !self.terminal {
+        if self.lines_.is_some() || !std::io::stdin().is_terminal() {
             println!("{}", question);
             let l = self.lines_.get_or_insert_with(|| { let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s); s.lines().rev().map(String::from).collect() });
             return l.pop().unwrap_or_default();
         }
-        print!("{}", question);
+        // typed at a terminal: the echo is off before the question is shown, and on again when `hidden` is dropped
+        let hidden = if secret { HiddenInput::start() } else { None };
+        if secret && hidden.is_none() { eprintln!("WARNING: this terminal cannot hide what you type; it will be visible on the screen."); }
+        if self.terminal { print!("{}", question); } else { println!("{}", question); eprint!("{}", question); }      // stdout goes elsewhere: the question is shown on stderr too
         let _ = std::io::stdout().flush();
-        #[cfg(windows)]
-        let old = unsafe { let t = GetStdHandle(0xFFFF_FFF6); let mut mode = 0u32; if secret && GetConsoleMode(t, &mut mode) != 0 { SetConsoleMode(t, mode & !0x0004); Some((t, mode)) } else { None } };
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);
-        #[cfg(windows)]
-        if let Some((t, mode)) = old { unsafe { SetConsoleMode(t, mode); } println!(); }
-        let _ = secret;
+        if hidden.is_some() { if self.terminal { println!(); } else { eprintln!(); } }
         s.trim_end_matches(['\r', '\n']).to_string()
     }
+}
+
+// ---------------------------------------------------------------- the network fee
+/// The highest fee the wallet pays on a node's word alone: 10 times the standard minimum fee (MIN_FEE, 0.001 JJ), so 0.01 JJ.
+/// `minFee` comes from the node's /rules, and neither the node nor plain HTTP proves it. Ten times the standard leaves room for a network
+/// with a higher minimum. It is also all that a false answer can take per transaction: 1% of the cheapest name (1 JJ). Above it the
+/// user decides, at the question or with --fee.
+pub const FEE_CAP: i64 = 10 * MIN_FEE;
+/// The fee to sign. `minimum`: what the node asks for; `chosen`: --fee; `confirm`: puts a question to the user, None if nobody can answer.
+/// A chosen fee that covers the minimum is paid as it is. A lower one, or none, becomes the minimum: up to FEE_CAP without a question.
+fn settle_fee(minimum: i64, chosen: Option<i64>, confirm: Option<&mut dyn FnMut(&str) -> String>) -> Outcome<i64> {
+    let minimum = minimum.max(0);
+    if let Some(c) = chosen.filter(|c| *c >= minimum) { return Ok(c); }
+    if minimum <= FEE_CAP {
+        if let Some(c) = chosen { eprintln!("note: the fee you chose ({} JJ) is below the network's minimum; paying the minimum, {} JJ.", jj(c), jj(minimum)); }
+        return Ok(minimum);
+    }
+    let asked = format!("the node asks for a network fee of {} JJ, {}; this wallet pays at most {} JJ without asking", jj(minimum), chosen.map(|c| format!("you chose {} JJ", jj(c))).unwrap_or_else(|| format!("the standard minimum is {} JJ", jj(MIN_FEE))), jj(FEE_CAP));
+    match confirm {
+        Some(ask) => if ask(&format!("WARNING: {}.\nType yes to pay a fee of {} JJ: ", asked, jj(minimum))).trim().eq_ignore_ascii_case("yes") { Ok(minimum) } else { Err("the fee was not accepted. Nothing was sent.".into()) },
+        None => Err(format!("{}. Nothing was sent. If you accept this fee, add --fee {}", asked, plain_jj(minimum))),
+    }
+}
+/// JJ amount as the options take it: 1234.5
+fn plain_jj(unit: i64) -> String {
+    format!("{}.{:08}", unit / UNIT, unit % UNIT).trim_end_matches('0').trim_end_matches('.').to_string()
+}
+/// The fee for a transaction, for every command that pays one. `minimum`: the node's answer (`rules_fee`).
+fn network_fee(input: &mut Input, pick: &HashMap<String, String>, minimum: i64) -> Outcome<i64> {
+    let chosen = match pick.get("fee") {
+        None => None,
+        Some(x) => Some(x.replace(',', ".").parse::<f64>().ok().filter(|u| u.is_finite() && *u >= 0.0).map(|u| (u * UNIT as f64).round() as i64).ok_or("--fee must be a JJ amount (example: 0.005). Nothing was sent.")?),
+    };
+    if input.terminal { settle_fee(minimum, chosen, Some(&mut |question| input.ask(question, false))) } else { settle_fee(minimum, chosen, None) }
+}
+/// the minimum fee the node announces
+fn rules_fee(rules: &Value) -> i64 { rules["minFee"].as_i64().unwrap_or(MIN_FEE) }
+/// the same for a payment, which is free on a network without the fee rule
+fn rules_transfer_fee(rules: &Value) -> i64 { if rules["feeHeight"].as_i64().unwrap_or(0) != 0 { rules_fee(rules) } else { 0 } }
+/// A warning if the node is reached over plain HTTP on another machine. Any name but `localhost` counts as another machine.
+fn plain_http_warning(node_: &str) -> Option<String> {
+    let server = node_.strip_prefix("http://")?.split('/').next().unwrap_or("");
+    let host = match server.strip_prefix('[') { Some(r) => r.split(']').next().unwrap_or(""), None => server.rsplit_once(':').map(|(h, _)| h).unwrap_or(server) };
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().map(|a| a.is_loopback()).unwrap_or(false) { return None; }
+    Some(format!("WARNING: {} is another machine, reached over plain HTTP: its answers, including the fee, names and balances, can be read and changed on the way. Use a node on this computer, or an encrypted tunnel to that one.", node_))
 }
 
 // ---------------------------------------------------------------- queries to the node
@@ -320,6 +361,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
     let data = std::env::var("JJ_DATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into())).join("JJ"));
     let keystore_path = pick.get("keystore").map(PathBuf::from).unwrap_or_else(|| data.join("cuzdan.json"));
     let node_ = pick.get("node").cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", pick.get("port").cloned().unwrap_or_else(|| "7801".into())));
+    // `mine` runs its own node; the others listed here do not talk to one
+    if !["", "create", "restore", "mnemonic", "address", "mine"].contains(&command.as_str()) { if let Some(w) = plain_http_warning(&node_) { eprintln!("{}", w); } }
     let no: u32 = pick.get("account").and_then(|x| x.parse().ok()).unwrap_or(0);
     let read_keystore = || -> Outcome<Value> {
         if !keystore_path.exists() { return Err(format!("no keystore: {}  (first run: create)", keystore_path.display())); }
@@ -423,9 +466,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let h = if pick.contains_key("identity") { node_identity()? } else { unlock(&mut input)?.1 };
             let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
             let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
-            let at_least = if rules_r["feeHeight"].as_i64().unwrap_or(0) != 0 { rules_r["minFee"].as_i64().unwrap_or(MIN_FEE) } else { 0 };      // on a network with the fee rule every transfer pays a small fee (it goes to the block's miner)
-            // --fee <JJ>: pay more than the minimum (to get ahead when the network is busy). Cannot go below the minimum.
-            let fee = match pick.get("fee").and_then(|x| x.replace(',', ".").parse::<f64>().ok()) { Some(u) if u >= 0.0 => ((u * UNIT as f64).round() as i64).max(at_least), _ => at_least };
+            // on a network with the fee rule every transfer pays a small fee (it goes to the block's miner); --fee <JJ> pays more, to get ahead when the network is busy
+            let fee = network_fee(&mut input, &pick, rules_transfer_fee(&rules_r))?;
             let r = send_to(&format!("{}/tx", node_), &json!({ "tx": transfer_tx_(&h, &recipient, amount, fee, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
             if !r["sonuc"].is_null() { return Err(format!("node rejected the transaction: {}", if r["sonuc"] == "balance" { format!("insufficient balance (amount + {} JJ fee needed)", jj(fee)) } else { r["sonuc"].to_string() })); }
             println!("sent: {} JJ -> {}{}  (processed in the next block)", jj(amount), short(&recipient), if fee != 0 { format!("  (fee {} JJ)", jj(fee)) } else { String::new() });
@@ -488,7 +530,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                         let deposit = match pick.get("deposit").and_then(|x| x.replace(',', ".").parse::<f64>().ok()) { Some(m) if m >= 0.0 => (m * UNIT as f64).round() as i64, Some(_) => return Err("--deposit must be a JJ amount".into()), None => price.max(UNIT) };
                         if deposit < least { return Err(format!("the deposit must be at least {} JJ for the {} JJ price", jj(least), jj(price))); }
                         let salt = new_name_salt();
-                        let fee = rules_r["minFee"].as_i64().unwrap_or(MIN_FEE);
+                        let fee = network_fee(&mut input, &pick, rules_fee(&rules_r))?;
                         let tx = name_commit_tx(&h, &name_, &salt, deposit, fee, seq_of(&h)?, network.as_deref());
                         let sig = tx["imza"].as_str().unwrap_or("").to_string();
                         all[key.as_str()] = json!({ "isim": name_, "tuz": salt, "depozito": deposit, "imza": sig });
@@ -614,7 +656,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                     if recipient == h.address { return Err("the recipient is your own account".into()); }
                     let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
                     let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
-                    let fee = if rules_r["feeHeight"].as_i64().unwrap_or(0) != 0 { rules_r["minFee"].as_i64().unwrap_or(MIN_FEE) } else { 0 };
+                    let fee = network_fee(&mut input, &pick, rules_transfer_fee(&rules_r))?;
                     let r = send_to(&format!("{}/tx", node_), &json!({ "tx": transfer_tx_(&h, &recipient, amount, fee, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
                     if !r["sonuc"].is_null() { return Err(if r["sonuc"] == "balance" { format!("insufficient balance (amount + {} JJ fee needed)", jj(fee)) } else { format!("node rejected the payment: {}", r["sonuc"]) }); }
                     json!({ "tamam": true, "alici": recipient, "aliciJj": write_address(&recipient), "miktar": amount, "ucret": fee })
@@ -652,7 +694,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 Some(b) => b,
                 None => return Err(match rules_r["bondHeight"].as_i64().filter(|x| *x != 0) { Some(x) => format!("bonds start at height {} (next block: {})", x, next), None => "this network has no bonds".into() }),
             };
-            let fee = rules_r["minFee"].as_i64().unwrap_or(MIN_FEE);
+            let fee = network_fee(&mut input, &pick, rules_fee(&rules_r))?;
             let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
             let network = network_name(&node_)?;
             let tx = if command == "bond" { bond_tx(&h, fee, seq, network.as_deref()) } else { unbond_tx(&h, fee, seq, network.as_deref()) };
@@ -684,7 +726,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let (_, h) = unlock(&mut input)?;
             if owner != h.address { return Err(format!("{}.jj does not belong to this account (account {}); owner: {}", name_, no, short(&owner))); }
             if recipient == h.address { return Err("the name is already on this account".into()); }
-            let fee = rules_r["minFee"].as_i64().unwrap_or(MIN_FEE);
+            let fee = network_fee(&mut input, &pick, rules_fee(&rules_r))?;
             let seq = get_json(&format!("{}/seq/{}", node_, h.address)).and_then(|s| s["sira"].as_i64()).ok_or_else(unreachable_)?;
             let r = send_to(&format!("{}/tx", node_), &json!({ "tx": transfer_tx(&h, &name_, &recipient, fee, seq, network_name(&node_)?.as_deref()) })).ok_or_else(unreachable_)?;
             if !r["sonuc"].is_null() { return Err(format!("node rejected it: {}", if r["sonuc"] == "kind" { format!("the name-transfer rule is not active yet (height {})", rules_r["transferHeight"]) } else { r["sonuc"].to_string() })); }
@@ -729,3 +771,39 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// settle_fee with a user who gives this answer: the result and the question that was put
+    fn at_terminal(minimum: i64, chosen: Option<i64>, answer: &str) -> (Outcome<i64>, Option<String>) {
+        let mut question = None;
+        let r = settle_fee(minimum, chosen, Some(&mut |q| { question = Some(q.to_string()); answer.to_string() }));
+        (r, question)
+    }
+    #[test]
+    fn above_the_cap_only_a_typed_yes_pays() {
+        for answer in ["", "y", "no", "yes please"] { assert!(at_terminal(FEE_CAP + 1, None, answer).0.is_err(), "{answer:?}"); }
+        let (r, question) = at_terminal(2 * UNIT, None, "yes");
+        assert_eq!(r, Ok(2 * UNIT));
+        assert!(question.unwrap().contains("a fee of 2,00 JJ"), "the question names the fee");
+        let (r, question) = at_terminal(2 * UNIT, Some(UNIT), "yes");
+        assert_eq!(r, Ok(2 * UNIT));
+        assert!(question.unwrap().contains("you chose 1,00 JJ"));
+    }
+    #[test]
+    fn no_question_up_to_the_cap_or_for_a_chosen_fee_that_covers_the_minimum() {
+        for (minimum, chosen, fee) in [(0, None, 0), (-5, None, 0), (FEE_CAP, None, FEE_CAP), (FEE_CAP, Some(1), FEE_CAP), (UNIT, Some(UNIT), UNIT), (UNIT, Some(3 * UNIT), 3 * UNIT)] {
+            assert_eq!(at_terminal(minimum, chosen, "no"), (Ok(fee), None));
+            assert_eq!(settle_fee(minimum, chosen, None), Ok(fee));
+        }
+    }
+    #[test]
+    fn the_amount_in_the_refusal_can_be_used_as_the_option() {
+        for (unit, text) in [(50 * UNIT, "50"), (1234 * UNIT + UNIT / 2, "1234.5"), (FEE_CAP + 1, "0.01000001"), (0, "0")] { assert_eq!(plain_jj(unit), text); }
+    }
+    #[test]
+    fn only_this_machine_gets_no_plain_http_warning() {
+        for node in ["http://127.0.0.1:7801", "http://127.0.0.2:7801/", "http://localhost:7801", "http://LOCALHOST", "http://[::1]:7801"] { assert_eq!(plain_http_warning(node), None, "{node}"); }
+        for node in ["http://192.168.1.5:7801", "http://node.example:7801", "http://127.0.0.1.example:7801", "http://localhost.example:7801", "http://127.0.0.1@node.example:7801", "http://[2001:db8::1]:7801", "http://0.0.0.0:7801"] { assert!(plain_http_warning(node).is_some(), "{node}"); }
+    }
+}

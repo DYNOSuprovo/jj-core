@@ -112,6 +112,8 @@ pub struct Given<'a> {
     pub peers: &'a [String],
     /// how often the peers are asked
     pub rounds: usize,
+    /// the data directory already holds a chain
+    pub has_chain: bool,
 }
 #[derive(Debug, PartialEq)]
 pub enum Start {
@@ -148,6 +150,7 @@ pub fn load(g: &Given, mut fetch: impl FnMut(&str) -> Option<Value>, mut pause: 
         return Err(if seen.is_empty() { "RULES NOT FOUND: --rules-hash was given but no peer answered with rules (is --peers right, and is one of them up?)".to_string() } else { format!("RULES HASH MISMATCH: no peer serves the rules with hash {} ({})", h, seen.join("; ")) });
     }
     if g.create { return Ok(Start::Create); }
+    if g.has_chain && g.network.is_none() { return Err(format!("RULES MISSING: the data directory has a chain (zincir.jsonl) but no rules.json. Without its rules the chain cannot be read, and blocks of another chain would be added to the same file; {}", BOTH)); }
     if let Some(n) = g.network { return Err(format!("RULES MISSING: joining network '{}' needs its rules; {}", n, BOTH)); }
     let mut refused = None;
     for round in 0..g.rounds.max(1) {

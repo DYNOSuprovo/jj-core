@@ -22,9 +22,12 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | `src/chain.rs` | Consensus rules: transactions, blocks, rewards, difficulty, RandomX proof of work, finality. |
 | `src/node.rs` | The node: storage, sync, block and tx relay, finality votes, mining, sites, mail, names, HTTP API, site gateway. |
 | `src/wallet.rs`, `src/wallet_cli.rs` | Keystore (24 words, scrypt + AES-256-GCM), key derivation, encrypted envelopes, the wallet commands. |
+| `src/hidden_input.rs` | Turns the terminal echo off while a secret is typed. |
 | `src/services.rs` | Sites, mailboxes, files, work stamps. |
 | `src/bridge.rs` | Reads names on other networks (ENS, Base, Kaia, Unstoppable Domains, Solana Name Service) that their owners bound to JJ. |
 | `src/prober.rs` | Probes nodes for the services they claim to provide and writes the results to the chain. |
+| `src/setup.rs`, `assets/setup` | First run: the setup page on 127.0.0.1 and the same questions in the terminal. |
+| `src/join.rs`, `src/pin.rs`, `src/sshsig.rs` | The list of known networks (`assets/networks.json`, empty today), signed checkpoints, and the rule that a chain without the checkpoint block is never followed. |
 | `src/supervisor.rs` | Keeps a node and its helper jobs running. |
 | `src/wire.rs` | Every fixed protocol name, with its English meaning. |
 | `src/bin/` | `jjnet` (node and wallet in one program) and small tools. |
@@ -46,6 +49,11 @@ This builds `target/release/jjnet` (`jjnet.exe` on Windows). `jjnet --version` p
 start log; `/status` shows the version only. Releases and how to check one: [`docs/RELEASING.md`](docs/RELEASING.md). Upgrades, backups, recovery:
 [`docs/UPGRADING.md`](docs/UPGRADING.md).
 
+## Join or try a network
+
+`jjnet setup` asks which network and which folder, in your browser or in the terminal, checks the rules and starts the node. There is no public
+network yet: you can join one that somebody runs, or start a private one. See [`docs/JOINING.md`](docs/JOINING.md).
+
 ## Run a single node
 
 ```
@@ -65,9 +73,11 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   slashing evidence (`POST /vote`, `/evidence`). `/status` has a `finalityV2` part; `/confirmed` reports the highest "kilit"
   block, and `/confirmed?h=<height>` the lock mark of one block (`open`, `kilit` or `recovery`). On CONFLICTING FINALITY the
   node stops mining and signing and says so in its log and `/status`; the operator picks the chain to follow and restarts with
-  `--finality-checkpoint <a block hash on it>`.
+  `--finality-checkpoint <a block hash on it, above the fork>`. The halt is stored in `finality-halt.json` and stays in force over restarts until
+  such a block is on the node's chain; the decision is stored there too, so the option is needed only once.
 - Switching a running network to finality v2: pick a block S that is already on the chain and will not be reorganized, and at which the
-  nodes that should be members are scored (`puan.mesaj` at least 0.6, 3 or more of them). Give every operator a `rules.json` with
+  nodes that should be members are scored (`puan.mesaj` at least 0.6; the program needs 3, plan for at least 5 run by at least 3 operators).
+  The order of the steps is in [`docs/UPGRADING.md`](docs/UPGRADING.md), "Activating finality v2". Give every operator a `rules.json` with
   `"finalityV2Start": { "height": S, "hash": "<hash of block S>" }`, and a FUTURE
   `"finalityV2Height": H`, far enough ahead for everyone to restart (days). `"strictBlockHeight"` must be at or below H: if the network does
   not have it yet, set it to the same H. A node refuses rules without it. From H on a chain without block S is invalid. Peers of this release or later without the new keys stay connected until H; older ones drop out at once. Do the same on a new
@@ -78,7 +88,39 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   (`finalityV2.ignoredBranches`). In every other case it stops as CONFLICTING FINALITY. The message shows the total work of both
   branches for information; the decision does not use it. Slashing evidence found in the two branches is submitted in all cases.
   A new node has no chain of its own to compare with: if the first peers it meets serve such a branch it may take that one first and stop
-  when it learns the other. Start it with `--peers` you trust, or with `--finality-checkpoint` on the chain you know to be right.
+  when it learns the other. Start it with `--peers` you trust. `--finality-checkpoint` excludes nothing until its block is loaded; a signed checkpoint does (docs/JOINING.md).
+- Restoring a node that signs finality votes. The supervisor's daily backup has the vote log, but votes signed after the backup are not in
+  it, and a vote that conflicts with a forgotten one costs half the bond. **With a bond at stake, do not restore the identity:
+  start the node with a new one, bond that, and unbond the old one.** If the old identity is used anyway, the node notices and
+  withholds every finality vote (also the activity votes of a candidate) until it is safe: it syncs, asks its peers for its own
+  votes (`GET /votes-of?voter=<address>`), and votes again only from a justified block more than 2E (`finalityEpochBlocks`)
+  above everything it has seen. That is 2E blocks or more, about a day with the default values; a quiet member leaves the set for
+  inactivity meanwhile and comes back by voting. `/status` (`finalityV2.voteLog`, `voteQuarantine`) and the log say so;
+  `voteWarning` names every other reason why a node's votes do not count (not a candidate, epoch set too small, halted).
+  - It notices by `vote-log-marker.json`, which is written after every vote and is never in a backup. Do not copy that file. A
+    disk image or a copy of the whole directory carries it along: delete the marker after restoring one. If you forget, the node
+    still notices when the chain is more than 2E above the tip noted in the marker; a younger image looks like a log that simply
+    went on. A node that was only switched off for longer than 2E is quarantined too; it had left the set for inactivity anyway.
+  - An identity made by the node itself starts with an empty marker and votes at once. Any other identity without a marker is
+    quarantined, also a node updated from a version without it: start it
+    with `finalityV2Height` H in its rules while the chain is still more than 2E blocks below H (a day and more with the default
+    values), with peers connected. No vote can exist before H, so the quarantine ends as soon as the node has synced. With a closer
+    H ALL such members would be quarantined together and finality could not start without `--finality-vote-now`.
+  - After a crash a half-written last line of the log is cut off and kept as `oy-kaydi.jsonl.torn-<offset>`; the node goes on, because
+    the log is synced before a vote is sent, so that vote never left it. With damage anywhere else in the log the node does not
+    vote, and `/status` names the line and the offset.
+  - It waits for the answers of two peers; with only one it goes on after 10 minutes, with a warning in `/status` (`voteWarning`).
+  - Not covered: a forgotten vote that is in no block here and that no answering peer has, on a fork more than 2E above
+    everything seen.
+  - On a small network (3 or 4 members, or a whole network restored at once) the quarantine can stop finality: it ends only if the
+    OTHER members can justify blocks, and fewer than `finalityMinMembers` (3) cannot. What you see: `finalityV2.final` stays where
+    it is while `yukseklik` grows, and `/status` of the restored node names the identity and the height it waits for
+    (`finalityV2.voteQuarantine`: `identity`, `why`, `waitsForJustified`). It does not end by itself. Two ways out: start that node
+    once with `--finality-vote-now` (if a forgotten vote conflicts, half the bond is lost), or bond a fresh identity on a new
+    node, which votes at once and joins at a later epoch, and retire the old one. Run at least 5 members, by at least 3 operators,
+    before using bonds (PROTOCOL.md, "Bonded membership", has the numbers).
+  - `--finality-vote-now` skips the quarantine. Dangerous with a bond: use it once, only if you know that no vote was forgotten
+    or accept the loss, and never leave it in a start script.
 - Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
   `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
   `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
@@ -87,15 +129,29 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   block E below the tip, unless it contains that final block, has a higher final, and none of its finals above ours is
   RECOVERY. Use the flag only as a deliberate operator decision, for example to follow a
   chain chosen after a CONFLICTING FINALITY halt; it applies to that node only and is not a consensus rule.
-- **A running node does not load a fork deeper than `stateDepth`** (300 blocks by default, always less than E): sync stops there and
-  older states are gone. So after a longer partition the side that did not finalize does NOT follow the other side on its own,
-  although the depth rule would allow it, and two sides that both finalized (through RECOVERY) stay split without a
-  CONFLICTING FINALITY halt; `--allow-deep-reorg` and `--finality-checkpoint` do not load the missing blocks either. What a node does is
-  warn, when a peer claims a final block that conflicts with its own, or one above it while its own final stands still: in the log and in
-  `/status` (`peerWarnings`, and `finalityV2.unverifiedFinals` with the peer's address and identity). A claim is not proof, and it
-  stops nothing. Find out from operators you trust which chain is right. To follow the other one, stop the node, move `zincir.jsonl` out
-  of the data directory (keep everything else, above all `kimlik.json` and `oy-kaydi.jsonl`) and start it with `--peers` on that chain.
+- **After a long partition.** Block by block a node follows forks down to `stateDepth` (300 blocks by default). When a peer claims a final block that
+  conflicts with the node's own, or one above it while its own final stands still, the node warns, naming the peer (log, `/status` `peerWarnings`
+  and `finalityV2.unverifiedFinals`). A claim is not proof and stops nothing. It then loads that peer's chain as a whole beside its work (a
+  deep resync, `DEEP RESYNC` in the log, `finalityV2.resync` in `/status`), only over the encrypted channel, one at a time. Meanwhile it mines,
+  votes, syncs and serves as always; it needs memory for a second copy of the chain, and about the processor time of a restart. If everything verifies,
+  the usual rules decide: the node follows the other chain (and replaces its chain file in one step), ignores it, or stops with CONFLICTING
+  FINALITY. A peer whose chain or claim does not verify is dropped.
+- **The limit W.** A node never revisits a final older than W (2 epochs, about a day); conflicts within W are judged by the rule above. A branch that
+  forks below an older final is refused with a warning, without a halt, and a node whose own last final is older than W does not follow another chain
+  by itself. So two sides that both finalized (through RECOVERY) and meet again later than W stay split, with a warning. Near the limit one node may halt
+  and another only warn, because their clocks and the moment they see the branch differ. In all these cases find out from operators you trust which chain is
+  right, and restart the nodes on the other one with `--finality-checkpoint <a block hash on the right chain, above the fork>`: the node then loads
+  that chain from a peer that has it, also when it is older than W, and keeps the decision.
+- **Chain file.** A last line that was cut off by a crash is removed at the next start, with a warning, and kept beside the file as
+  `zincir.jsonl.torn-<offset>`. Damage anywhere else stops the start, naming the place; `jjnet repair-chain --data <dir>` keeps the part before it and puts the
+  damaged file aside. Blocks in the file that the chain does not take, above the height it reaches, get one warning with the first line and the reason. A disk that cannot be
+  written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`. A data directory with a chain but without `rules.json` does not start
+  either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
+  Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's
+  own `/bridge` page), and a page of another origin cannot read `/status` and `/confirmed`. A tool that sends such a header must leave it
+  out. Behind a proxy or tunnel with its own host name, give that name in `--address`, or pass `Host: 127.0.0.1:<port>` on, or `/status` and
+  `/confirmed` answer 403. See "Web pages and the main port" in [PROTOCOL.md](PROTOCOL.md).
 - For the other options, see the header of [`src/node.rs`](src/node.rs).
 
 ## Wallet
@@ -109,7 +165,17 @@ jjnet help
 ```
 
 The keystore is kept in `JJ/cuzdan.json` under the user's home folder, or under `JJ_DATA` if that is set. The password and
-the 24 words are never accepted on the command line.
+the 24 words are never accepted on the command line. They are not shown while you type them at a terminal; if a terminal cannot hide
+them, the wallet says so first.
+
+**Fees.** `send`, `name-register` (its commitment), `name-transfer`, `bond`, `unbond` and payments requested by a page pay a network
+fee. The wallet reads the minimum from its node, and a dishonest node could name any amount. So the wallet pays up to 0.01 JJ (10 times
+the standard minimum) without asking. Above that it shows the fee and pays only if you type `yes`. Without a terminal it refuses and
+sends nothing, unless `--fee <JJ>` covers the amount. `--fee` works with all these commands. A `--fee` below the minimum is raised to
+the minimum with a note, and above 0.01 JJ only after the same question.
+
+**Remote nodes.** With `--node http://<another machine>` the wallet warns on stderr: over plain HTTP the node's answers, including the
+fee, can be read and changed on the way. Prefer a node on the same computer, or an encrypted tunnel.
 
 ## Tests
 

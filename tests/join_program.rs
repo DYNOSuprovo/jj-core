@@ -73,7 +73,7 @@ impl Node {
     /// with a catalogue of one network, join-1
     fn known(d: &Dir, port: u16, data: &Path, key: &Key, seeds: &[&str], checkpoint: Option<&str>, options: &[(&str, &str)]) -> Node {
         let catalogue = json!({ "networks": [{ "name": "join-1", "label": "Test", "state": "open", "rulesHash": jj_core::rules::hash(&rules()), "seeds": seeds, "checkpoint": checkpoint }] });
-        let mut o = json!({ "port": port.to_string(), "data": data.to_string_lossy(), "difficulty": "8", "discovery-interval": "1" });
+        let mut o = json!({ "port": port.to_string(), "data": data.to_string_lossy(), "difficulty": "8", "discovery-interval": "1", "rate": "200" });
         for (k, v) in options { o[*k] = json!(v); }
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", "child_node", "--nocapture"]).env("JJ_JOIN_TEST_CHILD", json!({ "catalogue": catalogue, "key": key.line(), "options": o }).to_string());
@@ -98,18 +98,22 @@ fn until(what: &str, secs: u64, f: impl Fn() -> bool) { let t = Instant::now(); 
 #[test]
 fn a_new_node_follows_only_the_chain_with_the_signed_block() {
     let d = Dir::new("nodes");
-    let miner = |port: u16| {
+    // X's chain stays the one with far more work: the new node passes A's blocks on to X, which would take A's chain otherwise
+    let miner = |port: u16, rate: &str| {
         let dir = d.0.join(port.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
-        c.args(["node", "--difficulty", "8", "--port", &port.to_string(), "--data"]).arg(&dir);
+        // no discovery: through the new node the two would find each other, and the lighter chain would be given up
+        c.args(["node", "--discovery", "0", "--difficulty", "8", "--rate", rate, "--port", &port.to_string(), "--data"]).arg(&dir);
         Node::start(c, port, &d)
     };
-    let x = miner(free_port());
-    until("X has blocks", 40, || x.height() >= 6);
-    let a = miner(free_port());
+    let x = miner(free_port(), "3000");
+    until("X has blocks", 120, || x.height() >= 60);
+    let a = miner(free_port(), "200");
     until("A has blocks", 40, || a.height() >= 6);
+    // X's chain file as it is now: later it also gets A's blocks, as a side branch, from the new node
+    let foreign = std::fs::read(d.0.join(x.port.to_string()).join("zincir.jsonl")).unwrap();
     let (xu, au, block) = (x.url(), a.url(), a.chain()[3].clone());
     let k = Key::throwaway();
     let file = k.file(&checkpoint("join-1", &rules(), 4, id(&block), "2026-12-01"));
@@ -137,7 +141,7 @@ fn a_new_node_follows_only_the_chain_with_the_signed_block() {
     assert!(n.log().contains("(from join.json)"), "{}", n.log());
     drop(n);
     // a data directory with X's chain does not start against the checkpoint
-    std::fs::copy(d.0.join(x.port.to_string()).join("zincir.jsonl"), dir.join("zincir.jsonl")).unwrap();
+    std::fs::write(dir.join("zincir.jsonl"), foreign).unwrap();
     let mut n = Node::known(&d, port, &dir, &k, &[&au], None, &[]);
     assert_eq!(n.exit(), Some(3), "{}", n.log());
     assert!(n.log().contains("CHECKPOINT CONFLICT"), "{}", n.log());

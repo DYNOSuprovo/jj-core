@@ -19,45 +19,54 @@ is not one, so it probably runs a release from before this field). **It is a cla
 1. Read the release notes, download, and check signature and hash (RELEASING.md). No good signature: not a release, do not install it.
 2. Stop the node: `jjnet supervisor stop`, or stop the process. Wait until it is gone.
 3. **Back up the data directory** (next section) while the node is stopped.
-4. `node scripts/recovery-drill.mjs check <data directory>`. If the chain file is damaged, repair that first (below).
+4. `node scripts/recovery-drill.mjs check <data directory>`. If it reports a problem, solve that first (see "Recovery drill"). A chain file damaged
+   long ago was used without a word by programs before `jjnet repair-chain`; newer ones refuse to start on it.
 5. Keep the old program file; put the new one in its place. If the notes bring a new rules file, replace `rules.json` too.
 6. Start it, and pass `--rules-hash <hash from the notes>` at least this once: with another file the node does not start.
 7. Check the commit in the start log against the release notes, and `/status`: `version`, `rulesHash`, `yukseklik` grows, `peerWarnings` is absent. `adres` is the same as before.
 
-Upgrade one node at a time. If you run several finality members, wait until one votes again before you stop the next.
+Upgrade one node at a time. If you run several finality members, wait until one votes again (`/status`
+`finalityV2`: `voteQuarantine` is null, and `voteWarning` is null or only names the height where finality v2 starts) before you stop the next.
 
 ## Backup
 
-With the node stopped, copy from the data directory:
+The supervisor copies these files once a day and keeps 7 days; `jjnet supervisor backup` does it now. Without the supervisor, stop the node and
+copy them yourself:
 
 | File | What you lose without it |
 |---|---|
 | `kimlik.json` | the node's identity: membership, scores, a bond. **Secret** |
-| `oy-kaydi.jsonl` | the vote log: the knowledge of which finality votes this identity signed |
-| `rules.json` | the rules; without them the node does not know its network |
+| `noise-key.json`, `peer-ids.json` | the transport key and pinned peers. **The key is secret.** With another key, peers refuse this identity for up to 30 days |
+| `oy-kaydi.jsonl` | the vote log: which finality votes this identity signed |
+| `finality-halt.json` | a halt after conflicting finals, or your decision about it |
+| `rules.json` | the rules; a chain without them does not start |
+| `join.json` | the checkpoint the node started with and the options kept by `jjnet setup` (not every node has it). Without it the node no longer insists on that block |
 | `zincir.jsonl`, `kilit.json` | the chain and the last finality proof; peers have the chain |
 | `hizmet.jsonl`, `zarflar.jsonl`, `dosya/` | sites, mailboxes, mail, messages, files |
-| `noise-key.json`, `peer-ids.json` | the transport key and pinned peers |
 
-The keystore (`cuzdan.json`) is not in this directory. Its 24 words are its backup.
+**Do not copy `vote-log-marker.json`.** The node tells by it whether the vote log is the one it wrote last. If you copied the whole directory or a disk
+image, delete the marker in the copy before a node starts on it.
 
-**The supervisor's daily backup does not have the vote log** (nor `zarflar.jsonl`, `noise-key.json` and `peer-ids.json`) in this version; a
-change that adds the vote log is prepared. Until then, copy `oy-kaydi.jsonl` yourself.
+The keystore (`cuzdan.json`) is not in the node's directory and not in the backup. Its 24 words are its backup.
+
+### Restoring a node
+
+Copy the files into an empty data directory and start the node with `--network` and a peer. It starts where the backup ends and catches up.
 
 ### Restoring a member node
 
-Copying a backup back is safe for the chain and **not safe for finality votes**. Votes signed after the backup are not in its log. If
-the node signs another vote for the same height, or one that surrounds a forgotten one, the two votes together are evidence, and with a
-bond half of it is lost. In this version nothing stops the node from doing that. It adds its own votes found in the blocks it has at the
-start, but not those in blocks it downloads later.
+Votes signed after the backup are not in its log, and a vote that conflicts with a forgotten one costs half the bond and excludes the identity for good.
+README.md ("Restoring a node that signs finality votes") has the whole procedure. In short:
 
-- If the disk still has the newest `oy-kaydi.jsonl`, use that file, not the one of the backup. Two copies: take the longer one.
-- Never start a member with the log deleted, and never run one identity in two places.
-- Otherwise start the restored node with `--finality 0` and leave it so, or give the node a new identity.
-- **Why a restored node may stay silent for a while.** The prepared change makes the node notice an old or missing log and withhold its votes
-  until a justified block is more than 2E (`finalityEpochBlocks`) above everything it may have voted for, which takes at least 2E blocks: about
-  a day with the default values. Such a vote cannot conflict with a forgotten one. Silence is then correct. A quiet member leaves the set for
-  inactivity and returns by voting. With three members, one silent one already stops finality, because at least three are needed.
+- **With a bond at stake, do not restore the identity.** Start the node with a new one, bond that, and unbond the old one.
+- If the disk of the old node still has its directory, use that directory, with its marker, instead of the backup. Never put a log from one place beside a
+  marker from another, and never run one identity in two places.
+- **Why a restored node stays silent for a while.** It sees that the log has no marker and withholds its votes. It syncs, asks its peers for its own votes
+  (two peers, or one after 10 minutes), and votes again only from a justified block more than 2E (`finalityEpochBlocks`) above everything it has seen: about a
+  day with the default values. Such a vote cannot conflict with a forgotten one. `/status` `finalityV2.voteQuarantine` names the height it waits for. A quiet
+  member leaves the set for inactivity meanwhile and comes back by voting.
+- With three or four members the silence can stop finality, and then the wait does not end by itself: README.md has the two ways out.
+- `--finality-vote-now` skips the wait and takes the risk. Never leave it in a start script.
 
 ## Rules changes and future heights
 
@@ -78,12 +87,13 @@ at once, and the peers are dropped.
 
 To come back after H: stop the node, install the program and the rules file, and start it with `--rules-hash` and a peer. Blocks above H that break
 the new rules are refused when the file is read again, and the right ones come from the peers. If the node stays below H, move `zincir.jsonl` away
-(keep it, and keep the vote log in place) and let it download the chain.
+(keep it, and keep the vote log and its marker in place) and let it download the chain.
 
 ### Rollback
 
 - **Before H**: stop, put the old program and, if it was changed, the old rules file back, start. The data files are the same. If a release
   changes a file format, its notes say so; then restore the backup, with the caution about votes above.
+  A program from before the vote-log marker does not write it; when the newer one comes back it withholds votes as after a restore.
 - **From H on there is no rollback for one node.** The old rules are another chain. A fault found after H needs a new release that all operators install.
 - A height can be moved or taken back only while it is ahead of the tip, with a new rules file and hash, installed by everyone.
 
@@ -95,15 +105,19 @@ The order matters. Do not start a step before the one above it is confirmed.
    Every operator installs it with the **old** rules file. An older program drops peers that announce the pin, and would not apply it.
 2. **Check the version, node by node.** Every known node must show the release's number in `/status` `version`, and its operator
    confirms the commit from `jjnet --version` or the start log; the commit is not public. `peerVersionClaims` on your own node shows peers you may have forgotten. An unknown node is a reason to wait, not to assume.
-3. **Enough members.** At least 5 scored finality members, run by at least 3 operators.
+3. **Enough members.** At least 5 scored finality members, run by at least 3 operators. (The program needs 3; with 3 or 4, one or two silent nodes stop finality.)
 4. **The rules file with the pinned start block.** Choose S: an existing, recent block, final under the old rule, whose state has those members.
    `finalityV2Start` holds its height and hash. The node warns when the set at S has fewer members than `finalityMinMembers`.
 5. **The height in the future.** The same file sets `finalityV2Height` H, with time for every operator to install it, and `strictBlockHeight`
    at or below H (if the network does not have it yet, the same future height: a past one would make old blocks invalid). The program refuses a pin
    without the height, so steps 4 and 5 are one file. Rehearse it on a copy of the chain with `verify-chain`. Publish the file and its rules
    hash in two places. Operators install it as in "Every upgrade", with `--rules-hash`.
-6. **Check again before H:** every known node reports the new `rulesHash` *and* the version of step 2. If one is missing, move H while it is
-   still ahead.
+   **Every member restarts with the new file while the chain is still more than 2E blocks below H** (1440 with the default values, about a day), and
+   stays connected to at least two peers. A node writes its vote-log marker only with `finalityV2Height` in its rules, so an identity from
+   before has none and starts in quarantine. More than 2E below H that ends as soon as the node has synced, because no vote can exist yet. Closer to H all such members
+   would be quarantined together, and finality could not start without `--finality-vote-now`. So choose H well above 2E, for example several days ahead.
+6. **Check again before H:** every known node reports the new `rulesHash` *and* the version of step 2, and every member
+   shows `finalityV2.voteQuarantine` null. Do this while there are still more than 2E blocks to H. If one is missing, move H while it is still ahead.
 7. **After H:** `/status` `finalityV2`: `active`, then the first final voted by the members, then finals at a normal pace, `halted` stays null.
 8. Only then consider `bondHeight`.
 
@@ -112,22 +126,24 @@ The order matters. Do not start a step before the one above it is confirmed.
 Run it before you need it. `scripts/recovery-drill.mjs` (Node.js 21.7 or newer) has two commands:
 
 - `check <data directory> [--rules-hash <hash>]` reads a stopped node's directory or a backup and reports damage. It writes nothing.
-- `run --program <jjnet>` plays the three cases below on two throwaway nodes of its own.
+- `run --program <jjnet>` plays the chain file, rules file and backup cases below on two throwaway nodes of its own, in a temporary folder.
 
-What the node does in this version (recorded by `tests/recovery.rs`):
+What the node does (tests: `tests/chain_file.rs`, `votelog_rules.rs`, `rules_source.rs`, and whole cases in `tests/recovery.rs`):
 
 | Case | What the node does | What you do |
 |---|---|---|
-| Chain file, last line cut off (power loss) | Starts one block lower. **Gap:** the next block is written onto the cut-off line. At the start after that, all blocks since the crash are missing and must come from peers; a node without peers has lost them | Before starting, remove the part after the last line break |
-| Chain file, a damaged line in the middle | Skips the line without a word and cannot use any block after it. Downloads them again and appends them; heals with a peer. **Gap:** nothing in the log | `check` names the line. Let it heal with a peer, or restore the file |
-| Chain file, a byte that is not UTF-8 | **Gap:** ignores the whole file without a word, at every start, and appends to it again | Move the file away or restore it |
-| `rules.json` missing | With `--network`, or if a peer answers with the rules of a named network: refuses to start. **Gap:** without `--network`, and with no peer answering, it starts with no rules at height 0, and if it mines, it writes another chain's blocks into the same file | Always start with `--network` on a named network. Put the file back, or `--rules-hash` and a peer |
-| `rules.json` broken | Refuses to start | The same |
-| Vote log, a broken line (also a cut-off last one) | Does not vote; `/status` `finalityV2.voteLog` says so | Remove only a cut-off **last** line: the vote is sent after the line is on disk, so that vote was never sent. This holds for the node's own directory only; in a copy made while the node ran, and for any other damage, treat it as a lost log |
-| Vote log not readable, or a byte that is not UTF-8 | **Gap:** taken as no log at all, so the node votes (the prepared change fixes this) | Do not start a member on it |
+| Chain file, last line cut off (power loss) | Cuts it off with a warning, keeps it as `zincir.jsonl.torn-<offset>`, fetches the block again | Nothing |
+| Chain file, damage anywhere else (a broken line, a byte that is not UTF-8) | Refuses to start: `CHAIN FILE DAMAGED`, with byte and line | `jjnet repair-chain --data <dir>` keeps the part before the damage and puts the damaged file aside as `zincir.jsonl.damaged`. Start with a peer: it has the missing blocks. Without any peer, restore a backup if that reaches higher |
+| Chain file, damage that still looks like a line (a changed digit, a missing line) | Starts at the block before it and warns once: `WARNING: CHAIN FILE`, with the first line, the reason and the number of blocks not used. Fetches them from peers; then later starts say nothing | Start with a peer. Without any peer those blocks are lost: restore a backup if that reaches higher. The same warning comes with other rules than before, or a wrong clock |
+| The disk is full, or a file cannot be written | Goes on. Takes a half-written line back, so the file stays whole; if it cannot, it writes nothing behind it. One `WARNING: CANNOT WRITE` in the log, and `/status` `diskWarnings` while it lasts | Make room. Lines not stored are missing from the file: after the next start the blocks come from peers; sites, mailboxes and mail from peers that have them |
+| `rules.json` missing beside a chain | Refuses to start: `RULES MISSING` | Put the file back, or `--rules-hash <hash>` and a peer |
+| `rules.json` broken | Refuses to start | The same; remove the broken file first if you use `--rules-hash` |
+| Vote log, last line cut off | Cuts it off, keeps it as `oy-kaydi.jsonl.torn-<offset>`, goes on: that vote was never sent | Nothing |
+| Vote log, damage anywhere else, or not readable | Runs, but does not vote; `/status` `finalityV2.voteLog` names the line | Repair that line from a copy. Without the file the node withholds its votes as after a restore |
+| Vote log or marker missing, or an older copy | Withholds its votes until that is safe | See "Restoring a member node" |
 | `kimlik.json` missing | Starts with a new identity, as somebody else | Compare `adres`; restore the file |
-| Restored backup | Starts where the backup ends and catches up from peers. Votes: see "Restoring a member node" | |
+| `finality-halt.json` present | Stays halted until you decide | README.md, "The limit W" |
 
-After moving the chain file away, keep `oy-kaydi.jsonl`: the node reads back its own votes only from blocks it already has when it
-starts. A node without its chain has also forgotten which blocks were final, and follows what its peers show it. Start it with peers you
-trust, and with finality v2 compare a recent final block with another operator, or pass it as `--finality-checkpoint`.
+If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json`, `finality-halt.json` and `join.json`. A node without its chain has forgotten which blocks were final, and
+follows what its peers show it. Start it with peers you trust, and with finality v2 compare a recent final block with another operator, or
+pass it as `--finality-checkpoint`.

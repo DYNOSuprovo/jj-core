@@ -26,6 +26,23 @@ fn hash_is_sha256_of_the_compact_json_in_file_order() {
 }
 
 #[test]
+fn a_chain_without_its_rules_file_is_refused() {
+    let p = peers();
+    let g = || Given { has_chain: true, peers: &p, rounds: 2, ..Given::default() };
+    // whatever a peer serves, or with no peer at all; nobody is asked
+    for served in [Some(named()), Some(legacy()), None] {
+        let (r, asked) = run(g(), served);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("RULES MISSING") && e.contains("has a chain") && e.contains("rules.json") && e.contains("--rules-hash") && asked == 0, "{e}");
+    }
+    // with the file, or with the hash, it starts as before
+    let text = canonical(&named());
+    assert_eq!(run(Given { file: Some(&text), ..g() }, None).0, Ok(Start::File(named())));
+    assert_eq!(run(Given { hash: Some(&hash(&named())), ..g() }, Some(named())).0, Ok(Start::Verified(named())));
+    assert_eq!(run(Given { has_chain: false, rounds: 1, ..Given::default() }, None).0, Ok(Start::Bare), "an empty data directory: the legacy default, as before");
+}
+
+#[test]
 fn joining_without_rules_or_hash_is_refused_and_names_both_options() {
     let p = peers();
     let (r, asked) = run(Given { network: Some("test-1"), peers: &p, rounds: 6, ..Given::default() }, Some(named()));

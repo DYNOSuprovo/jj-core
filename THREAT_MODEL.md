@@ -149,9 +149,12 @@ so no bond is lost. A node whose own first final is normal ignores that branch, 
 1. Do not just restart it. Read the message: it names the fork, both first finals and both tips.
 2. Find out from operators you trust, outside the network, which chain is the public one. Compare a block hash just above the fork.
 3. Restart with `--finality-checkpoint <hash of a block of that chain above the fork>` and `--peers` on that chain, as README.md
-   describes. Keep `kimlik.json` and `oy-kaydi.jsonl`.
+   describes. Keep `kimlik.json`, `oy-kaydi.jsonl` and `vote-log-marker.json` in place.
 
-After a long partition, choosing a side is also an operator's decision. README.md has the steps.
+**After a long partition** a node loads the other side's chain as a whole, verifies it and applies the table above. It never revisits a
+final older than two epochs (about a day): a branch that forks below one is refused with a warning. Two sides that both finalized through
+RECOVERY and meet later than that stay split until operators choose. Near the limit one honest node can halt while another only warns. A
+node that joins and first meets a private branch can stay on it if it learns of the public chain too late. README.md has the steps.
 
 **Start checkpoint.** The rules name one existing block S and a later height from which finality v2 applies (`finalityV2Start`,
 `finalityV2Height`). From that height on, a chain without S is invalid. The first two epochs use the members at S, so whoever picks S
@@ -159,8 +162,9 @@ also picks them. Operators should check the block and its members before they in
 height 1 is possible, but it has no members at first and its first final is RECOVERY. Use that for tests only.
 
 **Weak subjectivity.** A node that is new, or was away for a long time, cannot tell from the data alone which of two histories was
-the public one. Keys of former members can still sign old heights. There are no signed checkpoints yet. Give such a node `--peers`
-you trust, and compare a recent final block with an operator you know.
+the public one. Keys of former members can still sign old heights. The program can check a signed checkpoint and then never follows
+a chain without that block (see [Joining a network](#joining-a-network)). **There is no release key and no listed network yet**, so today give such a
+node `--peers` you trust, and compare a recent final block with an operator you know.
 
 **Change of the set.** The set changes once per epoch. By default at most a quarter of it (at least one member) joins, and at most as
 many leave for a low score or inactivity. When more are waiting, the order comes from the hash of the snapshot block and the address;
@@ -169,8 +173,10 @@ throw blocks away to try for another order, and pays with a full proof of work a
 It cannot remove a member that is still wanted, and the claim does not depend on it.
 
 **Restored nodes and vote logs.** A member writes every vote to `oy-kaydi.jsonl` before sending it, so that it never contradicts
-itself. A node cannot tell that a restored log lacks votes it sent later. **Do not start a member identity from a backup without its
-current vote log, and never run one identity in two places.** Contradicting votes exclude the identity for good, and with bonds they
+itself. A restored log lacks the votes sent after the backup. The node notices a restored, missing or old log by a marker file that is
+never in a backup, and then does not vote until its new votes cannot contradict a forgotten one. This does not cover every case: a
+forgotten vote that no peer has, far above everything the node can see, stays unknown to it. **With a bond at stake, retire the identity
+instead of restoring it, and never run one identity in two places.** Contradicting votes exclude the identity for good, and with bonds they
 cost half the bond. In a set of three or four members, one or two excluded identities can stop finality until others join.
 
 ## Bonds
@@ -283,6 +289,25 @@ the handshake. After the first contact a node remembers the peer's identity and 
 **Rules.** A new node needs the rules file, or its hash (`--rules-hash`), from someone you trust. The older private chain is the exception:
 a node that joins it with `--peers` alone takes the rules unchecked over plain HTTP. Use `--rules-hash` there too.
 
+### Joining a network
+
+| Attacker | What stops it | What does not |
+|---|---|---|
+| Serves other rules | the rules hash, from the program or from a person | a wrong hash given to you by the attacker |
+| Serves another chain with the same rules, with more work or its own finals | a signed checkpoint: not one block of it is taken | nothing, on a network that is not in the list or with `--trust-peers-from-genesis` |
+| Branches off above the checkpoint | work and finality, as for every node. So a recent checkpoint matters | an old checkpoint and only dishonest peers |
+| Offers its own list, key or checkpoint | none of them can be given to the program from outside; a checkpoint needs the release key | a changed program: check the release signature |
+| Talks you into `--trust-peers-from-genesis` | a valid checkpoint is used in spite of it | you, when there is none |
+| Holds the release key | nothing: it can name any block, for new nodes. Nodes that have a chain notice (`CHECKPOINT CONFLICT`) | |
+
+**The signer** of a checkpoint says which history is the public one. That is trust in the maintainers, the same as in the program itself. It decides nothing
+for blocks after the checkpoint and nothing for a node that already follows the chain.
+
+**The setup page** listens on 127.0.0.1 while the setup runs. A web page in the same browser cannot use it: requests need a token that is given once for the key
+in the address, the right `Host` (against DNS rebinding) and our own `Origin`. Another program of the same user can read the key from the terminal or the
+command line of the browser; such a program can do worse anyway. The page asks for no secret and cannot touch a folder that is not empty. `join.json`
+is not signed: whoever can write it can also replace the chain file beside it.
+
 **Wallets and browsers: plain HTTP.** Anyone on the path sees which addresses, names, mailboxes and sites you ask about and what you send,
 and can change the answers. Signed content cannot be forged, but it can be held back or replaced with an older version. Balances and name
 lookups are not signed at all. Between a wallet and a node on the same machine none of this leaves the machine. Do not use a wallet with
@@ -331,9 +356,9 @@ still take a small node offline.
 - **Keys on disk are not encrypted:** `kimlik.json` (the identity, also the key of the bond), `noise-key.json` and the prober key. The node
   does not restrict their file permissions. Let only the node's user read the data directory and its backups. Keep no more coins on the
   identity than the bond and fees.
-- **Backups.** The supervisor copies the chain, rules, finality proof, service records, site files and identity once a day to the same disk
-  and keeps 7 days. It does **not** copy the vote log, the transport key, the remembered peers or the wallet keystore. Copy the keystore
-  yourself. Do not use the supervisor's backup to run a member again without the current `oy-kaydi.jsonl`.
+- **Backups.** The supervisor copies the node's data, with its identity, transport key and finality vote log, once a day to the same disk and
+  keeps 7 days. It does **not** copy the wallet keystore; do that yourself. The vote log in a backup lacks the votes signed after it. A node
+  started from a backup notices that and waits before it votes again.
 - **Upgrades.** A rule change applies at a height, and a node without it is on another chain from then on. Get the rules and their hash from
   someone you trust, and upgrade before that height.
 - **Supervisor port** (7899 by default). It listens only on the own machine. Any local program can read the job status. Stopping it or
@@ -369,5 +394,5 @@ still take a small node offline.
 | Padding off by default | on by default, once all wallets can read it |
 | Plain HTTP for wallets and browsers | TLS or another encrypted connection in the wallet |
 | The first contact between nodes is trusted | identities pinned in advance |
-| No signed checkpoints for new nodes | a release key and signed checkpoints |
+| No release key and no listed network, so no signed checkpoint for new nodes | a release key, a public network, and a checkpoint with each release |
 | Unsigned builds | a release key |

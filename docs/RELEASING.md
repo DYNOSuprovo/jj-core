@@ -91,6 +91,50 @@ ssh-keygen -Y sign -f <path to the private key> -n jj-core-release SHA256SUMS
 
 This writes `SHA256SUMS.sig`. If the key is on another computer, carry `SHA256SUMS` there and only the `.sig` back.
 
+## A checkpoint and the list of networks
+
+The program has a list of networks, `assets/networks.json`, and a list of keys whose checkpoints it accepts, `RELEASE_KEYS` in
+`src/join.rs`. **Both are empty: there is no public network and no release key.** Do not put an example into either. A program without a key
+accepts no checkpoint at all.
+
+**Once there is a key.** Put the public line (`ssh-ed25519 AAAA...`) into `RELEASE_KEYS`, in a pull request that also publishes it in the three places
+above. It must be a plain Ed25519 key. The program does not read the `sk-ssh-ed25519` signatures of a hardware key, so if the release key lives on
+one, make a second, plain key for checkpoints and keep it offline. A lost or leaked key is taken out in the next release; programs already
+installed go on accepting it, so say so loudly.
+
+**Making a checkpoint.**
+
+1. Choose a block that is final and will stay so. With finality v2: `/confirmed?h=<height>` says `kilit`, not `recovery`. Without finality v2: at
+   least `stateDepth` blocks (300 by default) below the tip, and final by the old rule if the network has it.
+2. Read its hash from at least two nodes of different operators: `GET /block/<hash>` must give the same height on both, and both must follow that chain.
+3. Write the text. Six lines, each ending in a line feed and not in carriage return and line feed, so use Linux or Git Bash:
+
+   ```
+   printf 'jj-checkpoint 1\nnetwork %s\nrules %s\nheight %s\nblock %s\ndate %s\n' <name> <rules hash> <height> <block hash> $(date -u +%F) > <name>.txt
+   ```
+4. Sign it. The namespace is not the one of `SHA256SUMS`, so neither signature can stand in for the other:
+
+   ```
+   ssh-keygen -Y sign -f <path to the private key> -n jj-checkpoint <name>.txt
+   cat <name>.txt <name>.txt.sig > <name>.checkpoint
+   ```
+5. Try it: start a node in an empty directory with `--checkpoint-file <name>.checkpoint`. It must say `entry checkpoint <height>` and reach it.
+
+**The entry.** One object in `networks`, in a pull request of its own:
+
+```
+{ "name": "<name>", "label": "<shown to people>", "state": "open", "rulesHash": "<64 hex>", "seeds": ["http://host:port"], "checkpoint": "<the checkpoint file as one JSON string>" }
+```
+
+- `name` is the network's name in its rules, if they have one. `state` is `open`, `planned` (cannot be joined yet) or `closed`.
+- `node -p 'JSON.stringify(fs.readFileSync("<name>.checkpoint","utf8"))'` prints the file as a JSON string.
+- `tests/join_rules.rs` reads the list and fails if it is malformed. That test says today that the list is empty; change it
+  together with the list, `docs/JOINING.md` and the status sections.
+- When the rules change, the hash changes: new entry, new checkpoint.
+
+**With every release**, make a new checkpoint. A node warns when the one it uses is more than 30 days old. An old one still counts: it stays
+true, and refusing it would only push people towards starting without one. The higher of two always wins.
+
 ## The workflow
 
 - `workflow_dispatch` only. The token is read-only, except in the last job, which creates the draft and runs no code from the repository.

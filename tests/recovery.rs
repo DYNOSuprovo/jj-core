@@ -1,17 +1,20 @@
-// What a node does today with a damaged or restored data directory (docs/UPGRADING.md, "Recovery drill"). These tests record the
-// behaviour, the weak points included ("GAP"); they do not say that it is good. node::run loads the chain file inline, so `load`
-// and `append` below repeat its two lines; `the_node_still_loads_and_appends_this_way` fails when those lines change.
+// Whole recovery cases with real blocks (docs/UPGRADING.md, "Recovery drill"): a damaged chain file, a restored backup, a lost identity. The parts are
+// tested where they live: chain_file.rs, votelog_rules.rs, rules_source.rs. node::run reads the chain file inline after `chain_file::check`, so `start`
+// and `append` below repeat those lines; `the_node_still_loads_and_appends_this_way` fails when they change.
 // Run: cargo test --release --test recovery
+use jj_core::appends::{Appends, InFile};
 use jj_core::chain::{find_work, payouts_sorted, Chain, Config};
-use jj_core::finality::{honest_vote, is_slashable, parse_vote_log, vote_log_line, Checkpoint, Link, VoteLogError};
-use jj_core::rules::{hash, load as load_rules, Given, Start};
+use jj_core::chain_file::{check, recover, Checked, Damage, Refused};
+use jj_core::finality::{honest_vote, is_slashable, Checkpoint, Link};
 use jj_core::services::Identity;
+use jj_core::supervisor::copy_node_data;
+use jj_core::votelog::{mark_new_identity, VoteLog};
 use serde_json::{json, Map, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const DIFF: i64 = 1;
 const MINER: &str = "302a300506032b6570032100aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OTHER: &str = "302a300506032b6570032100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 struct Dir(PathBuf);
 impl Dir {
     fn new(name: &str) -> Dir { let d = std::env::temp_dir().join(format!("jj-recovery-{}-{}", std::process::id(), name)); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); Dir(d) }
@@ -27,14 +30,19 @@ fn next(z: &Chain) -> Value {
     find_work(&mut b, None, DIFF, 0, u64::MAX).expect("pow");
     b
 }
-/// node::run: the whole file as UTF-8 text, else nothing; a line that is not JSON or not a valid block is skipped without a word
-fn load(file: &Path) -> Chain {
-    let mut z = empty();
-    if let Some(text) = std::fs::read_to_string(file).ok() { for l in text.lines() { if let Ok(b) = serde_json::from_str::<Value>(l) { let _ = z.add_block(&b, i64::MAX); } } }
-    z
+/// node::run: chain_file::check, then every line; what the chain refuses is noted, and worth at most one warning
+fn start_on(mut z: Chain, file: &Path) -> Result<(Chain, Option<String>), Damage> {
+    check(file)?;
+    let mut refused = Refused::default();
+    for (n, l) in std::fs::read_to_string(file).unwrap().lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(l) {
+        if let Err(why) = z.add_block(&b, i64::MAX) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| z.height_.get(p).copied()), height(&z)); }
+    } }
+    let said = refused.warning(height(&z));
+    Ok((z, said))
 }
+fn start(file: &Path) -> Result<Chain, Damage> { start_on(empty(), file).map(|(z, _)| z) }
 /// Node::add
-fn append(file: &Path, b: &Value) { std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap().write_all(format!("{}\n", b).as_bytes()).unwrap(); }
+fn append(file: &Path, b: &Value) { assert_eq!(Appends::default().add("chain", &mut InFile(file.to_path_buf()), &b.to_string()), None); }
 /// mines `n` blocks on z and appends them, as a node does
 fn grow(z: &mut Chain, file: &Path, n: usize) { for _ in 0..n { let b = next(z); z.add_block(&b, i64::MAX).unwrap(); append(file, &b); } }
 fn height(z: &Chain) -> i64 { z.height_[&z.tip] }
@@ -42,99 +50,121 @@ fn height(z: &Chain) -> i64 { z.height_[&z.tip] }
 #[test]
 fn the_node_still_loads_and_appends_this_way() {
     let node = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node.rs")).unwrap();
-    for line in ["if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {",
-                 "for line_ in text.lines() { if let Ok(b) = serde_json::from_str::<Value>(line_) {", "let _ = d.z.add_block(&b, now_);",
-                 "let _ = f.write_all(format!(\"{}\\n\", line_).as_bytes());"] {
-        assert!(node.contains(line), "node.rs no longer has `{line}`: update this file and the drill section of docs/UPGRADING.md");
+    let mut at = 0;
+    for line in ["self.appends.borrow_mut().add(name, &mut crate::appends::InFile(d), &line_.to_string())", "match crate::chain_file::check(f) {",
+                 "if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {",
+                 "for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {", "if let Err(why) = d.z.add_block(&b, now_) { refused.note(n + 1, &b, why,", "refused.warning(d.height())"] {
+        at += node[at..].find(line).unwrap_or_else(|| panic!("node.rs no longer has `{line}` in this order: update this file and the drill section of docs/UPGRADING.md"));
     }
 }
 
 #[test]
-fn a_block_cut_off_at_the_end_costs_that_block_then_a_second_start_loses_more() {
+fn after_a_cut_off_last_block_the_node_goes_on_and_keeps_what_it_adds() {
     let d = Dir::new("torn"); let f = d.file("zincir.jsonl");
     grow(&mut empty(), &f, 10);
     let bytes = std::fs::read(&f).unwrap();
     std::fs::write(&f, &bytes[..bytes.len() - 40]).unwrap();                     // the process died while it wrote block 10
-    let mut z = load(&f);
-    assert_eq!(height(&z), 9, "first start: only the cut-off block is missing");
+    let mut z = start(&f).unwrap();
+    assert_eq!(height(&z), 9, "only the cut-off block is missing");
     grow(&mut z, &f, 5);
-    assert_eq!(height(&z), 14);
-    // GAP: the new block 10 was appended to the cut-off line, so that line is still no JSON and 11 to 14 have no parent on disk
-    assert_eq!(height(&load(&f)), 9, "second start: every block since the crash is gone from this node");
+    let again = start(&f).unwrap();
+    assert_eq!((height(&again), &again.tip), (14, &z.tip), "the next start has every block added since");
 }
 
 #[test]
-fn a_damaged_line_in_the_middle_drops_everything_after_it_until_the_blocks_come_back() {
+fn after_damage_in_the_middle_repair_chain_and_a_peer_bring_the_chain_back() {
     let d = Dir::new("middle"); let f = d.file("zincir.jsonl");
     let mut whole = empty(); grow(&mut whole, &f, 10);
     let text = std::fs::read_to_string(&f).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    let bad = lines[4].replacen("yukseklik", "yuksekli", 1);
-    std::fs::write(&f, text.replacen(lines[4], &bad, 1)).unwrap();
-    let mut z = load(&f);
-    assert_eq!(height(&z), 4, "GAP: blocks 6 to 10 are intact in the file but unused, and nothing is logged");
-    // a peer sends 5 to 10 again: appended at the end, and the next start reads them there
+    std::fs::write(&f, text.replacen(lines[4], &lines[4][9..], 1)).unwrap();
+    assert_eq!(start(&f).err().expect("no start").line, 5);
+    recover(&f).unwrap();
+    let mut z = start(&f).unwrap();
+    assert_eq!(height(&z), 4);
     for l in &lines[4..] { let b: Value = serde_json::from_str(l).unwrap(); z.add_block(&b, i64::MAX).unwrap(); append(&f, &b); }
-    assert_eq!((height(&load(&f)), load(&f).tip), (10, whole.tip), "healed from a peer; the bad line stays in the file");
+    assert_eq!(start(&f).unwrap().tip, whole.tip);
 }
 
+/// A changed character that leaves valid JSON, or a line that is gone: `check` cannot see it, the chain stops there, and the node says so once.
 #[test]
-fn one_byte_that_is_not_utf8_hides_the_whole_chain_file_at_every_start() {
-    let d = Dir::new("utf8"); let f = d.file("zincir.jsonl");
-    grow(&mut empty(), &f, 10);
-    let mut bytes = std::fs::read(&f).unwrap();
-    let at = bytes.len() - 30; bytes[at] = 0xff;                                 // in the last block
-    std::fs::write(&f, &bytes).unwrap();
-    let mut z = load(&f);
-    assert_eq!(height(&z), 0, "GAP: nine good blocks are ignored without a word; the node starts from nothing");
-    grow(&mut z, &f, 3);
-    assert_eq!(height(&load(&f)), 0, "GAP: what it downloads is appended to the same unreadable file, so every start begins at 0");
-}
-
-#[test]
-fn a_missing_or_broken_rules_file() {
-    let peers = vec!["http://a:1".to_string()];
-    let named = json!({ "timedHeight": 1, "blockTime": 1000, "network": "test-1" });
-    // named on the command line, or a peer answers with the rules of a named network: refused
-    assert!(load_rules(&Given { network: Some("test-1"), peers: &peers, rounds: 1, ..Given::default() }, |_| Some(named.clone()), || ()).unwrap_err().starts_with("RULES MISSING"));
-    assert!(load_rules(&Given { peers: &peers, rounds: 1, ..Given::default() }, |_| Some(named.clone()), || ()).unwrap_err().starts_with("RULES MISSING"));
-    // the way back: the hash and a peer, or the file
-    assert_eq!(load_rules(&Given { network: Some("test-1"), hash: Some(&hash(&named)), peers: &peers, rounds: 1, ..Given::default() }, |_| Some(named.clone()), || ()), Ok(Start::Verified(named.clone())));
-    // GAP: no --network and no peer answers: the node STARTS, with no rules at all, also next to an existing chain file
-    assert_eq!(load_rules(&Given { peers: &peers, rounds: 1, ..Given::default() }, |_| None, || ()), Ok(Start::Bare));
-    assert_eq!(load_rules(&Given { rounds: 1, ..Given::default() }, |_| None, || ()), Ok(Start::Bare));
-    for bad in ["", "{\"timedHeight\":1", "[]", "null"] {
-        assert!(load_rules(&Given { file: Some(bad), rounds: 1, ..Given::default() }, |_| Some(named.clone()), || ()).unwrap_err().starts_with("RULES FILE BROKEN"), "{bad:?}");
+fn damage_that_is_still_json_is_warned_about_until_the_blocks_are_back() {
+    let d = Dir::new("json"); let f = d.file("zincir.jsonl");
+    let mut whole = empty(); grow(&mut whole, &f, 10);
+    let text = std::fs::read_to_string(&f).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let changed = |a: &str, b: &str| text.replacen(lines[4], &lines[4].replacen(a, b, 1), 1);
+    for (damaged, first, count) in [(changed("aaaa", "abaa"), "line 5 (height 5)", 6), (changed("\"yukseklik\":5", "\"yukseklik\":9005"), "line 5 (height 5)", 6),
+                                    (text.replacen(&format!("{}\n", lines[4]), "", 1), "line 5 (height 6): its parent is not in the file", 5)] {
+        assert_ne!(damaged, text);
+        std::fs::write(&f, &damaged).unwrap();
+        assert_eq!(check(&f), Ok(Checked::Fine));
+        let (mut z, said) = start_on(empty(), &f).unwrap();
+        let said = said.expect("a warning");
+        assert!(height(&z) == 4 && said.contains("WARNING: CHAIN FILE") && said.contains(&format!("{count} stored blocks")) && said.contains(first) && said.contains("ends at height 4"), "{said}");
+        for l in &lines[4..] { let b: Value = serde_json::from_str(l).unwrap(); z.add_block(&b, i64::MAX).unwrap(); append(&f, &b); }
+        let (z, said) = start_on(empty(), &f).unwrap();
+        assert_eq!((&z.tip, said), (&whole.tip, None), "healed from a peer: the old lines are still there, and no start speaks of them again");
     }
 }
 
+/// Files of undamaged nodes: side branches, also one whose root is far below the tip, and a block stored twice.
 #[test]
-fn a_chain_of_a_named_network_does_not_load_under_no_rules() {
-    let d = Dir::new("bare"); let f = d.file("zincir.jsonl");
-    let mut z = Chain::new_(Config::from_rules(&json!({ "network": "test-1", "networkSigHeight": 1 }), DIFF));
+fn ordinary_side_branches_never_warn() {
+    let d = Dir::new("side"); let f = d.file("zincir.jsonl");
+    let short = || Chain::new_(Config::from_rules(&json!({ "stateDepth": 5 }), DIFF));
+    let mut z = short();
     grow(&mut z, &f, 3);
-    assert_eq!(height(&load(&f)), 0, "Start::Bare on it: height 0, and a mining node would add blocks of another chain to the same file");
-}
-
-fn link(s: (i64, char), t: (i64, char)) -> Link { let c = |(h, x): (i64, char)| Checkpoint::new(h, &x.to_string().repeat(64)); Link::new("0", c(s), c(t)) }
-
-#[test]
-fn a_restored_vote_log_misses_the_votes_since_the_backup() {
-    // votes before the backup, and one after it, from a source the restored node does not know to be justified
-    let (kept, forgotten) = (link((0, 'a'), (10, 'b')), link((10, 'b'), (30, 'c')));
-    let text = format!("{}\n", vote_log_line(&kept));
-    let restored = parse_vote_log(&text, "0").unwrap();
-    // the node on the restored chain votes for the block it sees at height 30: the log holds nothing against it
-    let again = honest_vote("0", &restored, &Checkpoint::new(30, &"d".repeat(64)), &Checkpoint::new(10, &"b".repeat(64))).expect("the rules alone allow it");
-    assert!(is_slashable(&forgotten, &again), "with the forgotten vote this is a double vote");
-    assert_eq!(honest_vote("0", &[kept, forgotten], &again.target, &again.source), None, "with the complete log it is not signed");
+    let side = { let mut y = short(); for l in std::fs::read_to_string(&f).unwrap().lines() { y.add_block(&serde_json::from_str(l).unwrap(), i64::MAX).unwrap(); }
+        (0..3).map(|_| { let mut b = next(&y); b["kazan"] = json!(OTHER); let p: Map<String, Value> = payouts_sorted(y.state(), &y.config, height(&y) + 1, OTHER, 0).into_iter().map(|(k, v)| (k, json!(v))).collect(); b["odeme"] = p.into();
+            b.as_object_mut().unwrap().remove("hash"); find_work(&mut b, None, DIFF, 0, u64::MAX).unwrap(); y.add_block(&b, i64::MAX).unwrap(); b }).collect::<Vec<_>>() };
+    grow(&mut z, &f, 1);
+    z.add_block(&side[0], i64::MAX).unwrap(); append(&f, &side[0]);               // stored while it was near the tip
+    assert_ne!(z.tip, side[0]["hash"].as_str().unwrap());
+    grow(&mut z, &f, 19);
+    append(&f, &side[0]); append(&f, &side[1]); append(&f, &side[2]);             // a duplicate, a block on a pruned state, and its child
+    let (y, said) = start_on(short(), &f).unwrap();
+    assert_eq!((height(&y), y.tip, said), (23, z.tip, None));
 }
 
 #[test]
-fn a_damaged_vote_log_is_refused_also_when_only_its_last_line_is_cut_off() {
-    let good = vote_log_line(&link((0, 'a'), (10, 'b')));
-    assert_eq!(parse_vote_log(&format!("{good}\n{}", &good[..40]), "0"), Err(VoteLogError::Broken(2)), "safe: the node does not vote until an operator acts");
-    assert_eq!(parse_vote_log(&good, &"9".repeat(64)), Err(VoteLogError::OtherNetwork(1)));
+fn refused_for_a_normal_reason_is_not_a_warning_even_above_the_tip() {
+    let b = |h: &str, p: &str, y: i64| json!({ "hash": h, "onceki": p, "yukseklik": y });
+    for why in ["settled", "ignored-branch"] {
+        let mut l = Refused::default();
+        l.note(7, &b("s1", "known", 51), why, Some(50), 60);
+        for i in 2..30 { l.note(6 + i, &b(&format!("s{i}"), &format!("s{}", i - 1), 50 + i as i64), "unknown-parent", None, 60); }      // its descendants, past the tip
+        l.note(50, &b("x", "y", 61), "exists", None, 60);
+        assert_eq!(l.warning(60), None, "{why}");
+        l.note(51, &b("z", "gone", 62), "unknown-parent", None, 60);
+        assert!(l.warning(60).unwrap().contains("1 stored blocks are not used, the first at line 51"));
+        assert_eq!(l.warning(62), None, "the chain reached that height another way");
+    }
+}
+
+/// The supervisor's backup of a member, put into an empty directory: same chain, same identity, and no vote, because the votes signed after the
+/// backup are not in it. The last part shows why: nothing in the old log speaks against a vote that conflicts with a forgotten one.
+#[test]
+fn a_restored_backup_keeps_chain_and_identity_and_withholds_votes() {
+    let (d, b) = (Dir::new("member"), Dir::new("member-backup"));
+    let mut z = empty(); grow(&mut z, &d.file("zincir.jsonl"), 10);
+    let me = Identity::from_file(&d.file("kimlik.json")).unwrap().address;
+    mark_new_identity(&d.0, &me).unwrap();
+    let cp = |h: i64, x: char| Checkpoint::new(h, &x.to_string().repeat(64));
+    let link = |s: Checkpoint, t: Checkpoint| Link::new("0", s, t);
+    let (kept, forgotten) = (link(cp(0, 'a'), cp(10, 'b')), link(cp(10, 'b'), cp(30, 'c')));
+    let mut log = VoteLog::open(Some(&d.0), &me, "0", false).0;
+    assert!(log.may_vote_from(0) && log.append(&[kept.clone()]));
+    copy_node_data(&d.0, &b.0).unwrap();
+    assert!(log.append(&[forgotten.clone()]));
+    assert!(VoteLog::open(Some(&d.0), &me, "0", false).0.may_vote_from(10), "the node itself goes on after a restart");
+
+    assert_eq!(start(&b.file("zincir.jsonl")).unwrap().tip, z.tip);
+    assert_eq!(Identity::from_file(&b.file("kimlik.json")).unwrap().address, me);
+    let restored = VoteLog::open(Some(&b.0), &me, "0", false).0;
+    assert!(restored.is_waiting() && !restored.may_vote_from(1_000_000) && restored.votes() == [kept]);
+    let again = honest_vote("0", restored.votes(), &cp(30, 'd'), &cp(10, 'b')).expect("the log alone allows it");
+    assert!(is_slashable(&forgotten, &again));
 }
 
 #[test]

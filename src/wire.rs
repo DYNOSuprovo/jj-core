@@ -262,11 +262,16 @@ pub const GATEWAY_VALUES: &[(&str, &str)] = &[
 
 /// File names inside an existing data directory (node, wallet and supervisor). Renaming them would orphan existing data.
 pub const DATA_FILES: &[(&str, &str)] = &[
-    ("zincir.jsonl", "chain"), ("kilit.json", "latest finality proof"), ("kimlik.json", "node identity key"), ("hizmet.jsonl", "sites, mailboxes, mail, binds"),
+    ("zincir.jsonl", "chain"), ("zincir.jsonl.torn-<offset>", "a half-written last line cut off the chain file after a crash (the newest 5)"),
+    ("zincir.jsonl.damaged", "a damaged chain file put aside by `jjnet repair-chain`"), ("kilit.json", "latest finality proof"), ("kimlik.json", "node identity key"), ("hizmet.jsonl", "sites, mailboxes, mail, binds"),
     ("zarflar.jsonl", "message envelopes"), ("saat.json", "clock correction"), ("dosya", "site files (directory)"), ("kapi-anahtari.txt", "wallet gateway key"),
     ("cuzdan.json", "keystore"), ("cuzdan-parola-unutuldu.json", "old keystore kept after a restore"), ("deneyici.json", "prober key"),
     ("bekci.json", "supervisor config"), ("bekci.txt", "supervisor log"), ("kazici.txt", "mining node log"), ("zincir", "default data directory of the node"),
     ("oy-kaydi.jsonl", "finality v2 vote log: every vote the node signed, fsynced before it is sent"),
+    ("vote-log-marker.json", "count and hash of the vote log this node wrote last ({ address, count, hash, seen, state, why, floor }); never in a backup"),
+    ("join.json", "the entry checkpoint and the options kept by jjnet setup (join.rs)"),
+    ("finality-halt.json", "a CONFLICTING FINALITY halt, and the operator's decision about it"),
+    ("oy-kaydi.jsonl.torn-<offset>", "a half-written last line cut off the vote log after a crash"),
     ("noise-key.json", "node-to-node transport: the node's Noise static key ({ secret })"),
     ("peer-ids.json", "node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact)"),
 ];
