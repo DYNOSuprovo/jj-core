@@ -269,6 +269,8 @@ pub const DATA_FILES: &[(&str, &str)] = &[
     ("bekci.json", "supervisor config"), ("bekci.txt", "supervisor log"), ("kazici.txt", "mining node log"), ("zincir", "default data directory of the node"),
     ("oy-kaydi.jsonl", "finality v2 vote log: every vote the node signed, fsynced before it is sent"),
     ("vote-log-marker.json", "count and hash of the vote log this node wrote last ({ address, count, hash, seen, state, why, floor }); never in a backup"),
+    ("hizmet.jsonl.torn-<offset>", "a half-written last record cut off after a crash; the same for zarflar.jsonl"),
+    ("hizmet.jsonl.damaged", "a record file with damaged lines, put aside when its whole lines were taken over; the same for zarflar.jsonl"),
     ("finality-halt.json", "a CONFLICTING FINALITY halt, and the operator's decision about it"),
     ("oy-kaydi.jsonl.torn-<offset>", "a half-written last line cut off the vote log after a crash"),
     ("noise-key.json", "node-to-node transport: the node's Noise static key ({ secret })"),
@@ -316,7 +318,7 @@ pub fn migrate_legacy_rules(data_dir: &Path, rules: &Path) {
     if rules.exists() || !old.exists() { return; }
     let v: Value = match std::fs::read_to_string(&old).ok().and_then(|s| serde_json::from_str(&s).ok()) { Some(v) => v, None => return };
     if let Some(o) = v.as_object() {
-        let _ = std::fs::write(rules, Value::Object(rename_rule_keys(o)).to_string());
+        let _ = crate::chain_file::replace(rules, Value::Object(rename_rule_keys(o)).to_string().as_bytes());
     }
 }
 pub fn rename_rule_keys(o: &Map<String, Value>) -> Map<String, Value> {

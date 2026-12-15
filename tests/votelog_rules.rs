@@ -2,7 +2,7 @@
 // missing or restored one, a new identity, the operator override, and what the supervisor's backup copies.
 use jj_core::chain::sha;
 use jj_core::finality::{Checkpoint, Link, Vote};
-use jj_core::supervisor::{copy_node_data, BACKUP_FILES};
+use jj_core::supervisor::{backup_to, copy_node_data, BACKUP_FILES};
 use jj_core::votelog::*;
 use std::fs;
 use std::path::{Path, PathBuf};

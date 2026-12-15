@@ -1,5 +1,5 @@
 // Files that only grow, on a disk that fails (src/appends.rs). Run: cargo test --release --test appends
-use jj_core::appends::{Appends, InFile, Target};
+use jj_core::appends::{Appends, InFile, Target, Waiting};
 use std::io;
 
 /// keeps its content in memory; holds at most `room` bytes, and `stuck` refuses to take anything back
@@ -61,6 +61,27 @@ fn a_half_line_found_later_is_said_even_if_the_failure_was_known() {
     d = Disk::new(1000); d.content = b"{\"new\":1}\n{\"new\":2}\n".to_vec();
     a.replaced("f");
     assert_eq!((a.add("f", &mut d, "{\"new\":3}"), d.text(), d.cuts), (None, "{\"new\":1}\n{\"new\":2}\n{\"new\":3}\n", 0));
+}
+
+#[test]
+fn what_waits_is_written_first_in_order_and_in_portions() {
+    let (mut a, mut q, mut d) = (Appends::default(), Waiting::default(), Disk::new(6));
+    let line = |k: &str| if k == "gone" { None } else { Some(format!("<{k}>")) };
+    let mut said = Vec::new();
+    for k in ["1", "2", "3", "gone", "4"] { q.push(k); said.extend(q.flush(&mut a, "chain", &mut d, &line, 500)); }
+    assert_eq!(d.text(), "<1>\n", "half of <2> was taken back");
+    assert!(said.len() == 1 && said[0].contains("CANNOT WRITE chain") && said[0].contains("wait in memory"), "{said:?}");
+    assert_eq!(a.warnings(), ["cannot write chain: no space left; 4 blocks wait in memory"]);
+    d.stuck = true;
+    assert!(q.flush(&mut a, "chain", &mut d, &line, 500).unwrap().contains("cannot be taken back"));
+    assert_eq!((q.flush(&mut a, "chain", &mut d, &line, 500), d.text()), (None, "<1>\n<2"), "nothing behind the half line");
+    (d.room, d.stuck) = (1000, false);
+    let said = q.flush(&mut a, "chain", &mut d, &line, 2).expect("it works again");
+    assert!(said.contains("can be written again") && a.warnings().is_empty(), "{said}");
+    assert_eq!(d.text(), "<1>\n<2>\n<3>\n", "two in one go");
+    q.push("5");
+    assert_eq!(q.flush(&mut a, "chain", &mut d, &line, 500), None);
+    assert!(q.is_empty() && d.text() == "<1>\n<2>\n<3>\n<4>\n<5>\n");
 }
 
 #[test]

@@ -1,5 +1,5 @@
-//! Files that must be whole after a crash: the chain file (replaced when another chain is adopted, checked at every start), and the stored
-//! CONFLICTING FINALITY halt.
+//! Files that must be whole after a crash: the chain file (replaced when another chain is adopted, checked at every start), the record files, the stored
+//! CONFLICTING FINALITY halt, and through `replace` and `create` every small file whose loss would matter (docs/UPGRADING.md lists them).
 //! A new version is written beside the old one, fsynced, and renamed over it, so the name always leads to one complete version.
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -21,6 +21,7 @@ impl NewFile {
         Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next })
     }
     pub fn line(&mut self, v: &Value) -> io::Result<()> { writeln!(self.out.as_mut().expect("not committed"), "{}", v) }
+    pub fn bytes(&mut self, b: &[u8]) -> io::Result<()> { self.out.as_mut().expect("not committed").write_all(b) }
     /// everything on disk; the old version is still the one in force
     pub fn finish(&mut self) -> io::Result<()> { let o = self.out.as_mut().expect("not committed"); o.flush()?; o.get_ref().sync_all() }
     /// puts the new version in force in one step
@@ -29,6 +30,22 @@ impl NewFile {
         self.out = None;                                                      // closed before the rename (Windows)
         fs::rename(&self.next, &self.path)?;
         sync_dir(&self.path)
+    }
+}
+/// Replaces a small file in one step: never half a file, and the old one if anything fails.
+pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> { let mut f = NewFile::create(path)?; f.bytes(content)?; f.commit() }
+/// Makes a file that must not exist yet (keys, the keystore), whole or not at all. Never overwrites: `AlreadyExists`.
+pub fn create(path: &Path, content: &[u8]) -> io::Result<()> {
+    let taken = || io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists already", path.display()));
+    if path.exists() { return Err(taken()); }
+    let mut f = NewFile::create(path)?;
+    f.bytes(content)?;
+    f.finish()?;
+    // a second name fails if the first is taken meanwhile; a rename would overwrite, so only where there are no second names
+    match fs::hard_link(&f.next, path) {
+        Ok(()) => sync_dir(path),                                             // dropping `f` removes the other name
+        Err(_) if path.exists() => Err(taken()),
+        Err(_) => f.commit(),
     }
 }
 impl Drop for NewFile { fn drop(&mut self) { if self.out.take().is_some() { let _ = fs::remove_file(&self.next); } } }
@@ -91,23 +108,67 @@ pub fn check(path: &Path) -> Result<Checked, Damage> {
     let (bad, more, ended) = scan(path).map_err(io_error)?;
     match bad {
         Some((line, offset, why)) if more => Err(Damage { path: path.to_path_buf(), line, offset, why }),
-        Some((_, offset, _)) => (|| {
-            let mut f = OpenOptions::new().read(true).write(true).open(path)?;
-            let mut torn = Vec::new();
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_to_end(&mut torn)?;
-            let kept = free_name(path, &format!("torn-{}", offset));
-            let mut k = File::create(&kept)?;
-            k.write_all(&torn)?;
-            k.sync_all()?;
-            f.set_len(offset)?;                                               // only now: the bytes are safe
-            f.sync_all()?;
-            forget_old_ends(path, &kept);
-            Ok(Checked::Cut { offset, bytes: torn.len(), kept })
-        })().map_err(io_error),
-        None if !ended => (|| { let mut f = OpenOptions::new().append(true).open(path)?; f.write_all(b"\n")?; f.sync_all()?; Ok(Checked::Ended) })().map_err(io_error),
+        Some((_, offset, _)) => cut_end(path, offset).map(|(bytes, kept)| Checked::Cut { offset, bytes, kept }).map_err(io_error),
+        None if !ended => end_line(path).map(|_| Checked::Ended).map_err(io_error),
         None => Ok(Checked::Fine),
     }
+}
+/// cuts the file off at `offset`; the bytes behind it are first saved beside it. How many, and where.
+fn cut_end(path: &Path, offset: u64) -> io::Result<(usize, PathBuf)> {
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut torn = Vec::new();
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_to_end(&mut torn)?;
+    let kept = free_name(path, &format!("torn-{}", offset));
+    let mut k = File::create(&kept)?;
+    k.write_all(&torn)?;
+    k.sync_all()?;
+    f.set_len(offset)?;                                                       // only now: the bytes are safe
+    f.sync_all()?;
+    forget_old_ends(path, &kept);
+    Ok((torn.len(), kept))
+}
+fn end_line(path: &Path) -> io::Result<()> { let mut f = OpenOptions::new().append(true).open(path)?; f.write_all(b"\n")?; f.sync_all() }
+/// A file of independent records, one JSON object per line (`hizmet.jsonl`, `zarflar.jsonl`), before it is read. A torn last line is cut off and kept, as
+/// in the chain file. A damaged line elsewhere costs only itself: the whole lines go into a new version, the damaged file is kept under another name, so
+/// this is said once. Returns the whole lines and what to tell the operator. No file: nothing.
+pub fn records(path: &Path) -> (String, Vec<String>) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let _ = fs::remove_file(beside(path));
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (String::new(), vec![]),
+        Err(e) => return (String::new(), vec![format!("WARNING: cannot read {}: {}. The node goes on without what is in it", name, e)]),
+    };
+    let (mut text, mut say, mut bad, mut offset) = (String::new(), Vec::new(), Vec::<(usize, usize)>::new(), 0);
+    let mut last = 0;                                                         // number of the last line that is not empty
+    for (n, line) in bytes.split_inclusive(|c| *c == b'\n').enumerate() {
+        if line.iter().any(|c| !c.is_ascii_whitespace()) {
+            last = n + 1;
+            match std::str::from_utf8(line).ok().filter(|t| matches!(serde_json::from_str::<Value>(t), Ok(Value::Object(_)))) {
+                Some(t) => { text.push_str(t.trim_end_matches('\n')); text.push('\n'); }
+                None => bad.push((n + 1, offset)),
+            }
+        }
+        offset += line.len();
+    }
+    if bad.last().map_or(false, |(n, _)| *n == last) {
+        let (_, at) = bad.pop().unwrap();
+        say.push(match cut_end(path, at as u64) {
+            Ok((n, kept)) => format!("WARNING: the last line of {} was not whole (a crash while it was written?): {} bytes cut off at byte {}, kept in {}", name, n, at, kept.display()),
+            Err(e) => format!("WARNING: the last line of {} is not whole (byte {}) and could not be cut off: {}. The next record will be lost with it", name, at, e),
+        });
+    } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        if let Err(e) = end_line(path) { say.push(format!("WARNING: the last line of {} has no end, and it could not be added: {}", name, e)); }
+    }
+    if let Some((first, _)) = bad.first() {
+        let aside = free_name(path, "damaged");
+        let done = fs::hard_link(path, &aside).or_else(|_| fs::copy(path, &aside).and_then(|_| File::open(&aside)?.sync_all())).and_then(|_| replace(path, text.as_bytes()));
+        // not under two names while it is still in use: what is appended would go into both
+        if done.is_err() { let _ = fs::remove_file(&aside); }
+        say.push(format!("WARNING: {}: {} damaged lines skipped, the first is line {}; the other records are used. {}", name, bad.len(), first, match done { Ok(()) => format!("The damaged file is kept as {}", aside.display()), Err(e) => format!("They are still in the file, because a new version could not be written: {}", e) }));
+    }
+    (text, say)
 }
 fn forget_old_ends(path: &Path, newest: &Path) {
     let start = format!("{}.torn-", path.file_name().unwrap_or_default().to_string_lossy());
