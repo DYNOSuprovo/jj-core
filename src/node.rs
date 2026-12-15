@@ -7,6 +7,7 @@
 //!        [--clock-max-correction s] (largest clock correction taken from peers, default 600; beyond it the node stops producing blocks)
 //!        [--allow-deep-reorg] (finality v2: lifts the depth rule, see README; off by default, an operator decision only)
 //!        [--finality-checkpoint <block hash>] (finality v2: after a CONFLICTING FINALITY halt, follow only chains with this block)
+//!        [--finality-vote-now] (finality v2: skip the quarantine after a lost or restored vote log, see README; DANGEROUS with a bond)
 //!        [--finality-v2-height 1] (a NEW chain only: finality v2 from its first block; an existing chain gets finalityV2Height and
 //!        finalityV2Start through its rules file, see README)
 //!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
@@ -24,6 +25,7 @@ use crate::services::is_address;
 use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, tomb_decode, tomb_fresh, tomb_key_jj, BindState, BridgeConfig, TombBy, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
 use crate::randomx::{work_value, Light};
 use crate::finality as fin;
+use crate::votelog::{AtTip, Sync, SyncGate, VoteLog, VoteMemory};
 use crate::peers::{GroupCache, Origin, PeerSet, PeerSettings};
 use crate::chain::{name_end, name_taken, block_hash, block_hash_legacy, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
@@ -101,7 +103,7 @@ fn private_address(ip: &std::net::IpAddr) -> bool {
 fn public_allowed(method: &str, full_path: &str) -> bool {
     let path_ = full_path.split('?').next().unwrap_or("");
     match method {
-        "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/bind-tombs" | "/peers" | "/pending" | "/finality-votes" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
+        "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/bind-tombs" | "/peers" | "/pending" | "/finality-votes" | "/votes-of" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
             || ["/block/", "/bind/", "/name/", "/names/", "/seq/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
         "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/vote" | "/evidence" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
         _ => false,
@@ -296,7 +298,8 @@ fn wait_page(header: &str, description: &str) -> Reply {
 /// BindFresh(name, JJ address, time): whether a binding record could be taken (newer than the binding held and every tombstone covering it, not too old)
 /// TombFresh(key, time): whether a signed tombstone is newer than the one held under its key (and not dated in the future)
 /// BindHeld(name, JJ address, time): whether the node holds exactly that binding (already verified)
-enum Query { BlockKnown(String), StateKnown(String), BindFresh(String, String, i64), TombFresh(String, i64), BindHeld(String, String, i64) }
+/// VoteQuarantine: whether finality votes are being withheld (votelog.rs)
+enum Query { VoteQuarantine, BlockKnown(String), StateKnown(String), BindFresh(String, String, i64), TombFresh(String, i64), BindHeld(String, String, i64) }
 enum Event {
     Request { method: String, path_: String, body: Vec<u8>, who: Option<std::net::IpAddr>, plain_net: bool, response: mpsc::Sender<Reply> },
     /// fetched_from: the peer this node itself asked for the block. `sender` may only be an address a pushed request named, so no peer is
@@ -306,6 +309,8 @@ enum Event {
     Query { what: Query, response: mpsc::Sender<bool> },
     FileEntry(Vec<u8>),
     Clock(i64, usize),
+    /// finality vote quarantine: the peers' tips (peer, hash, height) and the `oy` records they hold for this node's identity
+    VoteSync { tips: Vec<(String, String, i64)>, votes: Vec<Value> },
     /// a peer's /tip answer: its highest v2 final as it claims it (None: no claim) and its pinned identity (final_claims.rs)
     FinalClaim { peer: String, id: Option<String>, claim: Option<fin::Checkpoint> },
     /// name bridge: verified bind record (signature and name owner checked in the calling thread)
@@ -503,10 +508,10 @@ struct Node {
     /// the request being handled came over a plain network connection (p2p.rs: under "require" its sender never becomes a peer)
     request_plain: bool,
     request_from: Option<std::net::IpAddr>, rx_penalty: HashMap<std::net::IpAddr, Instant>, rx_good: HashSet<std::net::IpAddr>,
-    /// finality v2: every vote this node signed (vote log plus its own votes found on chain), the state of the vote log (Err: broken,
-    /// the node does not vote), the halt reason after conflicting finals, votes seen per voter (to build evidence), and whether
+    /// finality v2: the vote log with its quarantine (votelog.rs), the highest block in the chain file at the start, the peers'
+    /// answers the quarantine waits for, when the withheld votes were last logged, the halt reason after conflicting finals, votes seen per voter (to build evidence), and whether
     /// the E/2 no-finality warning is out
-    own_votes: Vec<fin::Link>, vote_log_ok: Result<(), String>, halted: Option<String>, seen_votes: HashMap<String, VecDeque<fin::Vote>>, warned_no_finality: bool,
+    vote_log: VoteLog, file_high: i64, sync_gate: SyncGate, catching_up: bool, withheld_logged: Option<Instant>, halted: Option<String>, seen_votes: VoteMemory, known_voters: (String, HashSet<String>), warned_no_finality: bool,
 }
 const RX_PUBLIC_BUDGET: u32 = 20;
 fn lock_text(l: crate::finality::Lock) -> &'static str { match l { crate::finality::Lock::Open => "open", crate::finality::Lock::Final => "kilit", crate::finality::Lock::Recovery => "recovery" } }
@@ -665,38 +670,76 @@ impl Node {
         self.add_sig(h, &address, &sig, None);
     }
     // ---- finality v2 (part 4): vote log, signing, gossip, evidence, halt. Inert without finalityV2Height.
-    /// Loads the vote log (`oy-kaydi.jsonl`) and adds this node's own votes found in the chain's blocks (a log restored from an
-    /// old backup misses votes the chain still has; they are appended to the log). A broken log: the node does not vote.
+    /// Adds this node's own votes found in the stored blocks to the vote log (one that was missing there: quarantine), and remembers the
+    /// votes of the last 4E blocks, so that `/votes-of` can answer after a restart.
     fn load_vote_log(&mut self) {
         if self.z.config.finality_v2_height.is_none() { return; }
-        if let Some(f) = self.file_("oy-kaydi.jsonl") {
-            if let Ok(text) = std::fs::read_to_string(&f) {
-                match fin::parse_vote_log(&text, &self.z.root) {
-                    Ok(l) => self.own_votes = l,
-                    Err(fin::VoteLogError::OtherNetwork(n)) => { self.vote_log_ok = Err(format!("vote log of another network (line {})", n)); self.write_(&format!("WARNING: finality vote log oy-kaydi.jsonl has a vote for another network at line {}: this node does NOT vote (use a separate data directory per network, or move the file away deliberately)", n)); return; }
-                    Err(fin::VoteLogError::Broken(n)) => { self.vote_log_ok = Err(format!("vote log broken at line {}", n)); self.write_(&format!("WARNING: finality vote log oy-kaydi.jsonl is broken at line {}: this node does NOT vote (repair or move the file away deliberately)", n)); return; }
-                }
-            }
+        let e = fin::Rules::at(&self.z.config, self.height()).epoch_blocks;
+        let from = self.height() - 4 * e;
+        let (mut own, mut recent): (Vec<fin::Link>, Vec<(i64, fin::Vote)>) = (Vec::new(), Vec::new());
+        for (h, blk) in &self.z.blocks {
+            let height = self.z.height_.get(h).copied().unwrap_or(0);
+            if let Some(Ok((votes, _))) = blk.value.get(fin::RECORDS_FIELD).map(fin::parse_records) { for v in votes {
+                if v.voter == self.identity.address { own.push(v.link.clone()); }
+                if height > from { recent.push((height, v)); }
+            } }
         }
-        let me = self.identity.address.clone();
-        let mut found: Vec<fin::Link> = Vec::new();
-        for blk in self.z.blocks.values() {
-            if let Some(r) = blk.value.get(fin::RECORDS_FIELD) { if let Ok((votes, _)) = fin::parse_records(r) { for v in votes { if v.voter == me && !self.own_votes.contains(&v.link) && !found.contains(&v.link) { found.push(v.link); } } } }
-        }
-        found.sort();
-        for l in found { if self.log_vote(&l) { self.own_votes.push(l); } else { self.vote_log_ok = Err("vote log not writable".into()); } }
+        recent.sort();
+        for (_, v) in recent { self.remember_vote(&v); }
+        if let Some(m) = self.vote_log.learned(own, e) { self.write_(&m); }
     }
-    /// appends one vote to the log and fsyncs it; false if that failed (the vote must then not be sent)
-    fn log_vote(&self, l: &fin::Link) -> bool {
-        let f = match self.file_("oy-kaydi.jsonl") { Some(f) => f, None => return true };          // no data dir: memory only
-        let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(f) { Ok(x) => x, Err(_) => return false };
-        file.write_all(format!("{}\n", fin::vote_log_line(l)).as_bytes()).is_ok() && file.sync_all().is_ok()
+    /// Into the vote memory; `VoteMemory::add`. Voters that matter: in an epoch set the tip's branch still holds, candidates, with a
+    /// bond, and this node itself (computed once per tip).
+    fn remember_vote(&mut self, v: &fin::Vote) -> Option<Option<fin::Vote>> {
+        if self.known_voters.0 != self.z.tip {
+            let mut s: HashSet<String> = HashSet::from([self.identity.address.clone()]);
+            if let Some(f) = self.z.finality_v2_tip() {
+                s.extend(f.sets.init.0.iter().filter(|_| f.sets.sets.len() < 3).cloned());
+                s.extend(f.sets.sets.values().flat_map(|m| m.0.iter().cloned()));
+            }
+            s.extend(fin::candidates(self.z.state(), &self.z.config).0);
+            s.extend(self.z.state().bonds.0.keys().cloned());
+            self.known_voters = (self.z.tip.clone(), s);
+        }
+        let known = &self.known_voters.1;
+        self.seen_votes.add(v, &|a| known.contains(a))
+    }
+    /// finality votes are withheld at the moment (votelog.rs)
+    fn vote_quarantine(&self) -> bool {
+        self.z.config.finality_v2_height.is_some() && !self.vote_log.is_broken() && !self.vote_log.may_vote_from(self.z.finality_v2_tip().map_or(-1, |f| f.branch.highest_justified().height))
+    }
+    /// Answers of the peers during the quarantine. Own votes go into the log; `SyncGate` decides when the floor can be set.
+    fn vote_sync(&mut self, tips: &[(String, String, i64)], votes: &[Value]) {
+        let e = fin::Rules::at(&self.z.config, self.height()).epoch_blocks;
+        let own: Vec<fin::Link> = votes.iter().filter_map(|r| fin::Vote::from_text(r["adres"].as_str()?, r["oy"].as_str()?, r["imza"].as_str()?))
+            .filter(|v| v.voter == self.identity.address && *v.link.root == *self.z.root && v.sig_ok()).map(|v| v.link).collect();
+        if let Some(m) = self.vote_log.learned(own, e) { self.write_(&m); }
+        if !self.vote_log.is_waiting() { return; }
+        for (peer, h, y) in tips { self.sync_gate.answer(peer, h, *y); }
+        let stored = self.z.height_.values().copied().max().unwrap_or(0).max(self.file_high);
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed().as_secs();
+        let (busy, blocks) = (self.busy.load(Ordering::SeqCst), &self.z.blocks);
+        if let Sync::Ready { reported, single_peer } = self.sync_gate.decide(now, stored, busy, &|h| blocks.contains_key(h)) {
+            self.sync_gate = SyncGate::default();
+            if let Some(m) = self.vote_log.synced(stored, reported, e, single_peer, self.z.config.finality_v2_height.unwrap_or(1)) { self.write_(&m); }
+        }
     }
     /// Signs at most one vote for the fork choice's tip (`Chain::vote_choice` + `finality::honest_vote`): only as a member of the
     /// target epoch's set or as a candidate (activity vote), never a double or surrounding vote against the log, and only after
     /// the vote is in the log. Conflicting finals: the node halts. Also the E/2 no-finality warning (it keeps signing).
     fn v2_sign(&mut self) {
         if self.z.config.finality_v2_height.is_none() || self.halted.is_some() { return; }
+        // a start from an old disk image (votelog.rs): compared at the first tip that is at most 10 block times old. Also below H, so that
+        // the marker knows a height before the first vote
+        if self.finality_on {
+            let block_time = self.z.config.block_time.unwrap_or(crate::chain::BLOCK_TIME).max(1000.0);
+            let recent = self.z.blocks.get(&self.z.tip).and_then(|b| b.time_).map_or(true, |t| (self.now_() - t) as f64 <= 10.0 * block_time);
+            let e = fin::Rules::at(&self.z.config, self.height()).epoch_blocks;
+            let at = self.vote_log.at_tip(self.height(), recent, e);
+            self.catching_up = at == AtTip::CatchingUp;
+            match at { AtTip::Go => {} AtTip::CatchingUp => return, AtTip::Restored(m) => { self.write_(&m); return; } }
+        }
         let (tip, j) = match self.z.vote_choice() {
             None => return,
             Some(Err(c)) => { self.halt(&self.z.conflict_text(&c)); self.submit_evidence(&c); return; }
@@ -709,12 +752,17 @@ impl Node {
             if gap > half && !self.warned_no_finality { self.warned_no_finality = true; self.write_(&format!("WARNING: no finality for {} blocks (more than E/2 = {}); still signing", gap, half)); }
             if gap <= half { self.warned_no_finality = false; }
         }
-        if !self.finality_on || self.vote_log_ok.is_err() || tip != self.z.tip || !self.z.v2_may_vote(&self.identity.address) { return; }
+        if !self.finality_on || self.vote_log.is_broken() || tip != self.z.tip || !self.z.v2_may_vote(&self.identity.address) { return; }
+        if !self.z.config.v2_on(self.height()) { return; }          // votes target blocks from finalityV2Height on
+        // quarantine (votelog.rs): every vote, a candidate's activity vote too
+        if !self.vote_log.may_vote_from(j.height) {
+            if self.withheld_logged.map_or(true, |t| t.elapsed() >= Duration::from_secs(600)) { self.withheld_logged = Some(Instant::now()); self.write_(&format!("finality vote withheld at {} (highest justified {}): {}", self.height(), j.height, self.vote_log.text())); }
+            return;
+        }
+        if self.withheld_logged.take().is_some() { self.write_(&format!("finality vote quarantine over (highest justified {}): voting again", j.height)); }
         let t = fin::Checkpoint::new(self.z.height_[&tip], &tip);
-        if !self.z.config.v2_on(t.height) { return; }          // votes target blocks from finalityV2Height on
-        let link = match fin::honest_vote(&self.z.root, &self.own_votes, &t, &j) { Some(l) => l, None => return };
-        if !self.log_vote(&link) { self.write_("WARNING: could not write the finality vote log; vote not sent"); return; }
-        self.own_votes.push(link.clone());
+        let link = match fin::honest_vote(&self.z.root, self.vote_log.votes(), &t, &j) { Some(l) => l, None => return };
+        if !self.vote_log.append(std::slice::from_ref(&link)) { self.write_("WARNING: could not write the finality vote log; vote not sent"); return; }
         let v = fin::Vote { voter: self.identity.address.clone(), sig: self.identity.sign_(link.text().as_bytes()), link };
         if self.z.add_vote(v.clone()).is_ok() { self.broadcast("/vote", fin::vote_record(&v), None); }
     }
@@ -761,12 +809,11 @@ impl Node {
     /// evidence goes to the pool and to peers
     fn vote_seen(&mut self, v: &fin::Vote) {
         if self.z.config.finality_v2_height.is_none() { return; }
-        if self.seen_votes.len() > 10_000 && !self.seen_votes.contains_key(&v.voter) { self.seen_votes.clear(); }
-        let list = self.seen_votes.entry(v.voter.clone()).or_default();
-        if list.iter().any(|o| o == v) { return; }
-        let found = list.iter().find(|o| fin::is_slashable(&o.link, &v.link)).cloned();
-        list.push_back(v.clone());
-        if list.len() > 512 { list.pop_front(); }
+        let found = match self.remember_vote(v) { Some(f) => f, None => return };
+        if v.voter == self.identity.address && *v.link.root == *self.z.root {
+            let e = fin::Rules::at(&self.z.config, self.height()).epoch_blocks;
+            if let Some(m) = self.vote_log.learned(vec![v.link.clone()], e) { self.write_(&m); }
+        }
         if let Some(o) = found {
             let e = fin::Evidence { first: o, second: v.clone() };
             if self.z.add_evidence(e.clone()).is_ok() {
@@ -783,7 +830,7 @@ impl Node {
         st
     }
     fn v2_status_inner(&self) -> Value {
-        let f = match self.z.finality_v2_tip() { Some(f) => f, None => return json!({ "active": false, "halted": self.halted, "voteLog": self.vote_log_text() }) };
+        let f = match self.z.finality_v2_tip() { Some(f) => f, None => return json!({ "active": false, "halted": self.halted, "voteLog": self.vote_log_text(), "voteQuarantine": self.vote_quarantine_json(), "voteWarning": self.vote_warning() }) };
         let br = &f.branch;
         let rules = fin::Rules::at(&self.z.config, self.height() + 1);
         let tip = fin::Checkpoint::new(self.height(), &self.z.tip);
@@ -794,7 +841,7 @@ impl Node {
             "finalLock": lock_text(br.lock(hf.height)), "kilit": self.v2_kilit_height(), "epoch": rules.epoch(self.height()), "epochSetSize": set.len(),
             "member": set.contains(&self.identity.address), "candidate": fin::candidates(self.z.state(), &self.z.config).contains(&self.identity.address),
             "recovery": br.lock(hf.height) == fin::Lock::Recovery, "noFinalityBlocks": gap, "warning": gap > rules.epoch_blocks / 2,
-            "halted": self.halted, "voteLog": self.vote_log_text(), "votes": self.own_votes.len(), "pendingVotes": self.z.pending_votes.len(), "checkpoint": self.z.checkpoint });
+            "halted": self.halted, "voteLog": self.vote_log_text(), "voteQuarantine": self.vote_quarantine_json(), "voteWarning": self.vote_warning(), "votes": self.vote_log.votes().len(), "pendingVotes": self.z.pending_votes.len(), "checkpoint": self.z.checkpoint });
         if !self.ignored_notes.is_empty() { st["ignoredBranches"] = json!(self.ignored_notes); }          // the last 20, only if there are any
         let claims = self.final_claims.status(local_time());
         if !claims.is_empty() { st["unverifiedFinals"] = json!(claims); }          // only while there are any
@@ -805,7 +852,29 @@ impl Node {
         }
         st
     }
-    fn vote_log_text(&self) -> String { match &self.vote_log_ok { Ok(()) => "ok".into(), Err(e) => e.clone() } }
+    /// /status: null, or whose votes are withheld, why, and the height a justified block must reach (null before the sync)
+    fn vote_quarantine_json(&self) -> Value {
+        if !self.vote_quarantine() { return Value::Null; }
+        self.vote_log.quarantine().map_or(Value::Null, |(why, height)| json!({ "identity": self.identity.address, "why": why, "waitsForJustified": height }))
+    }
+    fn vote_warning(&self) -> Value {
+        if !self.finality_on { return "this node does not vote: --finality 0".into(); }
+        if self.halted.is_some() { return "this node does not vote: halted after conflicting finals".into(); }
+        if self.vote_log.is_broken() { return format!("this node does not vote: {}", self.vote_log.text()).into(); }
+        if self.catching_up { return "no finality votes until the chain has a recent block".into(); }
+        if !self.vote_quarantine() {
+            let f = match self.z.finality_v2_tip() { Some(f) => f, None => return self.z.config.finality_v2_height.map_or(Value::Null, |h| format!("finality v2 starts at height {}", h).into()) };
+            let rules = fin::Rules::at(&self.z.config, self.height() + 1);
+            let set = f.epoch_set_for(&self.z, &fin::Checkpoint::new(self.height(), &self.z.tip), &rules);
+            let (me, out) = (&self.identity.address, f.branch.excluded());
+            let candidate = fin::candidates(self.z.state(), &self.z.config).contains(me) && !out.contains(me);
+            return crate::votelog::no_count_reason(set.contains(me), candidate, set.len(), rules.min_members).map_or(Value::Null, |x| x.into());
+        }
+        if self.vote_log.is_waiting() { return match self.sync_gate.peers() { 0 => "no peer has answered yet".into(), 1 => "only one peer has answered; waiting up to 10 minutes for a second".into(), _ => Value::Null }; }
+        if self.vote_log.text().contains(crate::votelog::SINGLE_PEER) { crate::votelog::SINGLE_PEER.into() } else { Value::Null }
+    }
+    /// "ok", or why votes are withheld (also "ok" once the highest justified block is above the quarantine's floor)
+    fn vote_log_text(&self) -> String { if self.vote_log.is_broken() || self.vote_quarantine() { self.vote_log.text() } else { "ok".into() } }
     /// the highest block shown as "kilit" on the tip's chain: the highest final whose mark is not RECOVERY
     fn v2_kilit_height(&self) -> Option<i64> {
         self.z.finality_v2_tip().and_then(|f| f.branch.marks().iter().filter(|(_, m)| !m.recovery).map(|(h, _)| *h).max())
@@ -1272,6 +1341,14 @@ impl Node {
                 last_.sort_by_key(|h| -self.z.height_.get(*h).copied().unwrap_or(0));
                 j(200, Value::Array(last_.into_iter().take(4).map(|h| json!({ "ozet": h, "yukseklik": self.z.height_.get(h), "imzalar": self.sigs.get(h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
             }
+            // the votes this node holds for one voter, highest target first, at most 64 (a node that lost its vote log asks for its own)
+            (_, "/votes-of") => {
+                let voter = query.split('&').find_map(|p| p.strip_prefix("voter=")).unwrap_or("");
+                let mut l: Vec<&fin::Vote> = self.seen_votes.of(voter).chain(self.z.pending_votes.iter().filter(|v| v.voter == voter)).collect();
+                l.sort_by(|a, b| b.link.target.cmp(&a.link.target).then(a.cmp(b)));
+                l.dedup();
+                j(200, Value::Array(l.into_iter().take(64).map(fin::vote_record).collect()))
+            }
             (true, "/block") => { let r = self.block_arrived_inner(&b["blok"], sender, true, true, false); j(200, json!({ "sonuc": r })) }
             (true, "/vote") => {
                 let v = match fin::Vote::from_text(b["adres"].as_str().unwrap_or(""), b["oy"].as_str().unwrap_or(""), b["imza"].as_str().unwrap_or("")) { Some(v) => v, None => return error("format") };
@@ -1671,7 +1748,10 @@ pub fn run(o: HashMap<String, String>) {
     let (common_peers, candidates): (Peers, Peers) = (Arc::new(Mutex::new(peer_set.all())), Arc::new(Mutex::new(Vec::new())));
     let peer_set = Arc::new(Mutex::new(peer_set));
     if let Some(v) = &data { std::fs::create_dir_all(v.join("dosya")).expect("cannot create data directory"); }
+    let new_identity = data.as_ref().map_or(false, |v| !v.join("kimlik.json").exists());
     let identity = match &data { Some(v) => Identity::from_file(&v.join("kimlik.json")).expect("cannot read node identity"), None => Identity::new_() };
+    // an identity made just now never voted: its empty vote log is marked as complete (votelog.rs)
+    if new_identity { if let Some(v) = &data { crate::votelog::mark_new_identity(v, &identity.address).expect("cannot write the vote log marker"); } }
     let reward = o.get("reward").filter(|a| lower_hex(a, 88)).cloned().unwrap_or_else(|| identity.address.clone());
     let mine = o.get("mine").map(|k| k != "0").unwrap_or(true);
     let rate = number("rate", 3000).max(1) as u64;
@@ -1811,7 +1891,7 @@ pub fn run(o: HashMap<String, String>) {
         sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-        own_votes: Vec::new(), vote_log_ok: Ok(()), halted: None, seen_votes: HashMap::new(), warned_no_finality: false };
+        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false };
 
     // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
     {
@@ -1847,6 +1927,7 @@ pub fn run(o: HashMap<String, String>) {
         let now_ = d.now_();
         for line_ in text.lines() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
             let _ = d.z.add_block(&b, now_);
+            d.file_high = d.file_high.max(b["yukseklik"].as_i64().unwrap_or(0));
             if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
                 finality_loaded = true;
                 for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); }
@@ -1891,6 +1972,11 @@ pub fn run(o: HashMap<String, String>) {
         }
     }
 
+    if d.z.config.finality_v2_height.is_some() {
+        let (log, say) = VoteLog::open(d.data.as_deref(), &d.identity.address, &d.z.root, o.get("finality-vote-now").map(|k| k != "0").unwrap_or(false));
+        d.vote_log = log;
+        for m in say { d.write_(&m); }
+    }
     d.load_vote_log();
     d.report_ignored();
     d.warn_start();
@@ -1952,6 +2038,22 @@ pub fn run(o: HashMap<String, String>) {
                 if let Some(b) = peer_json(&format!("{}/block/{}", peer, tip), 3000) { serve_block(&main1, b, Some(peer)); }
             }
         });
+        if d.finality_on && d.z.config.finality_v2_height.is_some() {
+            // finality vote quarantine: ask the peers for their tips and for this identity's votes until votes are allowed again
+            let (main2, peers2, me) = (main_.clone(), common_peers.clone(), d.identity.address.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(10));
+                if !ask(&main2, Query::VoteQuarantine) { continue; }
+                let list = peers2.lock().unwrap().clone();
+                let (mut tips, mut votes) = (Vec::new(), Vec::new());
+                for e in list {
+                    // an answer is both: the votes and the tip (a peer without /votes-of does not count)
+                    match peer_json(&format!("{}/votes-of?voter={}", e, me), 3000) { Some(Value::Array(held)) => votes.extend(held.into_iter().take(64)), _ => continue }
+                    if let Some(t) = peer_json(&format!("{}/tip", e), 3000) { if let (Some(h), Some(y)) = (t["tepe"].as_str(), t["yukseklik"].as_i64()) { tips.push((e.clone(), h.to_string(), y)); } }
+                }
+                if main2.send(Event::VoteSync { tips, votes }).is_err() { return; }
+            });
+        }
         if d.finality_on {
             let (main2, peers2, busy2, finality_height2) = (main_.clone(), common_peers.clone(), d.busy.clone(), finality_height.clone());
             std::thread::spawn(move || {
@@ -2155,11 +2257,13 @@ pub fn run(o: HashMap<String, String>) {
                 if let Some(c) = response { let _ = c.send(r); } }
             Ok(Event::Sig { hash_, address, sig, sender }) => d.add_sig(&hash_, &address, &sig, sender.as_deref()),
             Ok(Event::Query { what, response }) => { let _ = response.send(match what {
+                Query::VoteQuarantine => d.vote_quarantine(),
                 Query::BlockKnown(h) => d.z.blocks.contains_key(&h), Query::StateKnown(h) => d.z.states.contains_key(&h) || d.z.is_ignored(&h),          // the child of an ignored block is refused: a sync need not go further back
                 Query::BindFresh(name_, address, time_) => bind_fresh(time_, d.binds.get(&name_).map(|b| b.time_), d.tomb_time(&name_, &address), Some((d.now_(), d.bind_max_age))).is_ok(),
                 Query::BindHeld(name_, address, time_) => d.binds.get(&name_).map(|b| b.address == address && b.time_ == time_).unwrap_or(false),
                 Query::TombFresh(key, time_) => tomb_fresh(time_, d.bind_signed_tombs.get(&key).map(|x| x.0), Some(d.now_())).is_ok(),
             }); }
+            Ok(Event::VoteSync { tips, votes }) => d.vote_sync(&tips, &votes),
             Ok(Event::FileEntry(inner)) => { d.put_file(&inner); }
             Ok(Event::Bind { log, owner, sender, response }) => { let _ = response.send(d.bind_put(&log, &owner, sender.as_deref(), false)); }
             Ok(Event::Unbind { name_, owner }) => {

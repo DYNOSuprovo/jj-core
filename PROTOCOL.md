@@ -52,12 +52,36 @@ with one (`kanit-root`); a block carrying either is invalid. A node also refuses
 root. Finality v2 has only been active on test networks, so the earlier text without the root is not accepted anywhere and
 there is no transition.
 
+`GET /votes-of?voter=<address>` returns the `oy` records a node holds for one voter, highest target first, at most 64. A node that
+lost its vote log, or starts from a backup of it, reads its own votes back this way and from the blocks. It signs nothing until it
+has a justified source above B + 2E, where B is the highest of: its stored blocks after the sync, the peers' tips (one whose blocks
+nobody delivers counts at most 2E above the stored blocks), and the targets of its own votes found. A vote with its source at or above
+another's target is neither a double nor a surrounding vote with it. This is a rule of the node, not of consensus (`src/votelog.rs`). B
+is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`.
+
 | Name | Meaning |
 |---|---|
 | `oy` | finality vote record (one signed vote) |
 | `kanit` | slashing evidence record (two signed votes of one member) |
 
 ## Bonded membership
+
+Before `bondHeight` is set, a network should run at least 5 members, run by at least 3 operators. This is a readiness gate, not a
+consensus rule. The reason: a member restored without its newest votes is silent for at least 2E blocks (see `votes-of` above), and a set
+needs more than 2/3 of its votes and at least `finalityMinMembers` (3) members. Measured with the finality rules (L = 2E; silent
+until a block more than 2E above the restore is justified):
+
+| Members | Restored at once | Finality |
+|---|---|---|
+| 3 | 1 | stops for good |
+| 4 | 1 | goes on; the member votes again after 2E + 2 blocks |
+| 4 | 2 | stops for good |
+| 5 | 1 | goes on; votes again after 2E + 2 blocks |
+| 5 or 6 | 2 | stalls, returns through RECOVERY; they vote again after about 3.2 to 4.1 E |
+| 7 | 2 | goes on; votes again after 2E + 2 blocks |
+
+"Stops for good" concerns finality only: blocks go on, and it ends when an operator steps in (README, "Restoring a node").
+
 
 From `bondHeight` on (needs `finalityV2Height` at or below it) finality members put up a bond. Without the key nothing below applies.
 
@@ -212,6 +236,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `zincir.jsonl` | chain |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
+| `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
+| `oy-kaydi.jsonl.torn-<offset>` | a half-written last line cut off the vote log after a crash |
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
 | `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
 | `kimlik.json` | node identity key |
@@ -546,7 +572,7 @@ Transport only; no consensus effect (`src/p2p.rs`).
   - The initiator sends `GET /p2p HTTP/1.1` with `Connection: Upgrade` and `Upgrade: jj-noise/1`.
   - A node with encryption answers `101 Switching Protocols` (same Upgrade header), and the handshake follows on that socket.
   - An older node, or one run with `--p2p-encryption off`, answers 404 on its main port and 403 on its public port. A node
-    still opening answers 503, which is not taken as "old".
+    still opening answers 503 and a busy one 429. Only 404 and 403 are taken as "old".
   - `/p2p` works on the public port; the wallet gateway port never upgrades.
 - **Binding.** The identity (`kimlik.json`) signs `JJ noise static\n<root>\n<static public key hex>`. `{ "id", "sig" }` is the
   payload of handshake messages 2 and 3, at most 512 bytes. It is checked against the static key the handshake proved, so a
@@ -564,11 +590,12 @@ Transport only; no consensus effect (`src/p2p.rs`).
   - `prefer` exists only for the legacy network, whose rules predate the key, during migration.
   - A `--p2p-encryption` value weaker than the rules is allowed (tests, rollback) but logged as `P2P ENCRYPTION WEAKENED`.
   - `off`: plain only, and `/p2p` is answered like an old node.
-  - `prefer`: an old peer (it answered 4xx to `/p2p`) is used in plain and remembered as plain for 1 hour.
+  - `prefer`: an old peer (it answered 404 or 403 to `/p2p`) is used in plain and remembered as plain for 1 hour.
     **Known weakness:** under `prefer`, an active attacker who answers 404 in place of a peer this node has never completed a
     handshake with gets plain HTTP to it. Once a handshake has succeeded, the peer is pinned and a 404 from it is refused
     (`downgrade`).
-  - `require`: an old peer is refused, and dropped from the peer list. A plain request is served as a client (reads, wallet
+  - `require`: an old peer is refused, and dropped from the peer list. A pinned peer that answers like an old one is refused
+    (`downgrade`) but stays in the list. A plain request is served as a client (reads, wallet
     POSTs), but its `kimden` never makes it a peer.
   - In every mode, a handshake that starts but fails never falls back to plain.
 - **Pins.** After a handshake the node pins URL -> identity and identity -> static key in `peer-ids.json`, which survives

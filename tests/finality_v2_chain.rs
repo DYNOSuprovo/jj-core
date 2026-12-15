@@ -734,3 +734,50 @@ fn who_may_vote() {
     base(&mut n);
     assert!(!n.v2_may_vote(&members()[0].address), "without the key nobody signs v2 votes");
 }
+
+/// The members' probe scores reach 0.6 only AFTER the start block (a prober that starts late, a chain that runs fast): the first
+/// epoch set is empty. Every node then votes as a candidate, blocks go on and all agree, but the finals stay at the start block until
+/// enough candidates have joined, one per epoch here (delta). /status has to say so (`votelog::no_count_reason`).
+#[test]
+fn late_scores_leave_the_first_epoch_set_empty_and_the_reason_is_named() {
+    use jj_core::votelog::no_count_reason;
+    let mut z = chain(&rules(Some(3), json!({})));
+    let m = members();
+    let root = z.root.clone();
+    let b1 = add(&mut z, &root, None).unwrap();
+    let b2 = block(&z, &b1, vec![], None, &miner());
+    put(&mut z, &b2).unwrap();
+    let start = hash_of(&b2);
+    assert!(z.v2_start_warning().is_some(), "the rules name a start block without members: allowed, with a warning");
+    let reason = |z: &Chain, a: &Account| {
+        let f = z.finality_v2_tip().unwrap();
+        let r = fin::Rules::at(&z.config, z.height_[&z.tip] + 1);
+        let set = f.epoch_set_for(z, &cp(z, &z.tip), &r);
+        (set.len(), no_count_reason(set.contains(&a.address), fin::candidates(z.state(), &z.config).contains(&a.address), set.len(), r.min_members))
+    };
+    let (n, why) = reason(&z, &m[0]);
+    assert!(n == 0 && !z.v2_may_vote(&m[0].address) && why.as_deref().unwrap().contains("has 0 members") && why.unwrap().contains("neither"));
+    let b3 = block(&z, &start, m.iter().enumerate().map(|(i, a)| probe(i as i64, &a.address)).collect(), None, &miner());
+    z.add_block(&b3, i64::MAX).unwrap();
+    let mut own: Vec<Link> = vec![];
+    let mut back = None;
+    for _ in 4..60 {
+        let (tip, j) = z.vote_choice().unwrap().unwrap();
+        assert!(m.iter().all(|a| z.v2_may_vote(&a.address)), "candidates do vote");
+        let l = fin::honest_vote("0", &own, &cp(&z, &tip), &j).unwrap();
+        own.push(l.clone());
+        // the records a miner takes (a candidate's activity counts once per epoch)
+        let r = fin::Rules::at(&z.config, z.height_[&tip] + 1);
+        let signed: Vec<Vote> = m.iter().map(|a| vote(a, &l.source, &l.target)).collect();
+        let (taken, _) = fin_of(&z, &tip).select(&z, &signed, &[], &r, &fin::candidates(z.state(), &z.config), &|_| false);
+        let recs: Vec<Value> = taken.iter().map(vote_record).collect();
+        add(&mut z, &tip, if recs.is_empty() { None } else { Some(recs) }).unwrap();
+        let f = z.finality_v2_tip().unwrap().branch.highest_final().height;
+        let (n, why) = reason(&z, &m[0]);
+        if n < 3 { assert!(f == 2 && why.unwrap().contains("finality cannot advance"), "finals stay at the start block"); }
+        else if f > 2 && back.is_none() { back = Some(z.height_[&z.tip]); }
+    }
+    // sets of 1, 2 and 3 from the snapshots 8, 16 and 24: the first that counts is epoch 4's, from height 32 on
+    assert!(back.map_or(false, |h| (32..40).contains(&h)), "finality starts with the first set of three: {:?}", back);
+    assert_eq!(reason(&z, &m[0]).1, None);
+}
