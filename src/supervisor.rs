@@ -89,9 +89,9 @@ impl Supervisor {
         let (day, _) = local();
         let (source, target) = (self.jj.join("zincir"), self.jj.join("yedek").join(&day));
         if !source.join("zincir.jsonl").exists() { return "no chain".into(); }
-        if target.exists() { if !force { return "today's backup already exists".into(); } let _ = fs::remove_dir_all(&target); }
+        if target.exists() && !force { return "today's backup already exists".into(); }
         let result = (|| -> std::io::Result<String> {
-            copy_node_data(&source, &target)?;
+            backup_to(&source, &target)?;
             let mut olds: Vec<String> = fs::read_dir(self.jj.join("yedek"))?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|x| x.len() == 10 && x.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() })).collect();
             olds.sort();
             for e in olds.iter().take(olds.len().saturating_sub(7)) { let _ = fs::remove_dir_all(self.jj.join("yedek").join(e)); }
@@ -115,6 +115,11 @@ impl Supervisor {
 /// purpose: without it the node knows that its vote log comes from a backup and may miss votes (votelog.rs). `noise-key.json` is in it
 /// because peers refuse this identity with another transport key; `finality-halt.json` because a halt waits for the operator's decision.
 pub const BACKUP_FILES: [&str; 10] = ["zincir.jsonl", "rules.json", "kilit.json", "kimlik.json", "noise-key.json", "peer-ids.json", "hizmet.jsonl", "zarflar.jsonl", "finality-halt.json", crate::votelog::LOG_FILE];
+/// Takes the backup `target` anew.
+pub fn backup_to(source: &Path, target: &Path) -> std::io::Result<()> {
+    if target.exists() { let _ = fs::remove_dir_all(target); }
+    copy_node_data(source, target)
+}
 /// Copies the node's data directory `source` into the backup `target`.
 pub fn copy_node_data(source: &Path, target: &Path) -> std::io::Result<()> {
     fs::create_dir_all(target)?;

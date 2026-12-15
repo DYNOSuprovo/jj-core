@@ -1167,6 +1167,27 @@ impl Node {
         }
         Ok(())
     }
+    /// Reads the message envelopes (`zarflar.jsonl`) back from disk and drops the expired ones from the file.
+    fn load_envelopes(&mut self) {
+        if let Some(path_) = self.file_("zarflar.jsonl") {
+            if let Ok(text) = std::fs::read_to_string(&path_) {
+                let (now_, mut remaining) = (local_time(), String::new());
+                for line_ in text.lines() {
+                    let x: Value = match serde_json::from_str(line_) { Ok(x) => x, Err(_) => continue };
+                    let time_ = x["t"].as_i64().unwrap_or(0);
+                    if now_.saturating_sub(time_) >= WEEK { continue; }
+                    let tag = x["e"].as_str().unwrap_or("").to_string();
+                    let env_key = envelope_key(&tag, &x["z"]);
+                    let who = short_id(&env_key);
+                    if !self.envelope_seen.insert(env_key) { continue; }                    // if the same envelope is in the file twice, one is kept
+                    self.envelopes.entry(tag).or_default().push(EnvelopeRecord { envelope: x["z"].clone(), time_, stamp: x.get("d").cloned(), who });
+                    remaining.push_str(line_); remaining.push('\n');
+                }
+                let _ = std::fs::write(&path_, remaining);                               // expired ones are dropped from the file too
+            }
+        }
+    }
+    fn load_service_file(&mut self) { if let Some(text) = self.file_("hizmet.jsonl").and_then(|h| std::fs::read_to_string(h).ok()) { self.load_services(&text); } }
     /// Reads the service records (`hizmet.jsonl`) back from disk.
     fn load_services(&mut self, text: &str) {
         let now_ = local_time();
@@ -2142,24 +2163,8 @@ pub fn run(o: HashMap<String, String>) {
         if let Some(m) = refused.warning(d.height()) { d.write_(&m); }
     }
     if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); } } }
-    if let Some(path_) = d.file_("zarflar.jsonl") {
-        if let Ok(text) = std::fs::read_to_string(&path_) {
-            let (now_, mut remaining) = (local_time(), String::new());
-            for line_ in text.lines() {
-                let x: Value = match serde_json::from_str(line_) { Ok(x) => x, Err(_) => continue };
-                let time_ = x["t"].as_i64().unwrap_or(0);
-                if now_.saturating_sub(time_) >= WEEK { continue; }
-                let tag = x["e"].as_str().unwrap_or("").to_string();
-                let env_key = envelope_key(&tag, &x["z"]);
-                let who = short_id(&env_key);
-                if !d.envelope_seen.insert(env_key) { continue; }                    // if the same envelope is in the file twice, one is kept
-                d.envelopes.entry(tag).or_default().push(EnvelopeRecord { envelope: x["z"].clone(), time_, stamp: x.get("d").cloned(), who });
-                remaining.push_str(line_); remaining.push('\n');
-            }
-            let _ = std::fs::write(&path_, remaining);                               // expired ones are dropped from the file too
-        }
-    }
-    if let Some(text) = d.file_("hizmet.jsonl").and_then(|h| std::fs::read_to_string(h).ok()) { d.load_services(&text); }
+    d.load_envelopes();
+    d.load_service_file();
 
     if d.z.config.finality_v2_height.is_some() {
         let (log, say) = VoteLog::open(d.data.as_deref(), &d.identity.address, &d.z.root, o.get("finality-vote-now").map(|k| k != "0").unwrap_or(false));
@@ -2767,6 +2772,99 @@ mod tests {
         std::fs::remove_dir(dir.join("zincir.jsonl")).unwrap();
         d.add("zincir.jsonl", &json!({}));
         assert!(status(&mut d).get("diskWarnings").is_none() && std::fs::read_to_string(dir.join("zincir.jsonl")).unwrap() == "{}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- data files on a failing disk, after a crash, and while they are replaced
+    fn data_dir(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("jj-data-files-{}-{}", name, std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    fn names(d: &PathBuf) -> Vec<String> { let mut l: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect(); l.sort(); l }
+    fn mine(d: &Node, who: &str) -> Value { let (mut b, work) = d.z.candidate(who, 200, local_time()); find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); b }
+    /// the chain a node without peers has after a restart
+    fn reloaded(dir: &PathBuf) -> Chain {
+        crate::chain_file::check(&dir.join("zincir.jsonl")).unwrap();
+        let mut z = Chain::new_(Config::from_rules(&json!({}), 1));
+        for l in std::fs::read_to_string(dir.join("zincir.jsonl")).unwrap().lines() { let _ = z.add_block(&serde_json::from_str(l).unwrap(), local_time()); }
+        z
+    }
+    #[test]
+    fn blocks_a_full_disk_did_not_take_are_written_when_it_works_again() {
+        let dir = data_dir("missed");
+        let (file, away) = (dir.join("zincir.jsonl"), dir.join("away"));
+        let mut d = test_node(mpsc::channel().0);
+        d.data = Some(dir.clone());
+        let (me, other) = (d.reward.clone(), Identity::new_().address);
+        for _ in 0..3 { let b = mine(&d, &me); assert_eq!(d.block_arrived(&b, None, false), None); }
+        std::fs::rename(&file, &away).unwrap(); std::fs::create_dir(&file).unwrap();                 // nothing can be written now
+        // a block that is the tip for a moment, and a branch beside it that wins: both arrive while the disk fails
+        let (a, b) = (mine(&d, &me), mine(&d, &other));
+        for x in [&a, &b] { assert_eq!(d.block_arrived(x, None, false), None); }
+        for _ in 0..4 { let b = mine(&d, &me); assert_eq!(d.block_arrived(&b, None, false), None); }
+        std::fs::remove_dir(&file).unwrap(); std::fs::rename(&away, &file).unwrap();
+        let last = mine(&d, &me); assert_eq!(d.block_arrived(&last, None, false), None);
+        assert_eq!(d.height(), 9);
+        let z = reloaded(&dir);
+        assert_eq!((z.height_[&z.tip], &z.tip, z.blocks.len()), (9, &d.z.tip, 10), "the file alone, without a peer, gives the whole chain, side block included");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Replaced, not overwritten: a second name of the old file still shows the old content, so there is no moment with half a file.
+    #[test]
+    fn files_that_matter_are_replaced_in_one_step() {
+        let dir = data_dir("replace");
+        let linked = |name: &str, text: &str| { std::fs::write(dir.join(name), text).unwrap(); std::fs::hard_link(dir.join(name), dir.join(format!("{name}.old"))).unwrap(); };
+        let (mut d, m, b) = node_with_members(4);
+        d.data = Some(dir.clone());
+        let expired = format!("{}\n", json!({ "e": "a", "z": {}, "t": 1 }));
+        linked("zarflar.jsonl", &expired);
+        linked("kilit.json", "earlier");
+        d.load_envelopes();
+        assert_eq!(std::fs::read_to_string(dir.join("zarflar.jsonl")).unwrap(), "", "the expired envelope is gone from the file");
+        let h = b["hash"].as_str().unwrap().to_string();
+        assert_eq!(d.block_arrived(&b, None, false), None);
+        for x in &m { post(&mut d, "/finality", sig_body(x, &h)); }
+        assert!(std::fs::read_to_string(dir.join("kilit.json")).unwrap().contains(&h));
+        let old = ["zarflar.jsonl.old", "kilit.json.old"].map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
+        assert_eq!(old, [expired, "earlier".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// loads both record files of `dir`: (envelopes, mails, node)
+    fn with_records(dir: &PathBuf) -> (usize, usize, Node) {
+        let mut d = test_node(mpsc::channel().0);
+        d.data = Some(dir.clone());
+        d.load_envelopes(); d.load_service_file();
+        (d.envelope_count(), d.mail_count(), d)
+    }
+    fn envelope_line(n: u64) -> String { json!({ "e": TAG, "z": mail(n), "t": local_time() }).to_string() }
+    fn mail_line(n: u64) -> String { json!({ "t": "mail", "e": TAG, "zarf": mail(n), "zaman": local_time() - 1000 }).to_string() }
+    #[test]
+    fn a_torn_last_record_is_cut_off_and_kept_and_the_next_one_is_not_lost() {
+        let dir = data_dir("torn-records");
+        let lines = [("zarflar.jsonl", envelope_line(1), envelope_line(2), envelope_line(3)), ("hizmet.jsonl", mail_line(1), mail_line(2), mail_line(3))];
+        for (f, one, two, _) in &lines { std::fs::write(dir.join(f), format!("{one}\n{}", &two[..30])).unwrap(); }
+        let (e, m, d) = with_records(&dir);
+        assert_eq!((e, m), (1, 1));
+        for (f, _, two, three) in &lines {
+            let kept = names(&dir).into_iter().find(|n| n.starts_with(&format!("{f}.torn-"))).unwrap_or_else(|| panic!("{f}: the cut-off bytes are kept: {:?}", names(&dir)));
+            assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), two[..30]);
+            d.add(f, &serde_json::from_str(three).unwrap());
+        }
+        let (e, m, _) = with_records(&dir);
+        assert_eq!((e, m), (2, 2), "the record written after the crash is there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_damaged_record_costs_only_itself() {
+        let dir = data_dir("damaged-records");
+        for (f, l) in [("zarflar.jsonl", [envelope_line(1), envelope_line(2), envelope_line(3), envelope_line(4)]), ("hizmet.jsonl", [mail_line(1), mail_line(2), mail_line(3), mail_line(4)])] {
+            let mut bytes = Vec::new();
+            for (i, x) in l.iter().enumerate() { match i { 1 => bytes.extend_from_slice(&x.as_bytes()[9..]), 2 => { bytes.extend_from_slice(&x.as_bytes()[..5]); bytes.push(0xff); bytes.extend_from_slice(&x.as_bytes()[6..]); } _ => bytes.extend_from_slice(x.as_bytes()) } bytes.push(b'\n'); }
+            std::fs::write(dir.join(f), &bytes).unwrap();
+        }
+        let (e, m, _) = with_records(&dir);
+        assert_eq!((e, m), (2, 2), "the two whole records of each file");
+        assert!(names(&dir).contains(&"zarflar.jsonl.damaged".to_string()) && names(&dir).contains(&"hizmet.jsonl.damaged".to_string()), "the damaged files are kept: {:?}", names(&dir));
+        let before = names(&dir);
+        let (e, m, _) = with_records(&dir);
+        assert_eq!((e, m, names(&dir)), (2, 2, before), "nothing left to say at the next start");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

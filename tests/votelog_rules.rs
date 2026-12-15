@@ -156,6 +156,22 @@ fn a_backup_has_every_file_a_restored_node_needs() {
 }
 
 #[test]
+fn a_backup_that_fails_leaves_the_earlier_one_and_never_half_of_a_new_one() {
+    let (d, b) = (Dir::new("fails"), Dir::new("fails-backup"));
+    let (first, today) = (b.join("2026-12-14"), b.join("2026-12-15"));
+    for f in BACKUP_FILES { fs::write(d.join(f), "{}\n").unwrap(); }
+    backup_to(&d, &today).unwrap();
+    fs::write(d.join("zincir.jsonl"), "{}\n{}\n").unwrap();
+    fs::remove_file(d.join("kimlik.json")).unwrap(); fs::create_dir(d.join("kimlik.json")).unwrap();      // copying stops at this one
+    assert!(backup_to(&d, &today).is_err() && backup_to(&d, &first).is_err());
+    assert_eq!((fs::read_to_string(today.join("zincir.jsonl")).ok().as_deref(), today.join(LOG_FILE).exists()), (Some("{}\n"), true), "the earlier backup of the day is still there, whole");
+    assert!(!first.exists(), "half a backup must not stand for a whole one");
+    fs::remove_dir(d.join("kimlik.json")).unwrap(); fs::write(d.join("kimlik.json"), "{}").unwrap();
+    backup_to(&d, &today).unwrap();
+    assert_eq!((fs::read_to_string(today.join("zincir.jsonl")).unwrap().as_str(), fs::read_dir(&*b).unwrap().count()), ("{}\n{}\n", 1));
+}
+
+#[test]
 fn the_floor_waits_for_two_peers_or_for_one_with_a_warning() {
     let has = |h: &str| h == "known";
     let mut g = SyncGate::default();
