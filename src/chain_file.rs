@@ -35,11 +35,14 @@ impl NewFile {
     /// everything on disk; the old version is still the one in force
     pub fn finish(&mut self) -> io::Result<()> { let o = self.out.as_mut().expect("not committed"); o.flush()?; o.get_ref().sync_all() }
     /// puts the new version in force in one step
-    pub fn commit(mut self) -> io::Result<()> {
+    pub fn commit(self) -> io::Result<()> { self.put_in_force()? }
+    /// `commit` for callers that must know which version is in force now. Err: the old one. Ok: the new one, and whether the directory entry is on disk too
+    /// (if not, a power loss can bring the old version back).
+    pub fn put_in_force(mut self) -> io::Result<io::Result<()>> {
         self.finish()?;
         self.out = None;                                                      // closed before the rename (Windows)
         fs::rename(&self.next, &self.path)?;
-        sync_dir(&self.path)
+        Ok(sync_dir(&self.path))
     }
 }
 /// Replaces a small file in one step: never half a file, and the old one if anything fails.
@@ -61,6 +64,23 @@ pub fn create(path: &Path, content: &[u8]) -> io::Result<()> {
 impl Drop for NewFile { fn drop(&mut self) { if self.out.take().is_some() { let _ = fs::remove_file(&self.next); } } }
 
 // ---------------------------------------------------------------- the chain file at start
+
+/// The lines of a file one after the other, so that a long file is never in memory as a whole
+pub struct Lines { f: BufReader<File>, number: usize, offset: u64, line: Vec<u8> }
+impl Lines {
+    pub fn open(path: &Path) -> io::Result<Lines> { Ok(Lines { f: BufReader::with_capacity(1 << 18, File::open(path)?), number: 0, offset: 0, line: Vec::new() }) }
+    /// The next line: its number from 0, the offset of its first byte, and its text without the line end. None: the file ends here.
+    pub fn read(&mut self) -> io::Result<Option<(usize, u64, &str)>> {
+        self.line.clear();
+        let len = self.f.read_until(b'\n', &mut self.line)?;
+        if len == 0 { return Ok(None); }
+        let (n, at) = (self.number, self.offset);
+        (self.number, self.offset) = (n + 1, at + len as u64);
+        let text = std::str::from_utf8(&self.line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let text = text.strip_suffix('\n').map_or(text, |t| t.strip_suffix('\r').unwrap_or(t));
+        Ok(Some((n, at, text)))
+    }
+}
 
 /// how many cut-off ends are kept beside the chain file (the oldest go first)
 pub const TORN_KEPT: usize = 5;
@@ -109,28 +129,30 @@ fn free_name(path: &Path, what: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     (1..).map(|i| path.with_file_name(if i == 1 { format!("{}.{}", name, what) } else { format!("{}.{}-{}", name, what, i) })).find(|p| !p.exists()).unwrap()
 }
-/// What `set_aside` did: where the blocks are, which lines of the chain file they were (from 0), and the content of that file before and after
-pub struct Moved { pub file: PathBuf, pub lines: Vec<usize>, pub before: Content, pub after: Content }
+/// What `set_aside` did: where the blocks are, which lines of the chain file they were (from 0) and which bytes
+/// (offset, length), and the content of that file before and after
+pub struct Moved { pub file: PathBuf, pub lines: Vec<usize>, pub cut: Vec<(u64, u64)>, pub before: Content, pub after: Content }
 /// Moves the blocks in `out` (hashes) from the chain file into a file beside it, `<chain file>.<what>`, in the order they had. The new file is whole on
 /// disk before the chain file is replaced in one step, so a crash in between leaves them in both and loses none. None: the file has none of them.
 /// A half line at the end (a write that failed and could not be taken back, appends.rs) goes into neither: its block still waits to be written.
 pub fn set_aside(path: &Path, out: &HashSet<String>, what: &str) -> io::Result<Option<Moved>> {
     if !path.exists() { return Ok(None); }
     let aside = free_name(path, what);
-    let (mut keep, mut left, mut lines, mut before, mut line) = (NewFile::create(path)?, NewFile::create(&aside)?, Vec::new(), Content::default(), Vec::new());
+    let (mut keep, mut left, mut lines, mut cut, mut before, mut line) = (NewFile::create(path)?, NewFile::create(&aside)?, Vec::new(), Vec::new(), Content::default(), Vec::new());
     let mut f = BufReader::new(File::open(path)?);
     while { line.clear(); f.read_until(b'\n', &mut line)? > 0 } {
-        let (n, block) = (before.lines, serde_json::from_slice::<Value>(&line).ok());
+        let (n, at, block) = (before.lines, before.bytes, serde_json::from_slice::<Value>(&line).ok());
         before.add(&line);
         if !line.ends_with(b"\n") { if block.is_none() { break; } line.push(b'\n'); }
-        if block.map_or(false, |b| b["hash"].as_str().map_or(false, |h| out.contains(h))) { left.bytes(&line)?; lines.push(n); } else { keep.bytes(&line)?; }
+        if block.map_or(false, |b| b["hash"].as_str().map_or(false, |h| out.contains(h))) { left.bytes(&line)?; lines.push(n); cut.push((at, line.len() as u64)); } else { keep.bytes(&line)?; }
     }
     drop(f);                                                                  // closed before the rename (Windows)
     if lines.is_empty() { return Ok(None); }
     let after = keep.content.clone();
     left.commit()?;
-    keep.commit()?;
-    Ok(Some(Moved { file: aside, lines, before, after }))
+    // a chain file that comes back after a power loss still has the blocks: no harm, so only the rename counts
+    let _ = keep.put_in_force()?;
+    Ok(Some(Moved { file: aside, lines, cut, before, after }))
 }
 /// Before the chain file is read: removes a new version that never came into force, then looks at every line. Damage in the LAST line is what a crash
 /// leaves: it is cut off and its bytes are kept. Damage anywhere else is an error, and nothing is changed.

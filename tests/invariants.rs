@@ -57,13 +57,13 @@ fn check(z: &Chain, at: &str) {
     let mut ledger: BTreeMap<String, i64> = BTreeMap::new();
     let mut owners: BTreeMap<String, (String, i64)> = BTreeMap::new();
     for (i, h) in path.iter().enumerate() {
-        let b = &z.blocks[h];
+        let (b, value) = (&z.blocks[h], z.block(h).unwrap());
         let height = i as i64 + 1;
         assert_eq!(b.height_field, height);
         let subsidy = reward(height) as i64;
         minted += subsidy;
         let mut fees = 0i64;
-        for t in txs_of(&b.value) {
+        for t in txs_of(&value) {
             let from = t["gon"].as_str().unwrap().to_string();
             let n = seq.entry(from.clone()).or_insert(0);
             assert_eq!(t["sira"].as_i64(), Some(*n), "height {height}: sira of {from} must be the next number");
@@ -97,7 +97,7 @@ fn check(z: &Chain, at: &str) {
                 other => panic!("unexpected tx kind {other}"),
             }
         }
-        let paid = b.value["odeme"].as_object().unwrap();
+        let paid = value["odeme"].as_object().unwrap();
         assert_eq!(paid.values().map(|v| v.as_i64().unwrap()).sum::<i64>(), subsidy + fees, "height {height}: payouts = subsidy + fees");
         for (k, v) in paid { *ledger.entry(k.clone()).or_insert(0) += v.as_i64().unwrap(); }
         assert!(ledger.values().all(|&x| x >= 0), "height {height}: negative balance in the replay");
@@ -200,7 +200,7 @@ fn random_blocks_keep_all_invariants() {
     for _ in 0..BLOCKS {
         refresh(&mut z);
         // no queued tx is already on the main chain
-        let on_chain: std::collections::HashSet<String> = z.path_(&z.tip).iter().flat_map(|h| txs_of(&z.blocks[h].value).iter().map(|t| t["imza"].to_string()).collect::<Vec<_>>()).collect();
+        let on_chain: std::collections::HashSet<String> = z.path_(&z.tip).iter().flat_map(|h| txs_of(&z.block(h).unwrap()).iter().map(|t| t["imza"].to_string()).collect::<Vec<_>>()).collect();
         assert!(z.pending.iter().all(|t| !on_chain.contains(&t["imza"].to_string())), "a mined tx is still queued");
         offer_random_txs(&mut z, &users, &outsiders, &prober, &mut rng, &mut seen);
         if z.height_[&z.tip] >= 4 && rng.chance(10) { fork(&mut z, &users, &mut rng, &mut seen); refresh(&mut z); }
@@ -220,8 +220,8 @@ fn random_blocks_keep_all_invariants() {
 
     // the run was not vacuous
     let path = z.path_(&z.tip);
-    let kinds = |k: &str| path.iter().map(|h| txs_of(&z.blocks[h].value).iter().filter(|t| t["tur"] == k).count()).sum::<usize>();
-    let shared = path.iter().filter(|h| z.blocks[*h].value["odeme"].as_object().unwrap().len() > 1).count();
+    let kinds = |k: &str| path.iter().map(|h| txs_of(&z.block(h).unwrap()).iter().filter(|t| t["tur"] == k).count()).sum::<usize>();
+    let shared = path.iter().filter(|h| z.block(*h).unwrap()["odeme"].as_object().unwrap().len() > 1).count();
     eprintln!("blocks {}, stored states {}, {:?} (queue rejections {}), para {}, isim {}, devir {}, deneme {}, blocks paying nodes {}",
         z.height_[&z.tip], all.len(), seen, seen.rejected, kinds("para"), kinds("isim"), kinds("devir"), kinds("deneme"), shared);
     assert!(z.height_[&z.tip] >= BLOCKS as i64);

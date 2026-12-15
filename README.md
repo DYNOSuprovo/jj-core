@@ -20,6 +20,7 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | Path | What it is |
 |---|---|
 | `src/chain.rs` | Consensus rules: transactions, blocks, rewards, difficulty, RandomX proof of work, finality. |
+| `src/blocks.rs` | Where the contents of the blocks are: in memory, or in the chain file with the last ones in memory. |
 | `src/node.rs` | The node: storage, sync, block and tx relay, finality votes, mining, sites, mail, names, HTTP API, site gateway. |
 | `src/wallet.rs`, `src/wallet_cli.rs` | Keystore (24 words, scrypt + AES-256-GCM), key derivation, encrypted envelopes, the wallet commands. |
 | `src/hidden_input.rs` | Turns the terminal echo off while a secret is typed. |
@@ -142,7 +143,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   conflicts with the node's own, or one above it while its own final stands still, the node warns, naming the peer (log, `/status` `peerWarnings`
   and `finalityV2.unverifiedFinals`). A claim is not proof and stops nothing. It then loads that peer's chain as a whole beside its work (a
   deep resync, `DEEP RESYNC` in the log, `finalityV2.resync` in `/status`), only over the encrypted channel, one at a time. Meanwhile it mines,
-  votes, syncs and serves as always; it needs memory for a second copy of the chain, and about the processor time of a restart. If everything verifies,
+  votes, syncs and serves as always; it needs memory for a second copy of the chain (the blocks themselves included, unlike the node's own chain), and about the processor time of a restart. If everything verifies,
   the usual rules decide: the node follows the other chain (and replaces its chain file in one step), ignores it, or stops with CONFLICTING
   FINALITY. A peer whose chain or claim does not verify is dropped.
 - **The limit W.** A node never revisits a final older than W (2 epochs, about a day); conflicts within W are judged by the rule above. A branch that
@@ -155,7 +156,10 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   `zincir.jsonl.torn-<offset>`. Damage anywhere else stops the start, naming the place; `jjnet repair-chain --data <dir>` keeps the part before it and puts the
   damaged file aside. The proof of work of blocks that this node verified before is not computed again at a start (`verified-chain.json`; `--recheck` computes
   all of it). Blocks in the file that the chain does not take, above the height it reaches, get one warning with the first line and the reason. A disk that cannot be
-  written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`; blocks wait in memory and are written when it works again. A data directory with a chain but without `rules.json` does not start
+  written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`; blocks wait in memory and are written when it works again.
+  In memory the node keeps the headers of all blocks and the contents of the last `stateDepth` ones (at most 64 MB); older blocks are read from the chain file
+  when they are needed, so do not edit or replace that file while the node runs. A block that cannot be read back (a bad disk) is not served: one
+  `WARNING: CANNOT READ BACK`, and `diskWarnings`. A data directory with a chain but without `rules.json` does not start
   either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
   Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's

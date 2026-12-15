@@ -45,7 +45,7 @@ struct Run { lowest: f64, highest: f64, last: f64, rate: f64, max_lead_ms: i64 }
 fn synth(z: &mut Chain, parent: &str, time: i64, work: i64) -> String {
     let height = z.height_[parent] + 1;
     let h = format!("synthetic-{}-{}", height, z.blocks.len());
-    z.blocks.insert(h.clone(), Block { value: Value::Null, height_field: height, prev: parent.to_string(), time_: Some(time), work: Some(work) });
+    z.blocks.insert(h.clone(), Block { height_field: height, prev: parent.to_string(), time_: Some(time), work: Some(work) });
     z.height_.insert(h.clone(), height);
     h
 }
@@ -83,7 +83,7 @@ fn untimed_rule_has_no_time_to_play_with() {
     for i in 0..30 {
         let height = z.height_[&tip] + 1;
         let h = format!("u{i}");
-        z.blocks.insert(h.clone(), Block { value: Value::Null, height_field: height, prev: tip.clone(), time_: None, work: None });
+        z.blocks.insert(h.clone(), Block { height_field: height, prev: tip.clone(), time_: None, work: None });
         z.height_.insert(h.clone(), height);
         tip = h;
     }

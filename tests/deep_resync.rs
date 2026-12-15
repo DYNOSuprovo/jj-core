@@ -64,7 +64,7 @@ fn rounds(z: &mut Chain, n: usize, voters: &[Account], log: &mut Vec<Vote>, who:
     }
 }
 /// the blocks of the tip's chain, lowest first
-fn blocks(z: &Chain) -> Vec<Value> { z.path_(&z.tip).iter().rev().map(|h| z.blocks[h].value.clone()).collect() }
+fn blocks(z: &Chain) -> Vec<Value> { z.path_(&z.tip).iter().rev().map(|h| z.block(h).unwrap().into_owned()).collect() }
 fn copy(z: &Chain) -> Chain { let mut c = chain(&z.config.finality_v2_start.as_ref().unwrap().1); for b in blocks(z) { add(&mut c, &b); } c }
 fn final_of(z: &Chain) -> Checkpoint { z.finality_v2_tip().unwrap().branch.highest_final() }
 fn halt(z: &Chain) -> Option<ConflictCase> { match z.vote_choice() { Some(Err(c)) => Some(c.case), _ => None } }
@@ -78,7 +78,7 @@ impl Source for Peer<'_> {
     fn tip(&mut self) -> Option<(String, Option<Checkpoint>)> { Some((self.z.tip.clone(), Some(self.claim.clone()))) }
     fn blocks(&mut self, hash: &str) -> Option<Vec<Value>> {
         self.calls += 1;
-        let l: Vec<Value> = self.z.path_(hash).iter().take(self.part).map(|h| (self.change)(self.z.blocks[h].value.clone())).collect();
+        let l: Vec<Value> = self.z.path_(hash).iter().take(self.part).map(|h| (self.change)(self.z.block(h).unwrap().into_owned())).collect();
         Some(l)
     }
 }
@@ -90,7 +90,7 @@ impl Own for Ours<'_> {
     fn chain(&mut self, upto: &str, from: i64) -> Option<Vec<Value>> {
         self.tick();
         if from == 1 { self.from_root += 1; }
-        Some(self.z.path_(upto).iter().rev().skip(from as usize - 1).take(5).map(|h| self.z.blocks[h].value.clone()).collect())
+        Some(self.z.path_(upto).iter().rev().skip(from as usize - 1).take(5).map(|h| self.z.block(h).unwrap().into_owned()).collect())
     }
     fn settled(&mut self) -> Option<Checkpoint> { self.z.settled() }
     fn settled_fork(&mut self, hash: &str) -> Option<Checkpoint> { self.z.settled_fork(hash) }
@@ -141,7 +141,7 @@ fn the_lagging_side_of_a_partition_longer_than_e_follows_after_a_resync() {
     let m = group(4);
     for _ in 0..12 {
         rounds(&mut most, 1, &m, &mut log, 1);
-        let b = most.blocks[&most.tip].value.clone();
+        let b = most.block(&most.tip).unwrap().into_owned();
         add(&mut alone, &b);
     }
     assert!(alone.tip == most.tip && final_of(&alone).height > v.tip.height);
@@ -276,7 +276,7 @@ fn an_invalid_block_anywhere_is_a_lie() {
         find_work(&mut b, None, 1, 0, u64::MAX).unwrap();
         assert_eq!(b["hash"], block_hash(&b));
         z.height_.insert(id(&b), z.height_[&z.tip] + 1);
-        z.blocks.insert(id(&b), jj_core::chain::Block { value: b.clone(), height_field: 0, prev: z.tip.clone(), time_: None, work: None });
+        z.contents.put(&id(&b), &b); z.blocks.insert(id(&b), jj_core::chain::Block { height_field: 0, prev: z.tip.clone(), time_: None, work: None });
         z.tip = id(&b);
         z
     };
@@ -399,7 +399,7 @@ fn on_a_timed_chain_required_work_and_time_are_checked_before_any_state_work() {
         let (mut b, work) = z.candidate(&acct(2).address, 10, 100_020_000);
         b[field] = value;
         find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
-        z.blocks.insert(id(&b), jj_core::chain::Block { value: b.clone(), height_field: 0, prev: z.tip.clone(), time_: None, work: None });
+        z.contents.put(&id(&b), &b); z.blocks.insert(id(&b), jj_core::chain::Block { height_field: 0, prev: z.tip.clone(), time_: None, work: None });
         z.tip = id(&b);
         let (r, replayed) = attempt_at(&z, i64::MAX);
         assert!(matches!(&r, Err(Fail::Lie(w)) if w.ends_with(if field == "is" { "bad-pow" } else { "time-behind" })) && !replayed, "{field}: {r:?}");

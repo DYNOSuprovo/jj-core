@@ -258,7 +258,7 @@ fn two_young_branches_that_both_reach_their_first_final_halt() {
     let m = group(6);
     let ((a, _, la), (b, _, lb)) = (young(&m[..3], 6 * E as usize, 1), young(&m[3..], 6 * E as usize, 2));
     let mut z = chain(Some(1), None);
-    let l = |z: &Chain| -> Vec<Value> { z.path_(&z.tip).iter().rev().map(|h| z.blocks[h].value.clone()).collect() };
+    let l = |z: &Chain| -> Vec<Value> { z.path_(&z.tip).iter().rev().map(|h| z.block(h).unwrap().into_owned()).collect() };
     for (x, y) in l(&a).iter().zip(&l(&b)) { add(&mut z, x).unwrap(); add(&mut z, y).unwrap(); }
     assert_eq!(halt(&z), Some(ConflictCase::Both));
     assert!(fin::evidence_per_voter(la.iter().chain(&lb)).is_empty());

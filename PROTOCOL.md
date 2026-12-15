@@ -235,7 +235,7 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 
 | Name | Meaning |
 |---|---|
-| `zincir.jsonl` | chain |
+| `zincir.jsonl` | chain: one block per line, in the order they were accepted, side branches included. A running node reads old blocks from it (`src/blocks.rs`), so it must not be edited or replaced while the node runs |
 | `zincir.jsonl.left-<height>` | the blocks, from that height on, of a branch the node gave up because it does not contain the entry checkpoint |
 | `join.json` | the entry checkpoint, the decision to start without one, node options kept by `jjnet setup`, and the branch given up for the checkpoint (`{ checkpoint: { height, hash }, fromGenesis, node: { port, peers, mine }, left }`) |
 | `zincir.jsonl.torn-<offset>` | a half-written last line cut off the chain file after a crash (the newest 5) |
@@ -837,7 +837,7 @@ way around the limit. A halt is stored in `finality-halt.json` and stays in forc
 
 **Deep resync** (`src/resync.rs`; only with finality v2). Started by a peer's claimed final that this node cannot verify, or by a `--finality-checkpoint`
 that is not stored. Only over Noise; peers of `--peers` first, then chosen, then announced ones. `GET /blocks/<hash>` gives a run of blocks from that one
-downward, highest first: at most 500 blocks and about 4 MB, at least one. Limits per attempt: 20,000 blocks, 256 MB, 2 hours (ten times that for a checkpoint).
+downward, highest first: at most 500 blocks and about 4 MB, at least one; it ends above a block that the serving node cannot read back from its disk. Limits per attempt: 20,000 blocks, 256 MB, 2 hours (ten times that for a checkpoint).
 After an attempt without a result the identity is asked again after 10 minutes, doubled each time, at most a day. Order: links and heights, then form, time,
 required work and proof of work of all blocks, then the state at the fork (the node's own stored blocks replayed) and full validation, then the claim. Refused if
 the fork, or the node's own highest final, is older than W, unless a checkpoint orders it.

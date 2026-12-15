@@ -9,8 +9,12 @@
 //! already loaded. While the checkpoint block is not loaded it excludes nothing, and without finality v2 it is not asked at all. A
 //! new node could settle on another chain first and throw away the states it needs to leave it.
 use crate::chain::{block_hash, block_hash_legacy};
+use crate::chain_file::Lines;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pin {
@@ -74,12 +78,23 @@ impl Aside {
 /// content. None if the checkpoint block is not among them, or is not at `height`.
 pub fn path_to(blocks: &[Value], height: i64, hash: &str) -> Option<Vec<String>> {
     let by_hash: HashMap<&str, &Value> = blocks.iter().filter_map(|b| Some((b["hash"].as_str()?, b))).collect();
-    let (mut path, mut at, mut h) = (Vec::new(), hash, height);
-    while let Some(b) = by_hash.get(at) {
+    path_with(|h| by_hash.get(h).map(|b| Cow::Borrowed(*b)), height, hash)
+}
+/// `path_to` for the blocks in a chain file, which is not kept in memory for it
+pub fn path_in_file(file: &Path, height: i64, hash: &str) -> std::io::Result<Option<Vec<String>>> {
+    let (mut lines, mut places) = (Lines::open(file)?, HashMap::<String, (u64, usize)>::new());
+    while let Some((_, at, line)) = lines.read()? { if let Some(h) = serde_json::from_str::<Value>(line).ok().as_ref().and_then(|b| b["hash"].as_str()) { places.insert(h.to_string(), (at, line.len())); } }
+    if !places.contains_key(hash) { return Ok(None); }
+    let mut f = std::fs::File::open(file)?;
+    let mut read = |(at, len): (u64, usize)| -> Option<Value> { let mut b = vec![0; len]; f.seek(SeekFrom::Start(at)).ok()?; f.read_exact(&mut b).ok()?; serde_json::from_slice(&b).ok() };
+    Ok(path_with(|h| places.get(h).and_then(|p| read(*p)).map(Cow::Owned), height, hash))
+}
+fn path_with<'a>(mut block: impl FnMut(&str) -> Option<Cow<'a, Value>>, height: i64, hash: &str) -> Option<Vec<String>> {
+    let (mut path, mut at, mut h) = (Vec::new(), hash.to_string(), height);
+    while let Some(b) = block(&at) {
         // with the finality records field or without it, as in the sync; add_block decides which one the height needs
-        if b["yukseklik"].as_i64() != Some(h) || (block_hash(b) != at && block_hash_legacy(b) != at) { break; }
-        path.push(at.to_string());
-        at = b["onceki"].as_str().unwrap_or("");
+        if b["yukseklik"].as_i64() != Some(h) || (block_hash(&b) != at && block_hash_legacy(&b) != at) { break; }
+        path.push(std::mem::replace(&mut at, b["onceki"].as_str().unwrap_or("").to_string()));
         h -= 1;
     }
     (!path.is_empty()).then_some(path)

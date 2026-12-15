@@ -132,7 +132,7 @@ Run it before you need it. `scripts/recovery-drill.mjs` (Node.js 21.7 or newer) 
 - `check <data directory> [--rules-hash <hash>]` reads a stopped node's directory or a backup and reports damage. It writes nothing.
 - `run --program <jjnet>` plays the chain file, rules file and backup cases below on two throwaway nodes of its own, in a temporary folder.
 
-What the node does (tests: `tests/chain_file.rs`, `votelog_rules.rs`, `rules_source.rs`, and whole cases in `tests/recovery.rs`):
+What the node does (tests: `tests/chain_file.rs`, `blocks_on_disk.rs`, `votelog_rules.rs`, `rules_source.rs`, and whole cases in `tests/recovery.rs`):
 
 | Case | What the node does | What you do |
 |---|---|---|
@@ -141,6 +141,7 @@ What the node does (tests: `tests/chain_file.rs`, `votelog_rules.rs`, `rules_sou
 | Chain file, damage that still looks like a line (a changed digit, a missing line) | Starts at the block before it and warns once: `WARNING: CHAIN FILE`, with the first line, the reason and the number of blocks not used. Fetches them from peers; then later starts say nothing | Start with a peer. Without any peer those blocks are lost: restore a backup if that reaches higher. The same warning comes with other rules than before, or a wrong clock |
 | `verified-chain.json` missing, or the chain file was edited, repaired, restored or swapped | Verifies every block in full, the log says why. `--recheck` makes it do so at any time | Nothing; a long chain takes a while |
 | The disk is full, or a file cannot be written | Goes on. Takes a half-written line back, so the file stays whole; if it cannot, it writes nothing behind it. One `WARNING: CANNOT WRITE` in the log, and `/status` `diskWarnings` while it lasts. **Blocks wait in memory** and are written in order once the disk works again, so the chain file is complete without a peer | Make room **before you stop the node**: blocks that still wait are lost with a stop, and come back from peers only. Sites, mailboxes, mail and messages that arrived meanwhile are missing from the file; after a restart they come back only from peers that have them |
+| A block in the chain file cannot be read back while the node runs (a bad disk, or somebody changed the file) | Goes on. Each block read from the file is checked; one that is not what was stored counts as missing and is not served to peers. One `WARNING: CANNOT READ BACK` in the log, and `/status` `diskWarnings` while there are such blocks | Check the disk. Restart the node: the start finds the damage as in the rows above, and the blocks come back from peers |
 | `hizmet.jsonl` or `zarflar.jsonl`, last line cut off | Cuts it off with a warning, keeps it as `<file>.torn-<offset>` | Nothing |
 | `hizmet.jsonl` or `zarflar.jsonl`, damage anywhere else | The records are independent: skips the damaged lines, one warning with their number, uses the rest. The damaged file is kept as `<file>.damaged` | Nothing; peers have the site, mail or message again in most cases |
 | `rules.json` missing beside a chain | Refuses to start: `RULES MISSING` | Put the file back, or `--rules-hash <hash>` and a peer |
@@ -155,6 +156,9 @@ These files are replaced in one step (a new version is written beside the old on
 `kilit.json`, `zarflar.jsonl`, `peer-ids.json`, `finality-halt.json`, `vote-log-marker.json`, `join.json`, the chain file when another chain is adopted, and the wallet's
 `name-commits.json`. `kimlik.json`, `noise-key.json`, the prober's key and the keystore are made whole or not at all, and never overwritten. A backup that fails leaves the earlier one of the
 day. A leftover `*.new` is an unfinished version and can be deleted while the node is stopped.
+
+Do not edit, replace or move the chain file while the node runs: it reads old blocks from it. The file's form has not changed, so an older program can go on with
+it, and a newer one takes over a data directory as it is.
 
 If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json`, `finality-halt.json` and `join.json`. A file `zincir.jsonl.left-<height>` holds a branch that the node gave up for its checkpoint
 ([`JOINING.md`](JOINING.md)); the node does not read it, and it is not in the backup. A node without its chain has forgotten which blocks were final, and
