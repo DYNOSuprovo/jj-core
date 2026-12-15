@@ -8,7 +8,7 @@
 //
 // Run: cargo test --release --test bond_rules
 use jj_core::bond::Bond;
-use jj_core::chain::{find_work, reward, Chain, Config, MIN_FEE, UNIT};
+use jj_core::chain::{apply_tx, find_work, reward, Chain, Config, State, MIN_FEE, UNIT};
 use jj_core::finality::{self as fin, epoch_of, Checkpoint, Evidence, Link, Lock, Vote};
 use jj_core::wallet::{account_from_seed, bond_tx, transfer_tx_, unbond_tx, Account};
 use serde_json::{json, Value};
@@ -167,6 +167,35 @@ fn bond_unbond_and_the_return() {
     n.bond(&a);
     n.block();
     assert!(n.bond_of(&a.address).unwrap().until.is_none(), "an identity that left without an offence may bond again");
+}
+
+#[test]
+fn a_bond_needs_exactly_the_amount_and_the_fee() {
+    let c = Config::from_rules(&rules(json!({}), json!({})), 1);
+    let a = acct(100);
+    for (have, want) in [(BOND + MIN_FEE - 1, Some("balance")), (BOND + MIN_FEE, None), (BOND + MIN_FEE + 1, None)] {
+        let mut d = State::empty();
+        d.height = 10;
+        d.balance.insert(a.address.clone(), have);
+        d.supply = have;
+        assert_eq!(apply_tx(&mut d, &bond_tx(&a, MIN_FEE, 0, None), &c), want, "balance {}", have);
+        let left = if want.is_none() { have - BOND - MIN_FEE } else { have };
+        assert_eq!((d.balance[&a.address], d.bonds.holds(&a.address)), (left, want.is_none()), "balance {}", have);
+    }
+}
+
+#[test]
+fn a_block_with_a_second_unbond_names_the_error() {
+    let mut n = Net::new(&rules(json!({}), json!({})), 100..104);
+    let a = acct(100);
+    n.bond(&a);
+    n.block();
+    n.unbond(&a);
+    n.block();
+    let (mut b, work) = n.z.candidate(&n.miner.address, 10, 0);
+    b["txler"] = json!([unbond_tx(&a, MIN_FEE, 2, None)]);
+    find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
+    assert_eq!(n.z.add_block(&b, i64::MAX), Err("tx-bond-unbonding"));
 }
 
 #[test]

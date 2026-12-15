@@ -4,7 +4,7 @@
 // All chains are in memory with SHA-256 proof of work at difficulty 1 or a tiny `is` value; no RandomX hash is computed.
 // The difficulty formula is checked on synthetic blocks (Block structs inserted directly: next_work reads only height, time and work).
 // Run: cargo test --release --test block_rules            known defects: cargo test --release --test block_rules -- --ignored
-use jj_core::chain::{block_hash, payouts_sorted, tx_fee, work_enough, work_ok, Block, Chain, Config, State, FUTURE_LIMIT, FUTURE_TIGHT, MIN_FEE, UNIT};
+use jj_core::chain::{block_hash, payouts_sorted, tx_fee, work_enough, work_enough_bytes, work_ok, Block, Chain, Config, State, FUTURE_LIMIT, FUTURE_TIGHT, MIN_FEE, UNIT};
 use jj_core::wallet::{account_from_seed, transfer_tx_, Account};
 use serde_json::{json, Map, Value};
 
@@ -675,4 +675,32 @@ fn fields_outside_the_hash_should_not_be_accepted() {
     junk["txler"] = json!({ "blob": "y".repeat(100_000) });
     let r = add(&mut z, &junk);
     assert!(r.is_err(), "a block whose txler is an object (not covered by the hash) was accepted ({r:?})");
+}
+
+// ---------------------------------------------------------------- hash * work < 2^256, exactly
+#[test]
+fn work_boundary_carries_through_all_limbs() {
+    // 3 * 0x5555..55 = 2^256 - 1; one more makes 2^256 + 2, where only the carry from the lowest limb reaches 2^256
+    let mut above = [0x55u8; 32];
+    above[31] = 0x56;
+    let mut half = [0u8; 32];
+    half[0] = 0x80;
+    let mut below_half = [0xffu8; 32];
+    below_half[0] = 0x7f;
+    for (hash, work, ok) in [([0x55; 32], 3, true), (above, 3, false), (below_half, 2, true), (half, 2, false), ([0xff; 32], 1, true), ([0xff; 32], 2, false), ([0; 32], i64::MAX, true), ([0; 32], -1, false)] {
+        assert_eq!(work_enough_bytes(&hash, work), ok, "bytes {} * {}", hex::encode(hash), work);
+        assert_eq!(work_enough(&hex::encode(hash), work), ok, "text {} * {}", hex::encode(hash), work);
+    }
+}
+
+// ---------------------------------------------------------------- ancestry of a hash the chain does not know
+#[test]
+fn an_unknown_hash_is_an_ancestor_of_itself_only() {
+    let mut z = chain(json!({}));
+    let first = mine(&mut z, &acct(1), vec![], None);
+    let tip = mine(&mut z, &acct(1), vec![], None);
+    let (unknown, other) = ("a".repeat(64), "b".repeat(64));
+    assert!(z.is_ancestor(&unknown, &unknown));
+    assert!(!z.is_ancestor(&unknown, &tip) && !z.is_ancestor(&unknown, &other));
+    assert!(z.is_ancestor(&first, &tip) && z.is_ancestor(&tip, &tip) && !z.is_ancestor(&tip, &first));
 }

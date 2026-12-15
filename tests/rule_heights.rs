@@ -1,10 +1,10 @@
 // Rule activation heights (TEST-PLAN.md section 3g): for every `*Height` key of rules.json, the old behaviour at H-1 and the new
 // behaviour at exactly H. Tx rules are checked with apply_tx on a state whose height is set directly (add_block sets the state's
 // height to the block's height before applying its txs, so this is the same code path); block rules use an in-memory chain.
-// randomxHeight: only the cheap part (rule switch and work schedule); no RandomX hash is computed here (256 MB machine, slow).
+// randomxHeight: the rule switch and the work schedule without hashing, and one nonce search with a few RandomX hashes (one 256 MB machine).
 // RandomX mining across the boundary is covered by src/bin/rx-chain-test.rs and tests/e2e/mining-test.mjs.
 // Run: cargo test --release --test rule_heights
-use jj_core::chain::{apply_tx, find_work, payouts_sorted, tx_fee, Chain, Config, Name, State, FUTURE_LIMIT, FUTURE_TIGHT, MIN_FEE, UNIT};
+use jj_core::chain::{apply_tx, block_hash, find_work, payouts_sorted, rx_blob, rx_enough, tx_fee, Chain, Config, Name, State, FUTURE_LIMIT, FUTURE_TIGHT, MIN_FEE, UNIT};
 use jj_core::wallet::{account_from_seed, add_network, transfer_tx, transfer_tx_, Account};
 use serde_json::{json, Map, Value};
 
@@ -154,6 +154,31 @@ fn randomx_height_switches_rule_and_initial_work() {
     // RandomX needs the timed rule: without timedHeight the RandomX height has no effect
     let untimed = chain(json!({ "randomxHeight": 2 }));
     assert!(!untimed.rx_on(2));
+}
+
+// ---------------------------------------------------------------- RandomX nonce search: the first good nonce, the number of tries, the probe limit
+#[test]
+fn randomx_search_returns_the_first_good_nonce_and_its_try_count() {
+    const WORK: i64 = 8;
+    let z = chain(json!({ "timedHeight": 1, "randomxHeight": 1, "randomxInitialWork": WORK }));
+    let b = block_on(&z, "0", &acct(1).address, true, T0);
+    let key = z.rx_key("0", 1).expect("the fixed first key");
+    let good = |n: u32, work: i64| rx_enough(&z.rx_value(&key, &rx_blob(&b, z.config.randomx_version == 2, n), z.config.randomx_version == 2), work);
+    // a start nonce whose own hash is not enough, and the distance to the first one that is
+    let start = (0u32..).find(|n| !good(*n, WORK)).unwrap();
+    let distance = (0u64..).find(|i| good(start + *i as u32, WORK)).unwrap();
+    assert!(distance >= 1);
+    let mut short = b.clone();
+    assert_eq!(z.rx_find(&mut short, WORK, start, distance), None, "one try too few");
+    assert_eq!(short, b, "nothing is written without a result");
+    let mut found = b.clone();
+    assert_eq!(z.rx_find(&mut found, WORK, start, distance + 1), Some(distance + 1), "the number of tries");
+    assert_eq!(found["nonce"], json!(start as u64 + distance));
+    assert_eq!(found["hash"], json!(block_hash(&found)));
+    let mut first = b.clone();
+    assert_eq!(z.rx_find(&mut first, 1, start, 1), Some(1), "work 1: every hash is enough, one try");
+    assert_eq!(first["nonce"], json!(start));
+    z.rx_release();
 }
 
 // ---------------------------------------------------------------- a height of 0 means "never", as in the JavaScript prototype
