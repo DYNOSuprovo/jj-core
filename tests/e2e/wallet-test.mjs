@@ -20,6 +20,9 @@ const TOOL = bin('wallet-tool'), JJNET = bin('jjnet');
 const temp = mkdtempSync(join(tmpdir(), 'jj-wallet-e2e-')), processes = [];
 let ok = 0, failed = 0;
 const check = (name, condition, detail = '') => { if (condition) { ok++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (detail ? '  -> ' + detail : '')); } };
+/** the same words with a last one that the reference helper itself rejects (any fixed word is valid for 1 mnemonic in 256) */
+const brokenWords = (words) => ['zoo', 'zone', 'zero', 'abandon', 'ability', 'able', 'about', 'above'].map((x) => words.split(' ').slice(0, 23).concat(x).join(' '))
+  .find((m) => { try { entropyFromMnemonic(m); return false; } catch { return true; } });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tool = (job) => { const r = spawnSync(TOOL, [], { input: JSON.stringify(job), encoding: 'utf8' }); try { return JSON.parse(r.stdout); } catch { return { hata: 'tool: ' + (r.stderr || r.stdout).slice(0, 200) }; } };
 const get = async (url) => { try { const r = await fetch(url, { signal: AbortSignal.timeout(5000) }); return r.ok ? await r.json() : null; } catch { return null; } };
@@ -42,8 +45,7 @@ try {
   const w1 = newMnemonic(), w2 = newMnemonic(), s1 = seed(w1), s2 = seed(w2), password = 'test password-äßéñåø ①';      // non-ASCII on purpose
   // A different last word keeps a 24-word mnemonic valid with probability 1/256 (8-bit checksum), so a fixed replacement made
   // this check fail by chance. Pick a last word the reference helper itself rejects, then ask Rust.
-  const broken = ['zoo', 'zone', 'zero', 'abandon', 'ability', 'able', 'about', 'above'].map((x) => w1.split(' ').slice(0, 23).concat(x).join(' '))
-    .find((m) => { try { entropyFromMnemonic(m); return false; } catch { return true; } });
+  const broken = brokenWords(w1);
   check('a broken mnemonic is reported invalid', !!broken && tool({ is: 'derive', kelimeler: broken }).kelimeGecerli === false, broken);
   const refKeystore = join(temp, 'reference-keystore.json'); writeKeystore(refKeystore, w1, password);
   check('Rust opens a keystore written by the reference helper (non-ASCII password)', tool({ is: 'keystore-open', kasa: JSON.parse(readFileSync(refKeystore, 'utf8')), parola: password }).kelimeler === w1);
@@ -125,7 +127,7 @@ try {
   let restored = 0; const ro = [];
   for (const [name, text] of Object.entries(layouts)) { const f = join(temp, 'words-' + name + '.txt'); writeFileSync(f, text); const r = rc(`restore-${name}.json`, 'restore', '--file', f); ro.push(r.output); if (r.code === 0 && rc(`restore-${name}.json`, 'address').output.trim() === expected) restored++; }
   check('restore: numbered, plain and four-column word files give the same address (3/3); the words were not printed', restored === 3 && ro.every((c) => leaked(c, w) < 3), ro[0].slice(0, 200));
-  const brokenFile = join(temp, 'words-broken.txt'); writeFileSync(brokenFile, w.slice(0, 23).join(' ') + ' zoo');
+  const brokenFile = join(temp, 'words-broken.txt'); writeFileSync(brokenFile, brokenWords(kw));
   check('no keystore is made from a missing or broken word file', rc('restore-broken.json', 'restore', '--file', brokenFile).code !== 0 && rc('restore-broken.json', 'address').code !== 0);
   const kr1 = rc('restore-k1.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'rust.json')), kr2 = rc('restore-k2.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'restore-b.json'));
   check('comparing with an old keystore: no keystore from another wallet\'s words, one from the same wallet\'s words', kr1.code !== 0 && /do not give the address in the old keystore/.test(kr1.output) && kr2.code === 0 && /same wallet/.test(kr2.output), (kr1.output + kr2.output).slice(0, 240));
