@@ -14,6 +14,7 @@ All keys are throwaway keys with seeds that anybody can compute (`spec/keys.json
 | `signatures.json` | edge cases of ed25519 and of the address form | 2.5, 2.6 |
 | `transactions.json` | signed text, signature and whole text for every kind of transaction | 2.3, 5 |
 | `tx-checks.json` | single transactions against a small state, with the name of the error | 5 |
+| `stamps.json` | what the work stamps of mail and messages cover (not consensus) | PROTOCOL.md |
 | `names.json` | prices, least deposits, commitment hashes, grace, "free at the commitment" | 5.4 |
 | `block-hash.json` | roots, hashed texts, hashes and sizes of blocks, with and without time and finality records; SHA-256 work | 3, 4.1 |
 | `randomx.json` | input, key, RandomX hash and proof of work value in versions 1 and 2; seed heights | 4.3 |

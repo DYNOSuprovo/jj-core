@@ -9,7 +9,7 @@ use jj_core::bond::{Bond, BondRules, Bonds};
 use jj_core::pmap::PMap;
 use jj_core::chain::{self, apply_tx, block_hash, block_hash_legacy, find_work, name_commit_hash, name_free_at, name_price, name_taken, payouts_sorted, reward, rx_blob_with, rx_enough, scores, sha, sig_valid, tx_fee, Chain, Config, Name, State, MIN_FEE, PARAMS, UNIT};
 use jj_core::finality::{self as fin, BlockTree, Checkpoint, Evidence, Link, MemberSet, Rules, Vote};
-use jj_core::probes;
+use jj_core::{probes, services};
 use jj_core::randomx::{commitment, Light};
 use jj_core::wallet::{account_from_seed, Account};
 use serde_json::{json, Map, Value};
@@ -225,6 +225,21 @@ fn signatures() -> Value {
     ].into_iter().map(|(what, address, sig)| json!({ "what": what, "address": address, "message": m, "signature": sig, "valid": sig_valid(&address, &sig, m.as_bytes()) })).collect();
     assert_eq!(cases.iter().filter(|c| c["valid"] == true).count(), 2);
     json!({ "about": "tests/vectors/wycheproof_ed25519_test.json has many more cases for the general part.", "cases": cases })
+}
+/// not consensus: what the stamps of mail and messages are made over
+fn stamps() -> Value {
+    let spki = "302a300506032b656e032100";
+    let z = json!({ "gecici": format!("{}{}", spki, fake_hash(1)), "iv": &fake_hash(2)[..24], "etiket": &fake_hash(3)[..32], "icerik": "00ff" });
+    let tag = &fake_hash(4)[..24];
+    let with = |k: &str, v: Option<Value>| { let mut o = z.clone(); match v { Some(v) => o[k] = v, None => { o.as_object_mut().unwrap().remove(k); } } o };
+    let list = [("an envelope", z.clone()), ("the same fields in another order", json!({ "icerik": z["icerik"], "iv": z["iv"], "gecici": z["gecici"], "etiket": z["etiket"] })), ("another iv", with("iv", Some(json!(&fake_hash(5)[..24])))),
+        ("without gecici", with("gecici", None)), ("content in base64", with("icerik", Some(json!("AP8=/+"))))];
+    let cases: Vec<Value> = list.into_iter().map(|(what, e)| {
+        let (m, n) = (services::mail_stamp_text(tag, &e), services::message_stamp_text(tag, &e));
+        let least = |t: &str, bits: i64| (0u64..).find(|k| chain::work_ok(&sha(&format!("{}|{}", t, k)), bits)).unwrap();
+        json!({ "what": what, "tag": tag, "envelope": e, "mailText": m, "leastMailStamp": least(&m, services::MAIL_BITS), "messageText": n, "leastMessageStamp": least(&n, services::MESSAGE_BITS) })
+    }).collect();
+    json!({ "about": "PROTOCOL.md, Work-stamp inputs. sha256(text + \"|\" + stamp) begins with `mailBits` or `messageBits` zero bits; given is the least such stamp.", "mailBits": services::MAIL_BITS, "messageBits": services::MESSAGE_BITS, "cases": cases })
 }
 fn names() -> Value {
     let price: Vec<Value> = ["a", "jj", "abc", "abcd", "abcde", "a-long-name"].iter().map(|n| json!({ "name": n, "price": name_price(n), "leastDepositAt1000Bps": chain::min_name_deposit(name_price(n), 1000), "leastDepositAt3Bps": chain::min_name_deposit(name_price(n), 3) })).collect();
@@ -1011,7 +1026,7 @@ fn keys() -> Value { json!({ "about": "Throwaway keys of these files: seed = sha
     "keys": NAMES.iter().map(|n| json!({ "name": n, "seed": hex::encode(seed(n)), "address": addr(n) })).collect::<Vec<_>>() }) }
 fn parameters() -> Value { json!({ "about": "Each row of `params`: name, default, smallest and largest value.", "params": PARAMS.iter().map(|(n, d, lo, hi)| json!([n, d, lo, hi])).collect::<Vec<_>>() }) }
 fn all() -> Vec<(&'static str, Value)> {
-    vec![("keys", keys()), ("json", json_text()), ("signatures", signatures()), ("transactions", transactions()), ("tx-checks", tx_checks()), ("names", names()), ("block-hash", block_hashes()), ("randomx", randomx()), ("difficulty", difficulty()),
+    vec![("keys", keys()), ("json", json_text()), ("signatures", signatures()), ("stamps", stamps()), ("transactions", transactions()), ("tx-checks", tx_checks()), ("names", names()), ("block-hash", block_hashes()), ("randomx", randomx()), ("difficulty", difficulty()),
         ("scores", score_updates()), ("payouts", payouts()), ("prober-records", prober_records()), ("finality", finality()), ("bonds", bonds()), ("parameters", parameters()),
         ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-mixed-1", mixed(10, 170).0), ("chain-mixed-2", mixed(22, 170).0), ("chain-records", chain_records()), ("chain-halt", chain_halt()), ("chain-ignored", chain_ignored()), ("chain-late", chain_late()), ("chain-surround", chain_surround()), ("chain-numbers", chain_numbers()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
 }
