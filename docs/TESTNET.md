@@ -248,13 +248,13 @@ For a cut between groups, run `drill.sh cut <minutes> <addresses of the own side
 ## What a server needs
 
 Measured on 2026-12-15 on a laptop (Core i7-11800H, 8 cores, Ubuntu 26.04 in WSL, low priority): 5 nodes and 3 probers with these rules, but blocks every 3 seconds and
-a new RandomX key every 40 blocks; about 105 blocks and 1,680 transactions. Memory per byte of chain from a second run of one node without RandomX. The rest is calculated, marked "estimate".
+a new RandomX key every 40 blocks; about 105 blocks and 1,680 transactions. Memory of the chain measured separately on Windows, without RandomX. The rest is calculated, marked "estimate".
 
 | | Measured | For a server |
 |---|---|---|
 | Memory, RandomX | 271 MB with one key, 540 MB from the second key on (block 2,113), 815 MB for a moment at each key change on a node that mines | always |
-| Memory, chain | about 6.3 bytes for each byte of chain. **The whole chain stays in memory** | grows every day, see below |
-| Transaction of a prober | 404 bytes; up to 4 per node, prober and round. That was before `proberRecordHeight`, which `rules.mjs` sets now: one record per prober and round, 349 bytes and 2 per node | was the largest part of the chain; now about 0.1 MB a day at 900 s |
+| Memory, chain | 63 MB for 100,000 blocks of 1 node, 23 MB for 20,000 blocks with 5 nodes, 54 MB with finality v2. Block contents stay on disk | at most 0.3 GB for a year of blocks, plus at most 64 MB for the newest ones. A whole node on Linux has not been measured yet |
+| Record of a prober | 349 bytes and 2 per node, one for each prober and round (`proberRecordHeight`, which `rules.mjs` sets) | about 0.1 MB a day at 900 s, 0.3 MB at 300 s |
 | Empty block | about 450 bytes | 0.6 MB a day |
 | Mining | 30 hashes per second and thread | one thread keeps one processor fully busy. Nothing in the node lowers its priority on Linux |
 | Processor without mining | about 5 % of one core at 20 times the block rate | small (estimate: 1 to 2 %) |
@@ -262,30 +262,31 @@ a new RandomX key every 40 blocks; about 105 blocks and 1,680 transactions. Memo
 | Start with a full check: the first one after a restore, after the chain file was changed by anything but the node, or with `--recheck` | 17 to 33 ms per block more | 25 to 50 s per day of chain; after 90 days 40 to 70 minutes on this laptop, on a small server more (estimate). Plan for it in the restore drill |
 | Sent | 1.8 kB/s with 4 peers without transactions, plus about 14 times the new bytes of the chain | about 0.2 GB a day with 4 peers; 10 to 50 GB a month with more peers and people who join (estimate) |
 
-Growth with three probers (estimate from the numbers above, without other transactions, **with single results**; `proberRecordHeight` takes 2.3 MB a day off at 5 nodes and 900 s, 7 MB at 300 s, twice that at 10 nodes):
+Growth of the chain file with three probers (estimate from the sizes of the single parts, without other transactions). The interval of the probers hardly matters any more:
+at 300 s instead of 900 s about 0.2 MB a day more.
 
-| Interval of the probers | Nodes | Chain per day | Memory per day | Days until 3 GB of memory |
-|---|---|---|---|---|
-| 900 s (default) | 5 | 3 MB | 19 MB | about 115 |
-| 900 s | 10 | 5 MB | 34 MB | about 65 |
-| 300 s (phase 1) | 5 | 8 MB (estimate) | 48 MB more than at 900 s | about 45 |
-| 300 s | 10 | 15 MB | 92 MB | about 24 |
-| 20 s (the program's earlier default) | 5 | 105 MB | 660 MB | 3 |
+| Nodes | Before finality v2, per day | With finality v2 (469 bytes per member and block), per day | A year with finality v2 |
+|---|---|---|---|
+| 5 | 1.4 MB | 4.8 MB | 1.8 GB |
+| 10 | 2.2 MB | 9 MB | 3.3 GB |
+| 50 | 8 MB | 42 MB | 15 GB |
+
+Mail and messages are kept outside the chain file. The probers send some too: after a year about 20 MB. The file is cleaned when the node starts.
 
 So for one node:
 
 | | Least | Recommended |
 |---|---|---|
 | Processor | 1 x86_64 core with AES, no mining | 2, one of them for mining |
-| Memory | 2 GB (weeks, with a lower `MemoryMax`) | 4 GB, with the limit of 3 GB in the unit |
+| Memory | 2 GB, with a lower `MemoryMax` | 4 GB, with the limit of 3 GB in the unit |
 | Disk | 15 GB | 40 GB (sites and mail of users also land here: up to 1 GB of mail, sites as many as people pay the stake for) |
 | Traffic | 50 GB a month (estimate) | 200 GB a month, for floods and many new nodes |
 | Network | one public IPv4 address, one open port | the same |
 
 A prober needs far less: its service may use 512 MB (estimate, not measured), no open port.
 
-If the table of `watch.py` shows the memory alarm, the choices are a larger machine, a longer interval, or a reset. The state before that point is a result
-to write down: the main network has the same limits.
+Memory should stay nearly the same from week to week. If `watch.py` shows the memory alarm, that is a fault to look into, not normal growth: write down height, number of addresses and the
+time since the start, then restart the node. The main network has the same limits.
 
 ## Not tried yet
 
@@ -294,4 +295,5 @@ pretend system: other paths, and stand-ins for systemd and for changing owners. 
 RandomX ran under most of the unit's restrictions. Not tried at all: the complete units, their timers, the separate journal, the firewall's 5-minute undo, the prober
 service, `drill.sh` on a running node, and phases 2 and 3 to their end. Try all of it on the first machine before others use it.
 
-Planned, not here yet: `jjnet setup` with a list of known networks and signed checkpoints for new nodes. Until then people join with the command in `TESTNET-JOIN.md`.
+`jjnet setup` and the list of known networks exist ([`JOINING.md`](JOINING.md)), but this network is not in the list and there is no checkpoint key yet. Until a release has both, people
+join with the rules hash and an address, as in `TESTNET-JOIN.md`.

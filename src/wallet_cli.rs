@@ -346,18 +346,24 @@ fn mined_height(node_: &str, sig: &str, depth: usize) -> Option<i64> {
 }
 /// Waits until the commitment with this signature is mined and deep enough for a reveal in the next block. Error if it is lost.
 /// `rules`: the node's rule set (the minimum commitment age is read at the height of the next block).
-fn wait_for_commit(node_: &str, sig: &str, rules: &Config) -> Outcome<()> {
-    let mut last = None;
+/// Lost means: found nowhere three times in a row. Once proves nothing, because a block can take the commitment between the look into the chain
+/// and the look into the queue, and an answer can fail.
+fn wait_for_commit(node_: &str, sig: &str, rules: &Config, pause: std::time::Duration) -> Outcome<()> {
+    let (mut last, mut missing) = (None, 0);
     loop {
         let tip = tip_height(node_)?;
         let min_age = rules.param("nameCommitMinAge", tip + 1);
-        match mined_height(node_, sig, 64) {
+        let mined = mined_height(node_, sig, 64);
+        let waits = mined.is_none() && in_pending(node_, sig);
+        missing = if mined.is_some() || waits { 0 } else { missing + 1 };
+        match mined {
             Some(y) if tip + 1 - y >= min_age => { println!("commitment is {} blocks deep (block {})", tip + 1 - y, y); return Ok(()); }
             Some(y) => if last != Some(tip) { println!("commitment mined in block {}; waiting for {} more block(s)...", y, min_age - (tip + 1 - y)); last = Some(tip); },
-            None if in_pending(node_, sig) => if last != Some(tip) { println!("waiting for the commitment to be mined (chain height {})...", tip); last = Some(tip); },
+            None if waits => if last != Some(tip) { println!("waiting for the commitment to be mined (chain height {})...", tip); last = Some(tip); },
+            None if missing < 3 => {}
             None => return Err("the commitment is neither pending nor in a recent block (dropped, or lost in a reorg)".into()),
         }
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::thread::sleep(pause);
     }
 }
 fn html_escape(m: &str) -> String {
@@ -569,7 +575,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                         (salt, sig)
                     }
                 };
-                wait_for_commit(&node_, &sig, &Config::from_rules(&rules_r, 0)).map_err(|e| format!("{}; run name-register {} again", e, name_))?;
+                wait_for_commit(&node_, &sig, &Config::from_rules(&rules_r, 0), std::time::Duration::from_secs(3)).map_err(|e| format!("{}; run name-register {} again", e, name_))?;
                 // someone registered it after our commitment: the reveal is still sent; an honestly lost race returns the deposit (only the commitment fee is lost)
                 let taken = get_json(&format!("{}/name/{}", node_, name_)).and_then(|x| x["sahip"].as_str().map(String::from)).filter(|s| *s != h.address);
                 let r = send_to(&format!("{}/tx", node_), &json!({ "tx": name_reveal_tx(&h, &name_, &salt, seq_of(&h)?, network.as_deref()) })).ok_or_else(unreachable_)?;
@@ -824,6 +830,43 @@ mod tests {
     #[test]
     fn the_amount_in_the_refusal_can_be_used_as_the_option() {
         for (unit, text) in [(50 * UNIT, "50"), (1234 * UNIT + UNIT / 2, "1234.5"), (FEE_CAP + 1, "0.01000001"), (0, "0")] { assert_eq!(plain_jj(unit), text); }
+    }
+    /// a node that answers from `at(number of /tip requests so far)`: (tip, commitment in the queue?); block "b" holds the commitment
+    fn fake_node(at: fn(usize) -> (&'static str, bool)) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut tips = 0;
+            for c in l.incoming() {
+                let mut c = c.unwrap();
+                let (mut q, mut part) = (Vec::new(), [0u8; 2048]);
+                while !q.windows(4).any(|w| w == b"\r\n\r\n") { match c.read(&mut part) { Ok(n) if n > 0 => q.extend_from_slice(&part[..n]), _ => break } }
+                let path = String::from_utf8_lossy(&q).split(' ').nth(1).unwrap_or("").to_string();
+                if path == "/tip" { tips += 1; }
+                let (tip, queued) = at(tips);
+                let height = if tip == "b" { 11 } else { 10 };
+                let body = match path.as_str() {
+                    "/tip" => json!({ "tepe": tip, "yukseklik": height }),
+                    "/pending" => if queued { json!([{ "imza": "mine" }]) } else { json!([]) },
+                    "/block/b" => json!({ "yukseklik": 11, "onceki": "a", "txler": [{ "imza": "mine" }] }),
+                    "/block/a" => json!({ "yukseklik": 10, "onceki": "0", "txler": [] }),
+                    _ => Value::Null,
+                }.to_string();
+                let _ = write!(c, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", if body == "null" { "404 Not Found" } else { "200 OK" }, body.len(), body);
+            }
+        });
+        address
+    }
+    #[test]
+    fn a_commitment_mined_between_two_looks_is_not_lost() {
+        let rules = Config::from_rules(&json!({ "params": [{ "height": 0, "values": { "nameCommitMinAge": 1 } }] }), 1);
+        let pause = std::time::Duration::from_millis(1);
+        // each round asks /tip twice. Round 1: the chain does not have it yet, the queue no longer; from round 2 on it is in a block
+        assert_eq!(wait_for_commit(&fake_node(|tips| if tips <= 2 { ("a", false) } else { ("b", false) }), "mine", &rules, pause), Ok(()));
+        // the rounds without it count only in a row: missing, missing, queued, missing, missing, mined
+        assert_eq!(wait_for_commit(&fake_node(|tips| match (tips + 1) / 2 { 3 => ("a", true), 0..=5 => ("a", false), _ => ("b", false) }), "mine", &rules, pause), Ok(()));
+        assert!(wait_for_commit(&fake_node(|_| ("a", false)), "mine", &rules, pause).unwrap_err().contains("neither pending nor in a recent block"));
     }
     #[test]
     fn pending_commitments_are_replaced_in_one_step() {          // they hold the salts: without them a paid commitment cannot be revealed
