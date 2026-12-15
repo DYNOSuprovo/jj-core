@@ -87,7 +87,7 @@ read and written again:
 - in strings `"` as `\"`, `\` as `\\`, U+0008 `\b`, U+0009 `\t`, U+000A `\n`, U+000C `\f`, U+000D `\r`, every other character below U+0020 as `\u00` and two lower-case hexadecimal digits.
   Everything else as UTF-8 itself: `/`, U+007F, U+2028 and non-ASCII characters are not escaped.
 
-A text that is no JSON, has anything after the value, contains half of a surrogate pair, or is nested deeper than 127 levels is refused.
+A text that is no JSON, has anything after the value, contains half of a surrogate pair, or has more than 127 arrays and objects inside each other (the outermost one counts) is refused, and so is a text that is not UTF-8 or begins with a byte order mark.
 
 So two texts that differ only in white space or escapes are the same block or transaction; two that differ in key order are not. **Vectors:** `json.json`.
 
@@ -171,7 +171,8 @@ The order of the keys in a block is free. It changes the block's text but neithe
 | `i` | `is` |
 | `v` | `oylar`, the whole array, only in a block at or above H |
 
-A field that the block does not have is left out, with its key. Below H, and on a network without H, `oylar` is not in the hash.
+A field that the block does not have is left out, with its key. `t` is always there: `[]` if `txler` is missing or no array, and `null` in it for an entry that is no object or has no `imza`. A field with the
+value `null` is there and is hashed as `null`. Below H, and on a network without H, `oylar` is not in the hash.
 **Vectors:** `block-hash.json` (with the hashed texts).
 
 ### 3.4 Size
@@ -187,7 +188,14 @@ From `strictBlockHeight` on a block is valid only if (`format`)
 - `zorluk` is an integer, `nonce` an integer of at least 0, `kazan` a string, `txler` an array, `odeme` an object, and `oylar`, if there, an array;
 - every number anywhere in the block, also inside the transactions and in fields that no rule reads, is a plain integer (2.1).
 
-Below that height: additional fields are ignored and not hashed; a missing `kazan` counts as the string `undefined`; a missing `txler`, or one that is no array, counts as empty.
+Below that height:
+
+- additional fields are ignored and not hashed;
+- `kazan` can be anything. The balance that gets the reward is named by a text: a string is itself, a missing field `undefined`, `null` is `null`, everything else its compact form. That is only the name of the balance: the hashed text has `kazan` as it is in
+  the block, and no `k` if it is missing;
+- a missing `txler`, or one that is no array, counts as empty. An entry of it that is no object makes the block invalid (`tx-sig`);
+- `nonce` can be anything while the proof of work is SHA-256 (4.1), because only the hash covers it. With RandomX it must be an integer from 0 to 2^32 - 1 (`rules`);
+- `zaman` or `is` with the value `null` is there, so below `timedHeight` it makes the block invalid (`rules`).
 
 ### 3.6 Validity
 
@@ -203,10 +211,10 @@ A block is checked in this order. The state before is the state of the parent, w
 | 6 | below `timedHeight`: neither `zaman` nor `is`; proof of work 4.1 | `rules`, `bad-pow` |
 | 7 | `onceki` is the root or a known valid block | `unknown-parent` |
 | 8 | height is the parent's + 1 | `height` |
-| 9 | from `timedHeight` on: `zaman` and `is` are integers; time (4.2); `is` is the required work (4.4); proof of work 4.1 or 4.3 | `rules`, `time-behind`, `time-ahead`, `bad-pow` |
-| 10 | every transaction, in order (5 and 6) | `tx-...` |
+| 9 | from `timedHeight` on: `zaman` and `is` are integers (`rules`); time (4.2: `time-behind`, then `time-ahead`); `is` is the required work of 4.4 (`bad-pow`); with RandomX the range of `nonce` (`rules`); proof of work 4.1 or 4.3 (`bad-pow`) | as named |
+| 10 | every transaction, in order (5 and 6) | `tx-` and the name of section 5 or 7; `unauthorized` becomes `tx-auth` |
 | 11 | `odeme` (8) | `payouts` |
-| 12 | finality records (10) | `oy-...`, `kanit-...`, `v2-start` |
+| 12 | from H on: S is on the block's chain; then the finality records (10) | `v2-start`; `oy-...`, `kanit-...` |
 
 **Vectors:** the `chain-*.json` files. Each has the rules, the difficulty, blocks in the order in which they are given to a node, the result of each, and the state after each valid one.
 
@@ -231,8 +239,9 @@ The second rule depends on the moment. A block that is refused for it can be val
 
 ### 4.3 RandomX
 
-From `randomxHeight` on, if `timedHeight` is reached too. The algorithm is RandomX with the standard parameters (`third_party/RandomX`, its `doc/specs.md`). `randomxVersion` 2 selects the
-second version of the algorithm (`doc/design_v2.md`, the library's flag `RANDOMX_FLAG_V2`); 1 and an absent key mean version 1.
+From `randomxHeight` on, if `timedHeight` is reached too. The algorithm is RandomX with the standard parameters: <https://github.com/tevador/RandomX>, commit
+`6fe0e390acc28a50bfe7f59603c2a6effae4a7cd`, its `doc/specs.md`. `third_party/RandomX` is that commit (one file has other line ends); `scripts/check-randomx.sh` compares them. `randomxVersion` 2 selects the
+second version of the algorithm (`doc/design_v2.md` and the flag `RANDOMX_FLAG_V2` of the same commit); 1 and an absent key mean version 1.
 
 **Input**, 76 bytes:
 
@@ -366,7 +375,7 @@ In the last two lines the balance changes by D - P and P is burned. In every val
 These transactions are in old chains, so their rules stay. Nothing but the following is different:
 
 - The kind is checked after signature and sequence number. Any other field may be there, and there is no limit of size.
-- `para`: `ucret` may be 0. `al` can be any JSON value or absent; the balance that gets the amount is named by a text: a string is itself, an absent field `undefined`, `null` is `null`, everything else its compact form.
+- `para`: `ucret` may be 0, but must be there. `al` can be any JSON value or absent; the balance that gets the amount is named by a text: a string is itself, an absent field `undefined`, `null` is `null`, everything else its compact form.
 - `deneme`: the node is named in the same way from `dugum`. `basari` counts as failed if it is absent, `null`, `false`, 0 or the empty string, otherwise as good.
 - `bag` needs no stamp.
 
@@ -494,7 +503,7 @@ parameter at height h is that of the entry with the largest height <= h that nam
 
 | Key | Type, unit | If absent | Effect |
 |---|---|---|---|
-| `network` | string | no name; so does the empty string | root (3.1), `ag` (5.2). The program takes 1 to 32 characters `a-z 0-9 -` |
+| `network` | string | no name; so does the empty string | root (3.1), `ag` (5.2). The program makes and asks for names of 1 to 32 characters `a-z 0-9 -` only; another text in a file is not refused |
 | `networkSigHeight` | height | never | on a named network every transaction needs `ag` |
 | `difficulty` | integer, 0 to 52 | an option of the program | D (4.1), and the first required work if `initialWork` is absent (4.4). It has no height, so all nodes of a network need it at once |
 | `timedHeight` | height | never | `zaman`, `is`, required work instead of `zorluk` |
@@ -525,7 +534,9 @@ parameter at height h is that of the entry with the largest height <= h that nam
 | `params` | list | empty | section 12 |
 | `stateDepth` | integer, blocks | 300 | how far back a node keeps states (13.1); limits E |
 
-Not consensus: `finalityMin` (section 15), `p2pEncryption` and `seeds` (PROTOCOL.md). `finalityMembers` has no effect.
+An address in `probers` and `proberSchedule` has the full form of 2.6, prefix included.
+
+Not consensus, but known keys: `finalityMin`, an integer from 0 on (section 15); `p2pEncryption`, `off`, `prefer` or `require`; `seeds`, a list of texts (both PROTOCOL.md). Other values are refused. `finalityMembers` has no effect, whatever it is.
 
 ### 9.3 Rules that do not fit together
 
@@ -539,7 +550,7 @@ A rules file is refused, at any height and not only at the present one, unless:
   `finalityInactivityBlocks` >= `finalityEpochBlocks` at height 0 and at every entry. Without H there is no `finalityV2Start`;
 - with `bondHeight`: H <= `bondHeight`; at `bondHeight` and at every later entry `bondUnbondBlocks` >= 4 * `finalityEpochBlocks` and `bondGraceEpochs` <= `bondGraceMax`;
 - with `proberSetHeight`: `scoreHeight` <= `proberSetHeight`;
-- with `proberRecordHeight`: `proberSetHeight` <= `proberRecordHeight`; and, at that height and at every later change of `params`, of `proberSchedule` or by `blockLimitHeight`, if `blockLimitHeight` is in force there: number of probers
+- with `proberRecordHeight`: `proberSetHeight` <= `proberRecordHeight`; and, at that height and at every later change of `params`, of `proberSchedule` or by `blockLimitHeight`, if `blockLimitHeight` is in force there: number of different probers
   * (2 * `proberNodesMax` + 2000) <= floor(`blockMaxBytes` / 4).
 
 `strictBlockHeight` at or below H is needed because RandomX covers the value of the nonce and the hash its spelling (`5` or `5.0`). Without the strict form one proof of work has several block hashes, and the hash decides who may join a member set (10.3).
@@ -564,7 +575,7 @@ The records are applied in this order: every `oy` in array order, then every `ka
 ### 10.2 Start checkpoint
 
 S is the root if H = 1, otherwise the block named by `finalityV2Start`, with a height below H. From H on a block whose chain does not contain S is invalid (`v2-start`). Below H such a chain is valid. S is justified and final (normal) without
-votes. Between S and H there are no records.
+votes, and counts as decided at its own height. Between S and H there are no records.
 
 ### 10.3 Epochs and member sets
 
@@ -650,7 +661,7 @@ Otherwise it is **normal**. The mark never changes. No guarantee rests on a RECO
 
 A block below or at a final has the mark of the first final at or above it: "kilit" if that is normal, "recovery" otherwise; above the highest final it is open.
 
-**Vectors:** `finality.json`, `chain-finality.json`.
+**Vectors:** `finality.json`, `chain-finality.json`, `chain-records.json`, `chain-late.json`, `chain-surround.json`, `chain-mixed-*.json`.
 
 ## 11. Bonds
 
@@ -690,7 +701,7 @@ are no members the first delta join, by height of their bond, then by rank. delt
 
 An identity that sends `uye-cik` in block h is so a member up to h + 2E - 2 at the latest, and its bond stays until h + 4E at the earliest: evidence always has at least W = 2E blocks after the last height of membership.
 
-**Vectors:** `bonds.json`, `chain-finality.json`.
+**Vectors:** `bonds.json`, `chain-finality.json`, `chain-mixed-*.json`.
 
 ## 12. Parameters
 
@@ -735,7 +746,7 @@ Nothing in this part makes a block invalid. It decides between valid ones. Nodes
 
 The total work of a block is the sum of the work (4.1, 4.3) of all blocks from the first one to it, added from the first on as doubles and compared as doubles. The root has 0.
 
-A node keeps the state of blocks down to `stateDepth` blocks below its tip, or down to the last final of section 15 if that is higher. It cannot check a block whose parent lies below that, so in the ordinary way it changes only to branches that fork
+A node keeps the state of blocks down to `stateDepth` blocks below its tip, or down to the last final of section 15 if that is higher. States are kept from the height `tip - stateDepth` on, that one included. That is the least a node keeps. It can keep the state of a lower block on a side branch a little longer, and then accepts a block on it, so nodes can differ about a fork at this limit. A block whose parent has no state is refused as `unknown-parent`. That is no judgement of the block, and nothing is remembered against it. So in the ordinary way it changes only to branches that fork
 within this depth. A deeper fork needs a deep resync (PROTOCOL.md, "Conflicting finals") or a new start.
 
 ### 13.2 Without finality v2, and before it
@@ -755,7 +766,8 @@ As soon as the tip or the new block is at height H - 1 or above, the node choose
 5. J = the highest justified checkpoint of these (at equal height the smaller hash). Only leaves on whose **own** chain J is justified remain. It is not enough that the chain contains the block J.
 6. Of these the one with the most total work is the tip; on a tie the one with the **smaller hash** (as text).
 
-So a branch with less work can become the tip if only there more than two thirds justified a higher block. While the tip is still below H - 1, a branch is taken only if it ends in the new block and has more work than the tip.
+So a branch with less work can become the tip if only there more than two thirds justified a higher block. While the tip is still below H - 1, a branch is taken only if it ends in the new block and has more work than the tip. A tip on a chain with another block than S at S's height
+is left for a chain with S in any case, at every height, as in 13.2.
 
 **Depth rule.** Let f be the highest final on the tip's chain and x the height of the tip. A leaf is allowed if its chain contains f, and
 
@@ -770,7 +782,7 @@ An operator can lift this rule for a node (`--allow-deep-reorg`).
 
 Two finals conflict if neither is an ancestor of the other. If fewer than a third of every member set break the voting rules, that needs a RECOVERY final after the fork.
 
-**A node never revisits a final older than W; conflicts within W are judged by the halt rule.** W = 2E. A final is older than W when the block that decided it lies more than W blocks below the node's tip, or its `zaman` is more than W * `blockTime` before the node's clock.
+**A node never revisits a final older than W; conflicts within W are judged by the halt rule.** W = 2E. A final is older than W when the block that decided it lies more than W blocks below the node's tip, or its `zaman` is more than W * `blockTime` before the node's clock (without `zaman` only the height counts). The highest final older than W counts.
 A branch that forks below such a final is refused (`settled`), with a warning and without a halt. Within W a node judges each of the two branches by its **lowest** final above the fork, and by nothing after it:
 
 | ours | the other | the node |
@@ -780,10 +792,15 @@ A branch that forks below such a final is refused (`settled`), with a warning an
 | RECOVERY | RECOVERY | halts |
 | RECOVERY | normal | halts; an operator decides |
 
-"Ours" is the branch of the tip. If two other branches conflict with each other: the one the tip lies on above their fork counts as ours. If it lies on neither, a branch that alone is RECOVERY is ignored, and every other case halts. Work plays no part.
+The check runs at every choice (13.3), over all leaves:
 
-A halted node neither mines nor votes until an operator names a block that the chain must contain (`--finality-checkpoint`). Near the limit W clocks and tips differ, so of two honest nodes one can halt and the other refuse the branch. What a node remembers, reports and loads in these cases
-is in PROTOCOL.md, "Conflicting finals".
+1. Every leaf is compared with the branch of the tip, which is "ours". One pair that halts is enough to halt. A leaf that is ignored or `settled` is out.
+2. The rest is compared in pairs, beginning with the leaf with the highest final (at equal height the smaller hash), until no two conflict.
+
+In step 2 neither branch is the tip's: the one the tip lies on above their fork counts as "ours". If it lies on neither, a branch that alone is RECOVERY is ignored, and every other case halts. Work plays no part.
+
+From a halt on the tip does not move, not even to its own child, as long as the node knows both branches. Blocks are still checked and stored. A halted node neither mines nor votes until an operator names a block that the chain must contain (`--finality-checkpoint`). Near the limit W clocks and tips differ, so of two honest nodes one can halt and the other refuse the branch. What a node remembers, reports and loads in these cases
+is in PROTOCOL.md, "Conflicting finals". **Vectors:** `chain-halt.json`, `chain-ignored.json`.
 
 ## 15. Finality v1
 

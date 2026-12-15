@@ -33,6 +33,9 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'build.rs') }}
 
+      - name: RandomX is the upstream commit that the specification names
+        run: bash scripts/check-randomx.sh
+
       - name: Build
         run: cargo build --release
 
