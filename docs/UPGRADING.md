@@ -47,6 +47,10 @@ copy them yourself:
 **Do not copy `vote-log-marker.json`.** The node tells by it whether the vote log is the one it wrote last. If you copied the whole directory or a disk
 image, delete the marker in the copy before a node starts on it.
 
+`verified-chain.json` is not in the backup either. It says which part of the chain file this node has verified, so that a start need not compute
+the proof of work of every block again. Without it, or beside another chain file, the node verifies the whole file once, about 30 to 60 minutes per
+100,000 blocks, and writes a new one. That is what happens after a restore. Deleting it is always safe.
+
 The keystore (`cuzdan.json`) is not in the node's directory and not in the backup. Its 24 words are its backup.
 
 ### Restoring a node
@@ -135,6 +139,7 @@ What the node does (tests: `tests/chain_file.rs`, `votelog_rules.rs`, `rules_sou
 | Chain file, last line cut off (power loss) | Cuts it off with a warning, keeps it as `zincir.jsonl.torn-<offset>`, fetches the block again | Nothing |
 | Chain file, damage anywhere else (a broken line, a byte that is not UTF-8) | Refuses to start: `CHAIN FILE DAMAGED`, with byte and line | `jjnet repair-chain --data <dir>` keeps the part before the damage and puts the damaged file aside as `zincir.jsonl.damaged`. Start with a peer: it has the missing blocks. Without any peer, restore a backup if that reaches higher |
 | Chain file, damage that still looks like a line (a changed digit, a missing line) | Starts at the block before it and warns once: `WARNING: CHAIN FILE`, with the first line, the reason and the number of blocks not used. Fetches them from peers; then later starts say nothing | Start with a peer. Without any peer those blocks are lost: restore a backup if that reaches higher. The same warning comes with other rules than before, or a wrong clock |
+| `verified-chain.json` missing, or the chain file was edited, repaired, restored or swapped | Verifies every block in full, the log says why. `--recheck` makes it do so at any time | Nothing; a long chain takes a while |
 | The disk is full, or a file cannot be written | Goes on. Takes a half-written line back, so the file stays whole; if it cannot, it writes nothing behind it. One `WARNING: CANNOT WRITE` in the log, and `/status` `diskWarnings` while it lasts. **Blocks wait in memory** and are written in order once the disk works again, so the chain file is complete without a peer | Make room **before you stop the node**: blocks that still wait are lost with a stop, and come back from peers only. Sites, mailboxes, mail and messages that arrived meanwhile are missing from the file; after a restart they come back only from peers that have them |
 | `hizmet.jsonl` or `zarflar.jsonl`, last line cut off | Cuts it off with a warning, keeps it as `<file>.torn-<offset>` | Nothing |
 | `hizmet.jsonl` or `zarflar.jsonl`, damage anywhere else | The records are independent: skips the damaged lines, one warning with their number, uses the rest. The damaged file is kept as `<file>.damaged` | Nothing; peers have the site, mail or message again in most cases |

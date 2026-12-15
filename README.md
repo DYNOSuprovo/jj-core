@@ -8,6 +8,7 @@ consensus rules, the node, the wallet and the end-to-end tests.
 
 - **Experimental.** There is no public network. A private chain run by the author exists and its history is intended to
   continue as the main network, which is why the data formats are frozen. It has only ever run on private machines.
+- A public test network is being prepared: [`docs/TESTNET.md`](docs/TESTNET.md). It does not run yet.
 - The code runs on Windows and Linux.
 - Some field names are Turkish, because the project started in Turkish and existing data
   is signed over those names. Each one is listed with its meaning in [`src/wire.rs`](src/wire.rs) and
@@ -122,6 +123,14 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
     before using bonds (PROTOCOL.md, "Bonded membership", has the numbers).
   - `--finality-vote-now` skips the quarantine. Dangerous with a bond: use it once, only if you know that no vote was forgotten
     or accept the loss, and never leave it in a start script.
+- Probers (`jjnet prober`) test every 900 s by default. **On a network without finality v2 start them with `--interval 300`**:
+
+  | | 300 s | 900 s |
+  |---|---|---|
+  | A new node is scored as a member after | 10 minutes | 30 minutes |
+  | A dead node loses its membership and its part of the rewards after | 25 minutes | 75 minutes |
+
+  Before finality v2 a dead member of a small set holds up finality for that time. [`docs/PROBERS.md`](docs/PROBERS.md), "Interval", has the reasons.
 - Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
   `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
   `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
@@ -145,7 +154,8 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   that chain from a peer that has it, also when it is older than W, and keeps the decision.
 - **Chain file.** A last line that was cut off by a crash is removed at the next start, with a warning, and kept beside the file as
   `zincir.jsonl.torn-<offset>`. Damage anywhere else stops the start, naming the place; `jjnet repair-chain --data <dir>` keeps the part before it and puts the
-  damaged file aside. Blocks in the file that the chain does not take, above the height it reaches, get one warning with the first line and the reason. A disk that cannot be
+  damaged file aside. The proof of work of blocks that this node verified before is not computed again at a start (`verified-chain.json`; `--recheck` computes
+  all of it). Blocks in the file that the chain does not take, above the height it reaches, get one warning with the first line and the reason. A disk that cannot be
   written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`; blocks wait in memory and are written when it works again. A data directory with a chain but without `rules.json` does not start
   either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.

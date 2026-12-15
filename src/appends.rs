@@ -24,6 +24,14 @@ impl Target for InFile {
     fn cut(&mut self, len: u64) -> io::Result<()> { if self.len()? == len { return Ok(()); } OpenOptions::new().write(true).open(&self.0)?.set_len(len) }
 }
 
+/// a target that also keeps what was really appended, in order (the node's statement about its chain file, verified.rs)
+pub struct Noted<T> { pub to: T, pub stored: Vec<Vec<u8>> }
+impl<T: Target> Target for Noted<T> {
+    fn len(&self) -> io::Result<u64> { self.to.len() }
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> { self.to.append(bytes)?; self.stored.push(bytes.to_vec()); Ok(()) }
+    fn cut(&mut self, len: u64) -> io::Result<()> { self.to.cut(len) }
+}
+
 /// what a failed write means for what was to be written
 #[derive(Clone, Copy, PartialEq)]
 enum Kind { /// the line is missing from the file

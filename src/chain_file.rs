@@ -2,6 +2,7 @@
 //! CONFLICTING FINALITY halt, and through `replace` and `create` every small file whose loss would matter (docs/UPGRADING.md lists them).
 //! A new version is written beside the old one, fsynced, and renamed over it, so the name always leads to one complete version.
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -13,15 +14,24 @@ fn sync_dir(path: &Path) -> io::Result<()> { File::open(path.parent().filter(|p|
 #[cfg(not(unix))]
 fn sync_dir(_: &Path) -> io::Result<()> { Ok(()) }
 
+/// The content of a file that only grows: its running hash, length and number of lines
+#[derive(Clone, Default)]
+pub struct Content { sha: Sha256, pub bytes: u64, pub lines: usize }
+impl Content {
+    /// whole lines, with their line ends
+    pub fn add(&mut self, text: impl AsRef<[u8]>) { let t = text.as_ref(); self.sha.update(t); self.bytes += t.len() as u64; self.lines += t.iter().filter(|c| **c == b'\n').count(); }
+    pub fn hash(&self) -> String { hex::encode(self.sha.clone().finalize()) }
+}
+
 /// The next version of a file, not in force until `commit`. Dropped without it: removed.
-pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf }
+pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf, /** what `line` and `bytes` wrote so far */ pub content: Content }
 impl NewFile {
     pub fn create(path: &Path) -> io::Result<NewFile> {
         let next = beside(path);
-        Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next })
+        Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next, content: Content::default() })
     }
-    pub fn line(&mut self, v: &Value) -> io::Result<()> { writeln!(self.out.as_mut().expect("not committed"), "{}", v) }
-    pub fn bytes(&mut self, b: &[u8]) -> io::Result<()> { self.out.as_mut().expect("not committed").write_all(b) }
+    pub fn line(&mut self, v: &Value) -> io::Result<()> { self.bytes(format!("{}\n", v).as_bytes()) }
+    pub fn bytes(&mut self, b: &[u8]) -> io::Result<()> { self.out.as_mut().expect("not committed").write_all(b)?; self.content.add(b); Ok(()) }
     /// everything on disk; the old version is still the one in force
     pub fn finish(&mut self) -> io::Result<()> { let o = self.out.as_mut().expect("not committed"); o.flush()?; o.get_ref().sync_all() }
     /// puts the new version in force in one step
@@ -99,23 +109,28 @@ fn free_name(path: &Path, what: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     (1..).map(|i| path.with_file_name(if i == 1 { format!("{}.{}", name, what) } else { format!("{}.{}-{}", name, what, i) })).find(|p| !p.exists()).unwrap()
 }
+/// What `set_aside` did: where the blocks are, which lines of the chain file they were (from 0), and the content of that file before and after
+pub struct Moved { pub file: PathBuf, pub lines: Vec<usize>, pub before: Content, pub after: Content }
 /// Moves the blocks in `out` (hashes) from the chain file into a file beside it, `<chain file>.<what>`, in the order they had. The new file is whole on
 /// disk before the chain file is replaced in one step, so a crash in between leaves them in both and loses none. None: the file has none of them.
-pub fn set_aside(path: &Path, out: &HashSet<String>, what: &str) -> io::Result<Option<(PathBuf, usize)>> {
+/// A half line at the end (a write that failed and could not be taken back, appends.rs) goes into neither: its block still waits to be written.
+pub fn set_aside(path: &Path, out: &HashSet<String>, what: &str) -> io::Result<Option<Moved>> {
     if !path.exists() { return Ok(None); }
     let aside = free_name(path, what);
-    let (mut keep, mut left, mut n, mut line) = (NewFile::create(path)?, NewFile::create(&aside)?, 0, Vec::new());
+    let (mut keep, mut left, mut lines, mut before, mut line) = (NewFile::create(path)?, NewFile::create(&aside)?, Vec::new(), Content::default(), Vec::new());
     let mut f = BufReader::new(File::open(path)?);
     while { line.clear(); f.read_until(b'\n', &mut line)? > 0 } {
-        if !line.ends_with(b"\n") { line.push(b'\n'); }
-        let goes = serde_json::from_slice::<Value>(&line).ok().and_then(|b| b["hash"].as_str().map(|h| out.contains(h))).unwrap_or(false);
-        if goes { left.bytes(&line)?; n += 1; } else { keep.bytes(&line)?; }
+        let (n, block) = (before.lines, serde_json::from_slice::<Value>(&line).ok());
+        before.add(&line);
+        if !line.ends_with(b"\n") { if block.is_none() { break; } line.push(b'\n'); }
+        if block.map_or(false, |b| b["hash"].as_str().map_or(false, |h| out.contains(h))) { left.bytes(&line)?; lines.push(n); } else { keep.bytes(&line)?; }
     }
     drop(f);                                                                  // closed before the rename (Windows)
-    if n == 0 { return Ok(None); }
+    if lines.is_empty() { return Ok(None); }
+    let after = keep.content.clone();
     left.commit()?;
     keep.commit()?;
-    Ok(Some((aside, n)))
+    Ok(Some(Moved { file: aside, lines, before, after }))
 }
 /// Before the chain file is read: removes a new version that never came into force, then looks at every line. Damage in the LAST line is what a crash
 /// leaves: it is cut off and its bytes are kept. Damage anywhere else is an error, and nothing is changed.

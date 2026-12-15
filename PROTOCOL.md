@@ -243,6 +243,7 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
 | `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
+| `verified-chain.json` | which first part of the chain file this node has verified (`{ bytes, sha256, refused, mac }`, keyed with its identity); never in a backup |
 | `hizmet.jsonl.torn-<offset>` | a half-written last record cut off after a crash; the same for zarflar.jsonl |
 | `hizmet.jsonl.damaged` | a record file with damaged lines, put aside when its whole lines were taken over; the same for zarflar.jsonl |
 | `finality-halt.json` | a CONFLICTING FINALITY halt, and the operator's decision about it |
@@ -804,6 +805,7 @@ is S counts from H.
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|
 | `finalityEpochBlocks` | 720 | blocks | 2 to 1000000 | `finalityV2Height` | E: about 12 hours; member sets change per epoch; also the RECOVERY threshold and the depth limit without finality. |
+| `finalityCheckpointEvery` | 1 | blocks | 1 only | `finalityV2Height` | C: votes target every C-th height from H on, and finality needs a link to the next such height. Only 1 (every block) is accepted: other values are not validated. |
 | `finalityInactivityBlocks` | 1440 | blocks | 2 to 1000000 | `finalityV2Height` | L = 2E: a member silent for two epochs leaves at the next snapshot. |
 | `finalitySpanEpochs` | 3 | epochs | 1 to 1000 (at least 2 with the key) | `finalityV2Height` | K: a normal link spans up to two epochs; after a permanent loss finality returns within about K epochs. |
 | `finalityChangeBps` | 2500 | basis points of the set size | 0 to 10000 | `finalityV2Height` | delta = max(min, n/4): at most delta members join AND at most delta leave per epoch (up to 2 delta changes). |

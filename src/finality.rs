@@ -262,6 +262,9 @@ pub struct Rules {
     pub first: i64,
     /// E: `finalityEpochBlocks`
     pub epoch_blocks: i64,
+    /// C: votes target only the heights H + k * C (checkpoints), and finality needs a link from one checkpoint to the next. 1: every block.
+    /// E must be a multiple of C. `finalityCheckpointEvery`; `check_params` accepts only 1, because larger values are not validated.
+    pub every: i64,
     /// L: `finalityInactivityBlocks`
     pub inactivity_blocks: i64,
     /// `finalityMinMembers`: a smaller set counts as empty
@@ -281,6 +284,7 @@ impl Rules {
         Rules {
             first: config.finality_v2_height.unwrap_or(0),
             epoch_blocks: config.param("finalityEpochBlocks", height),
+            every: config.param("finalityCheckpointEvery", height),
             inactivity_blocks: config.param("finalityInactivityBlocks", height),
             min_members: config.param("finalityMinMembers", height) as usize,
             change_bps: config.param("finalityChangeBps", height),
@@ -290,6 +294,8 @@ impl Rules {
             checks: Checks::ALL,
         }
     }
+    /// the height a vote on a tip at `tip` targets: the highest checkpoint height at or below it; None below H
+    pub fn vote_height(&self, tip: i64) -> Option<i64> { (tip >= self.first).then(|| tip - (tip - self.first) % self.every) }
     /// the epoch of a height: epoch 0 is [H, H + E), and everything below H counts as epoch 0 (only the start checkpoint is asked for)
     pub fn epoch(&self, height: i64) -> i64 { (height - self.first).max(0) / self.epoch_blocks }
     /// the snapshot height of an epoch: the start checkpoint for epochs 0 and 1, H + (e - 1) * E from epoch 2 on
@@ -676,6 +682,7 @@ impl BranchState {
         if v.link.root != self.root { return Err("oy-root"); }
         let (s, t) = (&v.link.source, &v.link.target);
         if t.height < rules.first || t.height > parent.height || tree.ancestor_at(&parent.hash, t.height) != Some(t.hash.as_str()) { return Err("oy-target"); }
+        if rules.vote_height(t.height) != Some(t.height) { return Err("oy-checkpoint"); }
         if !rules.checks.finality_sets && t.height <= self.highest_final().height { return Err("oy-final"); }
         if s.height < self.start.height || tree.ancestor_at(&t.hash, s.height) != Some(s.hash.as_str()) { return Err("oy-source"); }
         if self.voted.contains(&(v.voter.clone(), t.height)) { return Err("oy-repeat"); }
@@ -876,7 +883,7 @@ impl BranchState {
                 let voters = match self.tally.get(link) { Some(v) => v, None => continue };
                 if self.counted.contains(link) || !self.at(&self.justified, &link.source) { continue; }
                 let (s, t) = (&link.source, &link.target);
-                let finalizes = rules.checks.two_stage && t.height == s.height + 1 && !self.at(&self.finals, s);
+                let finalizes = rules.checks.two_stage && t.height == s.height + rules.every && !self.at(&self.finals, s);
                 if self.at(&self.justified, t) && !finalizes && rules.checks.two_stage { continue; }      // nothing left to gain
                 if rules.checks.source_bound && s.height < self.f1(t.height).height { continue; }
                 let (list, escape) = self.link_sets(tree, link, sets, rules);
@@ -902,7 +909,7 @@ impl BranchState {
             }
             for (link, _) in &passed {
                 let (s, t) = (&link.source, &link.target);
-                let new_final = if rules.checks.two_stage { (t.height == s.height + 1).then(|| s.clone()) } else { Some(t.clone()) };
+                let new_final = if rules.checks.two_stage { (t.height == s.height + rules.every).then(|| s.clone()) } else { Some(t.clone()) };
                 if let Some(f) = new_final {
                     if !self.at(&self.finals, &f) {
                         let m = self.mark_for(&f, h, rules);

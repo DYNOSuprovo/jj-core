@@ -72,7 +72,7 @@ impl Node {
     }
     /// with a catalogue of one network, join-1
     fn known(d: &Dir, port: u16, data: &Path, key: &Key, seeds: &[&str], checkpoint: Option<&str>, options: &[(&str, &str)]) -> Node {
-        let catalogue = json!({ "networks": [{ "name": "join-1", "label": "Test", "state": "open", "rulesHash": jj_core::rules::hash(&rules()), "seeds": seeds, "checkpoint": checkpoint }] });
+        let catalogue = json!({ "networks": [{ "name": "join-1", "label": "Test", "state": "open", "rulesHash": jj_core::rules::hash(&serde_json::from_str(&std::fs::read_to_string(data.join("rules.json")).unwrap_or(rules().to_string())).unwrap()), "seeds": seeds, "checkpoint": checkpoint }] });
         let mut o = json!({ "port": port.to_string(), "data": data.to_string_lossy(), "difficulty": "8", "discovery-interval": "1", "rate": "200" });
         for (k, v) in options { o[*k] = json!(v); }
         let mut c = Command::new(std::env::current_exe().unwrap());
@@ -148,12 +148,26 @@ fn a_new_node_follows_only_the_chain_with_the_signed_block() {
 }
 /// A node that followed X's chain before there was a checkpoint: it gets A's chain, leaves X's, and says so
 #[test]
-fn a_node_on_another_branch_leaves_it_loudly_when_the_checkpoint_comes() {
-    let d = Dir::new("leaves");
+fn a_node_on_another_branch_leaves_it_loudly_when_the_checkpoint_comes() { leaves("leaves", rules()); }
+/// The same with RandomX: the statement about the verified part of the chain file (src/verified.rs) follows when the branch leaves the file
+#[test]
+fn with_randomx_the_verified_part_follows_when_a_branch_is_left() {
+    let mut r = rules();
+    r["randomxHeight"] = json!(1); r["randomxInitialWork"] = json!(16);
+    let xdir_files = leaves("leaves-rx", r);
+    let (chain, statement, log) = (xdir_files.0, xdir_files.1.unwrap(), xdir_files.2);
+    let part = &chain[..statement["bytes"].as_u64().unwrap() as usize];
+    assert_eq!(statement["sha256"], json!(jj_core::chain::sha(part)), "it speaks of the file without the branch");
+    let (all, known) = (chain.lines().count(), part.lines().count());
+    assert!(known > 0 && log.contains(&format!("the first {known} lines were verified by this node before")) && log.contains(&format!("{all} lines read, the proof of work of {} blocks computed", all - known)), "{all} {known} {log}");
+}
+/// returns the chain file and the statement as the first run left them, and the log of the next one
+fn leaves(name: &str, rules: Value) -> (String, Option<Value>, String) {
+    let d = Dir::new(name);
     let miner = |port: u16, rate: &str| {
         let dir = d.0.join(port.to_string());
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+        std::fs::write(dir.join("rules.json"), rules.to_string()).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
         c.args(["node", "--discovery", "0", "--difficulty", "8", "--rate", rate, "--port", &port.to_string(), "--data"]).arg(&dir);
         Node::start(c, port, &d)
@@ -169,7 +183,7 @@ fn a_node_on_another_branch_leaves_it_loudly_when_the_checkpoint_comes() {
     until("A has more blocks", 120, || a.height() >= n + 4);
     let block = a.chain()[n as usize + 2].clone();
     let k = Key::throwaway();
-    let file = k.file(&checkpoint("join-1", &rules(), n + 3, id(&block), "2026-12-01"));
+    let file = k.file(&checkpoint("join-1", &rules, n + 3, id(&block), "2026-12-01"));
     let port = free_port();
     let node = Node::known(&d, port, &xdir, &k, &[&a.url()], Some(&file), &[("mine", "0")]);
     until("the checkpoint is reached", 60, || node.reached());
@@ -181,11 +195,14 @@ fn a_node_on_another_branch_leaves_it_loudly_when_the_checkpoint_comes() {
     assert_eq!(std::fs::read_to_string(xdir.join(&name)).unwrap().lines().map(String::from).collect::<Vec<_>>(), foreign, "nothing is deleted");
     let kept = std::fs::read_to_string(xdir.join("zincir.jsonl")).unwrap();
     assert!(foreign.iter().all(|l| !kept.contains(l.as_str())));
+    let statement = std::fs::read(xdir.join(jj_core::verified::FILE)).ok().map(|s| serde_json::from_slice(&s).unwrap());
     // started again: the chain file loads without a warning, and the branch is still named
     let node = Node::known(&d, port, &xdir, &k, &[&a.url()], Some(&file), &[("mine", "0")]);
     until("started again", 30, || node.reached());
     assert!(!node.log().contains("WARNING: CHAIN FILE") && !node.log().contains("BRANCH LEFT") && node.log().contains("gave up a branch at block"), "{}", node.log());
     assert_eq!(node.get("/status").unwrap()["entryCheckpoint"]["left"], st);
+    let log = node.log();
+    (kept, statement, log)
 }
 /// The explicit option: the node starts from the first block, and later starts remember it
 #[test]

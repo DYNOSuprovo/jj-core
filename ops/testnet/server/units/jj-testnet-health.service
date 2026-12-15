@@ -1,0 +1,23 @@
+# Every 5 minutes, as the node's user. Result: journalctl --namespace=jj-testnet -u jj-testnet-health. It tells nobody outside this machine
+[Unit]
+Description=JJ test network health check
+After=jj-testnet.service
+Requisite=jj-testnet.service
+# exit code 2, three tries 20 s apart without any answer: the node hangs and is restarted. An alarm (1) restarts nothing
+OnFailure=jj-testnet-unstick.service
+
+[Service]
+Type=oneshot
+User=jj-testnet
+Group=jj-testnet
+ExecStart=/usr/bin/python3 /opt/jj-testnet/bin/watch.py --tries 3 --data /var/lib/jj-testnet/node http://127.0.0.1:7801
+SuccessExitStatus=1
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=256M
+LogNamespace=jj-testnet

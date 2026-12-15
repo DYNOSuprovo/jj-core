@@ -434,7 +434,8 @@ fn the_blocks_of_a_branch_that_was_left_go_into_a_file_beside_the_chain_file() {
     assert!(aside.left(1e12).is_none(), "a lighter side branch was never followed: nothing to say");
     // out of the chain file, whole, in order, none lost
     let out = left.blocks.iter().cloned().collect();
-    let (to, n) = set_aside(&file, &out, "left-4").unwrap().unwrap();
+    let moved = set_aside(&file, &out, "left-4").unwrap().unwrap();
+    let (to, n) = (moved.file, moved.lines.len());
     assert_eq!((to.file_name().unwrap().to_str().unwrap(), n), ("zincir.jsonl.left-4", 4));
     assert_eq!(std::fs::read_to_string(&to).unwrap(), lines(&[&w]));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), lines(&[&common, &r]));
@@ -446,7 +447,7 @@ fn the_blocks_of_a_branch_that_was_left_go_into_a_file_beside_the_chain_file() {
     // nothing to move: nothing changes; a second branch does not overwrite the first file
     assert!(set_aside(&file, &out, "left-4").unwrap().is_none() && std::fs::read_dir(&d.0).unwrap().count() == 2);
     std::fs::write(&file, lines(&[&common, &w, &r])).unwrap();
-    assert_eq!(set_aside(&file, &out, "left-4").unwrap().unwrap().0.file_name().unwrap().to_str().unwrap(), "zincir.jsonl.left-4-2");
+    assert_eq!(set_aside(&file, &out, "left-4").unwrap().unwrap().file.file_name().unwrap().to_str().unwrap(), "zincir.jsonl.left-4-2");
     assert!(set_aside(&d.0.join("none"), &out, "x").unwrap().is_none());
     assert!(jj_core::wire::DATA_FILES.iter().any(|f| f.0 == "zincir.jsonl.left-<height>"));
 }

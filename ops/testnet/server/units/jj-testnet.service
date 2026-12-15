@@ -1,0 +1,66 @@
+# Installed by setup.sh. Settings: /etc/jj-testnet/node.conf
+[Unit]
+Description=JJ test network node
+Documentation=https://github.com/jj-chain/jj-core/blob/main/docs/TESTNET.md
+After=network-online.target time-sync.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=jj-testnet
+Group=jj-testnet
+EnvironmentFile=/etc/jj-testnet/node.conf
+# Only --public-port is reachable from outside. The main port 7801 and the site gateway 7811 listen on 127.0.0.1.
+# There is no --faucet here, and none may be added: see docs/TESTNET.md, "Faucet"
+ExecStart=/opt/jj-testnet/current/jjnet node --port 7801 --data /var/lib/jj-testnet/node --name ${NODE_NAME} \
+  --network ${NETWORK} --rules-hash ${RULES_HASH} \
+  --public-port ${PUBLIC_PORT} --address http://${PUBLIC_HOST}:${PUBLIC_PORT} --peers ${PEERS} --seeds ${SEEDS} \
+  --mining-thread ${MINING_THREADS} --rate ${MINING_RATE}
+Restart=always
+RestartSec=10
+# 3: the node refuses its rules or settings. Starting again would not help
+RestartPreventExitStatus=3
+Nice=5
+
+# Memory: docs/TESTNET.md, "What a server needs". Above the limit the kernel ends the node and systemd starts it again
+MemoryHigh=2800M
+MemoryMax=3G
+TasksMax=512
+LimitNOFILE=8192
+LimitCORE=0
+
+# The identity, the transport key and the vote log are plain files: nobody else may read what the node writes
+UMask=0077
+StateDirectory=jj-testnet
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+# NOT set, on purpose: MemoryDenyWriteExecute. RandomX compiles its programs at run time and needs memory that is first written, then run
+
+# Log: a journal of its own with its own size limit (journald@jj-testnet.conf). Read it with: journalctl --namespace=jj-testnet -u jj-testnet
+LogNamespace=jj-testnet
+
+[Install]
+WantedBy=multi-user.target

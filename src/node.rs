@@ -12,6 +12,7 @@
 //!        [--finality-v2-height 1] (a NEW chain only: finality v2 from its first block; an existing chain gets finalityV2Height and
 //!        finalityV2Start through its rules file, see README)
 //!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
+//!        [--recheck] (computes the proof of work of every stored block again at start, also of those this node verified before; verified.rs)
 //!        [--mail-envelope-max bytes] [--message-envelope-max bytes] (largest encrypted mail / message body taken; node settings)
 //!        [--rules-hash <sha256>] (joining: take exactly the rules file with this hash from a peer, rules.rs; else rules.json must
 //!        be in the data directory; --block-time makes the rules of a NEW chain from the options)
@@ -524,6 +525,8 @@ struct Node {
     start_warned: Option<String>,
     /// a CONFLICTING FINALITY halt as stored on disk (chain_file.rs), while it is not decided
     stored_halt: Option<crate::chain_file::Halt>,
+    /// what this node has verified of its chain file (verified.rs); None without a data directory or without RandomX
+    verified: Option<crate::verified::Verified>,
     /// peers whose chain the ordinary sync could not load, and when that was last seen
     sync_floor: HashMap<String, Instant>,
     /// rules.json was looked for beside the first block this run wrote
@@ -638,8 +641,11 @@ impl Node {
         }
         let Some(f) = self.file_("zincir.jsonl") else { return };
         let blocks = &self.z.blocks;
-        let said = self.unsaved.flush(&mut self.appends.borrow_mut(), "zincir.jsonl", &mut crate::appends::InFile(f), &|h| blocks.get(h).map(|b| b.value.to_string()), BLOCKS_AT_ONCE);
+        let mut file = crate::appends::Noted { to: crate::appends::InFile(f), stored: Vec::new() };
+        let said = self.unsaved.flush(&mut self.appends.borrow_mut(), "zincir.jsonl", &mut file, &|h| blocks.get(h).map(|b| b.value.to_string()), BLOCKS_AT_ONCE);
         if let Some(m) = said { self.write_(&m); }
+        // the statement about the verified part covers what is on the disk now, in the order of the file, not what still waits
+        if let Some(m) = self.verified.as_mut().and_then(|v| v.stored(&file.stored)) { self.write_(&m); }
     }
     /// A branch was given up for the entry checkpoint: said loudly, its blocks moved from the chain file into one beside it, and noted in join.json,
     /// so that /status still says it after a restart
@@ -649,10 +655,11 @@ impl Node {
         let mut name = None;
         if let Some(f) = self.file_("zincir.jsonl") {
             match crate::chain_file::set_aside(&f, &left.blocks.iter().cloned().collect(), &format!("left-{}", left.after + 1)) {
-                Ok(Some((to, n))) => {
+                Ok(Some(moved)) => {
                     self.appends.borrow_mut().replaced("zincir.jsonl");
-                    self.write_(&format!("BRANCH LEFT: its {} blocks are out of the chain file and kept in {}", n, to.display()));
-                    name = to.file_name().map(|n| n.to_string_lossy().to_string());
+                    self.write_(&format!("BRANCH LEFT: its {} blocks are out of the chain file and kept in {}", moved.lines.len(), moved.file.display()));
+                    if let Some(m) = self.verified.as_mut().and_then(|v| v.moved(&moved)) { self.write_(&m); }
+                    name = moved.file.file_name().map(|n| n.to_string_lossy().to_string());
                 }
                 Ok(None) => {}
                 Err(e) => self.write_(&format!("WARNING: the blocks of the branch could not be moved out of the chain file: {}. They stay in it and are passed over at every start", e)),
@@ -1993,6 +2000,12 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     false
 }
 
+/// `Verified` for the chain file with this content; says in the log how much of it was verified before
+fn verified_part(d: &Node, text: &str, recheck: bool) -> Option<crate::verified::Verified> {
+    let (v, said) = crate::verified::Verified::open(&d.file_("zincir.jsonl")?, &d.identity, &d.z.root, &d.z.config, text, recheck)?;
+    if !text.is_empty() { d.write_(&said); }
+    Some(v)
+}
 /// Runs the node; does not return (runs until the process exits).
 pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shipped()) }
 /// `run` with a given catalogue and keys. The program itself only ever passes `Trust::shipped()`.
@@ -2182,7 +2195,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let block_time_ms = rules.get("blockTime").and_then(|v| v.as_f64()).unwrap_or(crate::chain::BLOCK_TIME);
     let stall_warn_ms = if o.contains_key("stall-warn") { number("stall-warn", 0).max(1).saturating_mul(1000) } else { ((30.0 * block_time_ms) as i64).max(600_000) };
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data,
-        peer_set: peer_set.clone(), tip_seen: (String::new(), Instant::now()), stall_warn_ms, peer_warnings: Vec::new(), rule_notes: Arc::new(Mutex::new(crate::rules::Notes::default())), final_claims: crate::final_claims::Claims::new(((5.0 * block_time_ms) as i64).max(10_000)), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(), finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
+        peer_set: peer_set.clone(), tip_seen: (String::new(), Instant::now()), stall_warn_ms, peer_warnings: Vec::new(), rule_notes: Arc::new(Mutex::new(crate::rules::Notes::default())), final_claims: crate::final_claims::Claims::new(((5.0 * block_time_ms) as i64).max(10_000)), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, verified: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(), finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
@@ -2257,8 +2270,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {
         let now_ = d.now_();
         let (mut refused, mut aside) = (crate::chain_file::Refused::default(), crate::pin::Aside::default());
+        // blocks this node verified before (verified.rs) go in without computing their RandomX value again
+        let mut verified = verified_part(&d, &text, o.get("recheck").map(|k| k != "0").unwrap_or(false));
         for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {
-            if let Err(why) = d.z.add_block(&b, now_) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_.get(p).copied()), d.height()); aside.note(&b, why, b["onceki"].as_str().and_then(|p| d.z.work.get(p).copied()), d.z.own_work(&b)); }
+            let taken = match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) };
+            if let Err(why) = taken { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_.get(p).copied()), d.height()); aside.note(&b, why, b["onceki"].as_str().and_then(|p| d.z.work.get(p).copied()), d.z.own_work(&b)); }
             d.file_high = d.file_high.max(b["yukseklik"].as_i64().unwrap_or(0));
             if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
                 finality_loaded = true;
@@ -2266,9 +2282,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             } } }
         } }
         if let Some(m) = refused.warning(d.height()) { d.write_(&m); }
+        if verified.is_some() && !text.is_empty() { d.write_(&format!("chain file: {} lines read, the proof of work of {} blocks computed, {} ms", text.lines().count(), d.z.rx_checks.get(), t0.elapsed().as_millis())); }
+        d.verified = verified;
         // the file also holds the branch this node followed until now (the checkpoint is new, and its block came as a side branch)
         if !d.z.awaits_pin() { if let Some(l) = aside.left(d.z.work[&d.z.tip]) { d.branch_left(l); } }
-    }
+        if let Some(m) = d.verified.as_mut().and_then(|v| v.write()) { d.write_(&m); }          // after the branch is out of the file, before any refusal below
+    } else { d.verified = verified_part(&d, "", false); }
     if let Some(p) = late_pin {
         if d.height() >= p.height { refuse(format!("{} {}", d.name, crate::join::conflict(&p, d.height()))); }
         d.z.pin = Some(p.following(&d.z.tip));
@@ -2695,7 +2714,7 @@ mod tests {
     fn test_node(main_: mpsc::Sender<Event>) -> Node {
         let rules = json!({});
         Node { z: Chain::new_(Config::from_rules(&rules, 1)), name: "t".into(), self_addr: "http://127.0.0.1:1".into(), port: 1, peers: Default::default(), candidates: Default::default(), rules, difficulty: 1, data: None,
-            peer_set: Arc::new(Mutex::new(PeerSet::new(PeerSettings::default()))), tip_seen: (String::new(), Instant::now()), stall_warn_ms: 600_000, peer_warnings: Vec::new(), rule_notes: Default::default(), final_claims: crate::final_claims::Claims::new(120_000), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(),
+            peer_set: Arc::new(Mutex::new(PeerSet::new(PeerSettings::default()))), tip_seen: (String::new(), Instant::now()), stall_warn_ms: 600_000, peer_warnings: Vec::new(), rule_notes: Default::default(), final_claims: crate::final_claims::Claims::new(120_000), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, verified: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(),
             finality_on: true, finality_min: 3, identity: Identity::new_(), reward: "0".repeat(88), faucet: false, sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock: ClockGuard::new(0), clock_offset: 0, mined: 0,
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
