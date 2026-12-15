@@ -14,14 +14,15 @@ Before you start:
 - Others see your IP address, as in every network of this kind. Your node also stores sites, encrypted mail and messages of strangers and passes them on.
 - Text that you publish is public for good, also after a reset: others may have copies.
 
-You need 64-bit Linux (Ubuntu 24.04, Debian 13 or newer) or Windows on an Intel or AMD processor, 4 GB of memory, of which the node uses 0.6 to 3 GB, and 10 GB of disk.
+You need 64-bit Linux (Ubuntu 24.04, Debian 13 or newer) or Windows on an Intel or AMD processor, 4 GB of memory, of which the node uses 0.6 to 1 GB, and 10 GB of disk.
 
 ## Start a node
 
 1. Get the program: a signed release, checked as in [`RELEASING.md`](RELEASING.md), "Checking a download"; or build it from source (README.md, "Build").
 2. Take the **network name**, the **rules hash**, the **address of a node** with its identity, and the **program version** from the announcement. Compare the
    rules hash in both places where it is published.
-3. Start it in a new directory:
+3. The easy way: `jjnet setup` opens a page that asks for the rules hash and the address of a node, and starts the node
+   ([`JOINING.md`](JOINING.md)). Or start it yourself in a new directory:
    ```
    jjnet node --port 7801 --data ./jj-testnet --network <name> --rules-hash <hash> --peers <identity>@http://<host>:<port> --mining-thread 0
    ```
@@ -30,7 +31,6 @@ You need 64-bit Linux (Ubuntu 24.04, Debian 13 or newer) or Windows on an Intel 
 4. `http://127.0.0.1:7801/status` shows `yukseklik` (your height) and `rulesHash`. The height should grow by about one a minute once it has caught up.
 
 Next time the same command in the same directory is enough. A start reads the whole chain, which takes some seconds to minutes. Do not edit or copy the files in between: then the node checks the whole chain in full again, which can take an hour.
-A simpler way to join (`jjnet setup`) is planned.
 
 ## Wallet
 
