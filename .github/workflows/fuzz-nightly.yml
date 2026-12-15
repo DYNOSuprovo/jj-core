@@ -105,9 +105,10 @@ jobs:
           crashes=$(find "fuzz/artifacts/$TARGET" -type f | wc -l)
           echo "**$TARGET**: $crashes crash inputs, corpus $corpus inputs" >> "$GITHUB_STEP_SUMMARY"
 
-      # also after a crash: the inputs found so far stay useful
+      # only after a clean run: caches of the default branch are readable by pull-request workflows, forks included, and a corpus from
+      # a failed run can hold inputs close to the crashing one. Crash inputs (fuzz/artifacts) are never cached.
       - name: Save the corpus
-        if: ${{ !cancelled() && hashFiles(format('fuzz/corpus/{0}/**', matrix.target)) != '' }}
+        if: ${{ success() && hashFiles(format('fuzz/corpus/{0}/**', matrix.target)) != '' }}
         uses: actions/cache/save@v4.2.0
         with:
           path: fuzz/corpus/${{ matrix.target }}
