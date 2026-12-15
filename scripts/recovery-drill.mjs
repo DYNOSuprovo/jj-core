@@ -2,30 +2,42 @@
 // Recovery drill (docs/UPGRADING.md). Node.js 21.7 or newer, no packages.
 //   node scripts/recovery-drill.mjs check <data directory> [--rules-hash <sha256>]
 //       reads a data directory (of a stopped node, or a backup) and says what a node would do with it. Writes nothing, starts
-//       nothing. The node itself skips damaged lines without a word, so run this after a crash and on every backup you rely on.
-//       Exit code 0: nothing found, 1: problems. It checks form and links, not the rules: for those use verify-chain.
+//       nothing. Run it after a crash and on every backup you rely on. NOTE: the node deals with it by itself, or you should know it.
+//       PROBLEM: you have to act. Exit code 0: no problem, 1: problems. It checks form and links, not the rules: for those use verify-chain.
 //   node scripts/recovery-drill.mjs run --program <jjnet>
 //       plays the cases on two throwaway local nodes (ports 7640, 7641 and 7650, 7651; temporary folder): a damaged chain file, a
-//       missing rules file, a restored backup. Exit code 1 if a case does not recover from a peer; known weak points print as GAP.
+//       missing rules file, a restored backup. Exit code 1 if a node does not behave as documented; known weak points print as GAP.
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const sha = (s) => createHash('sha256').update(s).digest('hex');
-// the supervisor's backup files, and the vote log, which it leaves out (docs/UPGRADING.md)
-const BACKUP = ['zincir.jsonl', 'rules.json', 'kilit.json', 'kimlik.json', 'hizmet.jsonl', 'oy-kaydi.jsonl', 'dosya'];
+// src/supervisor.rs BACKUP_FILES and the site files; vote-log-marker.json is never in a backup
+const BACKUP = ['zincir.jsonl', 'rules.json', 'kilit.json', 'kimlik.json', 'noise-key.json', 'peer-ids.json', 'hizmet.jsonl', 'zarflar.jsonl', 'finality-halt.json', 'oy-kaydi.jsonl', 'dosya'];
 const utf8 = (bytes) => { try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return null; } };
-const parse = (s) => { try { return JSON.parse(s); } catch { return undefined; } };
+const parse = (s) => { try { return s === null ? undefined : JSON.parse(s); } catch { return undefined; } };
+const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+// the lines of a file that are not empty: number, text (null: not UTF-8), byte offset, and whether the line end is there
+function lines(bytes) {
+  const l = [];
+  for (let at = 0, n = 1; at < bytes.length; n++) {
+    const end = bytes.indexOf(10, at), stop = end < 0 ? bytes.length : end, text = utf8(bytes.subarray(at, stop));
+    if (text === null || text.trim()) l.push({ n, text, offset: at, ended: end >= 0 });
+    at = stop + 1;
+  }
+  return l;
+}
 
-export function check(dir, wantedHash) {
-  const problems = [], info = [], path = (f) => join(dir, f);
+function check(dir, wantedHash) {
+  const problems = [], notes = [], info = [], path = (f) => join(dir, f), has = (f) => existsSync(path(f));
+  const some = (l) => l.slice(0, 5).join(', ') + (l.length > 5 ? ` and ${l.length - 5} more` : '');
   let root = null;
-  if (!existsSync(path('rules.json'))) problems.push('rules.json is missing: with --network or a reachable peer of a named network the node refuses to start; with neither it starts WITHOUT rules. Put the file back or use --rules-hash');
+  if (!has('rules.json')) problems.push(has('zincir.jsonl') ? 'rules.json is missing beside a chain: the node refuses to start. Put the file back, or use --rules-hash and a peer' : 'rules.json is missing: a node joins a named network only with this file or with --rules-hash');
   else {
-    const text = utf8(readFileSync(path('rules.json'))), rules = text === null ? undefined : parse(text);
-    if (!rules || typeof rules !== 'object' || Array.isArray(rules)) problems.push('rules.json is broken: the node refuses to start');
+    const rules = parse(utf8(readFileSync(path('rules.json'))));
+    if (!object(rules)) problems.push('rules.json is broken: the node refuses to start');
     else {
       const h = sha(JSON.stringify(rules));
       info.push(`rules hash ${h}`);
@@ -33,37 +45,41 @@ export function check(dir, wantedHash) {
       root = rules.network ? sha('JJ ag ' + rules.network) : '0';
     }
   }
-  if (!existsSync(path('zincir.jsonl'))) problems.push('zincir.jsonl is missing: the node downloads the chain from its peers; without peers it starts at height 0');
+  if (!has('zincir.jsonl')) problems.push('zincir.jsonl is missing: the node downloads the chain from its peers; without peers it starts at height 0');
   else {
-    const bytes = readFileSync(path('zincir.jsonl')), text = utf8(bytes);
-    if (text === null) problems.push('zincir.jsonl is not valid UTF-8: the node ignores the WHOLE file, at every start. Restore it from a backup or move it away');
-    const lines = (text ?? bytes.toString('latin1')).split('\n'), bad = [], orphan = [], known = new Set();
+    const all = lines(readFileSync(path('zincir.jsonl'))), known = new Set(), odd = [];
+    const bad = all.findIndex((l) => !object(parse(l.text)));
     let top = 0, last = 0;
-    const cut = lines.pop() !== '';
-    if (cut) { problems.push('zincir.jsonl does not end with a line break: the last line was cut off. The next block would be written onto it and be lost at the start after that. Remove the cut-off line before starting'); }
-    lines.forEach((l, i) => {
-      if (!l.trim()) return;
-      const b = parse(l);
-      if (!b || typeof b !== 'object' || typeof b.hash !== 'string' || typeof b.onceki !== 'string' || !Number.isInteger(b.yukseklik)) { bad.push(i + 1); return; }
-      if (b.yukseklik === 1 ? root !== null && b.onceki !== root : !known.has(b.onceki)) { orphan.push(i + 1); return; }
-      known.add(b.hash); top = Math.max(top, b.yukseklik); last = i + 1;
-    });
-    const some = (l) => l.slice(0, 5).join(', ') + (l.length > 5 ? ` and ${l.length - 5} more` : '');
-    if (bad.length) problems.push(`zincir.jsonl: not a block: line ${some(bad)}. The node skips such lines without a word`);
-    if (orphan.length) problems.push(`zincir.jsonl: no parent before it: line ${some(orphan)}. The node skips such blocks (harmless if the same heights follow again further down)`);
-    info.push(text === null ? 'a node reaches height 0 from this file' : `a node reaches height ${top} at most from this file (${lines.length} lines, the last usable one is ${last})`);
+    // as chain_file.rs at the start: damage in the last line is cut off, damage anywhere else stops the start
+    if (bad >= 0 && bad === all.length - 1) notes.push(`zincir.jsonl: the last line (byte ${all[bad].offset}) was cut off by a crash. The node removes it at the start, keeps it as zincir.jsonl.torn-${all[bad].offset}, and fetches the block again`);
+    else if (bad >= 0) problems.push(`zincir.jsonl is damaged at byte ${all[bad].offset} (line ${all[bad].n}${all[bad].text === null ? ', not UTF-8' : ''}): the node refuses to start. Run jjnet repair-chain --data <directory>, or restore a backup`);
+    for (const l of bad < 0 ? all : all.slice(0, bad)) {
+      const b = parse(l.text);
+      if (typeof b.hash !== 'string' || !Number.isInteger(b.yukseklik) || (b.yukseklik === 1 ? root !== null && b.onceki !== root : !known.has(b.onceki))) { odd.push(l.n); continue; }
+      known.add(b.hash); top = Math.max(top, b.yukseklik); last = l.n;
+    }
+    if (odd.length) problems.push(`zincir.jsonl: no parent before it: line ${some(odd)}. The node skips such blocks WITHOUT a word and fetches them from peers (harmless if the same heights follow again further down)`);
+    info.push(`a node reaches height ${top} at most from this file (${all.length} lines, the last usable one is ${last})`);
   }
-  if (!existsSync(path('kimlik.json'))) problems.push('kimlik.json is missing: the node starts with a NEW identity');
-  else if (typeof parse(utf8(readFileSync(path('kimlik.json'))) ?? '')?.gizli !== 'string') problems.push('kimlik.json is broken: the node does not start');
-  if (existsSync(path('oy-kaydi.jsonl'))) {
-    const text = utf8(readFileSync(path('oy-kaydi.jsonl')));
-    const bad = text === null ? 0 : text.split('\n').findIndex((l) => { const v = l.trim() ? parse(l)?.oy : undefined; return l.trim() && (typeof v !== 'string' || !/^kilit2\|[0-9a-f]+\|\d+\|[0-9a-f]{64}\|\d+\|[0-9a-f]{64}$/.test(v) || (root !== null && v.split('|')[1] !== root)); }) + 1;
-    if (text === null) problems.push('oy-kaydi.jsonl (vote log) is not valid UTF-8. Do NOT start a member node on it: a release without the vote quarantine treats it as empty and may sign conflicting votes');
-    else if (bad) problems.push(`oy-kaydi.jsonl (vote log) is broken, or of another network, at line ${bad}: the node does not vote`);
-    else if (text && !text.endsWith('\n')) problems.push('oy-kaydi.jsonl (vote log) does not end with a line break: the next vote would be written onto the last line');
-    info.push('vote log present');
-  } else info.push('no vote log: if this identity ever signed finality v2 votes, they are forgotten here');
-  return { problems, info };
+  if (!has('kimlik.json')) problems.push('kimlik.json is missing: the node starts with a NEW identity');
+  else if (typeof parse(utf8(readFileSync(path('kimlik.json'))))?.gizli !== 'string') problems.push('kimlik.json is broken: the node does not start');
+  if (!has('noise-key.json')) notes.push('noise-key.json is missing: the node makes a new transport key, and peers that know this identity refuse it for up to 30 days');
+  const marker = has('vote-log-marker.json');
+  if (has('oy-kaydi.jsonl')) {
+    const all = lines(readFileSync(path('oy-kaydi.jsonl'))), vote = (l) => parse(l.text)?.oy;
+    const good = (l) => /^kilit2\|[0-9a-f]+\|\d+\|[0-9a-f]{64}\|\d+\|[0-9a-f]{64}$/.test(vote(l) ?? '');
+    const bad = all.findIndex((l) => !good(l)), other = root === null ? -1 : all.findIndex((l) => good(l) && vote(l).split('|')[1] !== root);
+    if (bad >= 0 && bad === all.length - 1 && !all[bad].ended) notes.push('oy-kaydi.jsonl (vote log): the last line was cut off by a crash. The node removes it and keeps it beside the log; that vote was never sent');
+    else if (bad >= 0) problems.push(`oy-kaydi.jsonl (vote log) is damaged at line ${all[bad].n}, byte ${all[bad].offset}: the node does not vote`);
+    if (other >= 0) problems.push(`oy-kaydi.jsonl (vote log) is of another network (line ${all[other].n}): the node does not vote`);
+    info.push(`vote log with ${all.filter(good).length} votes`);
+    if (!marker) notes.push('a vote log without vote-log-marker.json: as it should be in a backup. A node started on it withholds its finality votes until that is safe (docs/UPGRADING.md)');
+  } else if (!marker) notes.push('no vote log and no vote-log-marker.json: with finality v2 in the rules, a node started on this directory withholds its finality votes until that is safe (docs/UPGRADING.md)');
+  if (marker) notes.push('vote-log-marker.json is here: right in the directory the node always used. If this is a copy or a restored disk image, delete it before the node starts');
+  if (has('finality-halt.json')) notes.push('finality-halt.json is here: the node stopped on conflicting finals, or an operator decided about it (README.md, "The limit W")');
+  const aside = readdirSync(dir).filter((f) => /^(zincir|oy-kaydi)\.jsonl\.(torn|damaged)/.test(f));
+  if (aside.length) info.push('kept from earlier repairs: ' + aside.join(', '));
+  return { problems, notes, info };
 }
 
 // ---------------------------------------------------------------- run: two throwaway nodes
@@ -83,11 +99,10 @@ async function run(program) {
   const stop = async (port) => { const p = procs.get(port); if (p && !p.ended) { p.kill(); await p.done; } procs.delete(port); };
   const height = async (port) => (await get(port, '/tip'))?.yukseklik ?? -1;
   // the node prints "ready ... height=N" after it has read the chain file and before any peer can add to it
-  const readyHeight = async (p) => { await until(() => p.ended || / height=(\d+)/.test(p.log), 60000); const m = p.log.match(/ ready .* height=(\d+)/); return m ? Number(m[1]) : null; };
+  const readyHeight = async (p) => { await until(() => p.ended || / ready .* height=\d+/.test(p.log), 60000); const m = p.log.match(/ ready .* height=(\d+)/); return m ? Number(m[1]) : null; };
   const net = ['--network', 'drill-1', '--mine', '0'], peer = ['--peers', u(A)];
   let failed = 0;
-  const must = (name, ok, extra = '') => { if (!ok) failed++; console.log(`  ${ok ? 'ok   ' : 'FAIL '} ${name}${ok || !extra ? '' : ' -> ' + extra}`); };
-  const gap = (is, text, good) => console.log(is ? `  GAP   ${text}` : `  ok    ${good}`);
+  const must = (name, ok, extra = '') => { if (!ok) failed++; console.log(`  ${ok ? 'ok  ' : 'FAIL'}  ${name}${ok || !extra ? '' : ' -> ' + extra}`); };
   const caughtUp = () => until(async () => { const t = await get(A, '/tip'); return t?.yukseklik > 0 && !!(await get(B, '/block/' + t.tepe)); }, 60000);
   try {
     start(A, join(temp, 'a'), ['--network', 'drill-1', '--block-time', '1']);
@@ -98,56 +113,76 @@ async function run(program) {
     const address = (await get(B, '/status')).adres;
     await stop(B);
     const before = check(good, hash);
-    must('the undamaged copy has no findings', before.problems.length === 0, before.problems.join('; '));
+    must('`check` has no problem with the undamaged copy', before.problems.length === 0, before.problems.join('; '));
     const full = await readyHeight(start(B, good, net)); await stop(B);
     must(`the undamaged copy loads (height ${full})`, full >= 12);
-    const copy = (name, files) => { const d = join(temp, name); if (!files) cpSync(good, d, { recursive: true }); else { mkdirSync(d); for (const f of files) if (existsSync(join(good, f))) cpSync(join(good, f), join(d, f), { recursive: true }); } return d; };
 
-    const chainCase = async (name, damage) => {
-      console.log(name);
-      const d = copy(name.replace(/\W+/g, '-')), f = join(d, 'zincir.jsonl');
-      writeFileSync(f, damage(readFileSync(f)));
-      must('`check` finds it', check(d, hash).problems.length > 0);
-      const p = start(B, d, [...net, ...peer]), h1 = await readyHeight(p);
-      must(`starts at height ${h1} (was ${full}) and catches up from its peer`, h1 !== null && await caughtUp(), p.log.slice(-300));
-      gap(h1 < full && !/corrupt|damaged|broken/i.test(p.log), 'the log does not say that part of the file was skipped', 'the log says what was skipped');
-      await sleep(3000); const reached = await height(B); await stop(B);
+    const copy = (name, files) => { const d = join(temp, name); if (!files) cpSync(good, d, { recursive: true }); else { mkdirSync(d); for (const f of files) if (existsSync(join(good, f))) cpSync(join(good, f), join(d, f), { recursive: true }); } return d; };
+    const damaged = (name, change) => { console.log('chain file, ' + name); const d = copy(name.replace(/\W+/g, '-')), f = join(d, 'zincir.jsonl'); writeFileSync(f, change(readFileSync(f))); return d; };
+    const middle = (b, change) => { const l = b.toString('latin1').split('\n'); l[5] = change(l[5]); return Buffer.from(l.filter((x) => x !== null).join('\n'), 'latin1'); };
+    // a start that has to fail: exit code and log
+    const refused = async (options, d) => { const p = start(B, d, options), code = await Promise.race([p.done, sleep(30000)]); await stop(B); return { code, log: p.log }; };
+    // starts with the peer, catches up, and a later start without a peer still has all of it
+    const recovers = async (d, low) => {
+      const p = start(B, d, [...net, ...peer]), h = await readyHeight(p);
+      must(`starts at height ${h} (was ${full}) and catches up from its peer`, h !== null && h >= low && await caughtUp(), p.log.slice(-300));
+      await sleep(2000); const reached = await height(B); await stop(B);
       const again = await readyHeight(start(B, d, net)); await stop(B);
-      gap(again < reached, `started again without a peer it is back at ${again}, after it had reached ${reached}`, `started again it keeps its ${again} blocks`);
+      must(`started again without a peer it keeps what it had (${again}, had ${reached})`, reached > full && again >= reached);
+      return p.log;
     };
-    await chainCase('chain file, last line cut off', (b) => b.subarray(0, b.length - 40));
-    await chainCase('chain file, a damaged line in the middle', (b) => { const l = b.toString().split('\n'); l[5] = l[5].slice(10); return Buffer.from(l.join('\n')); });
-    await chainCase('chain file, one byte that is not UTF-8', (b) => { const c = Buffer.from(b); c[c.length - 30] = 0xff; return c; });
+
+    let d = damaged('last line cut off', (b) => b.subarray(0, b.length - 40)), c = check(d, hash);
+    must('`check` notes it and has no problem', c.notes.some((x) => x.includes('cut off')) && !c.problems.length, c.problems.join('; '));
+    const said = await recovers(d, full - 1);
+    must('the log says so and the cut-off end is kept', /WARNING: CHAIN FILE/.test(said) && readdirSync(d).some((f) => f.startsWith('zincir.jsonl.torn-')), said.slice(0, 600));
+
+    for (const [name, change] of [['a broken line in the middle', (l) => l.slice(10)], ['a byte in the middle that is not UTF-8', (l) => l.slice(0, 20) + '\xff' + l.slice(21)]]) {
+      d = damaged(name, (b) => middle(b, change));
+      must('`check` finds it', check(d, hash).problems.some((x) => x.includes('refuses to start')));
+      const r = await refused([...net, ...peer], d);
+      must('the node refuses to start and names the command', r.code === 3 && /CHAIN FILE DAMAGED/.test(r.log) && /repair-chain/.test(r.log), r.log.slice(-400));
+      const fix = spawnSync(program, ['repair-chain', '--data', d], { encoding: 'utf8' });
+      must('repair-chain leaves a whole file and keeps the damaged one', fix.status === 0 && existsSync(join(d, 'zincir.jsonl.damaged')) && !check(d, hash).problems.length, fix.stdout + fix.stderr);
+      await recovers(d, 5);
+    }
+
+    d = damaged('a line in the middle is gone', (b) => middle(b, () => null));
+    must('`check` finds it', check(d, hash).problems.some((x) => x.includes('no parent')));
+    const quiet = await recovers(d, 5);
+    if (/CHAIN FILE|skipped/i.test(quiet)) console.log('  ok    the log says that blocks were skipped'); else console.log('  GAP   the node starts lower and the log does not say why');
 
     console.log('rules file missing');
-    const d = copy('no-rules'); rmSync(join(d, 'rules.json'));
-    let p = start(B, d, [...net, ...peer]);
-    must('with --network: refuses to start and says why', (await Promise.race([p.done, sleep(30000)])) === 3 && /RULES MISSING/.test(p.log), p.log.slice(-300)); await stop(B);
-    p = start(B, d, ['--mine', '0']); const bare = await readyHeight(p); await stop(B);
-    gap(bare !== null, `without --network and without a peer it starts, with no rules, at height ${bare}`, 'without --network it refuses too');
-    p = start(B, d, [...net, ...peer, '--rules-hash', hash]);
-    must(`with --rules-hash it takes the file from a peer and keeps its chain`, (await readyHeight(p)) === full && existsSync(join(d, 'rules.json')) && await caughtUp(), p.log.slice(-300)); await stop(B);
+    d = copy('no-rules'); rmSync(join(d, 'rules.json'));
+    for (const [what, options] of [['with --network and a peer', [...net, ...peer]], ['without --network, without a peer', ['--mine', '0']]]) {
+      const r = await refused(options, d);
+      must(`${what}: refuses to start and says why`, r.code === 3 && /RULES MISSING/.test(r.log) && !existsSync(join(d, 'rules.json')), r.log.slice(-300));
+    }
+    let p = start(B, d, [...net, ...peer, '--rules-hash', hash]);
+    must('with --rules-hash it takes the file from a peer and keeps its chain', (await readyHeight(p)) === full && existsSync(join(d, 'rules.json')) && await caughtUp(), p.log.slice(-300)); await stop(B);
 
     console.log('restored backup');
-    const r = copy('restored', BACKUP);
-    p = start(B, r, [...net, ...peer]);
+    d = copy('restored', BACKUP); c = check(d, hash);
+    must('`check` has no problem with the backup files', !c.problems.length, c.problems.join('; '));
+    p = start(B, d, [...net, ...peer]);
     must('starts from the backup files alone, with the same identity, and catches up', (await readyHeight(p)) === full && (await get(B, '/status'))?.adres === address && await caughtUp(), p.log.slice(-300));
     console.log('  note  finality votes are not part of this drill: these nodes are no members. Read "Restoring a member node" in docs/UPGRADING.md');
   } finally {
     for (const port of [...procs.keys()]) await stop(port);
     rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
   }
-  console.log(failed ? `${failed} FAILED` : 'every case recovered from a peer');
+  console.log(failed ? `${failed} FAILED` : 'every case went as documented');
   return failed ? 1 : 0;
 }
 
 const a = process.argv.slice(2), option = (n) => { const i = a.indexOf(n); return i >= 0 ? a[i + 1] : undefined; };
 if (a[0] === 'check' && a[1] && !a[1].startsWith('--')) {
   if (!existsSync(a[1])) { console.error('no such directory: ' + a[1]); process.exit(2); }
-  const { problems, info } = check(a[1], option('--rules-hash'));
+  const { problems, notes, info } = check(a[1], option('--rules-hash'));
   for (const x of info) console.log('  info     ' + x);
+  for (const x of notes) console.log('  NOTE     ' + x);
   for (const x of problems) console.log('  PROBLEM  ' + x);
-  console.log(problems.length ? `${problems.length} problem(s)` : 'nothing found');
+  console.log(problems.length ? `${problems.length} problem(s)` : 'no problem found');
   process.exit(problems.length ? 1 : 0);
 } else if (a[0] === 'run' && option('--program')) process.exit(await run(option('--program')));
 else { console.error('usage: recovery-drill.mjs check <data directory> [--rules-hash <sha256>] | run --program <jjnet>'); process.exit(2); }

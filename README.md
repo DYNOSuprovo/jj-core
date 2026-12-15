@@ -69,7 +69,8 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   `--finality-checkpoint <a block hash on it, above the fork>`. The halt is stored in `finality-halt.json` and stays in force over restarts until
   such a block is on the node's chain; the decision is stored there too, so the option is needed only once.
 - Switching a running network to finality v2: pick a block S that is already on the chain and will not be reorganized, and at which the
-  nodes that should be members are scored (`puan.mesaj` at least 0.6, 3 or more of them). Give every operator a `rules.json` with
+  nodes that should be members are scored (`puan.mesaj` at least 0.6; the program needs 3, plan for at least 5 run by at least 3 operators).
+  The order of the steps is in [`docs/UPGRADING.md`](docs/UPGRADING.md), "Activating finality v2". Give every operator a `rules.json` with
   `"finalityV2Start": { "height": S, "hash": "<hash of block S>" }`, and a FUTURE
   `"finalityV2Height": H`, far enough ahead for everyone to restart (days). `"strictBlockHeight"` must be at or below H: if the network does
   not have it yet, set it to the same H. A node refuses rules without it. From H on a chain without block S is invalid. Peers of this release or later without the new keys stay connected until H; older ones drop out at once. Do the same on a new
@@ -136,7 +137,8 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   that chain from a peer that has it, also when it is older than W, and keeps the decision.
 - **Chain file.** A last line that was cut off by a crash is removed at the next start, with a warning, and kept beside the file as
   `zincir.jsonl.torn-<offset>`. Damage anywhere else stops the start, naming the place; `jjnet repair-chain --data <dir>` keeps the part before it and puts the
-  damaged file aside. A data directory with a chain but without `rules.json` does not start either.
+  damaged file aside. A data directory with a chain but without `rules.json` does not start
+  either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
   Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's
   own `/bridge` page), and a page of another origin cannot read `/status` and `/confirmed`. A tool that sends such a header must leave it

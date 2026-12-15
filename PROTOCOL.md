@@ -57,7 +57,8 @@ lost its vote log, or starts from a backup of it, reads its own votes back this 
 has a justified source above B + 2E, where B is the highest of: its stored blocks after the sync, the peers' tips (one whose blocks
 nobody delivers counts at most 2E above the stored blocks), and the targets of its own votes found. A vote with its source at or above
 another's target is neither a double nor a surrounding vote with it. This is a rule of the node, not of consensus (`src/votelog.rs`). B
-is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`.
+is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`. If B + 2E is below
+`finalityV2Height`, no vote can exist yet and the node votes as soon as B is set.
 
 | Name | Meaning |
 |---|---|
@@ -234,9 +235,12 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | Name | Meaning |
 |---|---|
 | `zincir.jsonl` | chain |
+| `zincir.jsonl.torn-<offset>` | a half-written last line cut off the chain file after a crash (the newest 5) |
+| `zincir.jsonl.damaged` | a damaged chain file put aside by `jjnet repair-chain` |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
 | `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
+| `finality-halt.json` | a CONFLICTING FINALITY halt, and the operator's decision about it |
 | `oy-kaydi.jsonl.torn-<offset>` | a half-written last line cut off the vote log after a crash |
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
 | `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
@@ -513,7 +517,8 @@ A node starts with, in this order:
 3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
 
 Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
-(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules.
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A data directory that has a chain but no
+`rules.json` does not start either, whatever a peer serves, unless `--rules-hash` is given.
 
 **Canonical form and hash.** The canonical form is the rules object as compact JSON, by the rule that measures a block (see
 Block size): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is

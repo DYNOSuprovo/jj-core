@@ -149,7 +149,7 @@ so no bond is lost. A node whose own first final is normal ignores that branch, 
 1. Do not just restart it. Read the message: it names the fork, both first finals and both tips.
 2. Find out from operators you trust, outside the network, which chain is the public one. Compare a block hash just above the fork.
 3. Restart with `--finality-checkpoint <hash of a block of that chain above the fork>` and `--peers` on that chain, as README.md
-   describes. Keep `kimlik.json` and `oy-kaydi.jsonl`.
+   describes. Keep `kimlik.json`, `oy-kaydi.jsonl` and `vote-log-marker.json` in place.
 
 **After a long partition** a node loads the other side's chain as a whole, verifies it and applies the table above. It never revisits a
 final older than two epochs (about a day): a branch that forks below one is refused with a warning. Two sides that both finalized through
