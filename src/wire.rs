@@ -57,7 +57,7 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
 ];
 
 /// Work-stamp inputs (anti-spam proof of work over these texts; nodes recompute them).
-pub const STAMP_TEXTS: &[(&str, &str)] = &[("kutu|{}", "mailbox announcement stamp"), ("mail|{}|{}", "mail stamp"), ("zarf|{}|{}", "envelope stamp")];
+pub const STAMP_TEXTS: &[(&str, &str)] = &[("kutu|{}", "mailbox announcement stamp"), ("mail2|{}|{}", "mail stamp"), ("zarf2|{}|{}", "envelope stamp")];
 
 /// Wallet-gateway job names. Sites already published on the network call `jj.istek({ is: <job> })` with these words.
 pub const GATEWAY_JOBS: &[(&str, &str)] = &[("kimlik", "identity"), ("mail-oku", "read mail"), ("mail-gonder", "send mail"), ("ode", "pay"), ("imzala", "sign")];
