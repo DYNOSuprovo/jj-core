@@ -3,10 +3,15 @@ name: Checks by hand
 
 on:
   workflow_dispatch:
+    inputs:
+      old:
+        description: "Two versions in one network: the earlier one (tag or commit). Empty: the newest release tag"
+        default: ""
   pull_request:
     paths:
       - .github/workflows/by-hand.yml
       - tests/node_memory.rs
+      - tests/e2e/two-versions-test.mjs
 
 permissions:
   contents: read
@@ -115,3 +120,37 @@ jobs:
           cargo test --release --test node_memory -- --ignored --exact --nocapture sweep_memory_of_a_whole_node | tee memory.txt
           grep -q "^test result: ok. 1 passed" memory.txt
           { echo "### Memory of a whole node"; echo; grep '^|' memory.txt; } >> "$GITHUB_STEP_SUMMARY"
+
+  # nodes, wallets and probers of an earlier version and of this one in one network, upgraded one after the other
+  two-versions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      - name: Build both and run
+        shell: bash
+        env:
+          OLD: ${{ inputs.old }}
+        run: |
+          set -euo pipefail
+          [ -n "$OLD" ] || OLD=$(git tag --list 'v*' --sort=-version:refname | sed -n 1p)
+          if [ -z "$OLD" ]; then echo "There is no release yet, and no earlier version was given: nothing to compare with." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          old=$(git rev-parse --verify --end-of-options "$OLD^{commit}")
+          cargo build --release --locked --bin jjnet
+          git worktree add -q "$RUNNER_TEMP/old" "$old"
+          (cd "$RUNNER_TEMP/old" && cargo build --release --locked --bin jjnet)
+          echo "### Two versions: $old and $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          node tests/e2e/two-versions-test.mjs --old "$RUNNER_TEMP/old/target/release/jjnet" | tee out.txt
+          { echo '```'; cat out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
