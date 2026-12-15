@@ -4,24 +4,25 @@ For operators. How releases are made and how to check a download: [`RELEASING.md
 
 ## Two things that are upgraded separately
 
-- **The program.** `jjnet --version` and `/status` `version` (`program`, `commit`, `build`). A new program on the old rules file follows the
-  old rules. `build` is `export` for a release; `working-tree` is an ordinary build in a git checkout, and local changes are not
-  detected; `no-git` means that the commit is unknown.
+- **The program.** `/status` `version` is the version number, for everyone to see. `jjnet --version` and the start log also give the commit and
+  the kind of build, which only you can see: `(commit ...)` is a release build; "built in a working tree" is an ordinary build in a git
+  checkout, and local changes are not detected; "without git metadata" means that the commit is unknown. A build from source made between
+  two releases shows the number of the last one, so the number alone does not prove a release. A new program on the old rules file follows the old rules.
 - **The rules file**, `rules.json` in the data directory, named by its hash: the start log and `/status` `rulesHash`. The program version is not in it
   and does not change it. A rule with a height in the future does nothing until the chain gets there.
 
-`/status` `peerVersionClaims` lists what this node's peers say they run (`null`: the peer stated none, so it runs a release from before this
-field). **It is a claim.** Any node can answer anything. Use it to find whom to call, not as proof.
+`/status` `peerVersionClaims` lists what this node's peers say they run (a version number; `null`: the peer stated none, or something that
+is not one, so it probably runs a release from before this field). **It is a claim.** Any node can answer anything. Use it to find whom to call, not as proof.
 
 ## Every upgrade
 
-1. Read the release notes, download, and check signature and hash (RELEASING.md).
+1. Read the release notes, download, and check signature and hash (RELEASING.md). No good signature: not a release, do not install it.
 2. Stop the node: `jjnet supervisor stop`, or stop the process. Wait until it is gone.
 3. **Back up the data directory** (next section) while the node is stopped.
 4. `node scripts/recovery-drill.mjs check <data directory>`. If the chain file is damaged, repair that first (below).
 5. Keep the old program file; put the new one in its place. If the notes bring a new rules file, replace `rules.json` too.
 6. Start it, and pass `--rules-hash <hash from the notes>` at least this once: with another file the node does not start.
-7. Check `/status`: `version`, `rulesHash`, `yukseklik` grows, `peerWarnings` is absent. `adres` is the same as before.
+7. Check the commit in the start log against the release notes, and `/status`: `version`, `rulesHash`, `yukseklik` grows, `peerWarnings` is absent. `adres` is the same as before.
 
 Upgrade one node at a time. If you run several finality members, wait until one votes again before you stop the next.
 
@@ -92,8 +93,8 @@ The order matters. Do not start a step before the one above it is confirmed.
 
 1. **The release everywhere.** Publish the release that supports the pinned start block (`finalityV2Start`; this version does not have it yet).
    Every operator installs it with the **old** rules file. An older program drops peers that announce the pin, and would not apply it.
-2. **Check the version, node by node.** Ask `/status` of every known node, or its operator, for `version`: the program and the commit of the
-   release. `peerVersionClaims` on your own node shows peers you may have forgotten. An unknown node is a reason to wait, not to assume.
+2. **Check the version, node by node.** Every known node must show the release's number in `/status` `version`, and its operator
+   confirms the commit from `jjnet --version` or the start log; the commit is not public. `peerVersionClaims` on your own node shows peers you may have forgotten. An unknown node is a reason to wait, not to assume.
 3. **Enough members.** At least 5 scored finality members, run by at least 3 operators.
 4. **The rules file with the pinned start block.** Choose S: an existing, recent block, final under the old rule, whose state has those members.
    `finalityV2Start` holds its height and hash.

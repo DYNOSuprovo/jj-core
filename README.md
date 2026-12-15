@@ -39,8 +39,8 @@ You need:
 cargo build --release
 ```
 
-This builds `target/release/jjnet` (`jjnet.exe` on Windows). `jjnet --version` prints the version and the commit; `/status` has them
-as `version`. Releases and how to check one: [`docs/RELEASING.md`](docs/RELEASING.md). Upgrades, backups, recovery:
+This builds `target/release/jjnet` (`jjnet.exe` on Windows). `jjnet --version` prints the version and the commit, as does the
+start log; `/status` shows the version only. Releases and how to check one: [`docs/RELEASING.md`](docs/RELEASING.md). Upgrades, backups, recovery:
 [`docs/UPGRADING.md`](docs/UPGRADING.md).
 
 ## Run a single node

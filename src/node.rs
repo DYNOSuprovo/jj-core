@@ -1152,7 +1152,7 @@ impl Node {
             (_, "/tip") => j(200, json!({ "tepe": self.z.tip, "yukseklik": height_ })),
             (_, "/rules") => j(200, self.rules.clone()),
             (false, "/metrics.json") => { let mut y = j(200, self.metrics()); y.extra.push(("cache-control", "no-store".into())); y }
-            (_, "/time") => j(200, json!({ "saat": self.local(), "version": crate::version::token() })),
+            (_, "/time") => j(200, json!({ "saat": self.local(), "version": crate::version::PROGRAM })),
             (_, "/confirmed") if self.z.finality_v2_tip().is_some() => {
                 // finality v2: "confirmed" is the highest block shown as kilit (a final that is not RECOVERY); ?h=<height> gives the
                 // lock mark of one block of the tip's chain: open, kilit or recovery
@@ -1180,7 +1180,7 @@ impl Node {
                 let warnings: Vec<String> = self.peer_warnings.iter().cloned().chain(self.rule_notes.lock().unwrap().lines()).collect();
                 if !warnings.is_empty() { st["peerWarnings"] = json!(warnings); }          // only while there is something to warn about
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
-                st["version"] = crate::version::status();
+                st["version"] = crate::version::PROGRAM.into();
                 st["peerVersionClaims"] = crate::version::PEERS.lock().unwrap().of(&self.peers.lock().unwrap());          // what they say, not checked
                 j(200, st)
             }
@@ -1561,7 +1561,7 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     // A browser page must never reach the faucet: browsers send Origin (and usually Referer) with a cross-site POST, even one
     // that needs no preflight (text/plain). Tools and tests call it without those headers.
     let from_browser = header("origin").is_some() || header("referer").is_some();
-    let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if !gateway && path_.split('?').next() == Some("/pay") && from_browser { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset, "version": crate::version::token() })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
+    let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if !gateway && path_.split('?').next() == Some("/pay") && from_browser { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset, "version": crate::version::PROGRAM })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
         let mut body = buffer[start_end + 4..].to_vec();
         while body.len() < height { if skip_(&started) { return false; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return false, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
         let result = if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
@@ -1831,6 +1831,7 @@ pub fn run(o: HashMap<String, String>) {
     }
 
     d.load_vote_log();
+    d.write_(&crate::version::line());
     d.write_(&format!("ready {} kind=rust address={} reward={} height={} finality={} sites={} load={} ms", d.self_addr, &d.identity.address[24..36], &d.reward[24..36], d.height(), d.z.finalized_height, d.sites.len(), t0.elapsed().as_millis()));
     tip_height.store(d.height(), Ordering::Relaxed);
     // threads polling peers: tip (catches missed broadcasts and late joining), finality votes, clock, missing sites and mailboxes, discovery
