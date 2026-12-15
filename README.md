@@ -77,6 +77,9 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
     quarantined, also a node updated from a version without it: start it with
     `finalityV2Height` in its rules at least 2E + 2 blocks before that height, with peers connected, then nothing is withheld. With
     a closer height ALL such members would be quarantined together and finality could not start without `--finality-vote-now`.
+  - After a crash a half-written last line of the log is cut off and kept as `oy-kaydi.jsonl.torn-<offset>`; the node goes on, because
+    the log is synced before a vote is sent, so that vote never left it. With damage anywhere else in the log the node does not
+    vote, and `/status` names the line and the offset.
   - It waits for the answers of two peers; with only one it goes on after 10 minutes, with a warning in `/status` (`voteWarning`).
   - Not covered: a forgotten vote that is in no block here and that no answering peer has, on a fork more than 2E above
     everything seen.

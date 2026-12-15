@@ -11,6 +11,15 @@
 //! continued log. An identity file without a marker is never taken for a new one.
 //! A vote of this identity seen anywhere that the log does not have also proves that the log is not complete: quarantine.
 //!
+//! Write order, for a vote of this node: (1) the line is appended to the log and synced, (2) the marker is replaced and synced,
+//! (3) only then the vote is signed and sent. So after a crash:
+//! - a torn last line (no line end, not a vote) is a vote that never left the node: it is cut off, kept in a file of its own, and
+//!   the node goes on (`cut_torn_line`). If that line had been complete once, the marker counts it and the log is now behind: quarantine;
+//! - the log is at most one complete vote ahead of the marker: continued;
+//! - the log is never behind the marker: such a log is an older copy.
+//! Votes learned from elsewhere did leave the node. For them the quarantine is in the marker BEFORE they are appended (`learned`).
+//! Damage anywhere else in the log: the node does not vote.
+//!
 //! Quarantine. Two votes are not slashable if the source of one is at or above the target of the other. So every new vote's source
 //! must be above every forgotten target. Those are bounded by B, the highest of: every block ever stored here (so also the tip
 //! after the sync), what the peers report (a height whose blocks nobody delivers counts for at most 2E above the stored ones, so
@@ -124,6 +133,8 @@ pub struct VoteLog {
     guard: Guard, broken: Option<String>, unguarded: bool,
     /// the highest recent tip seen (in the marker), and whether this start has yet to be compared with it
     seen: Option<i64>, unchecked: bool,
+    /// the last write of the marker failed: it is repeated before the next append, so the log is never two votes ahead
+    marker_behind: bool,
 }
 /// `VoteLog::at_tip`
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,8 +161,59 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    sync_dir(path)
 }
+/// makes a new or renamed file's directory entry durable (Unix; Windows cannot sync a directory this way, NTFS journals it)
+fn sync_dir(_file: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(d) = _file.parent() { std::fs::File::open(d)?.sync_all()?; }
+    Ok(())
+}
+/// Appends to the log and syncs it. If that fails, what was written is taken back, so the next line does not land behind half a one.
+/// Err(true): that failed too, the file may be damaged.
+fn append_synced(path: &Path, text: &str) -> Result<(), bool> {
+    let new = !path.exists();
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|_| false)?;
+    let before = f.metadata().map_err(|_| false)?.len();
+    let done = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).and_then(|_| if new { sync_dir(path) } else { Ok(()) });
+    if done.is_ok() { return Ok(()); }
+    drop(f);
+    let undone = std::fs::OpenOptions::new().write(true).open(path).and_then(|f| { f.set_len(before)?; f.sync_all() });
+    Err(undone.is_err())
+}
+/// A last line without its line end. If it is a whole vote all the same, only the line end is added: keeping a vote that may not have
+/// been sent is harmless. Otherwise the line is torn. The log is synced before a vote is sent (see the top of this file), so that vote
+/// never left the node, and the line is cut off; its bytes are first saved next to the log, in `<log>.torn-<offset>`.
+/// Returns what to tell the operator.
+fn cut_torn_line(path: &Path, bytes: &mut Vec<u8>) -> std::io::Result<Option<String>> {
+    let start = bytes.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);
+    if start == bytes.len() { return Ok(None); }
+    let whole = std::str::from_utf8(&bytes[start..]).map_or(false, |l| !l.trim().is_empty() && !matches!(parse_vote_log(l, "0"), Err(VoteLogError::Broken(_))));
+    if whole {
+        append_synced(path, "\n").map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "cannot add the line end"))?;
+        bytes.push(b'\n');
+        return Ok(None);
+    }
+    let (mut n, mut name) = (1, format!("{}.torn-{}", LOG_FILE, start));
+    let mut saved = loop {                                            // an earlier cut at the same offset is not overwritten
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(path.with_file_name(&name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { n += 1; name = format!("{}.torn-{}-{}", LOG_FILE, start, n); }
+            r => break r?,
+        }
+    };
+    saved.write_all(&bytes[start..])?;
+    saved.sync_all()?;
+    sync_dir(path)?;
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.set_len(start as u64)?;
+    f.sync_all()?;
+    let cut = bytes.len() - start;
+    bytes.truncate(start);
+    Ok(Some(format!("WARNING: the last line of the finality vote log {} was torn (a crash while it was written): {} bytes at offset {} cut off and saved as {}. That vote was never sent", path.display(), cut, start, name)))
+}
+/// where line `n` (from 1) starts
+fn offset_of(bytes: &[u8], n: usize) -> usize { if n < 2 { 0 } else { bytes.iter().enumerate().filter(|(_, c)| **c == b'\n').nth(n - 2).map_or(bytes.len(), |(i, _)| i + 1) } }
 fn marker_json(address: &str, count: usize, hash: &str, guard: &Guard, seen: Option<i64>) -> String {
     let mut m = json!({ "address": address, "count": count, "hash": hash });
     if let Some(h) = seen { m["seen"] = h.into(); }
@@ -169,17 +231,35 @@ impl VoteLog {
     /// Opens the log of `address` on the chain with root `root`. No data directory: memory only, for an identity made for this run.
     /// `unguarded`: the operator override, no quarantine at all (dangerous with a bond). Returns the log and what to tell the operator.
     pub fn open(dir: Option<&Path>, address: &str, root: &str, unguarded: bool) -> (VoteLog, Vec<String>) {
-        let mut l = VoteLog { dir: dir.map(|d| d.to_path_buf()), address: address.into(), root: root.into(), votes: vec![], have: HashSet::new(), hash: String::new(), guard: Guard::Open, broken: None, unguarded, seen: None, unchecked: false };
+        let mut l = VoteLog { dir: dir.map(|d| d.to_path_buf()), address: address.into(), root: root.into(), votes: vec![], have: HashSet::new(), hash: String::new(), guard: Guard::Open, broken: None, unguarded, seen: None, unchecked: false, marker_behind: false };
         let dir = match dir { Some(d) => d, None => return (l, vec![]) };
-        let text = match std::fs::read_to_string(dir.join(LOG_FILE)) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => { l.broken = Some(format!("vote log not readable: {}", e)); return (l, vec![format!("WARNING: cannot read the finality vote log {}: {}: this node does NOT vote", LOG_FILE, e)]); }
+        let path = dir.join(LOG_FILE);
+        let mut say = Vec::new();
+        // /status is public: it names the file, the node's own log the whole path
+        let refuse = |mut l: VoteLog, mut say: Vec<String>, why: String, hint: &str| {
+            say.push(format!("WARNING: {}: this node does NOT vote ({}; file {})", why, hint, dir.join(LOG_FILE).display()));
+            l.broken = Some(why);
+            (l, say)
         };
-        let votes = match parse_vote_log(text.as_deref().unwrap_or(""), root) {
-            Ok(v) => v,
-            Err(VoteLogError::OtherNetwork(n)) => { l.broken = Some(format!("vote log of another network (line {})", n)); return (l, vec![format!("WARNING: finality vote log {} has a vote for another network at line {}: this node does NOT vote (use a separate data directory per network)", LOG_FILE, n)]); }
-            Err(VoteLogError::Broken(n)) => { l.broken = Some(format!("vote log broken at line {}", n)); return (l, vec![format!("WARNING: finality vote log {} is broken at line {}: this node does NOT vote (repair it; without the file the node starts in quarantine)", LOG_FILE, n)]); }
+        let exists = path.exists();
+        let mut bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return refuse(l, say, format!("vote log {} not readable: {}", LOG_FILE, e), "make it readable"),
+        };
+        match cut_torn_line(&path, &mut bytes) {
+            Ok(m) => say.extend(m),
+            Err(e) => return refuse(l, say, format!("vote log {}: the torn last line could not be set aside: {}", LOG_FILE, e), "check the disk"),
+        }
+        let damaged = |n: usize| format!("vote log {} damaged at line {}, offset {}", LOG_FILE, n, offset_of(&bytes, n));
+        let repair = "repair that line from a copy; without the file the node starts in quarantine";
+        let votes = match std::str::from_utf8(&bytes) {
+            Err(e) => { let why = damaged(bytes[..e.valid_up_to()].iter().filter(|c| **c == b'\n').count() + 1); return refuse(l, say, why, repair); }
+            Ok(text) => match parse_vote_log(text, root) {
+                Ok(v) => v,
+                Err(VoteLogError::OtherNetwork(n)) => return refuse(l, say, format!("vote log {} of another network (line {}, offset {})", LOG_FILE, n, offset_of(&bytes, n)), "use a separate data directory per network"),
+                Err(VoteLogError::Broken(n)) => { let why = damaged(n); return refuse(l, say, why, repair); }
+            },
         };
         let marker = std::fs::read_to_string(dir.join(MARKER_FILE)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let wanted = marker.as_ref().and_then(|m| m["count"].as_u64()).map(|n| n as usize);
@@ -198,7 +278,7 @@ impl VoteLog {
             (Some(m), Some(_)) if m["address"].as_str() != Some(address) => Some("the marker next to the vote log belongs to another identity".into()),
             (Some(_), Some(n)) if votes.len() < n => Some(format!("the vote log has {} votes, this node had written {}", votes.len(), n)),
             (Some(_), _) => Some("the vote log is not the one this node wrote last".into()),
-            (None, _) if text.is_none() => Some("no vote log, and the identity is not new".into()),
+            (None, _) if !exists => Some("no vote log, and the identity is not new".into()),
             (None, _) => Some("the vote log has no marker (restored from a backup, or written by an older version)".into()),
         };
         match why {
@@ -207,7 +287,6 @@ impl VoteLog {
         }
         l.have = votes.iter().cloned().collect();
         l.votes = votes;
-        let mut say = Vec::new();
         if unguarded {
             if l.guard != Guard::Open { say.push(format!("WARNING: {}. --finality-vote-now: the quarantine is SKIPPED by the operator; a forgotten vote can now cost half the bond", l.text())); }
             l.guard = Guard::Open;
@@ -232,17 +311,22 @@ impl VoteLog {
             Guard::Floor(w, f) => format!("quarantine: {}; no vote until a block above {} is justified", w, f),
         }
     }
-    fn write_marker(&self) -> bool {
-        match &self.dir { None => true, Some(d) => replace(&d.join(MARKER_FILE), &marker_json(&self.address, self.votes.len(), &self.hash, &self.guard, self.seen)).is_ok() }
+    fn write_marker(&mut self) -> bool {
+        let ok = match &self.dir { None => true, Some(d) => replace(&d.join(MARKER_FILE), &marker_json(&self.address, self.votes.len(), &self.hash, &self.guard, self.seen)).is_ok() };
+        self.marker_behind = !ok;
+        ok
     }
     /// Appends votes: the log first, then the marker, both fsynced. False: one of them failed, the votes must not be sent.
     pub fn append(&mut self, links: &[Link]) -> bool {
         if links.is_empty() { return true; }
         if self.broken.is_some() { return false; }
+        if self.marker_behind && !self.write_marker() { return false; }
         if let Some(d) = &self.dir {
             let text: String = links.iter().map(|l| vote_log_line(l) + "\n").collect();
-            let written = std::fs::OpenOptions::new().create(true).append(true).open(d.join(LOG_FILE)).and_then(|mut f| { f.write_all(text.as_bytes())?; f.sync_all() });
-            if written.is_err() { return false; }
+            if let Err(damaged) = append_synced(&d.join(LOG_FILE), &text) {
+                if damaged { self.broken = Some(format!("vote log {} not writable, and half a line may be left in it", LOG_FILE)); }
+                return false;
+            }
         }
         for l in links { self.hash = next_hash(&self.hash, l); self.have.insert(l.clone()); self.votes.push(l.clone()); }
         self.write_marker()
@@ -267,7 +351,8 @@ impl VoteLog {
                 Guard::Waiting(_) => {}
             }
         }
-        if !self.append(&links) { self.broken = Some("vote log not writable".into()); return Some("WARNING: cannot write the finality vote log: this node does NOT vote".into()); }
+        // these votes did leave the node: the quarantine is on disk before their lines, so a torn one cannot pass for an unsent vote
+        if !self.write_marker() || !self.append(&links) { self.broken = Some("vote log not writable".into()); return Some("WARNING: cannot write the finality vote log: this node does NOT vote".into()); }
         say.or_else(|| Some(format!("{} own finality votes read back into the vote log (highest target {})", n, top)))
     }
     /// Before voting on a tip. `recent`: the tip's time is about now, so the node is not catching up. After a start with a log that looks

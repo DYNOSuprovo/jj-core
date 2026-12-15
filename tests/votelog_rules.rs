@@ -249,3 +249,117 @@ fn a_planned_restart_of_all_members_quarantines_nobody() {
     l.synced(60, 0, 40, false);
     assert!(l.may_vote_from(141) && !l.may_vote_from(140), "H - 1 = 141 is the first source");
 }
+
+fn torn_files(d: &Path) -> Vec<String> {
+    let mut l: Vec<String> = fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.contains(".torn-")).collect();
+    l.sort();
+    l
+}
+
+/// A crash during step 1 of the write order: at every possible length of the half-written line the node goes on, and the bytes are kept.
+#[test]
+fn a_torn_last_line_is_cut_off_and_kept_and_the_node_goes_on() {
+    let d = Dir::new("torn");
+    drop(node_with(&d, 3));
+    let whole = fs::read(d.join(LOG_FILE)).unwrap();
+    let line = jj_core::finality::vote_log_line(&link(3, 4));
+    for n in (1..line.len()).step_by(7) {
+        fs::write(d.join(LOG_FILE), [&whole[..], &line.as_bytes()[..n]].concat()).unwrap();
+        let (l, say) = VoteLog::open(Some(&d), ME, "0", false);
+        assert!(l.may_vote_from(0) && l.votes().len() == 3 && l.quarantine().is_none(), "{} bytes: {}", n, l.text());
+        let name = format!("{}.torn-{}", LOG_FILE, whole.len());
+        assert!(say.len() == 1 && say[0].contains(&name) && say[0].contains(&format!("offset {}", whole.len())), "{:?}", say);
+        assert_eq!((fs::read(d.join(&name)).unwrap(), fs::read(d.join(LOG_FILE)).unwrap()), (line.as_bytes()[..n].to_vec(), whole.clone()));
+        fs::remove_file(d.join(&name)).unwrap();
+    }
+    // bytes that are no text (a block the file system never filled), twice at the same offset: both are kept; then the log goes on clean
+    for _ in 0..2 {
+        fs::write(d.join(LOG_FILE), [&whole[..], &[0, 0, 0xff, 0]].concat()).unwrap();
+        assert!(open(&d).may_vote_from(0));
+    }
+    assert_eq!(torn_files(&d).len(), 2);
+    let mut l = open(&d);
+    assert!(l.append(&[link(3, 4)]) && open(&d).votes().len() == 4 && open(&d).may_vote_from(0));
+    // only the line end is missing: the vote is kept, nothing is cut
+    let text = fs::read(d.join(LOG_FILE)).unwrap();
+    fs::write(d.join(LOG_FILE), &text[..text.len() - 1]).unwrap();
+    assert!(open(&d).votes().len() == 4 && fs::read(d.join(LOG_FILE)).unwrap() == text && torn_files(&d).len() == 2);
+    // a vote the marker already counts was complete and may have been sent: cut all the same, but the log is behind, so quarantine
+    fs::write(d.join(LOG_FILE), &text[..text.len() - 9]).unwrap();
+    let l = open(&d);
+    assert!(l.is_waiting() && l.text().contains("has 3 votes, this node had written 4"), "{}", l.text());
+}
+
+#[test]
+fn damage_before_the_last_line_stops_voting_with_line_and_offset() {
+    let d = Dir::new("damage");
+    drop(node_with(&d, 4));
+    let good = fs::read(d.join(LOG_FILE)).unwrap();
+    let second = good.iter().position(|c| *c == b'\n').unwrap() + 1;
+    let last = good[..good.len() - 1].iter().rposition(|c| *c == b'\n').unwrap() + 1;
+    // in line 2: an unreadable letter, then bytes that are no text; a complete last line that is no vote is damage, not a torn line
+    for (at, byte, line, offset) in [(second, b'x', 2, second), (second + 5, 0xff, 2, second), (last, b'x', 4, last)] {
+        let mut b = good.clone();
+        b[at] = byte;
+        for torn in [false, true] {                           // also together with a torn last line
+            if torn { b.extend(b"{\"oy"); }
+            fs::write(d.join(LOG_FILE), &b).unwrap();
+            let (mut l, say) = VoteLog::open(Some(&d), ME, "0", false);
+            let want = format!("{} damaged at line {}, offset {}", LOG_FILE, line, offset);
+            assert!(l.is_broken() && !l.may_vote_from(1_000_000) && l.text().contains(&want), "{}", l.text());
+            assert!(say.last().unwrap().contains(&want) && say.last().unwrap().contains("does NOT vote"));
+            assert!(!l.append(&[link(8, 9)]) && l.learned(vec![link(8, 9)], E).is_none());
+            assert!(fs::read(d.join(LOG_FILE)).unwrap().starts_with(&b[..good.len()]), "the damaged log is left as it is");
+        }
+    }
+    fs::write(d.join(LOG_FILE), &good).unwrap();              // repaired: as before
+    assert!(open(&d).may_vote_from(0));
+}
+
+/// A crash between the steps of the write order: the log one complete vote ahead goes on, two ahead or one behind does not.
+#[test]
+fn the_log_may_be_one_vote_ahead_of_the_marker_and_never_behind() {
+    let d = Dir::new("ahead");
+    drop(node_with(&d, 5));
+    let marker = fs::read(d.join(MARKER_FILE)).unwrap();
+    let text = fs::read_to_string(d.join(LOG_FILE)).unwrap();
+    let line = |t: i64| jj_core::finality::vote_log_line(&link(t - 1, t)) + "\n";
+    let behind: String = text.lines().take(4).map(|l| format!("{}\n", l)).collect();
+    for (log, votes, goes_on) in [(text.clone() + &line(6), 6, true), (text.clone() + &line(6) + "{\"oy", 6, true), (text.clone() + &line(6) + &line(7), 7, false), (behind.clone(), 4, false), (behind + "{\"oy", 4, false)] {
+        fs::write(d.join(LOG_FILE), log).unwrap();
+        fs::write(d.join(MARKER_FILE), &marker).unwrap();
+        let l = open(&d);
+        assert_eq!((l.votes().len(), l.may_vote_from(0), l.is_waiting()), (votes, goes_on, !goes_on), "{}", l.text());
+    }
+}
+
+/// Votes learned from elsewhere did leave the node: a crash while they are appended must not look like an unsent vote.
+#[test]
+fn a_crash_while_learned_votes_are_appended_keeps_the_quarantine() {
+    let d = Dir::new("learned");
+    let mut l = node_with(&d, 3);
+    let whole = fs::read(d.join(LOG_FILE)).unwrap();
+    // the log cannot be written (a directory in its place): the state on disk is that between the two writes
+    fs::remove_file(d.join(LOG_FILE)).unwrap();
+    fs::create_dir(d.join(LOG_FILE)).unwrap();
+    assert!(l.learned(vec![link(6, 7)], E).is_some() && l.is_broken());
+    fs::remove_dir(d.join(LOG_FILE)).unwrap();
+    fs::write(d.join(LOG_FILE), [&whole[..], b"{\"oy\":\"kil"].concat()).unwrap();
+    let l = open(&d);
+    assert!(l.is_waiting() && l.votes().len() == 3, "{}", l.text());
+}
+
+/// A marker that could not be written is written before the next vote: the log never gets two votes ahead.
+#[test]
+fn votes_stop_while_the_marker_cannot_be_written() {
+    let d = Dir::new("marker");
+    let mut l = node_with(&d, 2);
+    let tmp = d.join(MARKER_FILE).with_extension("tmp");
+    fs::create_dir(&tmp).unwrap();
+    assert!(!l.append(&[link(2, 3)]) && !l.append(&[link(3, 4)]), "neither may be sent");
+    assert_eq!(fs::read_to_string(d.join(LOG_FILE)).unwrap().lines().count(), 3, "the second was not even logged");
+    assert!(l.votes().len() == 3);
+    fs::remove_dir(&tmp).unwrap();
+    assert!(open(&d).may_vote_from(0), "one ahead: continued");
+    assert!(l.append(&[link(3, 4)]) && open(&d).votes().len() == 4);
+}
