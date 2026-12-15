@@ -13,7 +13,7 @@
 use crate::client::{get_json, request, send_to};
 use crate::hidden_input::HiddenInput;
 use crate::wallet::*;
-use crate::services::{is_address, read_address, write_address, base64_encode, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
+use crate::services::{is_address, read_address, write_address, base64_encode, mail_stamp_text, message_stamp_text, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
 use crate::chain::{name_price, min_name_deposit, sha, Config, UNIT, MIN_FEE};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -607,10 +607,9 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let kind = if mail { Padding::mail() } else { Padding::message() };      // a message envelope has a lower node limit
             let padding = to.padding(kind, PADDING_DEFAULT_ON || matches!(pick.get("pad").map(|v| v.as_str()), Some("1") | Some("on")));
             let envelope = write_mail_padded(&h, &mailbox, &subject, &text, now_(), padding.as_ref()).ok_or("the recipient's mailbox is broken")?;
-            let content = envelope["icerik"].as_str().unwrap_or("");
             // work stamp: a short computation against spam
-            let r = if mail { let tag = to.mail_tag(today()); send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("mail|{}|{}", tag, sha(content)), MAIL_BITS) })) }
-                    else { let tag = message_tag(&mailbox, today()); send_to(&format!("{}/envelope", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&format!("zarf|{}|{}", tag, sha(content)), MESSAGE_BITS) })) };
+            let r = if mail { let tag = to.mail_tag(today()); send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&mail_stamp_text(&tag, &envelope), MAIL_BITS) })) }
+                    else { let tag = message_tag(&mailbox, today()); send_to(&format!("{}/envelope", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": prepare_stamp(&message_stamp_text(&tag, &envelope), MESSAGE_BITS) })) };
             match r { Some(v) if v["tamam"] == true => println!("{} -> {}", if mail { "mail delivered" } else { "message sent" }, short(&recipient)), Some(v) => return Err(format!("node rejected the {}: {}", if mail { "mail" } else { "message" }, v["hata"])), None => return Err(unreachable_()) }
         }
         "msg-read" | "mail-read" => {
@@ -673,7 +672,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                     let padding = to.padding(Padding::mail(), PADDING_DEFAULT_ON);
                     let envelope = write_mail_padded(&h, &to.mailbox, &subject, &text, now_(), padding.as_ref()).ok_or("the recipient's mailbox is broken")?;
                     let tag = to.mail_tag(today());
-                    let stamp = prepare_stamp(&format!("mail|{}|{}", tag, sha(envelope["icerik"].as_str().unwrap_or(""))), MAIL_BITS);
+                    let stamp = prepare_stamp(&mail_stamp_text(&tag, &envelope), MAIL_BITS);
                     match send_to(&format!("{}/mail", node_), &json!({ "etiket": tag, "zarf": envelope, "damga": stamp })) { Some(v) if v["tamam"] == true => json!({ "tamam": true, "alici": recipient }), Some(v) => return Err(format!("node rejected the mail: {}", v["hata"])), None => return Err(unreachable_()) }
                 }
                 "ode" => {                  // payment: the amount the site names, to the recipient the site names. The window shows both to the user.

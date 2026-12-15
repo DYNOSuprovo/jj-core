@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { findStamp, hash, MESSAGE_BITS, MAIL_BITS } from './lib/protocol.mjs';
+import { findStamp, MESSAGE_BITS, MAIL_BITS } from './lib/protocol.mjs';
+import { envelopeDigest } from './lib/mailbox.mjs';
 import { joinArgs } from './lib/rules.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
@@ -27,8 +28,8 @@ const until = async (condition, ms) => { const t = Date.now(); while (Date.now()
 const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
 const hex = (n) => randomBytes(n).toString('hex');
 // wire records keep their protocol keys: etiket (tag), zarf (envelope), icerik (content), damga (stamp)
-const newMail = (stamped, size = 60) => { const tag = hex(12), envelope = { iv: hex(12), icerik: hex(Math.ceil(size / 2)) }; return { etiket: tag, zarf: envelope, ...(stamped ? { damga: findStamp('mail|' + tag + '|' + hash(envelope.icerik), MAIL_BITS) } : {}) }; };
-const newEnvelope = (stamped, tag = hex(12)) => { const envelope = { iv: hex(12), icerik: hex(40) }; return { etiket: tag, zarf: envelope, ...(stamped ? { damga: findStamp('zarf|' + tag + '|' + hash(envelope.icerik), MESSAGE_BITS) } : {}) }; };
+const newMail = (stamped, size = 60) => { const tag = hex(12), envelope = { iv: hex(12), icerik: hex(Math.ceil(size / 2)) }; return { etiket: tag, zarf: envelope, ...(stamped ? { damga: findStamp('mail2|' + tag + '|' + envelopeDigest(envelope), MAIL_BITS) } : {}) }; };
+const newEnvelope = (stamped, tag = hex(12)) => { const envelope = { iv: hex(12), icerik: hex(40) }; return { etiket: tag, zarf: envelope, ...(stamped ? { damga: findStamp('zarf2|' + tag + '|' + envelopeDigest(envelope), MESSAGE_BITS) } : {}) }; };
 const hasMail = async (port, m) => ((await get(u(port) + '/mail/' + m.etiket)) || []).some((x) => x.zarf?.icerik === m.zarf.icerik);
 const hasEnvelope = async (port, z) => ((await get(u(port) + '/envelope/' + z.etiket)) || []).some((x) => x.icerik === z.zarf.icerik);
 const hasAll = async (port, mails, envelopes) => (await Promise.all([...mails.map((m) => hasMail(port, m)), ...envelopes.map((z) => hasEnvelope(port, z))])).every(Boolean);

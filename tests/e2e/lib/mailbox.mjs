@@ -42,6 +42,8 @@ export function sealBytes(plain, mailboxPublicHex) {
   const content = Buffer.concat([c.update(plain), c.final()]);
   return { gecici: ephemeral.publicKey.export({ type: 'spki', format: 'der' }).toString('hex'), iv: iv.toString('hex'), etiket: c.getAuthTag().toString('hex'), icerik: content.toString('hex') };
 }
+/** what a work stamp of a mail or message covers: the whole envelope, its fields in this order (PROTOCOL.md, "Work-stamp inputs") */
+export const envelopeDigest = ({ gecici, iv, etiket, icerik }) => sha(JSON.stringify({ gecici, iv, etiket, icerik }));
 export const seal = (text, mailboxPublicHex, max = MAIL_ENVELOPE_MAX) => sealBytes(padText(text, max), mailboxPublicHex);
 export function unseal(z, mailboxPrivate) {
   const secret = diffieHellman({ privateKey: mailboxPrivate, publicKey: publicKeyOf(z.gecici) });

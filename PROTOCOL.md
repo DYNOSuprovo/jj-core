@@ -156,8 +156,11 @@ The prober does not have to trust this answer: a record for a wrong list is refu
 | Name | Meaning |
 |---|---|
 | `kutu\|{}` | mailbox announcement stamp |
-| `mail\|{}\|{}` | mail stamp |
-| `zarf\|{}\|{}` | envelope stamp |
+| `mail2\|{}\|{}` | mail stamp |
+| `zarf2\|{}\|{}` | envelope stamp |
+
+For mail and envelopes the two values are the tag and the sha256 of the whole envelope: compact JSON of its fields in the order `gecici`, `iv`, `etiket`, `icerik`, a missing one left out. So a stamp fits one envelope only.
+Test vectors: `tests/vectors/spec/stamps.json`. Older programs stamped `mail|` or `zarf|`, the tag and the sha256 of `icerik` alone; such a stamp is refused (`stamp`). Records that a node has stored before stay readable there, but other nodes do not take them any more.
 
 ## Envelope plaintext (padding)
 
@@ -583,8 +586,8 @@ nodes drop it. A change that also adds or alters a key without a height (for exa
 **The legacy network is the weaker mode.** There is no public network. A private chain run by the author exists and its history is
 intended to continue as the main network, which is why the data formats are frozen. It has only ever run on private machines. It is
 from before named networks and has neither `network` nor `p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
-takes rules of that shape from a peer over plain HTTP, unchecked, and between two legacy nodes only the network name is
-compared. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
+takes rules of that shape from a peer over plain HTTP, unchecked. Between two legacy nodes only keys with a height of
+their own are compared, as above (a warning before the height, dropped from it on); a difference in any other key goes unnoticed, and a node without rules yet is not judged. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
 there too. A node given `--network` never takes this path.
 
 ### Known networks and the entry checkpoint

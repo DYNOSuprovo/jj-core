@@ -263,8 +263,9 @@ Not protected:
 - **The node you use** sees your IP address, whose mailbox key you ask for, what you send and which tags you read.
 - **Size.** Padding to fixed sizes is off by default, because older wallets cannot read it. It is used when the recipient's mailbox
   announces support, or with `--pad 1`. Without it the size gives away the length of the text.
-- **Work stamps** cover only the tag and the encrypted content, not the other fields of the envelope. A stamp shows that work was done. It
+- **Work stamps** cover the tag and the whole envelope, so each envelope costs work of its own. A stamp shows that work was done. It
   says nothing about who sent the envelope or whether it can be opened, and it only slows down someone with much computing power.
+  A mailbox holds 500 mails, so whoever does the work 500 times can fill one until the mails expire.
 - **No deniability.** Mail is signed. The recipient can show others that you wrote it.
 - **Older mail format.** It does not name the recipient inside the signature. There, a valid signature does not prove that the mail was
   meant for you.
