@@ -10,7 +10,7 @@
 //      chain and all agree.
 //   2. 3/1: the 3 side keeps finalizing; D rejoins, follows, and its vote log stays free of double and surrounding votes.
 //   3. Equivocation: a second vote of member A at a target height A already voted, signed with A's key (read from its data
-//      dir), is posted to B: B builds the evidence, it enters a block, and A leaves the next epoch set.
+//      dir), is posted to B: B builds the evidence, it enters a block, and A is out of the set from the epoch the rules give.
 // Usage: node tests/e2e/finality-v2-partition-test.mjs
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
@@ -118,9 +118,26 @@ try {
   const text = `kilit2|${last.root}|${last.ht}|${other}|${last.hs}|${last.s}`;
   const r = await post(D(B) + '/vote', { adres: address, oy: text, imza: edSign(null, Buffer.from(text), privateKey).toString('hex') });
   check('the second vote of A (same target height, another target) is posted to B', r !== null, JSON.stringify(r));
-  const excluded = await until(async () => { st = await status([B, C, Dd]); return st.every((s) => s?.finalityV2?.epochSetSize === 3); }, 75);
+  // Evidence in block b counts at the first snapshot H + kE at or above b, which gives the set of epoch k + 1, starting one E later: up to
+  // 2E blocks in all. So this waits for that height, not for a number of seconds.
+  const evidenceBlock = async () => {
+    let h = (await get(D(B) + '/tip'))?.tepe;
+    for (let i = 0; h && i < 3 * E; i++) { const x = await get(`${D(B)}/block/${h}`); if (!x || x.yukseklik < H) return null; if (x.oylar?.some((k) => k.tur === 'kanit')) return x.yukseklik; h = x.onceki; }
+    return null;
+  };
+  let at = null;
+  await until(async () => (at = await evidenceBlock()) !== null, 30);
+  check(`the evidence entered a block (height ${at})`, at !== null);
+  const epoch = Math.ceil((at - H) / E) + 1, from = H + epoch * E;
+  const tooEarly = [];
+  const reached = await until(async () => {
+    st = await status([B, C, Dd]);
+    for (const s of st) if (s?.finalityV2?.epoch < epoch && s.finalityV2.epochSetSize !== 4) tooEarly.push([s.yukseklik, s.finalityV2.epochSetSize]);
+    return [...st, await get(D(A) + '/status')].every((s) => s?.finalityV2?.epoch >= epoch);
+  }, 4 * E);
   const sa = await get(D(A) + '/status');
-  check(`the evidence entered a block and A left the next epoch set (set sizes ${st.map((s) => s?.finalityV2?.epochSetSize)}, A member ${sa?.finalityV2?.member})`, excluded && sa?.finalityV2?.member === false);
+  check(`A left the set of epoch ${epoch}, from height ${from} on (heights ${st.map((s) => s?.yukseklik)}, set sizes ${st.map((s) => s?.finalityV2?.epochSetSize)}, A member ${sa?.finalityV2?.member})`,
+    reached && tooEarly.length === 0 && st.every((s) => s.finalityV2.epochSetSize === 3) && sa?.finalityV2?.member === false, JSON.stringify({ reached, tooEarly, a: sa?.finalityV2 }));
   check('B logged the evidence', /finality evidence against/.test(outputs.get(B) || ''));
   const fAfter = fin(st[0]);
   const still = await until(async () => { const x = await get(D(B) + '/status'); return fin(x) >= fAfter + 3; }, 30);
