@@ -76,7 +76,8 @@ impl Setup {
     }
     fn finish(&self, mut c: Command, input: &str) -> Out {
         let mut p = c.spawn().unwrap();
-        p.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        // a command that needs no input (`names`) may be done before it is written
+        if let Err(e) = p.stdin.take().unwrap().write_all(input.as_bytes()) { assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}"); }
         let o = p.wait_with_output().unwrap();
         Out { ok: o.status.success(), stdout: String::from_utf8_lossy(&o.stdout).into(), stderr: String::from_utf8_lossy(&o.stderr).into() }
     }
