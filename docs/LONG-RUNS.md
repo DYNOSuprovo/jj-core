@@ -10,7 +10,8 @@ block a pull request. All times are UTC; GitHub may start a scheduled run later.
 | `mutation-weekly.yml` | Sunday 04:23 | `cargo-mutants` on `src/chain.rs` and `src/finality.rs`, 6 of 48 shards; 8 weeks cover both files | about 250 | the tool or the unchanged tests failed; survivors never turn it red |
 
 `by-hand.yml` has no schedule. It builds one commit on two machines for each system and compares the files ([`RELEASING.md`](RELEASING.md), "Two machines"), and measures the memory of
-a whole node on Linux with chains of 2,000 to 100,000 blocks (`tests/node_memory.rs`). About 120 minutes. Run it before a release; it also runs on a pull request that changes it.
+a whole node on Linux with chains of 2,000 to 100,000 blocks (`tests/node_memory.rs`).
+It also runs an earlier version and this one in one network (`two-versions-test.mjs`): nodes, wallets and probers mixed, upgraded one after the other, one taken back. About 150 minutes. Run it before a release; it also runs on a pull request that changes it.
 
 ## Start a run by hand
 
@@ -19,7 +20,7 @@ Actions tab, pick the workflow, "Run workflow". Or:
 ```
 gh workflow run fuzz-nightly.yml -f minutes=10
 gh workflow run long-e2e.yml
-gh workflow run by-hand.yml
+gh workflow run by-hand.yml -f old=v0.1.0        # without old: the newest release
 gh workflow run mutation-weekly.yml -f group=3     # shards 18 to 23; without it, this week's group
 ```
 
