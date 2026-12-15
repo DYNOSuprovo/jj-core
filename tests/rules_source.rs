@@ -149,6 +149,28 @@ fn legacy_rules_with_a_height_are_compared_too() {
     }
 }
 
+/// A peer that announces `{}` stays connected also after a height has passed. That gives its blocks nothing: they are judged by our rules.
+#[test]
+fn what_a_peer_announces_does_not_make_its_blocks_valid() {
+    use jj_core::chain::{find_work, Chain, Config};
+    let ours = json!({ "strictBlockHeight": 3 });
+    assert_eq!(compare(&ours, &json!({}), 10), Verdict::Same);
+    let (mut z, mut theirs) = (Chain::new_(Config::from_rules(&ours, 1)), Chain::new_(Config::from_rules(&json!({}), 1)));
+    for height in 1..=4 {
+        // a field that the hash does not cover: the strict form forbids it from height 3 on, and their rules never do
+        let mut b = theirs.decode_(&"0".repeat(88), 50, 0);
+        find_work(&mut b, None, 1, 0, u64::MAX).unwrap();
+        let mut loose = b.clone();
+        loose["note"] = json!("x");
+        assert_eq!(theirs.add_block(&loose, i64::MAX), Ok(()), "their own node takes it at {height}");
+        if height < 3 { assert_eq!(z.add_block(&loose, i64::MAX), Ok(()), "{height}"); }
+        else {
+            assert_eq!(z.add_block(&loose, i64::MAX), Err("format"), "{height}");
+            assert_eq!(z.add_block(&b, i64::MAX), Ok(()), "the same block in the strict form, {height}");
+        }
+    }
+}
+
 /// (rules with a change from height 200, the same rules without it)
 fn future_changes() -> Vec<(Value, Value)> {
     let entry = |h: i64, n: i64| json!({ "height": h, "values": { "blockMaxTxs": n } });

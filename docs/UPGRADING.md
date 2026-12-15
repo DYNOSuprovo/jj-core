@@ -25,6 +25,9 @@ is not one, so it probably runs a release from before this field). **It is a cla
 6. Start it, and pass `--rules-hash <hash from the notes>` at least this once: with another file the node does not start.
 7. Check the commit in the start log against the release notes, and `/status`: `version`, `rulesHash`, `yukseklik` grows, `peerWarnings` is absent. `adres` is the same as before.
 
+**Builds from source made before the first release** (up to 2026-12-15, before the work stamps of mail and messages covered the whole envelope) do not fit together with later ones. They share one chain, but refuse each
+other's mail and messages, and their probers mark each other's nodes down. If you run such a build, upgrade all nodes, wallets and probers at once. The first release will be made after that change.
+
 Upgrade one node at a time. If you run several finality members, wait until one votes again (`/status`
 `finalityV2`: `voteQuarantine` is null, and `voteWarning` is null or only names the height where finality v2 starts) before you stop the next.
 
