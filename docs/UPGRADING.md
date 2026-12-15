@@ -125,6 +125,22 @@ The order matters. Do not start a step before the one above it is confirmed.
 7. **After H:** `/status` `finalityV2`: `active`, then the first final voted by the members, then finals at a normal pace, `halted` stays null.
 8. Only then consider `bondHeight`.
 
+## Activating compact prober records
+
+`proberRecordHeight` H changes how probers write their results ([`PROBERS.md`](PROBERS.md), "Compact records"). The same results give the same scores as before. What changes: scores for nodes that a prober
+has not tested for a week are deleted, the first ones a week after H. Make sure before H that every prober tests every node that should stay a member. Nodes keep no new files. It needs `proberSetHeight` at or
+below H; on a chain that does not have it yet, both can get the same future height.
+
+1. **The release everywhere, with the old rules file.** Every node **and every prober machine**. An older node drops peers that announce the key only at H, but then it refuses the blocks
+   with records; an older prober program goes on with single results, which no block takes from H on.
+2. Check every known node's `/status` `version`, and ask each prober operator.
+3. **The rules file with H in the future,** at least two days of blocks ahead, as in "Every upgrade". Rehearse it with `verify-chain` on a copy of the chain. Restart the probers' nodes first, then the others.
+   The prober program itself needs no restart once it is the new release: it reads the rules from its node.
+4. **After H:** the first block with a `denemeler` transaction of every prober within one interval, and scores that go on as before. If a prober writes nothing, look at its log: `a round was refused`
+   names the reason, and `GET /probe-list/<its address>` on its node must show `compact: true`.
+
+Results that are not in a block by H - 1 go out in a record. If block H - 1 itself is replaced by another one at that moment, its single results can be lost or counted a second time.
+
 ## Recovery drill
 
 Run it before you need it. `scripts/recovery-drill.mjs` (Node.js 21.7 or newer) has two commands:

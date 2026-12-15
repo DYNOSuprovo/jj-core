@@ -1,5 +1,5 @@
 //! JJ PROBER (same job as the original JavaScript prober, built into the one program): sends unannounced probe work to nodes and writes
-//! the results to the chain as signed transactions. A node's score comes from here; a node whose score is above the threshold gets that work's share, and a node with a message score joins block finality.
+//! the results to the chain as signed transactions: one per result, or one per round where the rules have `proberRecordHeight` (`probes`). A node's score comes from here; a node whose score is above the threshold gets that work's share, and a node with a message score joins block finality.
 //!   mesaj : leaves a real envelope, asks for it back
 //!   site  : picks a page on the network and asks "what is this page's hash" with a random salt (impossible to answer without the page).
 //!           Publishes its own probe page and refreshes it now and then, so the work can be measured even when the network has no pages.
@@ -13,10 +13,11 @@ use crate::client::request;
 use crate::wallet::{prepare_stamp, account_from_seed, derive_mailbox, open_mail, write_mail, site_manifest, Account};
 use crate::services::{base64_encode, file_hash, random32, site_proof, Identity, MAIL_BITS, MESSAGE_BITS};
 use crate::chain::sha;
+use crate::probes::{self, Answer, Outbox, View};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x25519_dalek::StaticSecret;
 
 /// seconds between two rounds without --interval (docs/PROBERS.md, "Interval": what it means for scores, membership and the size of the chain)
@@ -45,6 +46,9 @@ fn probe_page() -> Vec<u8> {
     format!("<!doctype html><meta charset=\"utf-8\"><title>JJ probe page</title>\n<body style=\"margin:0;background:#1A0D2E;color:#e9e4f5;font:16px/1.6 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh\">\n<div style=\"max-width:34em;padding:2em;border-left:2px solid #D97706\"><h1 style=\"font-weight:300;margin:0 0 .4em\">JJ probe page</h1>\n<p>This page does not live on a server; it lives on the nodes of the JJ network. The prober refreshes it now and then and asks every node\n\"do you really hold this page\"; a node that holds it gets the site share.</p>\n<p style=\"color:#8d86a0\">refreshed: {} · {}</p></div></body>", now_(), random_hex(6)).into_bytes()
 }
 
+/// seconds between two looks at the node while a round is not in the chain yet (only with `proberRecordHeight` in the rules)
+const LOOK: f64 = 5.0;
+
 struct Outcome { url: String, address: String, work: &'static str, success: bool }
 struct Pending { kind: i64, tag: String, text: String }
 struct Prober {
@@ -53,6 +57,8 @@ struct Prober {
     pages: HashMap<String, Vec<u8>>, page_order: VecDeque<String>,   // file hash -> content (verified), at most 12
     mail_secret: StaticSecret, mail_public: String, mail_queue: VecDeque<Pending>,
     seq: Option<i64>, kind: i64, last_page: i64,
+    /// rounds on their way into the chain, the network's name, and whether the next block takes records (only with `proberRecordHeight`)
+    outbox: Outbox, network: Option<String>, compact: bool,
 }
 impl Prober {
     fn one_kind(&mut self) {
@@ -131,6 +137,7 @@ impl Prober {
                 let var = l.and_then(|l| l.as_array().map(|l| l.iter().any(|x| open_mail(&x["zarf"], &self.mail_secret).map(|a| a.text == m.text).unwrap_or(false)))).unwrap_or(false);
                 add(&mut result, url, "mail", var);
             }
+            if self.compact { break; }                   // a record has one mail result per node; the next mail is asked for in the next round
         }
         // ---- name: ask every node about a name registered on the chain; a node that names the correct owner gets the name share
         let names_ = get_json(&format!("{}/name-list", open_), 3000).and_then(|l| l.as_array().cloned()).unwrap_or_default();
@@ -145,18 +152,51 @@ impl Prober {
             }
         }
         // ---- write the results to the chain
+        let rules = get_json(&format!("{}/rules", open_), 3000);
+        if let Some(k) = rules.as_ref().filter(|k| k["proberRecordHeight"].as_i64().unwrap_or(0) != 0) {
+            self.network = k["network"].as_str().filter(|a| !a.is_empty()).map(String::from);
+            self.report(&result);
+            if !self.outbox.push(result.into_iter().map(|o| probes::Outcome { address: o.address, work: o.work, success: o.success }).collect()) { println!("{} prober WARNING: {} rounds wait for the chain; the oldest is given up", clock(), probes::WAITING); }
+            return self.hand_over();
+        }
         if self.seq.is_none() || self.kind % 10 == 0 { if let Some(s) = get_json(&format!("{}/seq/{}", open_, self.k.address), 3000).and_then(|s| s["sira"].as_i64()) { self.seq = Some(s); } }
         let mut seq = match self.seq { Some(s) => s, None => return };
         // the network name is read from the node's rules (on a named network a tx carries the network name); if the rules cannot be fetched, this round is not written
-        let network: Option<String> = match get_json(&format!("{}/rules", open_), 3000) { Some(k) => k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from), None => return };
+        let network: Option<String> = match rules { Some(k) => k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from), None => return };
         for s in &result {
             let tx = self.k.signed(crate::wallet::add_network(vec![("tur", json!("deneme")), ("gon", json!(self.k.address)), ("dugum", json!(s.address)), ("is", json!(s.work)), ("basari", json!(s.success)), ("sira", json!(seq))], network.as_deref()));
             let (code_, data) = send_(&format!("{}/tx", open_), &json!({ "tx": tx }), 3000);
             if code_ == 200 && data.get("sonuc") == Some(&Value::Null) { seq += 1; self.seq = Some(seq); } else { self.seq = None; break; }
         }
+        self.report(&result);
+    }
+    /// the round in the prober's own log
+    fn report(&self, result: &[Outcome]) {
         let remaining: Vec<String> = result.iter().filter(|s| !s.success).map(|s| format!("{} {}", &s.url[s.url.len().saturating_sub(4)..], s.work)).collect();
         if !remaining.is_empty() { println!("{} prober FAILED: {}", clock(), remaining.join(", ")); }
         else if self.kind % 20 == 0 { println!("{} prober {} probes ok ({} nodes)", clock(), result.len(), self.nodes.len()); }
+    }
+    /// Sends what waits in the outbox, as far as the first node that answers can take it now. The node is not trusted with more than it is
+    /// otherwise: a record names its list by a digest, so a wrong list makes a record the chain refuses, not results for other nodes.
+    fn hand_over(&mut self) {
+        let k = &self.k;
+        let Some((url, view)) = self.nodes.iter().find_map(|u| get_json(&format!("{}/probe-list/{}", u, k.address), 3000).and_then(|v| View::from_json(&v)).map(|v| (u.clone(), v))) else { return };
+        self.compact = view.compact;
+        let notes = self.outbox.step(k, &view, self.network.as_deref(), |tx| {
+            let (code_, data) = send_(&format!("{}/tx", url), &json!({ "tx": tx }), 3000);
+            match (code_, data.get("sonuc")) { (200, Some(Value::Null)) => Answer::Taken, (200, Some(Value::String(why))) => Answer::Refused(why.clone()), _ => Answer::Unknown }
+        });
+        for n in notes { println!("{} prober WARNING: {}", clock(), n); }
+    }
+    /// waits for the next round, and meanwhile follows what is not in the chain yet
+    fn wait(&mut self, interval: Duration) {
+        let (end, look) = (Instant::now() + interval, Duration::from_secs_f64((interval.as_secs_f64() / 3.0).clamp(0.5, LOOK)));
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() { return; }
+            std::thread::sleep(if self.outbox.is_empty() { left } else { left.min(look) });
+            if !self.outbox.is_empty() && Instant::now() < end { self.hand_over(); }
+        }
     }
 }
 
@@ -172,6 +212,6 @@ pub fn run(o: HashMap<String, String>) {
     let interval = Duration::from_millis((number("interval", DEFAULT_INTERVAL) * 1000.0) as u64);
     let (mail_secret, mail_public) = derive_mailbox(&random32(), 0);            // new on every start, only for probe mails
     println!("{} prober started, address {} nodes {}", clock(), &k.address[24..36], nodes.len());
-    let mut d = Prober { k, nodes, mail_wait: number("mail-wait", 4.0) as i64, known: HashMap::new(), pages: HashMap::new(), page_order: VecDeque::new(), mail_secret, mail_public, mail_queue: VecDeque::new(), seq: None, kind: 0, last_page: -1_000_000_000 };
-    loop { d.one_kind(); d.kind += 1; std::thread::sleep(interval); }
+    let mut d = Prober { k, nodes, mail_wait: number("mail-wait", 4.0) as i64, known: HashMap::new(), pages: HashMap::new(), page_order: VecDeque::new(), mail_secret, mail_public, mail_queue: VecDeque::new(), seq: None, kind: 0, last_page: -1_000_000_000, outbox: Outbox::default(), network: None, compact: false };
+    loop { d.one_kind(); d.kind += 1; d.wait(interval); }
 }

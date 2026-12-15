@@ -52,6 +52,11 @@ const SITE_ALLOWANCE: usize = 8 * 1024 * 1024;
 static SITE_GRACE: AtomicI64 = AtomicI64::new(120);
 fn site_suspended() -> &'static Mutex<HashMap<String, (i64, bool, bool, i64)>> { static S: std::sync::OnceLock<Mutex<HashMap<String, (i64, bool, bool, i64)>>> = std::sync::OnceLock::new(); S.get_or_init(|| Mutex::new(HashMap::new())) }      // owner -> (height when the stake was first seen missing, logged as suspended?, missing right now?, first height of uninterrupted presence)
 const QUEUE_PER_SENDER: usize = 100;
+/// most bytes of a `POST /tx` body: the largest prober record that any rules allow (`proberNodesMax` 20,000: 42,000 bytes) and the fields around it
+const TX_BODY: usize = 48 * 1024;
+/// any other transaction has at most this much; a larger body that is no prober record goes no further than its connection's thread
+const TX_BODY_OTHER: usize = 8192;
+fn tx_body_ok(body: &[u8]) -> bool { body.len() <= TX_BODY_OTHER || serde_json::from_slice::<Value>(body).map_or(false, |v| crate::probes::is_record(&v["tx"])) }
 const ENVELOPE_LIMIT: usize = 200_000;
 // Largest encrypted body (icerik) taken for a mail and for a message, in characters (wallets write hex: two per byte).
 // Node settings (--mail-envelope-max / --message-envelope-max, in bytes), not consensus: envelopes never enter the chain, the
@@ -109,7 +114,7 @@ fn public_allowed(method: &str, full_path: &str) -> bool {
     let path_ = full_path.split('?').next().unwrap_or("");
     match method {
         "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/bind-tombs" | "/peers" | "/pending" | "/finality-votes" | "/votes-of" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
-            || ["/block/", "/blocks/", "/bind/", "/name/", "/names/", "/seq/", "/balance/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
+            || ["/block/", "/blocks/", "/bind/", "/name/", "/names/", "/seq/", "/probe-list/", "/balance/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
         "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/vote" | "/evidence" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
         _ => false,
     }
@@ -1788,6 +1793,7 @@ impl Node {
                 }
                 if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a && self.bind_state_of(b) != BindState::Suspended).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
                 if let Some(a) = path_.strip_prefix("/balance/") { return self.balance_of(a); }
+                if let Some(a) = part("/probe-list/", 88) { return j(200, self.z.probe_view(a).json()); }
                 if let Some(a) = part("/seq/", 88) { return j(200, json!({ "sira": self.seq(a) })); }
                 if let Some(own_hash) = part("/file/", 64) { return match self.read_file(own_hash) { Some(inner) => Reply { code_: 200, kind: "application/octet-stream".into(), body: inner, extra: vec![("access-control-allow-origin", "*".into())] }, None => none() }; }
                 if let Some(s) = part("/site/", 88) { return match self.sites.get(s) { Some(x) => j(200, json!({ "beyan": x.manifest })), None => none() }; }
@@ -2013,13 +2019,14 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
             None => { let _ = b.write_all(b"HTTP/1.1 503 Status\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: 18\r\nconnection: close\r\n\r\n{\"hata\":\"opening\"}"); return false; }
         }
     }
-    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" || route == "/vote" || route == "/evidence" { 8192 } else { 256 * 1024 };
+    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" { TX_BODY } else if route == "/vote" || route == "/evidence" { 8192 } else { 256 * 1024 };
     // the gateway has its own rule (a site's own page), and the public port serves anyone
     let refused = !gateway && !public && page_refused(&method, route, header("host").as_deref(), header("origin").as_deref(), header("referer").as_deref());
     let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if refused { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset, "version": crate::version::PROGRAM })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { error("too-large") } else {
         let mut body = buffer[start_end + 4..].to_vec();
         while body.len() < height { if skip_(&started) { return false; } match b.read(&mut read_bytes) { Ok(0) | Err(_) => return false, Ok(n) => body.extend_from_slice(&read_bytes[..n]) } }
-        let result = if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
+        let result = if method == "POST" && route == "/tx" && !tx_body_ok(&body) { Some(error("too-large")) }
+            else if gateway { make_request(&main_, "GATEWAY", &format!("{}\n{}\n{}\n{}", header("host").unwrap_or_default(), method, header("origin").unwrap_or_default(), path_), body) }
             else if method == "POST" && path_ == "/unbind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_unbind(&main_, &bridge, &v["bag_sil"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "POST" && path_ == "/bind" { Some(match serde_json::from_slice::<Value>(&body) { Ok(v) => apply_bind(&main_, &bridge, &v["bag"], v["kimden"].as_str().map(String::from)), Err(_) => error("broken") }) }
             else if method == "GET" && path_.split('?').next() == Some("/metrics") { Some(Reply { code_: 200, kind: "text/html; charset=utf-8".into(), body: include_str!("../metrics-page.html").as_bytes().to_vec(), extra: vec![("cache-control", "no-store".into())] }) }
@@ -2789,6 +2796,31 @@ mod tests {
     fn signers(d: &Node, h: &str) -> Vec<String> { d.sigs.get(h).map(|l| l.iter().map(|x| x.0.clone()).collect()).unwrap_or_default() }
 
     #[test]
+    fn a_prober_reads_its_list_and_hands_in_a_record_over_http() {
+        use crate::probes::{self, Outcome, View};
+        let mut d = test_node(mpsc::channel().0);
+        let p = crate::wallet::account_from_seed([7; 32]);
+        let rules = json!({ "feeHeight": 1, "scoreHeight": 1, "proberSetHeight": 1, "proberRecordHeight": 2, "probers": [p.address] });
+        d.z = Chain::new_(Config::from_rules(&rules, 1));
+        d.rules = rules;
+        let path_ = format!("/probe-list/{}", p.address);
+        assert!(public_allowed("GET", &path_));
+        let view = |d: &mut Node| View::from_json(&serde_json::from_slice(&d.request("GET", &path_, b"").body).unwrap()).unwrap();
+        let mine = |d: &mut Node| { let (mut b, work) = d.z.candidate(&d.reward, 200, local_time()); find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); d.z.add_block(&b, i64::MAX).unwrap(); };
+        assert_eq!(view(&mut d), View { height: 1, compact: false, mined: 0, waiting: 0, nodes_max: 5000, nodes: vec![] });
+        mine(&mut d);
+        let round = [Outcome { address: d.identity.address.clone(), work: "mesaj", success: true }];
+        let v = view(&mut d);
+        assert!(v.compact);
+        let tx = probes::write(&p, &v, &round, v.mined, None).0.unwrap();
+        assert_eq!(post(&mut d, "/tx", json!({ "tx": tx })), json!({ "sonuc": null }));
+        assert_eq!((view(&mut d).mined, view(&mut d).waiting), (0, 1));
+        mine(&mut d);
+        assert_eq!(view(&mut d), View { height: 3, compact: true, mined: 1, waiting: 0, nodes_max: 5000, nodes: vec![d.identity.address.clone()] });
+        assert_eq!(d.metrics()["denemeIslemi"], 1);
+        assert_eq!(d.request("GET", "/probe-list/x", b"").code_, 404);
+    }
+    #[test]
     fn a_false_finality_signature_does_not_keep_the_real_one_out() {
         let (mut d, m, b) = node_with_members(4);
         let h = b["hash"].as_str().unwrap().to_string();
@@ -3233,6 +3265,24 @@ mod tests {
         let _ = main_.send(Event::Request { method: String::new(), path_: String::new(), body: Vec::new(), who: None, plain_net: true, response: mpsc::channel().0 });
         let out = String::from_utf8_lossy(&s.output).to_string();
         (out.split(' ').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0), out.split("\r\n\r\n").next().unwrap_or("").to_lowercase(), node.join().unwrap())
+    }
+    #[test]
+    fn the_largest_prober_record_fits_into_a_request() {
+        let most = crate::chain::PARAMS.iter().find(|p| p.0 == "proberNodesMax").unwrap().3;
+        let record = json!({ "tur": crate::probes::KIND, "sonuc": "a".repeat(crate::probes::size_limit(most) as usize) });
+        let body = json!({ "tx": record, "kimden": format!("http://{}:65535", "n".repeat(253)) }).to_string();
+        for port in ["main", "public"] {
+            let (code_, _, reached) = http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &body);
+            assert_eq!((code_, reached), (200, 1), "{}", port);
+            assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &" ".repeat(TX_BODY + 1)).0, 400, "{}", port);
+            // the larger body is for prober records only
+            let other = |n: usize| { let empty = json!({ "tx": { "tur": "para", "x": "" } }).to_string().len(); json!({ "tx": { "tur": "para", "x": "a".repeat(n - empty) } }).to_string() };
+            for route in ["/tx", "/tx?x=1"] {
+                let (code_, _, reached) = http(port, "POST", route, &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER + 1));
+                if port == "main" || route == "/tx" { assert_eq!((code_, reached), (400, 0), "{} {}", port, route); }
+            }
+            assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER)).2, 1, "{}", port);
+        }
     }
     const POSTS: [&str; 18] = ["/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
     #[test]

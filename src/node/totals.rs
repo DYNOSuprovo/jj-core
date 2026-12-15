@@ -51,7 +51,7 @@ impl Totals {
         if let Some(t) = p.time {
             let g = t.div_euclid(DAY);
             let d = self.days.entry(g).or_insert([0; 4]);
-            for (x, n) in d.iter_mut().zip([1, p.count(&["para", "isim", "devir"]), p.count(&["deneme"]), p.count(&["isim"])]) { *x += sign * n; }
+            for (x, n) in d.iter_mut().zip([1, p.count(&["para", "isim", "devir"]), p.count(&["deneme", crate::probes::KIND]), p.count(&["isim"])]) { *x += sign * n; }
             if d[0] == 0 { self.days.remove(&g); }
         }
     }
@@ -93,7 +93,7 @@ impl Totals {
         let interval = if times.len() >= 2 { (times[0] - times[times.len() - 1]) as f64 / (times.len() - 1) as f64 } else { 0.0 };
         let kind = |k: &str| self.kinds.get(k).copied().unwrap_or(0);
         json!({ "islemTurleri": self.kinds, "gercekIslem": kind("para") + kind("isim") + kind("devir"),
-            "denemeIslemi": kind("deneme"), "toplamUcret": self.fee, "yakilan": self.burned, "basilan": self.printed - self.fee,
+            "denemeIslemi": kind("deneme") + kind(crate::probes::KIND), "toplamUcret": self.fee, "yakilan": self.burned, "basilan": self.printed - self.fee,
             "kazanAdres": self.miners.len(), "kazanAdresSon1000": last_miners.len(), "gunler": days, "sonBloklar": last_blocks, "blokAraligi": interval as i64 })
     }
 }

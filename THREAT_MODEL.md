@@ -210,6 +210,9 @@ With three probers and `proberSetHeight`, the effective score is the middle one 
 | 2 | Decide every score: bring their own identities in, push others out (at the pace of the change limit), direct the service share of the rewards, or leave too few members and so stop finality. |
 | 3 | The same, and nobody is left to contradict them in public. |
 
+- From `proberRecordHeight` on, a prober's scores for a node it has not tested for a week (and 50 of its own records) are deleted; it then counts as 0.5, "not good
+  enough". Leaving a node out is so a slow way to do what a failed result does within five rounds, and nothing more: it cannot lift a node over the threshold or touch another prober's scores.
+  Probers that are silent delete nothing: whoever takes two of three offline freezes the scores, as before, and pushes nobody out.
 - Without `proberSetHeight` there is one shared score, and **any single prober can do what the second row says.**
 - With bonds, a dishonest majority of probers cannot bring in an identity without a bond. It can still keep everyone else out. If it
   has enough bonded identities of its own, they can become the whole set. Bonds make this cost something, and make contradicting votes

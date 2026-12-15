@@ -18,7 +18,7 @@ the source; this file is generated from it.
 
 ## Record kinds
 
-Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `uye-ol`, `uye-cik`) and service record kinds
+Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `denemeler`, `uye-ol`, `uye-cik`) and service record kinds
 (`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`).
 
 | Name | Meaning |
@@ -33,7 +33,8 @@ Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niye
 | `bag-sil` | remove a bind |
 | `kutu` | mailbox announcement |
 | `site` | site announcement |
-| `deneme` | probe result (written by a prober) |
+| `deneme` | probe result (written by a prober; below `proberRecordHeight`) |
+| `denemeler` | probe results of one round (written by a prober; from `proberRecordHeight` on) |
 
 ## Finality records
 
@@ -125,6 +126,113 @@ From `bondHeight` on (needs `finalityV2Height` at or below it) finality members 
 | `mesaj` | message |
 | `isim` | name lookup |
 
+## Prober records
+
+Probers (rules keys `probers` and `proberSchedule`: the last entry at or below a height wins, before the first one `probers` applies; a key
+listed twice counts once) write what they found into the chain. A result is: prober, node, work kind, good or failed. Below
+`proberRecordHeight` every result is a transaction of its own, from that height on a prober writes all results of a round into one record.
+Both pay no fee.
+
+### Scores
+
+Every result moves one score `p`, an IEEE 754 double, with exactly these operations in this order: `p = p * 0.9 + x`, where `x` is 0.1 for a good and
+0.0 for a failed result. A score that does not exist yet starts at 0.5 from `scoreHeight` on, at 0.7 below it.
+
+- Below `proberSetHeight` there is one score per work kind and node, for all probers together.
+- From `proberSetHeight` on there is one per work kind, node and prober. The effective score of a node is the lower median over the probers allowed at the
+  height: their values sorted, the one at index `(n - 1) / 2` rounded down, with the start value for a prober that has none. A node without a value of any
+  allowed prober has no score.
+- At the first such height, before the transactions of the block, every allowed prober gets the old single score of each node as its own. Later a prober that
+  is new at a height (compared with the height before) gets, also before the transactions, the effective score of the height before for every node
+  that has one. At the end of a block the values of probers that are not allowed at its height are removed.
+
+A node counts for a share of the reward, and with `mesaj` as a finality candidate, with an effective score of at least 0.6.
+
+### Single results (`deneme`), below `proberRecordHeight`
+
+`{"tur":"deneme","gon":<prober>,"dugum":<node>,"is":<work kind>,"basari":<true|false>,"sira":<sequence number>,"ag":<network>,"imza":<signature>}`, with the
+general rules for transactions (from `feeHeight` on at most 700 UTF-16 units, no other fields). From `proberRecordHeight` on this kind is invalid (`kind`).
+There is no transition: single results that wait in a queue at that point can enter no block any more. The prober notices and sends their content in a record.
+
+### Compact records (`denemeler`), from `proberRecordHeight` on
+
+```json
+{"tur":"denemeler","gon":"<prober>","liste":"<32 hex>","sonuc":"<2 hex per node>","yeni":"<90 hex per new node>","sira":17,"ag":"<network>","imza":"<128 hex>"}
+```
+
+**The list.** The state keeps a list of nodes for each prober. A node's number is its place in that list, from 0. Only the prober's own records
+add to its list, so no prober can move or use up the numbers of another one, and two probers that meet a new node at the same time do not disturb each other.
+
+| Field | Content |
+|---|---|
+| `gon` | address of the prober, 88 lower-case hex characters |
+| `liste` | the list this record was written for, as it is before this record: the first 32 characters of the lower-case hex SHA-256 of `JJ dugum listesi\|` followed by all addresses of the list in order, without separators. A record signed for another list can so never give a result to the wrong node, for example after a reorg |
+| `sonuc` | one byte per numbered node as two lower-case hex characters, from number 0 on. The last byte is not `00`; nodes behind it have no result. Empty if no numbered node has one |
+| `yeni` | nodes that are not in the list: address and byte, 90 characters each, by ascending address, each address once. The byte is not `00`. Empty if there are none |
+| `sira` | the prober's next sequence number, an integer without fraction or exponent |
+| `ag` | the network's name; on a named network always present (also below `networkSigHeight`), on the unnamed one never |
+
+The byte of a node: two bits per work kind, from the highest: `mesaj`, `site`, `mail`, `isim`. `00` not tested, `01` failed, `10` good, `11` is invalid. Example:
+`mesaj` good, `site` failed, `mail` not tested, `isim` good is binary `10 01 00 10`, hex `92`.
+
+**There is one way to write a record.** It is invalid (`format`) unless it has exactly these fields in exactly this order, with the types and forms above, at least one
+result, and at most `2 * proberNodesMax + 2000` bytes as compact JSON (measured like a block, see Block size). The 700 characters of other transactions do not apply to it.
+
+**Checks** (any failure makes the transaction, and a block with it, invalid; the order only decides which name is reported): the form (`format`), the network's name
+(`network`), the sender is an allowed prober at the height (`unauthorized`), the signature (`sig`), the sequence number (`seq`), **no other record of this prober in the same
+block** (`probe-twice`), `liste` fits the list, `sonuc` is not longer than it and no address of `yeni` is in it (`probe-list`), and with the new nodes the list has at most
+`proberNodesMax` entries (`probe-full`; only checked if there are new nodes).
+
+**Effect.** The same as single results of the prober, applied in this order: the numbered nodes by number, then the new ones as they stand in `yeni`; for each node
+`mesaj`, `site`, `mail`, `isim`. Each result moves a score of its own, so the order does not change any value. New nodes are appended to
+the list in the order of `yeni`.
+
+**Nodes a prober has given up.** The state also keeps for each prober the number of its records (the first one is 1) and the height of the first, and for each node of its list the
+height and the number of the prober's last record with a result for it, of any kind. After the results of a record of prober P, at height `h` and with number `c`, a node X leaves the list, and
+**P's scores for X of all kinds are deleted**, when both hold, with X's remembered height `s` and number `n`:
+
+- `h - s >= proberNodeIdle`, and
+- `c - n >= proberNodeIdleRounds`: so many records of P, this one included, came after the last one with a result for X.
+
+The other nodes move up and keep their order. This happens only with a record of P and only to P's own scores. A prober that is silent deletes nothing, however long, and after
+its return nothing goes before it has written that many records.
+
+P can have scores for nodes that never came into its list: from single results below `proberRecordHeight`, or copied when it joined. They count as last tested in
+P's first record: with the first record of P for which `h - first height >= proberNodeIdle` and `c - 1 >= proberNodeIdleRounds`, all scores of P for nodes that are not in its list
+(after the step above) are deleted. That is needed once; afterwards P has scores only for nodes of its list.
+
+What a deletion means for the effective score follows from "Scores": P counts with the start value 0.5 for X as long as another allowed prober has a score for it. When nobody has one,
+X has no effective score and no entry in the state. 0.5 is below 0.6, so a deletion can take a node out of the members and the reward, and can never bring one in. The
+payouts of a block come from the state of its parent, so the share ends with the block after the deletion. A node that is tested again starts at 0.5.
+
+**Order of events in a block at height h:**
+
+1. Scores of probers that are new at `h` (above).
+2. The transactions; with each record its results, its new nodes, then what its prober has given up.
+3. Lists (with their counts) and scores of probers that are not allowed at `h` are removed. A prober that comes back starts with an empty list.
+
+**Limits.** With the default of 5000 nodes a record has at most 12,000 bytes: 5000 numbered nodes (10,349 bytes), or about 129 new ones. A prober that starts
+with more new nodes needs several blocks for its first round. The lists hold at most `proberNodesMax` entries per allowed prober.
+
+**Rules that go with the key.** The rules are refused unless `proberSetHeight` is at or below `proberRecordHeight`, and, at every height where `blockLimitHeight` is in force,
+the largest records of all allowed probers together are at most a quarter of `blockMaxBytes`. `strictBlockHeight` is not needed: the records are signed as a whole.
+
+**Relay** (node behaviour, not a block validity rule). A record is taken into the queue also when the queue is full, and nothing pushes it out. Per prober only one can wait,
+because a second one cannot enter the same block. A node reads `POST /tx` bodies of up to 48 KB for it; for any other transaction the limit stays 8 KB. Records that a reorg takes out of several blocks all stay in the queue.
+
+`GET /probe-list/<address>` (main and public port) tells a prober what it needs for its next record:
+
+| Field | Meaning |
+|---|---|
+| `height` | height of the next block; everything below is for that block |
+| `compact` | it takes records (true) or single results (false) |
+| `mined` | the prober's next sequence number in the chain |
+| `waiting` | how many of its transactions wait in this node's queue |
+| `nodesMax` | `proberNodesMax` |
+| `nodes` | the prober's list, by number |
+
+The prober does not have to trust this answer: a record for a wrong list is refused by the chain.
+
 ## Signed, hashed and derivation texts
 
 | Name | Meaning |
@@ -135,6 +243,7 @@ From `bondHeight` on (needs `finalityV2Height` at or below it) finality members 
 | `JJ ag {}` | root hash input of a named network |
 | `kilit\|{}` | finality vote text, signed by a finality member |
 | `kilit2\|{}\|{}\|{}\|{}\|{}` | finality v2 vote text (chain root, target height, target hash, source height, source hash), signed by a member |
+| `JJ dugum listesi\|{}` | digest input of a prober's node list (see "Prober records") |
 | `JJ RandomX tohum 0` | RandomX key of the first epoch |
 | `jj posta kutusu` | HMAC label that derives a mailbox key from the seed |
 | `jj-zarf` | HKDF label of the envelope key |
@@ -783,6 +892,10 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 | `nameDepositBps` | 1000 | basis points of the name price | 0 to 10000 | `nameCommitHeight` | 10%: a day of ambush costs a tenth of the price (about 36 times the price per year); more would reveal the price class, less would make ambushes cheap. |
 | `nameCommitsPerSender` | 20 | open commitments | 1 to 1000 | `nameCommitHeight` | Bounds cheap commitment piling by one sender. |
 | `nameGraceBlocks` | 10080 | blocks | 0 to 1000000 | `nameCommitHeight` (names expiring at or after it) | About a week after expiry in which the name still resolves and only its owner can renew it. |
+
+| `proberNodesMax` | 5000 | nodes in the list of one prober | 1 to 20000 | `proberRecordHeight` | Far above what the payout list of a block has room for; it bounds the state, and with it the size of a record (2 bytes per node and 2000 more). |
+| `proberNodeIdle` | 10080 | blocks | 1 to 1000000 | `proberRecordHeight` | About a week without a result of a prober, after which that prober's scores for the node are deleted. In normal operation this is the limit that decides: a week is 672 rounds at 900 s, 2016 at 300 s. |
+| `proberNodeIdleRounds` | 50 | records of the prober | 2 to 100000 | `proberRecordHeight` | The time must have passed in the prober's own work too. It decides after a silence: a prober that returns after weeks needs 50 records (12.5 hours at 900 s, 4 at 300 s) before anything goes. More than the 45 records that a first round with a full list of new nodes can take. Not 1, or the first record after a silence would delete. |
 
 The schedule must keep every `nameGraceBlocks` above every `nameCommitMaxAge` (the default and every entry). Whether a name was free at a commitment's height is answered from the current record alone (its registration height and the end of the previous ownership). That is correct only if a reveal window can never contain a whole earlier ownership. For example, raising `nameCommitMaxAge` to 1,000,000 from some height X while an older ownership ended with the old grace of 10,081 blocks would allow that: a registration lasts at least 525,600 + grace blocks, which is less than a 1,000,000-block window, so the answer could be wrong. Such a schedule is refused at start.
 

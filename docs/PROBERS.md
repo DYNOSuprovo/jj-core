@@ -1,6 +1,6 @@
 # Probers: who runs them and how they are changed
 
-Probers are the keys that write `deneme` (probe) records. Their results set the work scores, and those scores decide who receives a reward share and which nodes are finality candidates. This document is the operating procedure for probers. The consensus rules themselves are in `src/chain.rs` and PROTOCOL.md (`probers`, `proberSchedule`, `proberSetHeight`, `scoreHeight`).
+Probers are the keys that write probe records (`deneme`, or `denemeler` from `proberRecordHeight` on). Their results set the work scores, and those scores decide who receives a reward share and which nodes are finality candidates. This document is the operating procedure for probers. The consensus rules themselves are in `src/chain.rs` and PROTOCOL.md (`probers`, `proberSchedule`, `proberSetHeight`, `proberRecordHeight`, `scoreHeight`; "Prober records").
 
 ## What the rules guarantee, and what they do not
 - From `proberSetHeight` on, every authorised prober has its own score column, and the effective score is the lower median of the authorised probers' columns. A single dishonest prober out of three cannot make a node a member, nor drop an honest one. Two out of three can.
@@ -31,13 +31,56 @@ sets 300 explicitly.** No consensus rule knows the interval: a score moves with 
 | A new node reaches 0.6 and counts as a member | 3 good | 10 minutes | 30 minutes |
 | A node with a full score stops and falls below 0.6 | 5 failed | 25 minutes | 75 minutes |
 | A node that was away for a day or more is back at 0.6 | 9 good | 45 minutes | 2 hours 15 minutes |
-| Records in the chain, per day, 5 nodes and 3 probers | | 7 MB | 2.3 MB |
+| Single results in the chain, per day, 5 nodes and 3 probers | | 7 MB | 2.4 MB |
+| Compact records (`proberRecordHeight`), the same network | | 0.3 MB | 0.1 MB |
 
 - **Finality v2:** the member set changes once per epoch (about 12 hours) and drops members that do not vote, so the slower pace changes almost nothing.
 - **Before finality v2** the members of each block are the nodes that are scored at that moment. A dead member counts until its score has fallen, and more than two thirds of the members must sign. In a small
   set, for example one of three, no block becomes final in that time. Hence 300 s.
 - **Rewards:** a dead node keeps its part of the service share for the same time. On the other hand a restart of some minutes costs a node nothing.
-- A shorter interval is for tests. At 20 s, the earlier default, three probers write 105 MB a day for 5 nodes, and more than 5 nodes no longer fit in the blocks of the built-in miner.
+- A shorter interval is for tests. At 20 s, the earlier default, three probers write 105 MB of single results a day for 5 nodes, and more than 5 nodes no longer fit in the blocks of the built-in miner.
+  With compact records it is 4.7 MB, but a prober can write one record per block: an interval below the block time piles up rounds.
+
+## Compact records (`proberRecordHeight`)
+
+From that height on a prober writes one record per round with the results for all its nodes, instead of one transaction per node and kind. The same results give the same
+scores, to the last bit. Three probers at 900 s, measured (`tests/prober_records.rs`, `what_a_record_costs`):
+
+| Nodes | Single results, per day | Compact records, per day | One record |
+|---|---|---|---|
+| 5 | 2.4 MB | 104 KB | 359 bytes |
+| 50 | 23.6 MB | 130 KB | 449 bytes |
+| 500 | 236 MB, more than the built-in miner's blocks take | 389 KB | 1,349 bytes |
+
+A node costs 90 bytes more in the first record that names it. What an operator notices:
+
+- **The program follows the rules by itself.** It asks its node which form the next block takes. It can run through the height without a restart: results that were not mined in time go
+  out in a record. A program from before this rule writes nothing that counts after the height; update it before.
+- **Rounds wait for the chain.** A record waits until the one before it is in a block. The program keeps up to 100 rounds in memory, in order, and warns when it gives up the oldest. A stop of
+  the program loses those that wait.
+- **A round counts as a whole.** A miner that leaves the record out delays all its results. The single results no longer have signatures of their own; the record has.
+- **A prober numbers its own nodes,** up to 5000 (`proberNodesMax`). With more than about 125 new nodes at once the first round takes several blocks.
+- **A node that a prober no longer tests** loses that prober's scores and its number after a week (`proberNodeIdle`, 10080 blocks), if the prober has written at least 50 records since
+  (`proberNodeIdleRounds`). See below.
+- One key, one running program. Two with the same key always disturbed each other; now they also lose rounds.
+
+### Nodes that are no longer tested
+
+Below `proberRecordHeight` a score that nobody renews stays for ever, and so do a membership and a reward share that rest on it. From that height on:
+
+| What happens | Scores of the node |
+|---|---|
+| One of three probers takes it off its list | after a week that prober counts with 0.5; the two others decide, nothing changes as long as they agree |
+| Two of three take it off | after a week it is no longer a member and gets no share |
+| All take it off | after a week it has left the state. Tested again, it starts like a new node |
+| It is dead but still on the lists | failed results bring it below 0.6 within five rounds, as before. This is the fast way |
+| A prober is silent, for whatever reason | nothing is deleted: its scores stand still. Two silent probers of three push nobody out, not even a node that the third one has given up |
+| A silent prober comes back | it goes on from its old scores. Nothing is deleted before it has written 50 records, 12.5 hours at 900 s; so put back its whole `--nodes` list first |
+
+- **A restart of the program while a node is down.** The program learns a node's address when it first reaches it. If it was never reached since the start, no failure can be written: after a week its scores go.
+- A prober that joined the set or that wrote single results before the height can have scores for nodes it never tests. They go a week and 50 records after its first record.
+- Any kind of result counts as a test, and all kinds go together.
+- `--interval` above about 3 hours would make the 50 records the slower limit.
 
 ## Changing the set: `proberSchedule`
 Changes take effect from a height through the rules key `proberSchedule: [{ "height": H, "probers": [...] }]`. Choose H far enough ahead that all node operators can update their rules file before it: at least two days of blocks, and more for a planned change.
@@ -61,7 +104,7 @@ Use the same schedule change, with notice. Ideally the replacement operator is r
 
 ## Checks before a schedule change
 - Every key in the new list has signed a test probe record on the test network.
-- `proberSetHeight` ≥ `scoreHeight` still holds, and the rules file passes the node's load checks (`rules invalid` otherwise).
+- `proberSetHeight` ≥ `scoreHeight` still holds (and `proberRecordHeight` ≥ `proberSetHeight`), and the rules file passes the node's load checks (`rules invalid` otherwise).
 - The change is announced together with H, the old list and the new list.
 
 ## Later

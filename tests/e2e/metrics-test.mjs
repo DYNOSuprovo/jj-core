@@ -43,7 +43,7 @@ try {
     const days = o.gunler || [];
     check(`last 14 days: 14 rows, daily block total does not exceed the chain height (${days.reduce((a, x) => a + x.blok, 0)})`, days.length === 14 && days.reduce((a, x) => a + x.blok, 0) <= o.yukseklik && days.every((x) => x.blok >= 0 && x.islem >= 0 && x.deneme >= 0 && x.isim >= 0));
     const kinds = o.islemTurleri || {};
-    check(`real txs = payments + names + name transfers (${o.gercekIslem}); probe txs counted apart (${o.denemeIslemi})`, o.gercekIslem === (kinds.para || 0) + (kinds.isim || 0) + (kinds.devir || 0) && o.denemeIslemi === (kinds.deneme || 0));
+    check(`real txs = payments + names + name transfers (${o.gercekIslem}); probe txs counted apart (${o.denemeIslemi})`, o.gercekIslem === (kinds.para || 0) + (kinds.isim || 0) + (kinds.devir || 0) && o.denemeIslemi === (kinds.deneme || 0) + (kinds.denemeler || 0));
     const lb = o.sonBloklar || [];
     check('last 15 blocks in order down from the tip', lb.length === 15 && lb[0].yukseklik === o.yukseklik && lb.every((b, i) => i === 0 || b.yukseklik === lb[i - 1].yukseklik - 1));
     check(`mining address count and mining power make sense (${o.kazanAdresSon1000} addresses, ${o.kazmaGucu.toFixed(1)} hashes/s)`, o.kazanAdres >= 1 && o.kazanAdresSon1000 >= 1 && o.kazanAdresSon1000 <= o.kazanAdres && o.kazmaGucu > 0);

@@ -6,6 +6,7 @@ pub mod wallet;
 pub mod wallet_cli;
 mod hidden_input;
 pub mod prober;
+pub mod probes;
 pub mod node;
 pub mod p2p;
 pub mod rules;
