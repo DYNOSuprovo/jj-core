@@ -8,6 +8,10 @@ preparation. For people who only want to take part: [`TESTNET-JOIN.md`](TESTNET-
 - Every rule is active from block 1, except finality v2 and bonds. Finality v2 comes when at least 5 members are scored, bonds after that.
 - Each node and each prober gets a machine that does nothing else. `setup.sh` refuses a machine on which something else listens.
 
+**At first the project runs everything: all nodes, all finality members, all three probers. So the first test shows no independence.** It
+shows that the program, the rules and this runbook work. It does not show that finality, scores or the order of blocks hold against anybody, because one person
+could change all of them. The announcement says this in the same words. "When outside operators join" says what changes, and when.
+
 | File in `ops/testnet` | For |
 |---|---|
 | `rules.mjs` | makes the rules file, checks it with the real program, later adds finality v2 and bonds. The reason for every value is in it |
@@ -27,12 +31,33 @@ backup and the health check run as the user `jj-testnet`, without a shell or any
 | 1 node | the rules load, blocks are mined, others can join and sync, the public port holds, restart, backup, update | any finality: the program needs 3 scored members. No partition, no loss of a machine. If it is off, the network is off |
 | 1 node + 2 or 3 probers | scores, the middle of three columns | the same. **With only one prober running, nobody gets a score:** the two silent ones count as 0.5, below the threshold |
 | 3 nodes + probers | finality before v2 | finality with one machine down: all 3 must sign |
-| 5 nodes of 3 operators + probers | finality v2, bonds, one lost member, partitions | that strangers behave like this |
+| 5 nodes, all run by the project, + probers | that finality v2 and bonds work as programmed; one lost member, partitions | any independence. One person holds every vote and every score |
+| 5 nodes of 3 operators + probers of several operators | the same, and that no single operator decides alone | that strangers behave like this when the coins are worth something |
 
 Several nodes on one machine count as several members for the program, but they fail together. Do not count them here. Seeds and probers belong
 on separate machines, better with separate operators and providers. A prober opens no port, so it can run behind a home connection.
 
-**All three probers are run by the project at first. That gives no independence** ([`PROBERS.md`](PROBERS.md)). The announcement must say so.
+Machines at different providers protect against a failed provider. They do not make one operator into several.
+
+### When outside operators join
+
+Count operators, not machines. Two people who share an employer, a household or an administrator count as one. With n members, finality v2 needs more than two thirds of the votes.
+
+| Who runs what | What can be said then | What still cannot |
+|---|---|---|
+| The project runs everything | the software works | anything about trust. The project alone can finalize, stop finality, and choose who is scored |
+| Outside people run nodes that are not scored | others can join, sync and check every rule themselves; the project cannot spend their coins or make an invalid block valid | finality and scores are still the project's |
+| Outside members are more than one third (2 of 5, 3 of 7) | the project cannot finalize alone any more: without them nothing becomes final, except as RECOVERY after their members were silent for a day or more | it can still stop finality, and its probers still decide who is a member |
+| Outside members are more than two thirds (4 of 5, 5 of 7) | finality goes on without the project | as above, the probers |
+| One of three probers is outside | if the two others disagree, it decides; wrong results have a witness | the project's two still decide every score when they agree ([`PROBERS.md`](PROBERS.md)) |
+| Two of three probers are outside, with different operators | no single operator decides who is a member | two operators together still can |
+
+For results that count, the network needs at least 5 members of at least 3 operators, none of whom can finalize alone, and at least two probers outside the project.
+With 5 members an operator with two of them can still stop finality; 7 members of 4 operators, at most two each, remove that too.
+Finality v2 may be switched on earlier, with 5 scored members that the project runs, as a technical rehearsal. Every result then carries the remark "run by the project
+alone" and does not count for "When it is a success". Bonds wait for 3 operators in any case.
+
+Keep a public list: operator, node, prober, since when. It shows at any time which row applies. If an outside operator leaves, the row can change back; say that too.
 
 ## Who does what
 
@@ -79,8 +104,8 @@ Every operator gives the others a way to be reached that does not depend on the 
 8. **Probers.** `PROBE_NODES` lists every node with an open port, the same list on all three. Then `setup.sh firewall`, `firewall-keep`, `start`.
    A node reaches the threshold after three good rounds, 45 minutes with the default interval.
 9. **Watch** from a machine outside (see "Monitoring") for two days before the announcement.
-10. **Announce:** name, rules hash, addresses with identities, the hash of the program, the link to `TESTNET-JOIN.md`, the two sentences in bold
-    above about probers, that coins are worthless and the network may be reset. In the same change correct the places that say there is no public network: `README.md`,
+10. **Announce:** name, rules hash, addresses with identities, the hash of the program, the link to `TESTNET-JOIN.md`, the sentences in bold
+    at the top about who runs everything, that coins are worthless and the network may be reset. In the same change correct the places that say there is no public network: `README.md`,
     `THREAT_MODEL.md`, `PROTOCOL.md`.
 
 **New nodes of other people:** they can sync and mine without asking. To be scored, and so to become a finality member, a node needs an open port
@@ -89,8 +114,8 @@ prober. One prober can have 100 results waiting, about 25 nodes per round. Beyon
 
 ## Phase 2: finality v2
 
-Follow [`UPGRADING.md`](UPGRADING.md), "Activating finality v2"; the order matters. When phase 1 has met its criteria and at least 5 members run by at
-least 3 operators are scored:
+Follow [`UPGRADING.md`](UPGRADING.md), "Activating finality v2"; the order matters. When phase 1 has met its criteria and at least 5 members are scored, run by at
+least 3 operators (or by the project alone, as a rehearsal that does not count):
 
 1. Every known node runs the same release. Compare versions in the table of `watch.py`, and ask each operator for the commit.
 2. `node ops/testnet/rules.mjs pin rules.json --node http://127.0.0.1:7801 --out rules-v2.json` (on a node, or through an SSH tunnel). It takes the newest

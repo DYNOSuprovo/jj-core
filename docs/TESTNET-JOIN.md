@@ -6,6 +6,9 @@ Before you start:
 
 - **The coins have no value and never will.** Do not buy or sell them. Nobody from this project will offer you any.
 - **The network can be reset at any time.** Then names, sites, mail and balances are gone. Keep nothing here that you need.
+- **At first the project runs all finality members and all three probers.** "Final" then means only that the project's own nodes agree, and the scores are the
+  project's word. Your node still checks every block and every rule itself. [`TESTNET.md`](TESTNET.md), "When outside operators join", has what changes with each outside
+  operator, and the public list shows how far that is.
 - Use a new wallet. Never type the 24 words of a wallet that you use elsewhere.
 - It is experimental software without an outside audit. Best on a computer or virtual machine without important data.
 - Others see your IP address, as in every network of this kind. Your node also stores sites, encrypted mail and messages of strangers and passes them on.
@@ -47,6 +50,9 @@ A node that others can reach can become a finality member:
    there are scripts: [`TESTNET.md`](TESTNET.md).
 2. Tell the maintainer the address. The probers have to add it to their lists.
 3. After about an hour `puan.mesaj` in `/status` shows a score for your `adres`. From 0.6 on the node signs.
+
+This is what the network needs most: with members that the project does not run it can no longer finalize alone, and later not stop finality either. Three nodes of one person count as one
+operator, so please say if you run several.
 
 Then others depend on it: let it run, follow the announcements, install new rules files in time (a node without them ends up on a chain of its own), and never run
 one data directory on two computers.
