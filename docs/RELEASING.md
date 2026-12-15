@@ -32,6 +32,9 @@ or newer; systems with an older glibc or with OpenSSL 1.1 have to build from sou
 The comparison between the Linux file built by GitHub's runner and one built on our own computer. It shows whether the same tools give the same
 bytes on different hardware, and it is the only check that does not trust GitHub's runner.
 
+The workflow "Checks by hand" ([`LONG-RUNS.md`](LONG-RUNS.md)) compares two different runners of GitHub. It is the first half of this: other hardware and another host system, but still
+GitHub's machines.
+
 1. Run the workflow ("Maintainer steps", step 2). Download `jjnet-<version>-linux-x86_64` and `BUILD-INFO-linux-x86_64.txt` from the draft,
    or from the run's artifact `release-linux`, into a directory `theirs`.
 2. Use Ubuntu 24.04, as the runner does: a machine, a container, or WSL (`wsl --install Ubuntu-24.04`). Another Ubuntu has another gcc and
