@@ -764,8 +764,9 @@ Transport only; no consensus effect (`src/p2p.rs`).
 
 ## Block size
 
-**Blocks above 256 KB are not pushed** (node). A node reads at most 262,144 bytes of a `POST /block`, whatever `blockMaxBytes` says. It refuses a larger one (`too-large`) and fetches the block when it sees the peer's new tip, so such a block spreads more
-slowly. The log says so at most once in 10 minutes: `BLOCK TOO LARGE TO BE PUSHED`, with the size and the number of further ones. An operator who raises `blockMaxBytes` or `blockMaxTxs`, or sees this line often, should know that the limit does not follow them.
+**How large a pushed block may be** (node). A node reads a `POST /block` of at most `blockMaxBytes` + 4,096 bytes: the largest value in force at or after `blockLimitHeight`, but at least 262,144 bytes (256 KB) and at most
+9,437,184 (9 MB). Without `blockLimitHeight` it is 256 KB. It refuses a larger one (`too-large`) and fetches the block when it sees the peer's new tip, so such a block spreads more slowly. The log says so at most once in
+10 minutes: `BLOCK TOO LARGE TO BE PUSHED`, with the size and the number of further ones. Older programs stop at 256 KB whatever the rules say.
 
 Consensus: [specification](docs/SPECIFICATION.md), 2.2 (compact form), 3.4 (what is measured) and 3.5 (strict form).
 

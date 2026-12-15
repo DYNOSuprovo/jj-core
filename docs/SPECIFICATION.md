@@ -838,8 +838,8 @@ HTTP with JSON bodies, between nodes inside the encrypted transport of PROTOCOL.
 | `POST /finality` `{ "ozet", "adres", "imza" }` | a vote of section 15 |
 | `POST /vote`, `POST /evidence` | an `oy` or a `kanit` record of 10.1 |
 
-**A pushed block has a limit of its own:** a node reads a `POST /block` body of at most 262,144 bytes (256 KB), however large `blockMaxBytes` is. A larger valid block is refused there (`too-large`, HTTP 400) and arrives only when the other node sees the
-new tip and fetches it, so it spreads more slowly. Miners who want their blocks to spread fast stay below that.
+**A pushed block has a limit of its own:** a node reads a `POST /block` body of at most `blockMaxBytes` + 4,096 bytes (the largest value in force at or after `blockLimitHeight`), at least 262,144 (256 KB) and at most 9,437,184. Without
+`blockLimitHeight`, and with older programs always, it is 256 KB. A larger valid block is refused there (`too-large`, HTTP 400) and arrives only when the other node sees the new tip and fetches it, so it spreads more slowly.
 
 **Transactions with numbers that are no plain integers** (2.1) are not taken into a node's queue (`format`) and not put into the blocks it builds, at any height. Below `strictBlockHeight` a block that holds one is still valid.
 
