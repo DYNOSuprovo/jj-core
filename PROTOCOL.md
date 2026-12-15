@@ -546,7 +546,7 @@ Transport only; no consensus effect (`src/p2p.rs`).
   - The initiator sends `GET /p2p HTTP/1.1` with `Connection: Upgrade` and `Upgrade: jj-noise/1`.
   - A node with encryption answers `101 Switching Protocols` (same Upgrade header), and the handshake follows on that socket.
   - An older node, or one run with `--p2p-encryption off`, answers 404 on its main port and 403 on its public port. A node
-    still opening answers 503, which is not taken as "old".
+    still opening answers 503 and a busy one 429. Only 404 and 403 are taken as "old".
   - `/p2p` works on the public port; the wallet gateway port never upgrades.
 - **Binding.** The identity (`kimlik.json`) signs `JJ noise static\n<root>\n<static public key hex>`. `{ "id", "sig" }` is the
   payload of handshake messages 2 and 3, at most 512 bytes. It is checked against the static key the handshake proved, so a
@@ -564,11 +564,12 @@ Transport only; no consensus effect (`src/p2p.rs`).
   - `prefer` exists only for the legacy network, whose rules predate the key, during migration.
   - A `--p2p-encryption` value weaker than the rules is allowed (tests, rollback) but logged as `P2P ENCRYPTION WEAKENED`.
   - `off`: plain only, and `/p2p` is answered like an old node.
-  - `prefer`: an old peer (it answered 4xx to `/p2p`) is used in plain and remembered as plain for 1 hour.
+  - `prefer`: an old peer (it answered 404 or 403 to `/p2p`) is used in plain and remembered as plain for 1 hour.
     **Known weakness:** under `prefer`, an active attacker who answers 404 in place of a peer this node has never completed a
     handshake with gets plain HTTP to it. Once a handshake has succeeded, the peer is pinned and a 404 from it is refused
     (`downgrade`).
-  - `require`: an old peer is refused, and dropped from the peer list. A plain request is served as a client (reads, wallet
+  - `require`: an old peer is refused, and dropped from the peer list. A pinned peer that answers like an old one is refused
+    (`downgrade`) but stays in the list. A plain request is served as a client (reads, wallet
     POSTs), but its `kimden` never makes it a peer.
   - In every mode, a handshake that starts but fails never falls back to plain.
 - **Pins.** After a handshake the node pins URL -> identity and identity -> static key in `peer-ids.json`, which survives
