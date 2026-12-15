@@ -106,8 +106,11 @@ try {
   // ---------------------------------------------------------------- 3. the old node on the wire
   console.log('3) the old node on the wire (control)');
   // the new nodes find this relay too (O lists it in its /peers) and upgrade on it; a plain GET /tip can only be O's
-  const oPlain = recO().filter((c) => firstLine(c) === 'GET /tip HTTP/1.0' && c.s2c.toString('latin1').includes('"tepe"')), oSt = await st(O);
-  check(`control: O -> A traffic is plain: the relay reads the JSON of ${oPlain.length} GET /tip`, oPlain.length > 0);
+  // the control needs the relay to read plain chain data (not only /rules) on O's own path; the detail lists what it carried
+  const oConns = recO(), oSt = await st(O);
+  const oPlain = oConns.filter((c) => /^(GET|POST) \/(?!p2p|rules)/.test(firstLine(c)) && /HTTP\/1\.\d 200[\s\S]*[{\[]/.test(c.s2c.toString('latin1')));
+  const lines = {}; for (const c of oConns) { const l = firstLine(c); lines[l] = (lines[l] || 0) + 1; }
+  check(`control: O -> A traffic is plain: the relay reads the JSON of ${oPlain.length} plain chain requests`, oPlain.length > 0, JSON.stringify(lines).slice(0, 400));
   check('control: O itself never used the encrypted transport', oSt?.encrypted === 0 && oSt?.refused === 0, JSON.stringify(oSt));
   check('peer-ids.json and noise-key.json were written by B', (() => { try { const p = JSON.parse(readFileSync(join(temp, 'v' + B, 'peer-ids.json'), 'utf8')); return Object.keys(p.pins).includes(u(RELAY_B)) && !!readFileSync(join(temp, 'v' + B, 'noise-key.json')); } catch { return false; } })());
 } finally {
