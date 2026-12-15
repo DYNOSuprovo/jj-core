@@ -155,7 +155,8 @@ try {
   const lie = await new Promise((resolve) => { const s = net.connect({ host: '127.0.0.1', port: PUBLIC, localAddress: '127.0.0.82' }, () => s.write('POST /tx HTTP/1.1\r\ncontent-length: 99999999999\r\n\r\n')); let g = ''; s.on('data', (d) => g += d); s.on('close', () => resolve(g.split('\r\n')[0])); s.on('error', () => resolve('error')); setTimeout(() => { s.destroy(); resolve('timeout'); }, 8000); });
   const junk = await new Promise((resolve) => { const s = net.connect({ host: '127.0.0.1', port: PUBLIC, localAddress: '127.0.0.83' }, () => s.write(randomBytes(20000))); s.on('close', () => resolve('closed')); s.on('error', () => resolve('closed')); setTimeout(() => { s.destroy(); resolve('timeout'); }, 8000); });
   console.log(`  nested array: ${bomb.code} ${JSON.stringify(bomb.j)} · 120k depth: ${deep.code} · false length: ${lie} · random bytes: ${junk}`);
-  const h0 = await height(); await sleep(4000); const h1 = await height();
+  // the next block comes after 1 s on average, but sometimes takes longer than 4 (about 1 run in 50): wait for it
+  const h0 = await height(); let h1 = h0; for (const t = Date.now(); h1 <= h0 && Date.now() - t < 60000; h1 = await height()) await sleep(500);
   check(`after all attacks the node is up and mining (height ${h0} -> ${h1})`, h1 > h0 && proc.exitCode === null);
   check('the public port still answers after the attacks', (await request(PUBLIC, '/tip', { source: '127.0.0.250' })).code === 200);
 } catch (e) { failed++; console.log('  FAIL   unexpected error: ' + e.stack); }
