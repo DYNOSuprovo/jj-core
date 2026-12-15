@@ -156,8 +156,11 @@ The prober does not have to trust this answer: a record for a wrong list is refu
 | Name | Meaning |
 |---|---|
 | `kutu\|{}` | mailbox announcement stamp |
-| `mail\|{}\|{}` | mail stamp |
-| `zarf\|{}\|{}` | envelope stamp |
+| `mail2\|{}\|{}` | mail stamp |
+| `zarf2\|{}\|{}` | envelope stamp |
+
+For mail and envelopes the two values are the tag and the sha256 of the whole envelope: compact JSON of its fields in the order `gecici`, `iv`, `etiket`, `icerik`, a missing one left out. So a stamp fits one envelope only.
+Test vectors: `tests/vectors/spec/stamps.json`. Older programs stamped `mail|` or `zarf|`, the tag and the sha256 of `icerik` alone; such a stamp is refused (`stamp`). Records that a node has stored before stay readable there, but other nodes do not take them any more.
 
 ## Envelope plaintext (padding)
 
