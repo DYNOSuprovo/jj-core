@@ -522,7 +522,7 @@ parameter at height h is that of the entry with the largest height <= h that nam
 | `transferHeight` | height | never | `devir` |
 | `nameCommitHeight` | height | never | commitments, deposits and grace of names |
 | `scoreHeight` | height | never | scores start at 0.5 instead of 0.7 |
-| `probers` | list of addresses | empty | 7 |
+| `probers` | list of addresses with the prefix of 2.6; another text is refused, here and in `proberSchedule` | empty | 7 |
 | `proberSchedule` | list | empty | 7 |
 | `proberSetHeight` | height | never | one score per prober, median |
 | `proberRecordHeight` | height | never | `denemeler` instead of `deneme` |
@@ -554,6 +554,7 @@ A rules file is refused, at any height and not only at the present one, unless:
   * (2 * `proberNodesMax` + 2000) <= floor(`blockMaxBytes` / 4).
 
 `strictBlockHeight` at or below H is needed because RandomX covers the value of the nonce and the hash its spelling (`5` or `5.0`). Without the strict form one proof of work has several block hashes, and the hash decides who may join a member set (10.3).
+**Vectors:** `rules.json`.
 
 ## 10. Finality v2: records, sets, finals
 

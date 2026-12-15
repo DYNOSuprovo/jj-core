@@ -25,6 +25,7 @@ All keys are throwaway keys with seeds that anybody can compute (`spec/keys.json
 | `finality.json` | vote texts and records, slashable pairs, epochs, ranks, changes of sets, majorities | 10, 15 |
 | `bonds.json` | slashing arithmetic, end of the grace | 11 |
 | `parameters.json` | all parameters with default and range | 12 |
+| `rules.json` | rules files that are accepted or refused | 9 |
 | `chain-*.json` | small complete chains, one per group of rules | all |
 
 A chain file has `rules` (the rules file), `difficulty` (D), `root` and `steps`. Each step is a block given to the node, in this order, with `result` (`ok` or the name of the error) and, if it is valid, `tip` (the tip after it) and `state`
