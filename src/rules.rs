@@ -53,17 +53,21 @@ fn facts(rules: &Value) -> BTreeMap<(Option<i64>, &str), Vec<&Value>> {
     f
 }
 /// Compares a peer's rules with ours as they apply at `tip`. A difference in force (no height, or a height at or below the tip)
-/// drops the peer; one that only starts above the tip does not, until the tip reaches it. Between two legacy rule sets only the
-/// network name counts, as before.
+/// drops the peer; one that only starts above the tip does not, until the tip reaches it. Between two legacy rule sets
+/// only keys with a height count: their other keys may differ, as before, and a node without any rules yet (`{}`) is not judged.
+/// This decides only whom a node keeps as a peer. What a peer announces never makes its blocks valid, whether it says `{}` or repeats our own rules:
+/// every block is checked with this node's rules (`Chain::add_block`).
 pub fn compare(ours: &Value, theirs: &Value, tip: i64) -> Verdict {
     if network(ours) != network(theirs) { return Verdict::Drop(format!("other network): network '{}', ours '{}'", network(theirs), network(ours))); }
-    if ours == theirs || (is_legacy(ours) && is_legacy(theirs)) { return Verdict::Same; }
+    let legacy = is_legacy(ours) && is_legacy(theirs);
+    if ours == theirs || (legacy && [ours, theirs].iter().any(|k| k.as_object().map_or(false, |o| o.is_empty()))) { return Verdict::Same; }
     let drop = || Verdict::Drop(format!("other rules): rules hash {}, ours {}", hash(theirs), hash(ours)));
     if !theirs.is_object() { return drop(); }
     let (us, them) = (facts(ours), facts(theirs));
     let (mut from_them, mut from_us): (Option<i64>, Option<i64>) = (None, None);
     for (one, other, first) in [(&them, &us, &mut from_them), (&us, &them, &mut from_us)] {
         for (k, _) in one.iter().filter(|(k, v)| other.get(*k) != Some(*v)) {
+            if legacy && k.0.is_none() { continue; }
             match k.0 { Some(h) if h > tip => *first = Some(first.map_or(h, |x: i64| x.min(h))), _ => return drop() }
         }
     }
@@ -76,9 +80,13 @@ pub fn future_notes(peer: &str, theirs: Option<i64>, ours: Option<i64>) -> Vec<S
     if let Some(h) = ours { l.push(format!("{}: this node has rules from height {} that the peer does not announce", peer, h)); }
     l
 }
-/// May a discovered node become a peer? Legacy nodes need equal rules, as before.
+/// May a discovered node become a peer? Legacy nodes need equal rules, as before, or rules that differ only from a height ahead on.
 pub fn may_admit(ours: &Value, theirs: &Value, tip: i64) -> bool {
-    ours == theirs || (!(is_legacy(ours) && is_legacy(theirs)) && !matches!(compare(ours, theirs, tip), Verdict::Drop(_)))
+    match compare(ours, theirs, tip) {
+        Verdict::Same => ours == theirs || !(is_legacy(ours) && is_legacy(theirs)),
+        Verdict::Future { .. } => true,
+        Verdict::Drop(_) => false,
+    }
 }
 /// The future-only differences of the current peers: the lines for /status, and what was logged already (once per peer, again only
 /// when its lines change).

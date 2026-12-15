@@ -586,8 +586,8 @@ nodes drop it. A change that also adds or alters a key without a height (for exa
 **The legacy network is the weaker mode.** There is no public network. A private chain run by the author exists and its history is
 intended to continue as the main network, which is why the data formats are frozen. It has only ever run on private machines. It is
 from before named networks and has neither `network` nor `p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
-takes rules of that shape from a peer over plain HTTP, unchecked, and between two legacy nodes only the network name is
-compared. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
+takes rules of that shape from a peer over plain HTTP, unchecked. Between two legacy nodes only keys with a height of
+their own are compared, as above (a warning before the height, dropped from it on); a difference in any other key goes unnoticed, and a node without rules yet is not judged. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
 there too. A node given `--network` never takes this path.
 
 ### Known networks and the entry checkpoint
@@ -767,8 +767,9 @@ Transport only; no consensus effect (`src/p2p.rs`).
 
 ## Block size
 
-**Blocks above 256 KB are not pushed** (node). A node reads at most 262,144 bytes of a `POST /block`, whatever `blockMaxBytes` says. It refuses a larger one (`too-large`) and fetches the block when it sees the peer's new tip, so such a block spreads more
-slowly. The log says so at most once in 10 minutes: `BLOCK TOO LARGE TO BE PUSHED`, with the size and the number of further ones. An operator who raises `blockMaxBytes` or `blockMaxTxs`, or sees this line often, should know that the limit does not follow them.
+**How large a pushed block may be** (node). A node reads a `POST /block` of at most `blockMaxBytes` + 4,096 bytes: the largest value in force at or after `blockLimitHeight`, but at least 262,144 bytes (256 KB) and at most
+9,437,184 (9 MB). Without `blockLimitHeight` it is 256 KB. It refuses a larger one (`too-large`) and fetches the block when it sees the peer's new tip, so such a block spreads more slowly. The log says so at most once in
+10 minutes: `BLOCK TOO LARGE TO BE PUSHED`, with the size and the number of further ones. Older programs stop at 256 KB whatever the rules say.
 
 Consensus: [specification](docs/SPECIFICATION.md), 2.2 (compact form), 3.4 (what is measured) and 3.5 (strict form).
 

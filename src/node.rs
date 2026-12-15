@@ -2022,9 +2022,19 @@ fn serve_noise(mut b: TcpStream, main_: &mpsc::Sender<Event>, public: bool, cloc
 /// Reads one HTTP request from `b` and writes the response. Returns true, having written nothing, when the request is a
 /// node-to-node /p2p upgrade the caller must take over (only with `allow_upgrade`).
 #[allow(clippy::too_many_arguments)]
-/// The largest body of a request that has no limit of its own, so also the largest block that can be pushed (`POST /block`). A larger valid block
-/// still arrives: the node fetches it when it sees the peer's tip.
+/// The largest body of a request that has no limit of its own
 const BODY: usize = 256 * 1024;
+/// The largest body of a `POST /block` (`push_limit`), set when the node has its rules. A larger valid block still arrives: the node fetches it when
+/// it sees the peer's tip.
+static BLOCK_BODY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(BODY);
+/// Follows `blockMaxBytes`, the largest value in force at any height from `blockLimitHeight` on, plus room for what stands around the block in the
+/// request. Never below 256 KB, and never above 9 MB, the limit for files (one request in the encrypted transport may have 10 MB). Without
+/// `blockLimitHeight` the rules know no largest block, and it stays at 256 KB.
+fn push_limit(config: &Config) -> usize {
+    let Some(from) = config.block_limit_height else { return BODY };
+    let most = config.params.iter().map(|(h, _)| *h).filter(|h| *h > from).chain(std::iter::once(from)).map(|h| config.param("blockMaxBytes", h)).max().unwrap_or(0);
+    (most.max(0) as usize).saturating_add(4096).clamp(BODY, 9 * 1024 * 1024)
+}
 /// What the log says about a pushed block over the limit: at most one line in 10 minutes, with the number of those in between
 #[derive(Default)]
 struct BigBlocks { said: Option<Instant>, silent: u64 }
@@ -2066,7 +2076,7 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
             None => { let _ = b.write_all(b"HTTP/1.1 503 Status\r\ncontent-type: application/json; charset=utf-8\r\ncontent-length: 18\r\nconnection: close\r\n\r\n{\"hata\":\"opening\"}"); return false; }
         }
     }
-    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" { TX_BODY } else if route == "/vote" || route == "/evidence" { 8192 } else { BODY };
+    let limit = if route == "/file" || route == "/site" { 9 * 1024 * 1024 } else if route == "/mail" { 600 * 1024 } else if route == "/tx" { TX_BODY } else if route == "/vote" || route == "/evidence" { 8192 } else if route == "/block" { BLOCK_BODY.load(Ordering::Relaxed) } else { BODY };
     // the gateway has its own rule (a site's own page), and the public port serves anyone
     let refused = !gateway && !public && page_refused(&method, route, header("host").as_deref(), header("origin").as_deref(), header("referer").as_deref());
     let reply = if public && !public_allowed(&method, &path_) { j(403, json!({ "hata": "closed" })) } else if refused { j(403, json!({ "hata": "closed" })) } else if !gateway && path_ == "/time" { j(200, json!({ "saat": local_time() + clock_offset, "version": crate::version::PROGRAM })) } else if !ready.load(Ordering::SeqCst) { j(503, json!({ "hata": "opening" })) } else if height > limit { if let Some(m) = (method == "POST" && route == "/block").then(|| big_block(height, limit)).flatten() { println!("{} {}", clock_text(), m); } error("too-large") } else {
@@ -2088,6 +2098,18 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     OUTGOING.fetch_add((start.len() + reply.body.len()) as u64, Ordering::Relaxed);
     let _ = b.write_all(start.as_bytes()).and_then(|_| b.write_all(&reply.body));
     false
+}
+
+/// Why a port of this computer cannot be opened. Windows can reserve ranges of ports for itself (for Hyper-V and WSL, often other ones after a restart);
+/// then no program at all holds the port, and the message must not send anybody looking for one.
+fn port_trouble(port: u16, e: &std::io::Error) -> String {
+    let why = match e.kind() {
+        std::io::ErrorKind::AddrInUse => "another program uses it, perhaps a second node".to_string(),
+        std::io::ErrorKind::PermissionDenied if cfg!(windows) => "Windows does not allow it, perhaps because it has reserved the port; `netsh int ipv4 show excludedportrange protocol=tcp` shows the reserved ones. Restart the computer or choose another --port".to_string(),
+        std::io::ErrorKind::PermissionDenied => "the system does not allow it; ports below 1024 need more rights".to_string(),
+        _ => e.to_string(),
+    };
+    format!("cannot open port {}: {}", port, why)
 }
 
 /// `Verified` for the chain file as it is now; says in the log how much of it was verified before
@@ -2153,8 +2175,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     if number("queue-limit", 0) > 0 { QUEUE_LIMIT.store(number("queue-limit", 0) as usize, Ordering::Relaxed); }
     if number("site-grace", 0) > 0 { SITE_GRACE.store(number("site-grace", 0), Ordering::Relaxed); }
     let (main_, receiver) = mpsc::channel::<Event>();
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("cannot open port");
-    let gateway_listener = TcpListener::bind(("127.0.0.1", port + 10)).ok();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| { println!("{} {} {} (node not starting)", clock_text(), name, port_trouble(port, &e)); crate::own_console::exit(1) });
+    let gateway_listener = TcpListener::bind(("127.0.0.1", port + 10)).map_err(|e| println!("{} {} {}: pages of the network do not open on this computer", clock_text(), name, port_trouble(port + 10, &e))).ok();
     let ready = Arc::new(AtomicBool::new(false));
     // name bridge: read endpoints of the other networks. Without any the bridge is off; the node asks nowhere.
     // --eth-rpc: Ethereum (.eth names, UD names on Ethereum) · --polygon-rpc: Polygon (Unstoppable Domains names: .polygon, .crypto, .x ...)
@@ -2272,6 +2294,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); crate::own_console::exit(3); } }
     let difficulty = match Config::start_difficulty(&rules, o.contains_key("difficulty").then(|| number("difficulty", 16))) { Ok(d) => d, Err(e) => refuse(format!("{} DIFFICULTY MISMATCH: {}; leave --difficulty out", name, e)) };
     let mut config = Config::from_rules(&rules, difficulty);
+    BLOCK_BODY.store(push_limit(&config), Ordering::Relaxed);
     if let Some(d) = o.get("prober") { config.probers.insert(0, d.clone()); }
     if rules.get("finalityMembers").is_some() { println!("{} {} WARNING: finalityMembers in rules.json has no effect (finality members come from probe scores)", clock_text(), name); }
     if number("score-height", 0) != 0 { config.score_height = Some(number("score-height", 0)); }
@@ -2822,6 +2845,34 @@ mod tests {
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
             vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
+    }
+    #[test]
+    fn the_limit_for_pushed_blocks_follows_the_rules() {
+        let of = |k: Value| push_limit(&Config::from_rules(&k, 1));
+        let params = |l: &[(i64, i64)]| json!(l.iter().map(|(h, v)| json!({ "height": h, "values": { "blockMaxBytes": v } })).collect::<Vec<_>>());
+        assert_eq!(of(json!({})), BODY, "no largest block in the rules");
+        assert_eq!(of(json!({ "params": params(&[(0, 5_000_000)]) })), BODY, "a value without blockLimitHeight is not in force");
+        assert_eq!(of(json!({ "blockLimitHeight": 5 })), 1_004_096, "the default");
+        assert_eq!(of(json!({ "blockLimitHeight": 5, "params": params(&[(0, 10_000)]) })), BODY, "never below 256 KB");
+        assert_eq!(of(json!({ "blockLimitHeight": 50, "params": params(&[(0, 3_000_000), (40, 2_000_000), (60, 2_500_000)]) })), 2_504_096, "what was before blockLimitHeight does not count, what comes later does");
+        assert_eq!(of(json!({ "blockLimitHeight": 1, "params": params(&[(9, 100_000_000)]) })), 9 * 1024 * 1024);
+        // the largest block of the rules fits into the request that carries it
+        let text = json!({ "blok": "b".repeat(1_000_000), "kimden": format!("http://{}:65535", "n".repeat(253)) }).to_string();
+        BLOCK_BODY.store(of(json!({ "blockLimitHeight": 1 })), Ordering::Relaxed);
+        for port in ["main", "public"] {
+            assert_eq!(http(port, "POST", "/block", &[("Host", "127.0.0.1:7801")], &text).2, 1, "{port}: reaches the node");
+            assert_eq!(http(port, "POST", "/block", &[("Host", "127.0.0.1:7801")], &" ".repeat(1_004_097)).2, 0, "{port}: one byte too many");
+        }
+        BLOCK_BODY.store(BODY, Ordering::Relaxed);
+    }
+    #[test]
+    fn a_port_that_cannot_be_opened_is_explained() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let used = port_trouble(port, &TcpListener::bind(("127.0.0.1", port)).unwrap_err());
+        assert!(used.starts_with(&format!("cannot open port {}: another program", port)), "{used}");
+        let denied = port_trouble(7801, &std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(denied.starts_with("cannot open port 7801: ") && !denied.contains("another program") && denied.contains("excludedportrange") == cfg!(windows), "{denied}");
     }
     #[test]
     fn a_pushed_block_over_the_limit_is_named_in_the_log_once_in_ten_minutes() {

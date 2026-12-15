@@ -125,12 +125,50 @@ fn a_peer_serving_altered_rules_is_dropped() {
     let mut missing = named(); missing.as_object_mut().unwrap().shift_remove("p2pEncryption");
     assert!(drops(&ours, &missing, TIP) && drops(&ours, &json!([]), TIP));
     assert!(matches!(compare(&ours, &with("network", json!("test-2")), TIP), Verdict::Drop(w) if w.starts_with("other network")));
-    // legacy with legacy: as before, only the network name counts for a peer, and discovery wants equal rules; legacy with a new
-    // unnamed network: dropped
+    // legacy with legacy: a node without rules yet stays, and discovery wants equal rules; legacy with a new unnamed network: dropped
     assert_eq!(compare(&legacy(), &json!({}), TIP), Verdict::Same);
     assert!(!may_admit(&legacy(), &json!({}), TIP) && may_admit(&legacy(), &legacy(), TIP));
     let mut new_unnamed = legacy(); new_unnamed["p2pEncryption"] = json!("require");
     assert!(drops(&legacy(), &new_unnamed, TIP));
+}
+
+/// A network without a name has the same safety at a planned change: a warning before the height, the end of the connection from it on
+#[test]
+fn legacy_rules_with_a_height_are_compared_too() {
+    let with = |key: &str, v: Value| { let mut k = legacy(); k[key] = v; k };
+    for new in [with("blockLimitHeight", json!(200)), with("finalityV2Height", json!(200)), with("proberSchedule", json!([{ "height": 200, "probers": ["b"] }])), with("params", json!([{ "height": 200, "values": { "blockMaxTxs": 900 } }]))] {
+        assert!(!drops(&legacy(), &new, 199), "{new}");
+        assert_eq!(compare(&legacy(), &new, 199), Verdict::Future { theirs: Some(200), ours: None }, "{new}");
+        assert_eq!(compare(&new, &legacy(), 199), Verdict::Future { theirs: None, ours: Some(200) }, "{new}");
+        assert!(drops(&legacy(), &new, 200), "{new}");
+    }
+    // keys without a height may differ between two such nodes, as before; discovery still wants them equal
+    for other in [with("seeds", json!(["http://a:1"])), with("finalityMin", json!(2)), with("probers", json!(["x"]))] {
+        assert_eq!(compare(&legacy(), &other, TIP), Verdict::Same, "{other}");
+        assert!(!may_admit(&legacy(), &other, TIP), "{other}");
+    }
+}
+
+/// A peer that announces `{}` stays connected also after a height has passed. That gives its blocks nothing: they are judged by our rules.
+#[test]
+fn what_a_peer_announces_does_not_make_its_blocks_valid() {
+    use jj_core::chain::{find_work, Chain, Config};
+    let ours = json!({ "strictBlockHeight": 3 });
+    assert_eq!(compare(&ours, &json!({}), 10), Verdict::Same);
+    let (mut z, mut theirs) = (Chain::new_(Config::from_rules(&ours, 1)), Chain::new_(Config::from_rules(&json!({}), 1)));
+    for height in 1..=4 {
+        // a field that the hash does not cover: the strict form forbids it from height 3 on, and their rules never do
+        let mut b = theirs.decode_(&"0".repeat(88), 50, 0);
+        find_work(&mut b, None, 1, 0, u64::MAX).unwrap();
+        let mut loose = b.clone();
+        loose["note"] = json!("x");
+        assert_eq!(theirs.add_block(&loose, i64::MAX), Ok(()), "their own node takes it at {height}");
+        if height < 3 { assert_eq!(z.add_block(&loose, i64::MAX), Ok(()), "{height}"); }
+        else {
+            assert_eq!(z.add_block(&loose, i64::MAX), Err("format"), "{height}");
+            assert_eq!(z.add_block(&b, i64::MAX), Ok(()), "the same block in the strict form, {height}");
+        }
+    }
 }
 
 /// (rules with a change from height 200, the same rules without it)
