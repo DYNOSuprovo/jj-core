@@ -97,6 +97,8 @@ the new rules are refused when the file is read again, and the right ones come f
 
 - **Before H**: stop, put the old program and, if it was changed, the old rules file back, start. The data files are the same. If a release
   changes a file format, its notes say so; then restore the backup, with the caution about votes above.
+  The sites, mailboxes, mail and names in a `hizmet.jsonl` that was cleaned (see "Recovery drill") are read by older programs as before. They
+  skip the `mail-gone` lines, so with them an expired mail can show up again if somebody sends it as new.
   A program from before the vote-log marker does not write it; when the newer one comes back it withholds votes as after a restore.
 - **From H on there is no rollback for one node.** The old rules are another chain. A fault found after H needs a new release that all operators install.
 - A height can be moved or taken back only while it is ahead of the tip, with a new rules file and hash, installed by everyone.
@@ -160,6 +162,7 @@ What the node does (tests: `tests/chain_file.rs`, `blocks_on_disk.rs`, `votelog_
 | A block in the chain file cannot be read back while the node runs (a bad disk, or somebody changed the file) | Goes on. Each block read from the file is checked; one that is not what was stored counts as missing and is not served to peers. One `WARNING: CANNOT READ BACK` in the log, and `/status` `diskWarnings` while there are such blocks | Check the disk. Restart the node: the start finds the damage as in the rows above, and the blocks come back from peers |
 | `hizmet.jsonl` or `zarflar.jsonl`, last line cut off | Cuts it off with a warning, keeps it as `<file>.torn-<offset>` | Nothing |
 | `hizmet.jsonl` or `zarflar.jsonl`, damage anywhere else | The records are independent: skips the damaged lines, one warning with their number, uses the rest. The damaged file is kept as `<file>.damaged` | Nothing; peers have the site, mail or message again in most cases |
+| `hizmet.jsonl` has grown: replaced sites and mailboxes, removed names, expired mail | Takes out the lines that are no longer needed, at a start, when that frees at least 1 MB and a quarter of the file. One log line with the sizes. Of expired mail 67 bytes each stay, so that it does not come back. If the new file cannot be written, the old one stays: `WARNING: CANNOT WRITE` and `diskWarnings` as above, and the next start tries again | Nothing. A node that runs for months cleans at its next start |
 | `rules.json` missing beside a chain | Refuses to start: `RULES MISSING` | Put the file back, or `--rules-hash <hash>` and a peer |
 | `rules.json` broken | Refuses to start | The same; remove the broken file first if you use `--rules-hash` |
 | Vote log, last line cut off | Cuts it off, keeps it as `oy-kaydi.jsonl.torn-<offset>`, goes on: that vote was never sent | Nothing |
@@ -169,7 +172,7 @@ What the node does (tests: `tests/chain_file.rs`, `blocks_on_disk.rs`, `votelog_
 | `finality-halt.json` present | Stays halted until you decide | README.md, "The limit W" |
 
 These files are replaced in one step (a new version is written beside the old one, synced, and renamed), so a crash leaves the old one or the new one: `rules.json`,
-`kilit.json`, `zarflar.jsonl`, `peer-ids.json`, `finality-halt.json`, `vote-log-marker.json`, `join.json`, the chain file when another chain is adopted, and the wallet's
+`kilit.json`, `zarflar.jsonl`, `hizmet.jsonl`, `peer-ids.json`, `finality-halt.json`, `vote-log-marker.json`, `join.json`, the chain file when another chain is adopted, and the wallet's
 `name-commits.json`. `kimlik.json`, `noise-key.json`, the prober's key and the keystore are made whole or not at all, and never overwritten. A backup that fails leaves the earlier one of the
 day. A leftover `*.new` is an unfinished version and can be deleted while the node is stopped.
 

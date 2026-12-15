@@ -42,7 +42,7 @@ enum Kind { /// the line is missing from the file
     Whole }
 /// one file that cannot be written at the moment
 struct Trouble { error: String, count: u64, kind: Kind, /* the length to cut back to, while a half line is in the file */ half: Option<u64> }
-enum Put { Stored, /* after this many failures */ Again(u64), Failed(Option<String>) }
+enum Put { Stored, /* after this many lines that failed */ Again(u64), Failed(Option<String>) }
 #[derive(Default)]
 pub struct Appends(BTreeMap<String, Trouble>);
 impl Appends {
@@ -55,7 +55,7 @@ impl Appends {
         let (error, half) = match before {
             Err(e) => (e, None),                                              // nothing was written
             Ok(len) => match to.append(format!("{}\n", line).as_bytes()) {
-                Ok(()) => return self.0.remove(name).map_or(Put::Stored, |t| Put::Again(t.count)),
+                Ok(()) => return self.0.remove(name).map_or(Put::Stored, |t| Put::Again(if t.kind == Kind::Whole { 0 } else { t.count })),
                 Err(e) => (e, to.cut(len).err().map(|_| len)),
             },
         };
@@ -63,6 +63,8 @@ impl Appends {
     }
     /// notes a failure; what to tell the operator, if it is new
     fn trouble(&mut self, name: &str, error: &io::Error, half: Option<u64>, kind: Kind) -> Option<String> {
+        // a new version that could not be written cost no lines; a line that is lost now is another matter, and is said
+        if kind != Kind::Whole && self.0.get(name).map_or(false, |t| t.kind == Kind::Whole) { self.0.remove(name); }
         let new = !self.0.contains_key(name);
         let t = self.0.entry(name.to_string()).or_insert(Trouble { error: String::new(), count: 0, kind, half: None });
         let stuck = half.is_some() && t.half.is_none();
@@ -77,6 +79,7 @@ impl Appends {
     pub fn add(&mut self, name: &str, to: &mut dyn Target, line: &str) -> Option<String> {
         match self.put(name, to, line, Kind::Lost) {
             Put::Stored => None,
+            Put::Again(0) => Some(format!("{} can be written again", name)),
             Put::Again(n) => Some(format!("{} can be written again. {} lines are missing from it", name, n)),
             Put::Failed(m) => m,
         }

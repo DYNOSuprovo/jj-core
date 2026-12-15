@@ -19,7 +19,7 @@ the source; this file is generated from it.
 ## Record kinds
 
 Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `denemeler`, `uye-ol`, `uye-cik`) and service record kinds
-(`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`).
+(`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`, `mail-gone`).
 
 | Name | Meaning |
 |---|---|
@@ -360,7 +360,7 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
 | `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
 | `kimlik.json` | node identity key |
-| `hizmet.jsonl` | sites, mailboxes, mail, binds |
+| `hizmet.jsonl` | sites, mailboxes, mail, binds. A start takes out what is no longer needed, if that is worth it (`src/node/service_file.rs`); lines of an unknown kind stay. `{ t: "mail-gone", ids }` holds the identities of expired mail: SHA-256 of `<tag>\|<envelope>`, the envelope as JSON with only `gecici`, `iv`, `etiket`, `icerik`, in this order, in hex |
 | `zarflar.jsonl` | message envelopes |
 | `saat.json` | clock correction |
 | `dosya` | site files (directory) |
@@ -741,6 +741,9 @@ Node behaviour only; no consensus effect.
   a record past its lifetime is refused (`expired`). Without `kimden` the node sets the time itself. The time is not part of what makes
   two copies the same record (tag and envelope are), so nodes may hold different times for one mail. A mail in `hizmet.jsonl` with a
   future time gets the time of the first start that finds it, as a second line for the same mail; the corrected line counts.
+- **Expired mail** is remembered by its identity for good. The stamp of a mail has no time in it, so a copy sent again later, by a peer or anyone
+  else, would otherwise count as new. `hizmet.jsonl` keeps the whole mail until it has expired by the node's clock and by the time of its newest
+  block, and after the next cleaning only the identity. On a chain without block times expired mail stays in the file.
 
 ## Balance of one address
 

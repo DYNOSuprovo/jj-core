@@ -275,6 +275,7 @@ mod balance;
 mod peer_http;
 pub use peer_http::read_rules;
 mod resync_run;
+mod service_file;
 mod totals;
 use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain, rules_to_compare};
 
@@ -1326,29 +1327,43 @@ impl Node {
         for m in say { self.write_(&m); }
         text
     }
-    /// Reads the service records (`hizmet.jsonl`) back from disk.
+    /// Reads the service records (`hizmet.jsonl`) back from disk, and takes out of the file what is no longer needed, if that is worth it (service_file.rs).
     fn load_services(&mut self, text: &str) {
         let now_ = local_time();
-        let mut ahead: BTreeMap<u64, String> = BTreeMap::new();          // mail stored with a time in the future (earlier versions took it as sent): id -> tag
-        for line_ in text.lines() {
+        // Mail leaves the file only if it has expired by the newest block's time too: a clock that is far ahead hides mail, but must not delete it.
+        let sure = self.z.blocks.get(&self.z.tip).and_then(|b| b.time_).unwrap_or(0).min(now_);
+        let mut cleaning = service_file::Cleaning::default();
+        let field = |manifest: &Value, name: &str| manifest["govde"].as_str().and_then(|g| serde_json::from_str::<Value>(g).ok()).and_then(|g| g[name].as_str().map(String::from)).unwrap_or_default();
+        let mut ahead: BTreeMap<u64, (String, usize)> = BTreeMap::new();          // mail stored with a time in the future (earlier versions took it as sent): id -> tag, line
+        for (n, line_) in text.lines().enumerate() {
             let k: Value = match serde_json::from_str(line_) { Ok(k) => k, Err(_) => continue };
             match k["t"].as_str() {
-                Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); self.put_file(&inner); } let _ = self.put_site(&k["beyan"], None, true); }
-                Some("kutu") => { let _ = self.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); }
-                Some("bag") => { let _ = self.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); }
-                Some("bag-sil") if k.get("kayit").is_some() => { let _ = self.tomb_put(&k["kayit"], None, true); }          // signed (shared) tombstone
+                Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); self.put_file(&inner); } let r = self.put_site(&k["beyan"], None, true); cleaning.newest(n, "site", &field(&k["beyan"], "sahip"), r.map(|_| ())); }
+                Some("kutu") => { let r = self.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); cleaning.newest(n, "kutu", &field(&k["beyan"], "sahip"), r); }
+                Some("bag") => { let r = self.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); cleaning.newest(n, "bag", k["kayit"]["isim"].as_str().unwrap_or(""), r); }
+                Some("bag-sil") if k.get("kayit").is_some() => {           // signed (shared) tombstone
+                    let (name_, by) = (k["kayit"]["isim"].as_str().unwrap_or(""), k["kayit"]["adres"].as_str().and_then(crate::services::read_address));
+                    let r = self.tomb_put(&k["kayit"], None, true);
+                    cleaning.newest(n, "bag-sil", &by.map_or(name_.to_string(), |a| tomb_key_jj(name_, &a)), r);
+                    if !self.binds.contains_key(name_) { cleaning.removed("bag", name_); }
+                }
                 Some("bag-sil") => {           // local tombstone (automatic drop): the removal time (older files have none: the removed record's time is used)
                     let name_ = k["isim"].as_str().unwrap_or("").to_string();
                     let removed = self.binds.remove(&name_).map(|b| b.time_);
+                    cleaning.removed("bag", &name_);
+                    cleaning.removal(n, &name_);
                     if let Some(t) = k["zaman"].as_i64().into_iter().chain(removed).max() { let e = self.bind_tombs.entry(name_).or_insert(t); *e = (*e).max(t); }
                 }
                 Some("mail") => {
                     let (tag, time_) = (k["e"].as_str().unwrap_or(""), k["zaman"].as_i64().unwrap_or(0));
                     let identity = envelope_key(tag, &k["zarf"]);
+                    if cleaning.is_gone(n, &identity) { continue; }
                     let (who, expired) = (short_id(&identity), now_.saturating_sub(time_) >= MONTH);
+                    let for_good = expired && sure.saturating_sub(time_) >= MONTH;
                     if ahead.contains_key(&who) {          // the same mail again, with the corrected time written below at an earlier start: that one counts
                         if time_ > now_ { continue; }
-                        ahead.remove(&who);
+                        let first = ahead.remove(&who).map(|(_, n)| n);
+                        if for_good { cleaning.expired(&[first.unwrap_or(n), n], &identity); }
                         if let Some(l) = self.mails.get_mut(tag) {
                             if expired { l.retain(|x| x.who != who); self.mail_bytes = self.mail_bytes.saturating_sub(k["zarf"]["icerik"].as_str().map(|i| i.len()).unwrap_or(0)); }
                             for x in l.iter_mut().filter(|x| x.who == who) { x.time_ = time_; }
@@ -1356,14 +1371,25 @@ impl Node {
                         }
                         continue;
                     }
-                    if expired { self.mail_seen.insert(identity); continue; }          // not taken back from a peer either
-                    if self.put_mail(tag, &k["zarf"], time_, None, true, k.get("d").cloned()).is_ok() && time_ > now_ { ahead.insert(who, tag.to_string()); }
+                    if expired {          // not taken back from a peer either
+                        if self.mail_seen.insert(identity.clone()) && for_good { cleaning.expired(&[n], &identity); }
+                        continue;
+                    }
+                    if self.put_mail(tag, &k["zarf"], time_, None, true, k.get("d").cloned()).is_ok() && time_ > now_ { ahead.insert(who, (tag.to_string(), n)); }
+                }
+                Some("mail-gone") => {
+                    let ids: Vec<String> = k["ids"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).filter(|x| lower_hex(x, 64)).map(String::from).collect();
+                    cleaning.known(&ids);
+                    self.mail_seen.extend(ids);
                 }
                 _ => {}
             }
         }
+        if let Some((new, lines)) = cleaning.cleaned(text, &self.bind_tombs) {
+            if self.replace_file("hizmet.jsonl", &new) { self.write_(&format!("hizmet.jsonl: {} lines that are no longer needed taken out, {} KB before, {} KB now", lines, text.len() / 1024, new.len() / 1024)); }
+        }
         // put_mail gave them the time of this start; written down, so their month does not start again at the next one
-        for (who, tag) in ahead {
+        for (who, (tag, _)) in ahead {
             if let Some(x) = self.mails.get(&tag).and_then(|l| l.iter().find(|x| x.who == who)) { self.add("hizmet.jsonl", &mail_record(&tag, x)); }
         }
     }
@@ -2776,7 +2802,7 @@ mod tests {
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
             vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
     }
-    fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
+    pub(super) fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
 
     // ---- finality signatures (POST /finality and peers' /finality-votes both end in add_sig)
     /// a node whose chain starts with these members (message score 1), and the first block, not added yet
