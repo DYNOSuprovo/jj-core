@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE = join(ROOT, 'target', 'release', 'node' + (process.platform === 'win32' ? '.exe' : ''));
@@ -57,8 +58,8 @@ try {
   start(A, ['--block-time', '1', '--p2p-encryption', 'prefer']); check('A started', (await ready(A)) >= 0);
   const rules = await get(u(A) + '/rules');
   check('a network created by the new binary writes "p2pEncryption": "require" into its rules', rules?.p2pEncryption === 'require', JSON.stringify(rules));
-  start(B, ['--peers', u(RELAY_B), '--mine', '0']);
-  start(R, ['--peers', u(A), '--mine', '0']);
+  start(B, ['--peers', u(RELAY_B), ...await joinArgs(u(A)), '--mine', '0']);
+  start(R, ['--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']);
   await Promise.all([ready(B), ready(R)]);
   const st = async (p) => (await get(u(p) + '/status'))?.p2p;
 
@@ -77,7 +78,7 @@ try {
   check(`new nodes: ${upgraded.length} upgraded connections, none with plaintext after the upgrade`, upgraded.length >= 5 && leaks.length === 0, `leaks ${leaks.length}`);
   check(`new nodes: the only plain connections (${plainOnes.length}) are client-style GET /rules reads`, plainOnes.every((c) => firstLine(c) === 'GET /rules HTTP/1.0'), [...new Set(plainOnes.map(firstLine))].join(' | '));
 
-  start(O, ['--peers', `${u(RELAY_O)},${u(R)}`, '--mine', '0', '--p2p-encryption', 'off']);
+  start(O, ['--peers', `${u(RELAY_O)},${u(R)}`, ...await joinArgs(u(A)), '--mine', '0', '--p2p-encryption', 'off']);
   check('O started', (await ready(O)) >= 0);
   check('modes in /status: A prefer, B and R require (from the rules), O off', (await st(A))?.mode === 'prefer' && (await st(B))?.mode === 'require' && (await st(R))?.mode === 'require' && (await st(O))?.mode === 'off',
     JSON.stringify(await Promise.all([A, B, R, O].map(st))));

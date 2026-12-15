@@ -426,6 +426,35 @@ Rules keys that are not consensus parameters:
 |---|---|
 | `p2pEncryption` | default node-to-node transport mode (`off`, `prefer`, `require`); written as `require` by a new network |
 
+### Where a node's rules come from
+
+The rules decide what is valid, so **they reach a node through a release or through a file the operator puts in place, never
+unchecked over the wire** (`src/rules.rs`). A rules change means a new `rules.json` in the data directory and a restart.
+
+A node starts with, in this order:
+
+1. `rules.json` in its data directory. A broken file refuses the start. With `--rules-hash` the file must match it.
+2. `--rules-hash <hash>`: the node asks its peers for `/rules`, takes only rules with exactly this hash, and writes them to
+   `rules.json`. The connection may be plain, because the hash checks the content.
+3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
+
+Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules.
+
+**Canonical form and hash.** The canonical form is the rules object as compact JSON, by the rule that measures a block (see
+Block size): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is
+what `serde_json::Value::to_string` produces. The hash is the SHA-256 of these bytes, in lower-case hex. White space in the file
+does not change it; key order does. The node prints it at start (`rules hash: ...`) and shows it in `/status` as `rulesHash`.
+
+**Peers.** A peer's `/rules` is only compared with the node's own. A peer whose rules differ is dropped from the peer list and
+logged (`PEER REMOVED (other rules)` or `(other network)`).
+
+**The legacy network is the weaker mode.** The live network from before named networks has neither `network` nor
+`p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
+takes rules of that shape from a peer over plain HTTP, unchecked, and between two legacy nodes only the network name is
+compared. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
+there too. A node given `--network` never takes this path.
+
 ## Peer selection
 
 Node settings only; no consensus effect (`src/peers.rs`).
@@ -489,8 +518,10 @@ Transport only; no consensus effect (`src/p2p.rs`, design note `core-notlar/NOIS
     delete its entries from their `peer-ids.json`, or until 30 days pass.
 - **Plain on purpose.**
   - The wallet gateway port and every browser or wallet request, which are clients, not peers.
-  - The network check, a client-style plain `GET /rules`, because a node of another network cannot complete our handshake.
-  - The first `GET /rules` of a node that has no rules yet: the network root, which the handshake needs, follows from them.
+  - The network check, when the encrypted `GET /rules` fails: a client-style plain read, because a node of another network
+    cannot complete our handshake. The answer is only compared, never adopted.
+  - The `GET /rules` of a node joining with `--rules-hash`: the handshake needs the network root, which follows from the rules.
+    The answer is taken only if it has that hash. (Legacy network: see "Where a node's rules come from".)
 
   Every other request to a peer goes through `src/node/peer_http.rs`, which sends nothing before the transport is set up.
 - **`/status` `p2p`.** `{ mode, encrypted, plain, refused }`: counts of encrypted requests, plain fallbacks and refusals.

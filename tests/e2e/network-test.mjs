@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, transferTx, UNIT } from './lib/protocol.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -29,7 +30,7 @@ try {
   const w = wallet(), x = wallet();
   // A mines (reward to w); B and C know only A and do not mine
   start(A, ['--block-time', '1', '--reward', w.address]); await ready(A);
-  start(B, ['--peers', u(A), '--mine', '0']); start(C, ['--peers', u(A), '--mine', '0']); await ready(B); await ready(C);
+  start(B, ['--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']); start(C, ['--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']); await ready(B); await ready(C);
   const bs = await until(async () => { const [b, c] = [await get(u(B) + '/peers'), await get(u(C) + '/peers')]; return b?.includes(u(C)) && c?.includes(u(B)) && (await get(u(A) + '/peers'))?.length === 2; }, 30000);
   check(`B and C, knowing only A, found each other; A learned both too (${(bs / 1000).toFixed(1)} s)`, bs >= 0, JSON.stringify([await get(u(A) + '/peers'), await get(u(B) + '/peers'), await get(u(C) + '/peers')]));
   await until(async () => (await get(u(B) + '/status'))?.bakiye?.[w.address] >= 6 * UNIT, 60000);
@@ -45,7 +46,7 @@ try {
   const cs = await until(() => waiting(C), 15000);
   check('while A is down, a tx given to B also reached C (B and C know each other)', r?.sonuc === null && cs >= 0, JSON.stringify(r) + ' C queue: ' + JSON.stringify(((await get(u(C) + '/pending')) || []).map((y) => y.tur + ':' + y.gon?.slice(24, 30))));
   // new node F knows only C: it takes the pending tx from its peer
-  start(F, ['--peers', u(C), '--mine', '0']); await ready(F);
+  start(F, ['--peers', u(C), ...await joinArgs(u(C)), '--mine', '0']); await ready(F);
   const fs = await until(() => waiting(F), 30000);
   check(`F, joining later, took the pending tx from its peer (${(fs / 1000).toFixed(1)} s)`, fs >= 0, 'F queue: ' + JSON.stringify(((await get(u(F) + '/pending')) || []).map((y) => y.tur + ':' + y.gon?.slice(24, 30))));
   console.log('         (pending in the queue: ' + ((await get(u(F) + '/pending')) || []).map((y) => y.tur).join(', ') + ')');
@@ -63,7 +64,7 @@ try {
 
   // B (the first contact node) stops too: the rest go on with the newcomer G; G knows only F
   await stop(B);
-  start(G, ['--peers', u(F), '--mine', '0']); await ready(G);
+  start(G, ['--peers', u(F), ...await joinArgs(u(F)), '--mine', '0']); await ready(G);
   const height0 = (await get(u(A) + '/tip')).yukseklik;
   const gs = await until(async () => { const [a, g, c] = [await get(u(A) + '/tip'), await get(u(G) + '/tip'), await get(u(C) + '/tip')]; return a.yukseklik > height0 + 5 && g?.tepe === a.tepe && c?.tepe === a.tepe; }, 60000);
   check(`B stopped too; the newcomer G caught up, A, C and G move on the same tip (${(gs / 1000).toFixed(1)} s)`, gs >= 0, JSON.stringify(await Promise.all([A, C, F, G].map(async (k) => (await get(u(k) + '/tip'))?.yukseklik))));

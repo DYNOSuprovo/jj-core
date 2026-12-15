@@ -25,6 +25,7 @@ import http from 'node:http';
 import { wallet, transferTx, findStamp, hash, ReferenceChain, UNIT, MIN_FEE, MAILBOX_BITS } from './lib/protocol.mjs';
 import { siteManifest, deriveMailbox, mailboxManifest } from './lib/mailbox.mjs';
 import { writeAddress } from './lib/address.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -228,7 +229,7 @@ try {
 
   // ---------------------------------------------------------------- 2) 503 while opening
   console.log('2) 503 while the node is still opening');
-  start(LOADING, ['--peers', u(DEAD), '--mine', '0']);      // no rules on disk, no --block-time: it asks the (dead) peer for the rules for ~5 s
+  start(LOADING, ['--peers', u(DEAD), '--mine', '0']);      // no rules on disk, no --block-time: the legacy join asks the (dead) peer for ~5 s, then opens; with --rules-hash it would not start
   let saw503 = null, timeWhileOpening = null, readyAt = -1; const tl0 = Date.now();
   while (Date.now() - tl0 < 30000) {
     const [s, t] = await Promise.all([raw(LOADING, 'GET /status HTTP/1.1\r\nHost: x\r\n\r\n', { timeout: 3000 }), raw(LOADING, 'GET /time HTTP/1.1\r\nHost: x\r\n\r\n', { timeout: 3000 })]);
@@ -269,7 +270,7 @@ try {
 
   // ---------------------------------------------------------------- 4) sync from scratch
   console.log('4) sync from scratch');
-  start(S, ['--peers', u(H), '--mine', '0', '--discovery-interval', '2']);
+  start(S, ['--peers', u(H), ...await joinArgs(u(H)), '--mine', '0', '--discovery-interval', '2']);
   await ready(S);
   const ts = await until(async () => { const [a, b] = await Promise.all([tip(H), tip(S)]); return a && b && b.yukseklik >= H_BLOCKS && a.tepe === b.tepe; }, 90000);
   check(`a node with an empty folder synced the ${H_BLOCKS}+ block chain from its peer (${(ts / 1000).toFixed(1)} s)`, ts >= 0, JSON.stringify([await tip(H), await tip(S)]));
@@ -301,7 +302,7 @@ try {
     if (p === '/finality-votes' || p === '/pending' || p === '/sites' || p === '/mailboxes-stamped') return send(s, 200, []);
     return send(s, 404, { hata: 'none' });
   });
-  start(V, ['--peers', `${u(H)},${u(LIAR)}`, '--mine', '0', '--discovery-interval', '2', '--address', u(DEAD)]);     // unreachable own address: H cannot push blocks to V, V catches up only by polling
+  start(V, ['--peers', `${u(H)},${u(LIAR)}`, ...await joinArgs(u(H)), '--mine', '0', '--discovery-interval', '2', '--address', u(DEAD)]);     // unreachable own address: H cannot push blocks to V, V catches up only by polling
   await ready(V);
   await until(async () => (await tip(V))?.yukseklik >= H_BLOCKS, 60000);
   const hv0 = (await tip(H)).yukseklik, lat = []; let maxV = 0; const tv0 = Date.now();
@@ -331,7 +332,7 @@ try {
     if (p === '/peers' || p === '/finality-votes' || p === '/pending' || p === '/sites' || p === '/mailboxes-stamped') return send(s, 200, []);     // hides every other node
     return send(s, 404, { hata: 'none' });
   });
-  start(E, ['--peers', u(MAL), '--mine', '0', '--discovery-interval', '2', '--address', u(DEAD)]);
+  start(E, ['--peers', u(MAL), ...await joinArgs(u(H)), '--mine', '0', '--discovery-interval', '2', '--address', u(DEAD)]);
   await ready(E);
   const te = await until(async () => (await tip(E))?.tepe === malTip.hash, 60000);
   check(`eclipsed: E, knowing only the attacker, took the attacker's valid 100-block chain (${(te / 1000).toFixed(1)} s); every reply was chunked with chunk extensions (F151, ${malChunked} replies)`, te >= 0 && malChunked >= 100, JSON.stringify(await tip(E)));
@@ -358,7 +359,7 @@ try {
   const mr = await post(u(A) + '/mailbox-of', { beyan: mman, damga: mstamp });
   const aPeers = await get(u(A) + '/peers');
   check('A (fee rule on) stored a 2-file site and a stamped mailbox announcement while it had no peers (nothing could be pushed)', up.every((r) => r.ozet) && sp.tamam === true && mr.tamam === true && JSON.stringify(aPeers) === '[]', JSON.stringify([up, sp, mr, aPeers]));
-  start(LJ, ['--peers', u(A), '--mine', '0', '--peer-interval', '2', '--discovery-interval', '2']);
+  start(LJ, ['--peers', u(A), ...await joinArgs(u(A)), '--mine', '0', '--peer-interval', '2', '--discovery-interval', '2']);
   await ready(LJ);
   const tj = await until(async () => { const s = await get(u(LJ) + '/site/' + ow.address); const ms = (await get(u(LJ) + '/mailboxes-stamped')) || []; return s?.beyan?.govde === man.govde && ms.some((x) => x.beyan?.govde === mman.govde && x.damga === mstamp); }, 60000);
   check(`F121/F110 the late node got the site manifest and the stamped mailbox announcement by polling (${(tj / 1000).toFixed(1)} s)`, tj >= 0, JSON.stringify([await get(u(LJ) + '/sites'), await get(u(LJ) + '/mailboxes-stamped')]));

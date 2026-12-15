@@ -23,6 +23,7 @@ import { findStamp, stampOk, hash, wallet, MESSAGE_BITS, MAIL_BITS, MAILBOX_BITS
 import { newMnemonic, seed, account, writeKeystore } from './lib/keystore.mjs';
 import { seal, deriveMailbox, deriveEpochMailbox, mailboxManifest, verifyMailboxManifest, mailTag, mailTagDay, messageTag, today, writeMail, openMail } from './lib/mailbox.mjs';
 import { writeAddress } from './lib/address.mjs';
+import { joinArgs } from './lib/rules.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const JJNET = join(ROOT, 'target', 'release', 'jjnet' + (process.platform === 'win32' ? '.exe' : ''));
@@ -62,7 +63,7 @@ try {
   console.log('setup: strict-fee node P, peer Q, two test wallets');
   start(P, ['--block-time', '1', '--fee-height', '1']);
   check('node P started', (await ready(P)) >= 0);
-  start(Q, ['--peers', u(P), '--mine', '0']);
+  start(Q, ['--peers', u(P), ...await joinArgs(u(P)), '--mine', '0']);
   check('node Q started', (await ready(Q)) >= 0);
   const PW = 'test-password-' + hex(4);
   const words = { a: newMnemonic(), b: newMnemonic() };

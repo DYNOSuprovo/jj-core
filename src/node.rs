@@ -10,6 +10,8 @@
 //!        [--finality-v2-height h] (a NEW chain only: rules key finalityV2Height, like --randomx-height)
 //!        [--finality-epoch-blocks E] [--finality-inactivity-blocks L] [--finality-span-epochs K] [--state-depth n] (a NEW test chain only)
 //!        [--mail-envelope-max bytes] [--message-envelope-max bytes] (largest encrypted mail / message body taken; node settings)
+//!        [--rules-hash <sha256>] (joining: take exactly the rules file with this hash from a peer, rules.rs; else rules.json must
+//!        be in the data directory; --block-time makes the rules of a NEW chain from the options)
 //!        [--p2p-encryption off|prefer|require] (node-to-node Noise transport, p2p.rs; default from the rules, "require" on networks
 //!        created by this binary; "off" behaves like an old node) — a --peers entry may pin an identity: <identity>@http://host:port
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
@@ -1164,7 +1166,7 @@ impl Node {
                     "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
                     "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
                     "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock.diff,
-                    "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "p2p": crate::p2p::context().map(|c| c.status()), "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
+                    "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "p2p": crate::p2p::context().map(|c| c.status()), "rulesHash": crate::rules::hash(&self.rules), "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
                 if !self.peer_warnings.is_empty() { st["peerWarnings"] = json!(self.peer_warnings); }          // only while there is something to warn about
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
@@ -1665,21 +1667,30 @@ pub fn run(o: HashMap<String, String>) {
     // does not match the requested one, the node does NOT START. Without a name, whatever the rules say applies (the main network has no name).
     let wanted_network: Option<String> = o.get("network").cloned();
     if let Some(a) = &wanted_network { if a.is_empty() || a.len() > 32 || !a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') { println!("{} {} INVALID NETWORK NAME: '{}' (lowercase letters, digits, hyphen; at most 32)", clock_text(), name, a); std::process::exit(3); } }
-    // rules: rules.json on disk -> ask peers -> (if the chain is new) --block-time
+    // rules (rules.rs): rules.json on disk -> --rules-hash (exactly that file, from a peer) -> a new chain from the options;
+    // never adopted unchecked from a peer, except for the legacy network
     let rules_file = data.as_ref().map(|v| v.join("rules.json"));
     if let (Some(d), Some(v)) = (&rules_file, data.as_ref()) { crate::wire::migrate_legacy_rules(v, d); }
     let chain_file = data.as_ref().map(|v| v.join("zincir.jsonl"));
     let mut rules: Value = json!({});
-    match rules_file.as_ref().and_then(|d| std::fs::read_to_string(d).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-        Some(k) => rules = k,
-        None => {
-            let probe = if o.contains_key("block-time") || chain_file.as_ref().map(|d| d.exists()).unwrap_or(false) || peers.is_empty() { 1 } else { 6 };
-            'ask: for kind in 0..probe {
-                if kind > 0 { std::thread::sleep(Duration::from_secs(1)); }
-                for e in &peers { if let Some(k) = read_rules_plain(e, 3000) { rules = k; break 'ask; } }
-            }
-            let timed = rules.get("timedHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0;
-            if !timed && o.contains_key("block-time") && !chain_file.as_ref().map(|d| d.exists()).unwrap_or(false) {
+    let file_text = match rules_file.as_ref().map(std::fs::read_to_string) {
+        Some(Ok(t)) => Some(t),
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => { println!("{} {} RULES FILE BROKEN: cannot read rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); }
+        _ => None,
+    };
+    {
+        use crate::rules::{Given, Start};
+        let chain_exists = chain_file.as_ref().map(|d| d.exists()).unwrap_or(false);
+        let given = Given { file: file_text.as_deref(), hash: o.get("rules-hash").map(|s| s.as_str()), network: wanted_network.as_deref(), create: o.contains_key("block-time") && !chain_exists, peers: &peers, rounds: if chain_exists && !o.contains_key("rules-hash") { 1 } else { 6 } };
+        let start = match crate::rules::load(&given, |e| read_rules_plain(e, 3000), || std::thread::sleep(Duration::from_secs(1))) { Ok(x) => x, Err(e) => { println!("{} {} {} (node not starting)", clock_text(), name, e); std::process::exit(3); } };
+        let (mut save, mut source) = (false, "rules.json");
+        match start {
+            Start::File(k) => rules = k,
+            Start::Verified(k) => { rules = k; save = true; source = "from a peer, --rules-hash matches"; }
+            Start::Legacy(k) => { save = k.get("timedHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0; rules = k; source = "LEGACY NETWORK: taken from a peer over plain HTTP, unchecked; pass --rules-hash to check them"; }
+            Start::Bare => { rules = crate::rules::bare(); source = "legacy default, no rules file"; }
+            Start::Create => {
+                save = true; source = "new chain, from the options";
                 rules = json!({ "timedHeight": 1, "blockTime": (o["block-time"].parse::<f64>().unwrap_or(60.0) * 1000.0).round() as i64, "window": 20, "initialWork": 2f64.powi(difficulty as i32) as i64, "scoreHeight": 1 });
                 if number("fee-height", 0) != 0 { rules["feeHeight"] = number("fee-height", 0).into(); }
                 rules["p2pEncryption"] = "require".into();          // a network created by this binary never falls back to plain node-to-node HTTP (p2p.rs)
@@ -1700,8 +1711,10 @@ pub fn run(o: HashMap<String, String>) {
                     for (option, field) in [("randomx-epoch", "randomxEpoch"), ("randomx-lag", "randomxLag"), ("randomx-initial-work", "randomxInitialWork")] { if o.contains_key(option) { rules[field] = number(option, 0).into(); } }
                 }
             }
-            if rules.get("timedHeight").and_then(|v| v.as_i64()).unwrap_or(0) != 0 { if let Some(d) = &rules_file { let _ = std::fs::write(d, rules.to_string()); } }
         }
+        // a rules file of another network is not left behind: the name is checked before it is written
+        if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = std::fs::write(d, crate::rules::canonical(&rules)) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); } } }
+        println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);
     }
     let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if let Some(a) = &wanted_network { if *a != rules_network { println!("{} {} NETWORK MISMATCH: requested '{}', rules say '{}' (wrong data dir or wrong peer; node not starting)", clock_text(), name, a, rules_network); std::process::exit(3); } }
@@ -1812,7 +1825,7 @@ pub fn run(o: HashMap<String, String>) {
         // a node of another network cannot be a peer: every peer in the list (including those given with --peers) is polled now and then; if the network name in its rules
         // does not match ours, it is removed from the list. Blocks cannot be added anyway because of the root; this avoids useless traffic and reveals a wrong setup early.
         {
-            let (peers0, set0, my_network, name0) = (common_peers.clone(), peer_set.clone(), rules_network.clone(), d.name.clone());
+            let (peers0, set0, my_rules, name0) = (common_peers.clone(), peer_set.clone(), d.rules.clone(), d.name.clone());
             std::thread::spawn(move || {
                 let mut first_ = true;
                 loop {
@@ -1827,13 +1840,13 @@ pub fn run(o: HashMap<String, String>) {
                     }
                     let list: Vec<String> = peers0.lock().unwrap().clone();
                     for e in list {
-                        // a client-style plain read: a node of another network cannot complete our Noise handshake (the network is in the prologue)
-                        let k = match read_rules_plain(&e, 2000) { Some(k) => k, None => continue };
-                        let its = k.get("network").and_then(|v| v.as_str()).unwrap_or("");
-                        if its != my_network {
+                        // compared, never adopted. Over the encrypted transport first; the client-style plain read is for a node of another
+                        // network, which cannot complete our Noise handshake (the network is in the prologue), and for old peers
+                        let k = match peer_json(&format!("{}/rules", e), 2000).or_else(|| read_rules_plain(&e, 2000)) { Some(k) => k, None => continue };
+                        if let Some(why) = crate::rules::peer_mismatch(&my_rules, &k) {
                             { let mut set = set0.lock().unwrap(); set.remove(&e); *peers0.lock().unwrap() = set.all(); }
                             trusted_peers().lock().unwrap().retain(|x| *x != e);
-                            println!("{} {} PEER REMOVED (other network): {} network '{}', ours '{}'", clock_text(), name0, e, its, my_network);
+                            println!("{} {} PEER REMOVED ({} [{}]", clock_text(), name0, why, e);
                         }
                     }
                 }

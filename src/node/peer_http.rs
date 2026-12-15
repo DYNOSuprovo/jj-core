@@ -83,7 +83,8 @@ pub(super) fn peer_binary(url: &str, duration_ms: u64) -> Option<Vec<u8>> {
 }
 /// The one plain read of a peer: its public /rules, as any client reads them. Needed because the network root is in the Noise
 /// prologue: a node joining for the first time does not know the root before it has the rules, and a node of another network
-/// can never complete our handshake, so the network check could not recognise it.
+/// can never complete our handshake, so the network check could not recognise it. What is read is checked against --rules-hash or
+/// only compared (rules.rs; the legacy network is the exception).
 pub(super) fn read_rules_plain(peer: &str, duration_ms: u64) -> Option<Value> {
     let url = format!("{}/rules", peer);
     let (server, path_, address) = target(&url)?;
