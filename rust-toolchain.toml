@@ -1,0 +1,5 @@
+# The compiler of every build and test of this repository (docs/RELEASING.md): another compiler gives other release bytes.
+# rustup installs it on first use. A change here is its own pull request and changes every release hash.
+[toolchain]
+channel = "1.94.1"
+profile = "minimal"
