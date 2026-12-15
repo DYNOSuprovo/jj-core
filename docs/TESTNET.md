@@ -125,8 +125,8 @@ least 3 operators (or by the project alone, as a rehearsal that does not count):
 4. Every operator: `sudo bash ops/testnet/server/update.sh to --rules rules-v2.json --rules-hash <hash>`, one node at a time, all of them more
    than 1440 blocks (a day) before H. Joining people need the new file too; without it they are on a chain of their own from H on.
 5. A day before H, `watch.py` with all nodes: one rules hash, no node that withholds its votes. If one is missing, publish a file with a later H.
-6. After H: the first voted final, then new finals all the time. Then the prober operators set `PROBE_INTERVAL=900` and run `setup.sh` again: member sets
-   change only every 12 hours now, and the chain grows more slowly.
+6. After H: the first voted final, then new finals all the time. Then the prober operators set `PROBE_INTERVAL=900` in `node.conf` and run `setup.sh install`
+   (the same command as the first time) and `setup.sh start` again: member sets change only every 12 hours now, and the chain grows more slowly.
 
 ## Phase 3: bonds
 
