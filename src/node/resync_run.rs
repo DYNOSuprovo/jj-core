@@ -8,8 +8,10 @@
 //!           chose, then peers that announced themselves (`PeerSet::by_trust`)
 use super::peer_http::peer_json_noise;
 use super::*;
+use crate::blocks::{Blocks, Places};
 use crate::chain_file::NewFile;
 use crate::finality::Checkpoint;
+use std::path::Path;
 use crate::resync::{attempt, Fail, Goal, Limits, Own, Pauses, Source, Verified};
 
 const EVERY: Duration = Duration::from_secs(5);
@@ -23,7 +25,18 @@ const BYTES_PER_READ: usize = 4 * 1024 * 1024;
 /// what the node wants resynced now
 pub(super) struct Want { pub halted: bool, pub checkpoint: Option<String>, /** the checkpoint is the entry checkpoint (pin.rs) */ pub entry: bool, pub claimed: Vec<String>, pub clock: i64, pub config: Config }
 /// an attempt that brought a verified branch, for `Node::adopt`
-pub(super) struct Found { pub verified: Verified, pub goal: Goal, pub file: Option<NewFile>, pub peer: String }
+pub(super) struct Found { pub verified: Verified, pub goal: Goal, pub file: Option<NewChain>, pub peer: String }
+/// the chain file for the new chain, not in force yet, and where its blocks are
+pub(super) struct NewChain { file: NewFile, places: Places }
+impl NewChain {
+    pub(super) fn create(path: &Path) -> std::io::Result<NewChain> { Ok(NewChain { file: NewFile::create(path)?, places: Places::default() }) }
+    pub(super) fn add(&mut self, b: &Value) -> std::io::Result<()> {
+        let (line, at) = (format!("{}\n", b), self.file.content.bytes);
+        self.file.bytes(line.as_bytes())?;
+        self.places.add(b["hash"].as_str().unwrap_or(""), at, line.trim_end_matches('\n'));
+        Ok(())
+    }
+}
 
 fn read<T: Send + 'static>(main_: &mpsc::Sender<Event>, f: impl FnOnce(&Chain) -> T + Send + 'static) -> Option<T> {
     let (g, a) = mpsc::channel();
@@ -31,7 +44,7 @@ fn read<T: Send + 'static>(main_: &mpsc::Sender<Event>, f: impl FnOnce(&Chain) -
     a.recv().ok()
 }
 /// our stored chain, as `resync::attempt` reads it
-struct NodeOwn { main_: mpsc::Sender<Event>, path: Option<(String, Vec<String>)> }
+struct NodeOwn { main_: mpsc::Sender<Event>, path: Option<(String, Vec<String>)>, /** the blocks are read from here, not through the main loop */ store: Option<ChainFile> }
 impl NodeOwn {
     /// the hashes of the chain of `upto`, from height 1 on (read once per attempt: the fork point does not change)
     fn path(&mut self, upto: &str) -> Option<&Vec<String>> {
@@ -59,11 +72,12 @@ impl Own for NodeOwn {
     fn known(&mut self, hash: &str) -> Option<(i64, bool)> { let h = hash.to_string(); read(&self.main_, move |z| z.height_.get(&h).map(|y| (*y, z.is_ignored(&h))))? }
     fn chain(&mut self, upto: &str, from: i64) -> Option<Vec<Value>> {
         let l: Vec<String> = self.path(upto)?.iter().skip((from - 1).max(0) as usize).take(BLOCKS_PER_READ).cloned().collect();
-        read(&self.main_, move |z| {
+        fn take<'a>(l: &[String], get: impl Fn(&str) -> Option<std::borrow::Cow<'a, Value>>) -> Option<Vec<Value>> {
             let (mut out, mut bytes) = (Vec::new(), 0);
-            for h in &l { let b = &z.blocks.get(h)?.value; out.push(b.clone()); bytes += b.to_string().len(); if bytes > BYTES_PER_READ { break; } }
+            for h in l { let b = get(h)?; bytes += b.to_string().len(); out.push(b.into_owned()); if bytes > BYTES_PER_READ { break; } }
             Some(out)
-        })?
+        }
+        match &self.store { Some(s) => take(&l, |h| s.get(h)), None => read(&self.main_, move |z| take(&l, |h| z.block(h)))? }
     }
     // a fork below the entry checkpoint (pin.rs) would be refused by `Chain::attach`, so it is not looked at either
     fn settled(&mut self) -> Option<Checkpoint> { read(&self.main_, |z| [z.settled(), z.pinned()].into_iter().flatten().max_by_key(|c| c.height))? }
@@ -78,7 +92,7 @@ impl Source for NoisePeer {
     fn blocks(&mut self, hash: &str) -> Option<Vec<Value>> { match self.get(&format!("/blocks/{}", hash), 20_000)? { Value::Array(l) => Some(l), _ => None } }
 }
 
-pub(super) fn start(main_: mpsc::Sender<Event>, set: Arc<Mutex<PeerSet>>, busy: Arc<AtomicBool>, chain_file: Option<PathBuf>) {
+pub(super) fn start(main_: mpsc::Sender<Event>, set: Arc<Mutex<PeerSet>>, busy: Arc<AtomicBool>, chain_file: Option<PathBuf>, store: Option<ChainFile>) {
     std::thread::spawn(move || {
         gentle::lowest_priority();
         let (mut pauses, mut skip): (Pauses, HashMap<String, i64>) = (Pauses::default(), HashMap::new());
@@ -101,13 +115,13 @@ pub(super) fn start(main_: mpsc::Sender<Event>, set: Arc<Mutex<PeerSet>>, busy: 
                 if !pauses.may_ask(&id, local_time()) { continue; }
                 let mut peer = NoisePeer { url: url.clone(), id: id.clone() };
                 if let Goal::Checkpoint(c) = &goal { if peer.get(&format!("/block/{}", c), 5000).is_none() { wait(&mut skip); continue; } }
-                let mut file = match chain_file.as_ref().map(|f| NewFile::create(f)).transpose() { Ok(f) => f, Err(e) => { let _ = main_.send(Event::ResyncNote(format!("not possible: the new chain file cannot be created: {}", e))); break; } };
+                let mut file = match chain_file.as_ref().map(|f| NewChain::create(f)).transpose() { Ok(f) => f, Err(e) => { let _ = main_.send(Event::ResyncNote(format!("not possible: the new chain file cannot be created: {}", e))); break; } };
                 let _ = main_.send(Event::ResyncNote(format!("started from {} (identity {}){}", url, id, if goal == Goal::Claim { "" } else if !w.entry { ", ordered by --finality-checkpoint" } else { ", for the entry checkpoint" })));
                 let limits = if goal == Goal::Claim { Limits::default() } else { Limits::operator() };
                 let clock = w.clock;
-                let mut own = NodeOwn { main_: main_.clone(), path: None };
-                let r = attempt(&w.config, &mut peer, &mut own, &goal, &limits, &|| local_time() + clock, &AtomicBool::new(false), &mut |b| file.as_mut().map_or(true, |f| f.line(b).is_ok()))
-                    .and_then(|v| match file.as_mut().map(|f| f.finish()) { Some(Err(e)) => Err(Fail::Later(format!("the new chain file cannot be written: {}", e))), _ => Ok(v) });
+                let mut own = NodeOwn { main_: main_.clone(), path: None, store: store.clone() };
+                let r = attempt(&w.config, &mut peer, &mut own, &goal, &limits, &|| local_time() + clock, &AtomicBool::new(false), &mut |b| file.as_mut().map_or(true, |f| f.add(b).is_ok()))
+                    .and_then(|v| match file.as_mut().map(|f| f.file.finish()) { Some(Err(e)) => Err(Fail::Later(format!("the new chain file cannot be written: {}", e))), _ => Ok(v) });
                 let note = match r {
                     Ok(verified) => {
                         pauses.worked(&id);
@@ -137,22 +151,42 @@ impl Node {
         Want { halted: self.halted.is_some(), entry: pin.is_some(), checkpoint: pin.or_else(|| self.z.checkpoint.clone().filter(|c| !stored(c))).filter(|_| self.z.config.finality_v2_height.is_some()), claimed, clock: self.now_() - local_time(), config: self.z.config.clone() }
     }
     pub(super) fn resync_note(&mut self, text: &str) { self.write_(&format!("DEEP RESYNC: {}", text)); self.resync_last = Some(json!({ "time": local_time(), "text": text })); }
+    /// Blocks that are not in the file of the new chain but may still be asked for, the likeliest first: the branch that is left (its tip was `old_tip`), for
+    /// evidence and for the way back, and every other block whose state is kept
+    fn only_in_the_old_file(&self, old_tip: &str, fork: i64) -> Vec<String> {
+        let low = self.z.states.keys().filter_map(|h| self.z.height_.get(h)).min().copied().unwrap_or(0).min(fork);
+        let chain = |from: &str, low: i64| { let (mut l, mut x) = (Vec::new(), from.to_string()); while let Some(b) = self.z.blocks.get(&x).filter(|b| b.height_field > low) { l.push(x); x = b.prev.clone(); } l };
+        let new: HashSet<String> = chain(&self.z.tip, low).into_iter().collect();
+        let mut l = chain(old_tip, fork);
+        let mut others: Vec<(i64, String)> = self.z.states.keys().filter(|h| !new.contains(*h) && !l.contains(h)).filter_map(|h| Some((self.z.blocks.get(h)?.height_field, h.clone()))).collect();
+        others.sort_by(|a, b| b.cmp(a));
+        l.extend(others.into_iter().map(|x| x.1));
+        l
+    }
     /// Takes a verified branch. The existing rules decide what it means: follow it (then the chain file is replaced in one step), ignore it, halt,
     /// or stay. Ok: adopted.
     pub(super) fn adopt(&mut self, f: Found) -> Result<(), ()> {
         let Found { verified: v, goal, file, peer } = f;
         if self.halted.is_some() && goal == Goal::Claim { self.resync_note("dropped: this node halted meanwhile"); return Err(()); }
-        let (count, tip) = (v.branch.blocks.len(), v.tip.clone());
+        let (count, tip, old_tip) = (v.branch.blocks.len(), v.tip.clone(), self.z.tip.clone());
         if let Err(e) = self.z.attach(v.branch) { self.resync_note(&format!("the verified chain of {} is refused: {}", peer, if e == "checkpoint" { "it does not contain this node's entry checkpoint (join.json)" } else { e })); return Err(()); }
         let adopted = self.z.tip == tip.hash;
+        self.totals.borrow_mut().follow(&self.z, None);                         // while the branch that is left can still be read
         // before the chain file is replaced: the blocks of a branch given up for the entry checkpoint are kept
         if let Some(l) = self.z.take_left() { self.branch_left(l); }
         if adopted {
-            let content = file.as_ref().map(|f| f.content.clone());
-            match file.map(|x| x.commit()) {
+            let content = file.as_ref().map(|f| f.file.content.clone());
+            let replaced = file.map(|NewChain { file, places }| match &self.store {
+                Some(s) => s.replace(&self.only_in_the_old_file(&old_tip, v.fork), || Ok((file.put_in_force()?, Some(Changed::Whole(places))))),
+                None => file.put_in_force(),
+            });
+            match replaced {
                 Some(Err(e)) => self.write_(&format!("WARNING: the chain file could not be replaced: {}. This run follows the new chain, a restart starts from the old one and resyncs again", e)),
-                Some(Ok(())) => {
+                Some(Ok(synced)) => {
+                    if let Err(e) = synced { self.write_(&format!("WARNING: the new chain file is in force, but the directory could not be written: {}. A power loss now can bring the old file back", e)); }
                     self.appends.borrow_mut().replaced("zincir.jsonl");
+                    // what waited for the old file: blocks of the new chain are in the new one, the others belong to what is left
+                    self.unsaved = Default::default();
                     if let Some(m) = self.verified.as_mut().and_then(|v| v.replaced(content.unwrap_or_default())) { self.write_(&m); }
                 }
                 None => {}

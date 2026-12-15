@@ -52,8 +52,8 @@ fn the_node_still_loads_and_appends_this_way() {
     let node = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/node.rs")).unwrap();
     let mut at = 0;
     for line in ["self.appends.borrow_mut().add(name, &mut crate::appends::InFile(d), &line_.to_string())", "match crate::chain_file::check(f) {",
-                 "if let Some(text) = chain_file.as_ref().and_then(|z| std::fs::read_to_string(z).ok()) {",
-                 "for (n, line_) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(line_) {", "let taken = match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) };", "if let Err(why) = taken { refused.note(n + 1, &b, why,", "refused.warning(d.height())"] {
+                 "crate::chain_file::Lines::open(f)",
+                 "let Ok(b) = serde_json::from_str::<Value>(line_) else { continue };", "let taken = store.loading(offset, line_, || match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) });", "if let Err(why) = taken { refused.note(n + 1, &b, why,", "refused.warning(d.height())"] {
         at += node[at..].find(line).unwrap_or_else(|| panic!("node.rs no longer has `{line}` in this order: update this file and the drill section of docs/UPGRADING.md"));
     }
 }

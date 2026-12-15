@@ -417,7 +417,7 @@ fn add_block_keeps_invariants_for_any_accepted_block() {
             let h = b["hash"].as_str().unwrap().to_string();
             let prev = z.blocks[&h].prev.clone();
             assert_eq!(z.height_[&h], z.height_[&prev] + 1);
-            assert_eq!(&z.blocks[&h].value, &b);
+            assert_eq!(z.block(&h).as_deref(), Some(&b));
             if let Some(d) = z.states.get(&h) { sum_ok(d).unwrap_or_else(|e| panic!("{} after accepting {}", e, text)); }
         }
     }

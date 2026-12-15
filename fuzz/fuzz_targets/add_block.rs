@@ -52,7 +52,7 @@ fuzz_target!(|data: &[u8]| {
         let h = b["hash"].as_str().expect("accepted block has a text hash").to_string();
         let prev = z.blocks[&h].prev.clone();
         assert_eq!(z.height_[&h], z.height_[&prev] + 1);
-        assert_eq!(&z.blocks[&h].value, &b);
+        assert_eq!(z.block(&h).as_deref(), Some(&b));
         if let Some(d) = z.states.get(&h) { assert!(common::sum_ok(d)); }
         assert!(common::sum_ok(z.state()));
     }

@@ -440,7 +440,7 @@ fn byte_identical_without_the_key_and_old_blocks_valid_after_activation() {
     assert_eq!(block_hash(&junk) == hash_of(&junk), false, "the v2 hash would differ");
     assert_eq!(block_hash_legacy(&junk), hash_of(&junk), "the old hash ignores the field");
     z0.add_block(&junk, i64::MAX).expect("without the key the field is ignored, as before");
-    let all: Vec<Value> = { let mut v: Vec<(i64, String)> = z0.blocks.iter().map(|(h, x)| (x.height_field, h.clone())).collect(); v.sort(); v.into_iter().map(|(_, h)| z0.blocks[&h].value.clone()).collect() };
+    let all: Vec<Value> = { let mut v: Vec<(i64, String)> = z0.blocks.iter().map(|(h, x)| (x.height_field, h.clone())).collect(); v.sort(); v.into_iter().map(|(_, h)| z0.block(&h).unwrap().into_owned()).collect() };
     let _ = side;
     for x in &all { if x.get(RECORDS_FIELD).is_none() { assert_eq!(block_hash(x), block_hash_legacy(x), "blocks without records hash as before"); } }
     let replay = |r: Value, skip_junk: bool| {
@@ -481,7 +481,7 @@ fn rehearsal_on_old_blocks_then_new_blocks_with_votes_advance() {
     let mut old = chain(&rules(None, json!({})));
     let b = base(&mut old);
     grow(&mut old, &b[1], 4);
-    let mut list: Vec<(i64, Value)> = old.blocks.values().map(|x| (x.height_field, x.value.clone())).collect();
+    let mut list: Vec<(i64, Value)> = old.blocks.iter().map(|(h, x)| (x.height_field, old.block(h).unwrap().into_owned())).collect();
     list.sort_by_key(|x| x.0);
     let mut z = chain(&rules(Some(3), json!({})));
     for (_, x) in &list { put(&mut z, x).expect("old block valid after activation"); }
@@ -600,7 +600,7 @@ fn partition_and_merge_conflicting_finals_are_detected() {
     let mut a = chain(&rules(Some(3), json!({})));
     let common = base(&mut a);
     let mut bz = chain(&rules(Some(3), json!({})));
-    for h in &common { put(&mut bz, &a.blocks[h].value).unwrap(); }
+    for h in &common { put(&mut bz, &a.block(h).unwrap()).unwrap(); }
     let s = cp(&a, &common[1]);
     let a3 = add(&mut a, &common[1], None).unwrap();
     let ta3 = cp(&a, &a3);
@@ -615,7 +615,7 @@ fn partition_and_merge_conflicting_finals_are_detected() {
     assert!(fin_of(&a, &a5).branch.is_final(&cp(&a, &a3)) && fin_of(&bz, &c5).branch.is_final(&cp(&bz, &c3)));
     assert!(matches!(a.vote_choice(), Some(Ok(_))), "before the merge each side sees one branch");
     // merge: A receives B's blocks
-    for h in [&c3, &c4, &c5] { a.add_block(&bz.blocks[h].value.clone(), i64::MAX).unwrap(); }
+    for h in [&c3, &c4, &c5] { a.add_block(&bz.block(h).unwrap().into_owned(), i64::MAX).unwrap(); }
     match a.vote_choice() {
         Some(Err(c)) => assert!(fin::conflicting(&a, &c.ours.first_final, &c.theirs.first_final) && c.case == fin::ConflictCase::Neither, "CONFLICTING FINALITY detected"),
         other => panic!("conflicting finals not detected: {:?}", other.map(|r| r.map(|x| x.0))),

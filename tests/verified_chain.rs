@@ -39,7 +39,7 @@ fn without_work(b: &Value) -> Value {
     b["hash"] = block_hash(&b).into();
     b
 }
-fn open(d: &Dir) -> Verified { let z = empty(&rules()); Verified::open(&d.chain(), &d.me(), &z.root, &z.config, &d.text(), false).unwrap().0 }
+fn open(d: &Dir) -> Verified { let z = empty(&rules()); Verified::open(&d.chain(), &d.me(), &z.root, &z.config, false).unwrap().unwrap().0 }
 fn statement(d: &Dir) -> Value { serde_json::from_slice(&std::fs::read(d.mark()).unwrap()).unwrap() }
 fn id(b: &Value) -> &str { b["hash"].as_str().unwrap() }
 /// what node::run does with the chain file: (chain, RandomX values computed, refused lines with their reasons)
@@ -47,7 +47,7 @@ fn start_with(d: &Dir, me: &Identity, rules: &Value, recheck: bool) -> (Chain, u
 fn load(d: &Dir, me: &Identity, mut z: Chain, recheck: bool) -> (Chain, u64, Vec<(usize, &'static str)>) {
     check(&d.chain()).unwrap();
     let (text, mut refused) = (d.text(), vec![]);
-    let (mut v, _) = Verified::open(&d.chain(), me, &z.root, &z.config, &text, recheck).unwrap();
+    let (mut v, _) = Verified::open(&d.chain(), me, &z.root, &z.config, recheck).unwrap().unwrap();
     for (n, l) in text.lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(l) { if let Err(e) = v.add(&mut z, n, &b, i64::MAX) { refused.push((n, e)); } } }
     assert_eq!(v.write(), None);
     let checks = z.rx_checks.get();
@@ -191,7 +191,7 @@ fn blocks_that_wait_for_the_disk_are_not_in_the_statement_until_they_are_in_the_
     let (mut v, mut files, mut waiting) = (open(&d), Appends::default(), Waiting::default());
     let line_of = |h: &str| blocks().iter().find(|b| id(b) == h).map(|b| b.to_string());
     let one = blocks()[2].to_string().len() + 1;
-    let mut disk = Noted { to: Disk { file: InFile(d.chain()), room: one + 50, stuck: true }, stored: vec![] };
+    let mut disk = Noted::new(Disk { file: InFile(d.chain()), room: one + 50, stuck: true });
     let mut store = |v: &mut Verified, disk: &mut Noted<Disk>, b: Option<&Value>| { if let Some(b) = b { waiting.push(id(b)); } disk.stored.clear(); waiting.flush(&mut files, "zincir.jsonl", disk, &line_of, 500); assert_eq!(v.stored(&disk.stored), None); };
     for b in &blocks()[2..6] { store(&mut v, &mut disk, Some(b)); }
     assert!(d.text().starts_with(&file_of(&blocks()[..3])) && !d.text().ends_with('\n'), "block 3 is stored, half of block 4 cannot be taken back");
@@ -311,7 +311,7 @@ fn after_the_file_was_replaced_the_statement_is_for_the_new_one() {
     let d = Dir::new("replaced");
     std::fs::write(d.chain(), file_of(&blocks()[..3])).unwrap(); start(&d);
     let z = empty(&rules());
-    let (mut v, _) = Verified::open(&d.chain(), &d.me(), &z.root, &z.config, &d.text(), false).unwrap();
+    let (mut v, _) = Verified::open(&d.chain(), &d.me(), &z.root, &z.config, false).unwrap().unwrap();
     let mut f = NewFile::create(&d.chain()).unwrap();
     for b in blocks() { f.line(b).unwrap(); }
     let content = f.content.clone(); f.commit().unwrap();
@@ -329,7 +329,7 @@ fn it_is_in_no_backup_and_not_written_without_randomx() {
     assert!(d.mark().exists() && !b.mark().exists());
     assert_eq!(start(&b).1, BLOCKS as u64, "a restored node verifies its file once");
     let z = empty(&json!({ "timedHeight": 1 }));
-    assert!(Verified::open(&d.chain(), &d.me(), &z.root, &z.config, "", false).is_none());
+    assert!(Verified::open(&d.chain(), &d.me(), &z.root, &z.config, false).unwrap().is_none());
 }
 
 #[test]

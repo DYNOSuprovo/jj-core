@@ -68,7 +68,7 @@ fn bal(z: &Chain, a: &Account) -> i64 { *z.state().balance.get(&a.address).unwra
 fn synth(z: &mut Chain, parent: &str, time: Option<i64>, work: Option<i64>) -> String {
     let height = z.height_[parent] + 1;
     let h = format!("synthetic-{}-{}", height, z.blocks.len());
-    z.blocks.insert(h.clone(), Block { value: Value::Null, height_field: height, prev: parent.to_string(), time_: time, work });
+    z.blocks.insert(h.clone(), Block { height_field: height, prev: parent.to_string(), time_: time, work });
     z.height_.insert(h.clone(), height);
     h
 }
@@ -198,7 +198,7 @@ fn same_block_twice_is_exists() {
     let mut fake = b1.clone();
     fake["kazan"] = json!(m.address);
     assert_eq!(add(&mut z, &fake), Err("exists"));
-    assert_eq!(z.blocks[&snapshot.0].value["kazan"], json!(a.address));
+    assert_eq!(z.block(&snapshot.0).unwrap()["kazan"], json!(a.address));
     assert_eq!((z.tip.clone(), z.blocks.len(), z.state().supply), snapshot);
 
     // timed chain, block with a tx: applied once
@@ -667,7 +667,7 @@ fn fields_outside_the_hash_should_not_be_accepted() {
     padded["ek"] = json!("x".repeat(100_000));
     assert_eq!(block_hash(&padded), block_hash(&good), "the extra field is not covered by the block hash");
     let r = add(&mut z, &padded);
-    let stored = r.is_ok() && z.blocks[&hash(&good)].value.get("ek").is_some();
+    let stored = r.is_ok() && z.block(&hash(&good)).unwrap().get("ek").is_some();
     assert!(!stored, "a relayer attached 100 KB to a valid block without redoing its proof of work and it was stored under the original id ({r:?})");
 
     let mut z = chain(json!({}));

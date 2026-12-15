@@ -364,6 +364,9 @@ still take a small node offline.
   chain file, keyed with the node's identity. A chain file from someone else, an edited one or a restored backup is verified in full. Whoever can read and
   write the data directory can make a false one, and so make this node believe a chain without work. The same person could already take the identity,
   sign contradicting votes with it, and change the rules file and the peers. Never start a node on a whole data directory that someone else made.
+- **Blocks read back from disk.** Old blocks are served from the chain file. Each one is checked against what this run stored or verified (a short checksum of the
+  line, and the block hash) before it goes out, so a bad disk makes a block missing, not wrong. The checksum is against damage. Somebody who can write the file
+  could meet it, but the block hash and the signatures are checked by whoever receives the block.
 - **Upgrades.** A rule change applies at a height, and a node without it is on another chain from then on. Get the rules and their hash from
   someone you trust, and upgrade before that height.
 - **Supervisor port** (7899 by default). It listens only on the own machine. Any local program can read the job status. Stopping it or

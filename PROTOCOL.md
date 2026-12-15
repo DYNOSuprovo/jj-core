@@ -235,7 +235,7 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 
 | Name | Meaning |
 |---|---|
-| `zincir.jsonl` | chain |
+| `zincir.jsonl` | chain: one block per line, in the order they were accepted, side branches included. A running node reads old blocks from it (`src/blocks.rs`), so it must not be edited or replaced while the node runs |
 | `zincir.jsonl.left-<height>` | the blocks, from that height on, of a branch the node gave up because it does not contain the entry checkpoint |
 | `join.json` | the entry checkpoint, the decision to start without one, node options kept by `jjnet setup`, and the branch given up for the checkpoint (`{ checkpoint: { height, hash }, fromGenesis, node: { port, peers, mine }, left }`) |
 | `zincir.jsonl.torn-<offset>` | a half-written last line cut off the chain file after a crash (the newest 5) |
@@ -633,18 +633,39 @@ Node behaviour only; no consensus effect.
   two copies the same record (tag and envelope are), so nodes may hold different times for one mail. A mail in `hizmet.jsonl` with a
   future time gets the time of the first start that finds it, as a second line for the same mail; the corrected line counts.
 
+## Balance of one address
+
+`GET /balance/<address>`, on the main and the public port. `<address>` is the 88-digit hex form (as in `/seq/<address>`); anything else
+gets 400 `{ "hata": "address" }`. The answer is below 400 bytes whatever the number of addresses:
+
+| Field | Meaning |
+|---|---|
+| `yukseklik` | height of the node's tip |
+| `bakiye` | balance at the tip; 0 for an address without an entry |
+| `sira` | next sequence number, the node's waiting transactions counted (as in `/seq/<address>`) |
+| `kilitYuksekligi` | height of the last final block, the same number as `yukseklik` in `/confirmed`. With finality v2 the highest block marked `kilit`; a RECOVERY final does not count. 0 (v2: null) if there is none |
+| `kesin` | balance in the state of that block; 0 for an address without an entry there; null if there is no such state: nothing is final yet, or the final block is so far back that its state is no longer kept |
+
+`kesin` can be above `bakiye` (JJ spent since). Once finality v2 has started, `kilitYuksekligi` in `/status` stays at the last v1 final.
+
+`/status` and `/confirmed` still list the balances of all addresses (`bakiye`), about 100 bytes each. **A later release takes this list out
+of both on the public port.** Programs that read the balance of known addresses should use `/balance/<address>` now; older nodes answer 404
+(403 on their public port).
+
 ## Web pages and the main port
 
 The main port is bound to 127.0.0.1, but a page in a browser on the same computer can send requests to it. The node therefore:
 
 - refuses (403) every `POST` that carries an `Origin` or `Referer` header, whatever the path. Programs, peers and the wallet send neither. The
   one exception is `/bind` from the node's own bridge page (`/bridge`): both headers must name the host the request was sent to;
-- sends no `access-control-allow-origin` with `/status`, `/confirmed` and `/wallet-requests`, so a page of another origin cannot read them;
-- refuses (403) these three, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
+- sends no `access-control-allow-origin` with `/status`, `/confirmed`, `/balance/<address>` and `/wallet-requests`, so a page of another origin
+  cannot read them. `/balance` is among them for every address: a rule for the operator's own address alone would tell a page which one that is;
+- refuses (403) these reads, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
   computer (DNS rebinding). Accepted: an IP address, `localhost`, `<name>.localhost`, the name in `--address`, or no `Host` at all.
 
 Other reads hold public network data and keep `access-control-allow-origin: *`. The site gateway has its own rule (a site's request must
-come from that site's page), and the public port serves anyone, without `access-control-allow-origin` on `/status` and `/confirmed`.
+come from that site's page), and the public port serves anyone, without `access-control-allow-origin` on `/status`,
+`/confirmed` and `/balance/<address>`.
 
 ## Node-to-node transport (Noise)
 
@@ -838,7 +859,7 @@ way around the limit. A halt is stored in `finality-halt.json` and stays in forc
 
 **Deep resync** (`src/resync.rs`; only with finality v2). Started by a peer's claimed final that this node cannot verify, or by a `--finality-checkpoint`
 that is not stored. Only over Noise; peers of `--peers` first, then chosen, then announced ones. `GET /blocks/<hash>` gives a run of blocks from that one
-downward, highest first: at most 500 blocks and about 4 MB, at least one. Limits per attempt: 20,000 blocks, 256 MB, 2 hours (ten times that for a checkpoint).
+downward, highest first: at most 500 blocks and about 4 MB, at least one; it ends above a block that the serving node cannot read back from its disk. Limits per attempt: 20,000 blocks, 256 MB, 2 hours (ten times that for a checkpoint).
 After an attempt without a result the identity is asked again after 10 minutes, doubled each time, at most a day. Order: links and heights, then form, time,
 required work and proof of work of all blocks, then the state at the fork (the node's own stored blocks replayed) and full validation, then the claim. Refused if
 the fork, or the node's own highest final, is older than W, unless a checkpoint orders it.

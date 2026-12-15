@@ -480,6 +480,14 @@ enum Event {
     Final(Checkpoint, FinalMark),
 }
 struct History { event: Event, prev: Option<Arc<History>> }
+/// Entry by entry: the derived release would call itself once per entry, and a long chain has more of them than a thread has stack.
+impl Drop for History {
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        // `into_inner` gives the entry only to its last owner; what another state still holds is left alone
+        while let Some(mut h) = next.and_then(Arc::into_inner) { next = h.prev.take(); }
+    }
+}
 impl std::fmt::Debug for History {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("History") }
 }
@@ -585,6 +593,16 @@ impl BranchState {
         let mut all = self.marks.clone();
         for e in self.events() { if let Event::Final(c, m) = e { all.entry(c.height).or_insert(*m); } }
         all
+    }
+    /// The highest final checkpoint whose mark is not RECOVERY, without going through all marks: finals of a later block are higher, so the
+    /// newest block that has one decides.
+    pub fn highest_kilit(&self) -> Option<Checkpoint> {
+        let mut found: Option<(Checkpoint, i64)> = None;
+        for e in self.events() {
+            let (c, m) = match e { Event::Final(c, m) if !m.recovery => (c, m), _ => continue };
+            match &found { Some((_, d)) if m.decided_at < *d => break, Some((f, _)) if f.height >= c.height => {} _ => found = Some((c.clone(), m.decided_at)) }
+        }
+        found.map(|x| x.0)
     }
     /// a RECOVERY finalization decided in a block above `height` on this branch (for a fork after `height`)
     pub fn recovery_after(&self, height: i64) -> bool {
@@ -1331,4 +1349,27 @@ pub fn honest_vote(root: &str, own: &[Link], tip: &Checkpoint, source: &Checkpoi
     let link = Link::new(root, source.clone(), tip.clone());
     if own.iter().any(|o| is_slashable(o, &link)) { return None; }
     Some(link)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A chain's history has several entries per block. Releasing it must not need stack for each of them: a deep resync that fails drops a
+    /// whole chain on a thread of its own, and a stack overflow there ends the process.
+    #[test]
+    fn a_long_history_is_released_without_recursion() {
+        let c = Checkpoint::new(1, "0");
+        let mark = FinalMark { recovery: false, decided_at: 1 };
+        let mut h: Option<Arc<History>> = None;
+        for _ in 0..1_000_000 { h = Some(Arc::new(History { event: Event::Final(c.clone(), mark), prev: h })); }
+        // a second owner of the older half, as two states of one chain share it
+        let mut shared = h.clone();
+        for _ in 0..500_000 { shared = shared.unwrap().prev.clone(); }
+        std::thread::Builder::new().stack_size(128 * 1024).spawn(move || drop(h)).unwrap().join().unwrap();
+        let mut n = 0;
+        let mut cur = shared.as_deref();
+        while let Some(x) = cur { n += 1; cur = x.prev.as_deref(); }
+        assert_eq!(n, 500_000, "what somebody still holds stays whole");
+        std::thread::Builder::new().stack_size(128 * 1024).spawn(move || drop(shared)).unwrap().join().unwrap();
+    }
 }

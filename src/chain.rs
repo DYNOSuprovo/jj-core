@@ -3,9 +3,11 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use crate::blocks::{Blocks, Memory};
 use crate::bond::{BondRules, BondView, Bonds};
 use crate::finality::{self as fin, BlockTree};
 use crate::randomx::{work_value, Light};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -935,8 +937,8 @@ fn tx_name(r: &'static str) -> &'static str {
     }
 }
 
+/// What the chain keeps in memory of a block, for every block. Its contents: `Chain::block`.
 pub struct Block {
-    pub value: Value,
     pub height_field: i64,
     pub prev: String,
     pub time_: Option<i64>,
@@ -947,6 +949,8 @@ pub struct Chain {
     /// chain root: the `onceki` field of the first block. "0" on the unnamed network, `root_hash(name)` on a named one.
     pub root: String,
     pub blocks: HashMap<String, Block>,
+    /// the contents of the blocks (`blocks` module); read through `Chain::block`
+    pub contents: Box<dyn Blocks>,
     pub states: HashMap<String, Arc<State>>,
     pub height_: HashMap<String, i64>,
     pub work: HashMap<String, f64>,
@@ -1030,7 +1034,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, left: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None, rx_checks: Default::default() };
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), contents: Box::<Memory>::default(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, left: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None, rx_checks: Default::default() };
         let mut d = State::empty();
         // a new network with finality v2 from block 1: its root is the start checkpoint
         if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Arc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
@@ -1039,6 +1043,8 @@ impl Chain {
         z.work.insert(root, 0.0);
         z
     }
+    /// The one way to the contents of a stored block. None: the block is not known, or its contents cannot be read back.
+    pub fn block(&self, hash: &str) -> Option<Cow<'_, Value>> { self.contents.get(hash) }
     pub fn state(&self) -> &State {
         &self.states[&self.tip]
     }
@@ -1124,7 +1130,8 @@ impl Chain {
         let total = self.total_work(b, &prev, work);
         self.work.insert(hash.clone(), total);
         self.height_.insert(hash.clone(), h);
-        self.blocks.insert(hash, Block { value: b.clone(), height_field: h, prev, time_, work });
+        self.contents.put(&hash, b);
+        self.blocks.insert(hash, Block { height_field: h, prev, time_, work });
     }
     /// Checks everything a block shows without its parent's state (form, place in the chain, proof of work) and takes it, stateless
     pub(crate) fn add_header(&mut self, b: &Value, now_: i64) -> Result<(), &'static str> {
@@ -1168,7 +1175,8 @@ impl Chain {
         d.finality = finality;
         if let Some(r) = BondRules::at(&self.config, height_field) { bond_block_end(&mut d, &r, &evidence, &miner); }
         let total_work = self.total_work(b, &prev, work);
-        self.blocks.insert(hash.clone(), Block { value: b.clone(), height_field, prev, time_, work });
+        self.contents.put(&hash, b);
+        self.blocks.insert(hash.clone(), Block { height_field, prev, time_, work });
         self.states.insert(hash.clone(), Arc::new(d));
         self.height_.insert(hash.clone(), height_field);
         self.work.insert(hash.clone(), total_work);
@@ -1386,7 +1394,7 @@ impl Chain {
         for s in [&c.ours, &c.theirs] {
             let mut x = s.tip.hash.as_str();
             while let Some(b) = self.blocks.get(x).filter(|b| b.height_field > c.fork) {
-                if let Some(r) = b.value.get(fin::RECORDS_FIELD) { if let Ok((v, _)) = fin::parse_records(r) { votes.extend(v); } }
+                if let Some(r) = self.block(x).as_ref().and_then(|v| v.get(fin::RECORDS_FIELD)) { if let Ok((v, _)) = fin::parse_records(r) { votes.extend(v); } }
                 x = &b.prev;
             }
         }
@@ -1532,17 +1540,28 @@ impl Chain {
     fn switch_tip(&mut self, h: &str) {
         if self.config.finality_v2_height.is_some() { self.switch_tip_inner(h); self.prune_pools(); } else { self.switch_tip_inner(h); }
     }
+    /// the blocks of the tip's chain and of `h`'s chain above their last common block, highest first
+    fn branches_to(&self, h: &str) -> (Vec<String>, Vec<String>) {
+        let (mut a, mut b, mut left, mut entered) = (self.tip.clone(), h.to_string(), Vec::new(), Vec::new());
+        while a != b {
+            let down = if self.height_[&a] >= self.height_[&b] { (&mut a, &mut left) } else { (&mut b, &mut entered) };
+            let prev = self.blocks[&*down.0].prev.clone();
+            down.1.push(std::mem::replace(down.0, prev));
+        }
+        (left, entered)
+    }
     fn switch_tip_inner(&mut self, h: &str) {
-        let (prev, entered): (String, HashSet<String>) = { let block_ref = &self.blocks[h]; (block_ref.prev.clone(), txs(&block_ref.value).iter().map(signing_key_of).collect()) };
+        let (prev, entered): (String, HashSet<String>) = (self.blocks[h].prev.clone(), self.block(h).map_or_else(HashSet::new, |b| txs(&b).iter().map(signing_key_of).collect()));
         if prev == self.tip {                         // common case: the chain grew by one block
             self.tip = h.to_string();
             if !entered.is_empty() { self.pending.retain(|t| !entered.contains(&signing_key_of(t))); }
             return;
         }
-        let old = self.path_(&self.tip);
-        let new_: HashSet<String> = self.path_(h).into_iter().collect();
-        let mut list: Vec<Value> = old.iter().filter(|x| !new_.contains(*x)).flat_map(|x| txs(&self.blocks[x].value).to_vec()).collect();   // txs left on the abandoned fork go back to the queue
-        let input: HashSet<String> = new_.iter().flat_map(|x| txs(&self.blocks[x].value).iter().map(signing_key_of)).collect();
+        // only the two branches above their last common block: a transaction below it can be neither in the queue nor in the branch that is left
+        // (its sequence number is used up there)
+        let (old, new_) = self.branches_to(h);
+        let mut list: Vec<Value> = old.iter().flat_map(|x| self.block(x).map_or_else(Vec::new, |b| txs(&b).to_vec())).collect();   // txs left on the abandoned fork go back to the queue
+        let input: HashSet<String> = new_.iter().flat_map(|x| self.block(x).map_or_else(Vec::new, |b| txs(&b).iter().map(signing_key_of).collect())).collect();
         list.append(&mut self.pending);
         list.retain(|t| !input.contains(&signing_key_of(t)));
         self.tip = h.to_string();
