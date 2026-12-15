@@ -480,6 +480,14 @@ enum Event {
     Final(Checkpoint, FinalMark),
 }
 struct History { event: Event, prev: Option<Arc<History>> }
+/// Entry by entry: the derived release would call itself once per entry, and a long chain has more of them than a thread has stack.
+impl Drop for History {
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        // `into_inner` gives the entry only to its last owner; what another state still holds is left alone
+        while let Some(mut h) = next.and_then(Arc::into_inner) { next = h.prev.take(); }
+    }
+}
 impl std::fmt::Debug for History {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("History") }
 }
@@ -1331,4 +1339,27 @@ pub fn honest_vote(root: &str, own: &[Link], tip: &Checkpoint, source: &Checkpoi
     let link = Link::new(root, source.clone(), tip.clone());
     if own.iter().any(|o| is_slashable(o, &link)) { return None; }
     Some(link)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A chain's history has several entries per block. Releasing it must not need stack for each of them: a deep resync that fails drops a
+    /// whole chain on a thread of its own, and a stack overflow there ends the process.
+    #[test]
+    fn a_long_history_is_released_without_recursion() {
+        let c = Checkpoint::new(1, "0");
+        let mark = FinalMark { recovery: false, decided_at: 1 };
+        let mut h: Option<Arc<History>> = None;
+        for _ in 0..1_000_000 { h = Some(Arc::new(History { event: Event::Final(c.clone(), mark), prev: h })); }
+        // a second owner of the older half, as two states of one chain share it
+        let mut shared = h.clone();
+        for _ in 0..500_000 { shared = shared.unwrap().prev.clone(); }
+        std::thread::Builder::new().stack_size(128 * 1024).spawn(move || drop(h)).unwrap().join().unwrap();
+        let mut n = 0;
+        let mut cur = shared.as_deref();
+        while let Some(x) = cur { n += 1; cur = x.prev.as_deref(); }
+        assert_eq!(n, 500_000, "what somebody still holds stays whole");
+        std::thread::Builder::new().stack_size(128 * 1024).spawn(move || drop(shared)).unwrap().join().unwrap();
+    }
 }
