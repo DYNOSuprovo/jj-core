@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const NAMES: [&str; 14] = ["miner", "other-miner", "alice", "bob", "carol", "prober-1", "prober-2", "prober-3", "member-1", "member-2", "member-3", "member-4", "member-5", "member-6"];
+const NAMES: [&str; 20] = ["miner", "other-miner", "alice", "bob", "carol", "prober-1", "prober-2", "prober-3", "member-1", "member-2", "member-3", "member-4", "member-5", "member-6", "member-7", "member-8", "member-9", "member-10", "member-11", "member-12"];
 fn seed(name: &str) -> [u8; 32] { hex::decode(sha(&format!("JJ TEST SEED {}", name))).unwrap().try_into().unwrap() }
 fn key(name: &str) -> Account { assert!(NAMES.contains(&name)); account_from_seed(seed(name)) }
 fn addr(name: &str) -> String { key(name).address }
@@ -179,14 +179,25 @@ fn tx_checks() -> Value {
     case("a record without a result", &rec, 1, &[], &record(&p, &[], "", &[], 0), Some("format"));
     case("a record with the forbidden value 3", &rec, 1, &[], &record(&p, &[], "", &[(node(1), 0xc0)], 0), Some("format"));
     case("a record whose fields stand in another order", &rec, 1, &[], &{ let mut f = unsigned(&first); f.swap(2, 3); p.signed(f) }, Some("format"));
+    let short = json!({ "params": [{ "height": 0, "values": { "nameCommitsPerSender": 1, "proberNodesMax": 1 } }] });
+    case("more open commitments than nameCommitsPerSender", &merged(on.clone(), short.clone()), 1, &[&c0], &commit(&a, "bob", SALT, UNIT / 10, 1), Some("too-many-commits"));
+    case("a record for more nodes than proberNodesMax", &merged(rec.clone(), short), 1, &[], &record(&p, &[], "", &[(node(1), 0x92), (node(2), 0x92)], 0), Some("probe-full"));
+    // 700: UTF-16 code units of the whole transaction, not bytes and not characters
+    let long = |n: usize, c: &str| register(&a, &c.repeat(n), 0, None);
+    let room = 700 - long(0, "x").to_string().encode_utf16().count();
+    case("a transaction of 700 code units in more than 1000 bytes", &on, 1, &[], &long(room, "\u{e9}"), Some("name-format"));
+    case("a transaction of 701 code units", &on, 1, &[], &long(room + 1, "\u{e9}"), Some("format"));
+    case("a transaction of 701 code units in fewer characters", &on, 1, &[], &long(room / 2 + 1, "\u{1f600}"), Some("format"));
+    case("the same below feeHeight, where there is no limit", &off, 1, &[], &long(room + 1, "\u{e9}"), Some("name-format"));
     case("a bond below bondHeight", &on, 1, &[], &bond(&a, "uye-ol", 0), Some("kind"));
     json!({ "about": "Every case starts from an empty state in which alice and bob have 1000 JJ each; the transactions of `before` are applied first, all at `height`. `result`: null, or the name of the first check that fails.", "cases": cases })
 }
 
 // ---------------------------------------------------------------- texts, numbers, signatures
 fn json_text() -> Value {
+    let nested = |n: usize| "[".repeat(n) + &"]".repeat(n);
     let cases: Vec<Value> = ["{ \"b\" : 1, \"a\" : [ true, null ] }", "{\"a\":1,\"b\":2,\"a\":3}", "\"\\u00e9 \\/ \\u2028 \\ud83d\\ude00\"", "\"\\u0000\\u001f\\b\\t\\n\\f\\r\\\"\\\\\"", "\"\\u007f\"",
-        "9007199254740991", "9007199254740992", "18446744073709551615", "18446744073709551616", "-1", "0", "-0", "5.0", "5e0", "1e3", "9007199252738332e0", "9007199254740993.0", "1e15", "1e16", "1.5e300", "0.1", "0.00001", "0.000001", "1e-7", "1e23", "5e-324", "1e400", "[1,]", "01", "+1", "1.", "NaN", "\"\\ud800\"", "[1] 2"].iter().map(|s| { let v = serde_json::from_str::<Value>(s).ok(); json!({ "in": s, "out": v.as_ref().map(|v| v.to_string()), "plain": v.as_ref().map(chain::plain_numbers) }) }).collect();
+        "9007199254740991", "9007199254740992", "18446744073709551615", "18446744073709551616", "-1", "0", "-0", "5.0", "5e0", "1e3", "9007199252738332e0", "9007199254740993.0", "1e15", "1e16", "1.5e300", "0.1", "0.00001", "0.000001", "1e-7", "1e23", "5e-324", "1e400", "[1,]", "01", "+1", "1.", "NaN", "\"\\ud800\"", "[1] 2", nested(127).as_str(), nested(128).as_str()].iter().map(|s| { let v = serde_json::from_str::<Value>(s).ok(); json!({ "in": s, "out": v.as_ref().map(|v| v.to_string()), "plain": v.as_ref().map(chain::plain_numbers) }) }).collect();
     json!({ "about": "A JSON text as it arrives, and the compact form that is signed, hashed and measured. `out` null: the text is refused. `plain`: all its numbers are plain integers.", "cases": cases })
 }
 fn signatures() -> Value {
@@ -201,14 +212,18 @@ fn signatures() -> Value {
     for i in 0..32 { let t = s[32 + i] as u16 + L[i] as u16 + carry; s[32 + i] = t as u8; carry = t >> 8; }
     let identity = format!("01{}", "00".repeat(31));
     let weak_sig = format!("{}{}", identity, "00".repeat(32));
+    let mixed = format!("{}4b22ca60072f48d83e9d6bdfb4d972e6cd64ec5e0b0ebac6d295e9a6f41b0a58", spki);
     let cases: Vec<Value> = [
-        ("valid", a.address.clone(), good.clone()), ("S + L in place of S", a.address.clone(), hex::encode(&s)), ("R of small order (the identity)", a.address.clone(), format!("{}{}", identity, &good[64..])),
+        ("valid", a.address.clone(), good.clone()), ("S + L in place of S", a.address.clone(), hex::encode(&s)),
+        // the key of alice plus a point of order 8: such a key is allowed, and its signature counts only where the equation holds without the factor 8
+        ("a key of mixed order, R = S*B - k*A", mixed.clone(), "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022413b2e5175e8d146c25e87b52c8085fc609b84e5b4ee290d9d6d2c849358f50b".into()),
+        ("a key of mixed order, only 8*R = 8*(S*B - k*A)", mixed, "58666666666666666666666666666666666666666666666666666666666666669d8e3aca282a9153454d11dd744accae13e2447547bd042ef755c72ebf8e3307".into()), ("R of small order (the identity)", a.address.clone(), format!("{}{}", identity, &good[64..])),
         ("key of small order (the identity), R = identity, S = 0", format!("{}{}", spki, identity), weak_sig.clone()),
         ("the identity written as y = p + 1", format!("{}ee{}7f", spki, "ff".repeat(30)), weak_sig),
         ("signature in capital hexadecimal digits", a.address.clone(), good.to_uppercase()), ("address in capital hexadecimal digits", a.address.to_uppercase(), good.clone()),
         ("address with another prefix", format!("302a300506032b6571032100{}", &a.address[24..]), good.clone()), ("signature of 63 bytes", a.address.clone(), good[..126].into()),
     ].into_iter().map(|(what, address, sig)| json!({ "what": what, "address": address, "message": m, "signature": sig, "valid": sig_valid(&address, &sig, m.as_bytes()) })).collect();
-    assert_eq!(cases.iter().filter(|c| c["valid"] == true).count(), 1);
+    assert_eq!(cases.iter().filter(|c| c["valid"] == true).count(), 2);
     json!({ "about": "tests/vectors/wycheproof_ed25519_test.json has many more cases for the general part.", "cases": cases })
 }
 fn names() -> Value {
@@ -261,7 +276,13 @@ fn payouts() -> Value {
     // scores as they come from updates, so that their sum depends on its order
     let s = |n: usize| (0..n).fold(0.5, |p, i| p * 0.9 + if i % 5 != 4 { 0.1 } else { 0.0 });
     let l: Vec<f64> = (0..7).map(|i| s(12 + 3 * i)).collect();
+    // the scores of nodes 0 to 2, given in the order of their addresses
+    let mut order = [0usize, 1, 2];
+    order.sort_by_key(|i| node(*i));
+    let by_address = |l: [f64; 3]| { let mut o = [0.0; 3]; for (p, i) in l.into_iter().zip(order) { o[i] = p; } o };
     let cases = vec![
+        case("summed from the last address on, two shares would be one unit larger or smaller", 10, 0, "miner", &[("mesaj", &by_address([0.75, 0.85, 0.8]))], &[]),
+        case("pool * (score / sum) instead of pool * score / sum would give one unit less", 10, 0, "miner", &[("mesaj", &by_address([0.7, 0.95, 0.85]))], &[]),
         case("nobody has a score", 1, 0, "miner", &[], &[]),
         case("several nodes in every kind", 10, 300_000, "miner", &[("mesaj", &l), ("site", &l[1..6]), ("mail", &l[2..5]), ("isim", &l[..2])], &[]),
         case("scores at and below the threshold", 10, 0, "miner", &[("mesaj", &[0.6, 0.599_999_999_999_999_9, 0.7]), ("site", &[0.1])], &[]),
@@ -281,17 +302,19 @@ fn block_hashes() -> Value {
     // written here a second time, from the specification
     let hashed = |b: &Value, records: bool| {
         let mut m = Map::new();
-        for (to, from) in [("y", "yukseklik"), ("o", "onceki"), ("k", "kazan"), ("n", "nonce"), ("z", "zorluk")] { m.insert(to.into(), b[from].clone()); }
-        m.insert("t".into(), b["txler"].as_array().unwrap().iter().map(|t| t["imza"].clone()).collect());
-        m.insert("d".into(), b["odeme"].clone());
+        for (to, from) in [("y", "yukseklik"), ("o", "onceki"), ("k", "kazan"), ("n", "nonce"), ("z", "zorluk")] { if let Some(v) = b.get(from) { m.insert(to.into(), v.clone()); } }
+        m.insert("t".into(), b["txler"].as_array().map(|l| l.iter().map(|t| t["imza"].clone()).collect::<Vec<_>>()).unwrap_or_default().into());
+        if let Some(v) = b.get("odeme") { m.insert("d".into(), v.clone()); }
         for (to, from) in [("s", "zaman"), ("i", "is")] { if let Some(v) = b.get(from) { m.insert(to.into(), v.clone()); } }
         if records { if let Some(v) = b.get("oylar") { m.insert("v".into(), v.clone()); } }
         Value::Object(m).to_string()
     };
+    let without = |l: &[&str]| { let mut b = plain_block(json!({})); for k in l { b.as_object_mut().unwrap().remove(*k); } b };
     let timed = json!({ "zaman": 1_700_000_000_000i64, "is": 4096 });
     let with_votes = merged(timed.clone(), json!({ "oylar": [voted] }));
     let cases: Vec<Value> = [("without time", plain_block(json!({})), true), ("with time", plain_block(timed), true), ("with finality records, from finalityV2Height on", plain_block(with_votes.clone()), true),
-        ("the same block where finality v2 is off: the field is outside the hash", plain_block(with_votes), false)].into_iter().map(|(what, b, v2)| {
+        ("the same block where finality v2 is off: the field is outside the hash", plain_block(with_votes), false),
+        ("fields that are missing: only t is always there", without(&["kazan", "txler", "odeme", "nonce"]), true), ("fields that are null, and a transaction without a signature", plain_block(json!({ "kazan": null, "odeme": null, "txler": [{ "tur": "para" }, 5] })), true)].into_iter().map(|(what, b, v2)| {
         let hash = if v2 { block_hash(&b) } else { block_hash_legacy(&b) };
         let text = hashed(&b, v2);
         assert_eq!(sha(&text), hash);
@@ -418,7 +441,7 @@ impl Net {
         let mut step = json!({ "block": b, "result": r });
         if !note.is_empty() { step["note"] = json!(note); }
         if let Some(c) = clock { step["clock"] = json!(c); }
-        if r == "ok" { step["tip"] = json!(self.z.tip); step["state"] = dump(&self.z, b["hash"].as_str().unwrap()); }
+        if r == "ok" { step["tip"] = json!(self.z.tip); if matches!(self.z.v2_choice(), Some(Err(_))) { step["halted"] = json!(true); } step["state"] = dump(&self.z, b["hash"].as_str().unwrap()); }
         self.steps.push(step);
         r
     }
@@ -447,7 +470,7 @@ fn dump(z: &Chain, hash: &str) -> Value {
     let d = &z.states[hash];
     let mut o = Map::new();
     o.insert("height".into(), json!(z.height_at(hash)));
-    o.insert("totalWork".into(), json!(z.work_at(hash) as i64));
+    o.insert("totalWork".into(), { let w = z.work_at(hash); if w.fract() == 0.0 { json!(w as i64) } else { json!(w) } });
     o.insert("supply".into(), json!(d.supply));
     let mut put = |k: &str, v: Map<String, Value>| if !v.is_empty() { o.insert(k.into(), Value::Object(v)); };
     fn numbers<A: ToString>(m: impl Iterator<Item = (A, f64)>) -> Value { json!(m.map(|(a, p)| (a.to_string(), json!(bits(p)))).collect::<Map<_, _>>()) }
@@ -474,7 +497,12 @@ fn chain_basic() -> Value {
     let p = key("prober-1");
     let (m, a, b) = (key("miner"), key("alice"), key("bob"));
     let mut n = Net::new(json!({ "probers": [p.address], "timedHeight": 5, "blockTime": 60_000, "window": 4, "initialWork": 4, "scoreHeight": 7, "feeHeight": 9, "transferHeight": 9, "timeHeight": 11 }), 2);
-    n.block("miner", vec![], None);
+    // exactly two zero bits, where the block states 2.5
+    let mut first = n.make(&n.tip(), "miner", vec![], None, |_| {});
+    first["zorluk"] = json!(2.5);
+    for k in 0u64.. { first["nonce"] = json!(k); let h = block_hash(&first); if u8::from_str_radix(&h[..2], 16).unwrap().leading_zeros() == 2 { first["hash"] = json!(h); break; } }
+    assert_eq!(n.give(&first, None, "two zero bits are enough for a stated 2.5, which counts as 2^2.5 in the total work"), "ok");
+    n.time += 60_000;
     n.noted("miner", vec![probe(&p, &node(1), "mesaj", true, 0), probe(&p, &node(1), "site", false, 1), probe(&p, &node(2), "mesaj", true, 2), changed(&m, &pay(&m, "", 1, 0, 0), "al", None)], None, "below feeHeight a payment without a recipient goes to the balance `undefined`");
     let fork = n.tip();
     n.noted("miner", vec![pay(&m, &a.address, 3 * UNIT, 0, 1)], None, "the scores of block 2 take part in the reward from here on");
@@ -488,15 +516,15 @@ fn chain_basic() -> Value {
     n.refused("time-behind", "the time of the parent", vec![], None, |b| { b["zaman"] = json!(b["zaman"].as_i64().unwrap() - 60_000); });
     n.refused("bad-pow", "`is` is not the required work", vec![], None, |b| { b["is"] = json!(b["is"].as_i64().unwrap() + 1); });
     n.ahead(7_200_001, "more than two hours ahead of the clock");
-    n.block("miner", vec![probe(&p, &node(3), "mesaj", true, 3)], None);
-    n.block("miner", vec![probe(&p, &node(4), "mesaj", true, 4), probe(&p, &node(3), "mesaj", false, 5)], None);
+    n.block("miner", vec![probe(&p, &node(3), "mesaj", true, 3), probe(&p, &a.address, "mesaj", true, 4)], None);
+    n.block("miner", vec![probe(&p, &node(4), "mesaj", true, 5), probe(&p, &node(3), "mesaj", false, 6)], None);
     n.time += 400_000;
     n.block("miner", vec![], None);
     n.refused("tx-fee", "fee 0 from feeHeight on", vec![pay(&a, &b.address, 1, 0, 0)], None, |_| {});
     n.noted("bob", vec![pay(&a, &b.address, UNIT, 2 * MIN_FEE, 0), register(&a, "alice", 1, None)], None, "the price of the name is burned, the fee goes to the miner");
     let have = n.z.state().balance[&m.address];
     n.refused("tx-balance", "a miner cannot spend the reward of the same block", vec![pay(&m, &a.address, have, MIN_FEE, 2)], None, |_| {});
-    n.block("miner", vec![give_name(&a, "alice", &b.address, 2), register(&b, "alice", 0, None), bind_like(&a, 3)], None);
+    n.noted("miner", vec![give_name(&a, "alice", &b.address, 2), register(&b, "alice", 0, None), bind_like(&a, 3)], None, "alice, who has a share, sets a reward address: this block still pays alice, the next one carol");
     n.ahead(180_001, "from timeHeight on: more than futureLimit ahead");
     n.block("miner", vec![], None);
     n.block("miner", vec![], None);
@@ -515,12 +543,13 @@ fn chain_names() -> Value {
     n.refused("format", "a field that the hash does not cover", vec![], None, |x| { x["x"] = json!(1); });
     n.refused("tx-deposit-low", "a deposit below a tenth of the price", vec![net(&c, register(&c, "shared", 2, Some(SALT)))], None, |_| {});
     n.noted("other-miner", vec![net(&b, register(&b, "shared", 1, Some(SALT)))], None, "bob is first: half a JJ from the deposit, half from the balance");
-    n.noted("other-miner", vec![net(&a, register(&a, "shared", 1, Some(SALT))), net(&a, commit(&a, "shared", SALT_2, UNIT / 5, 2))], None, "alice lost the race and gets the deposit back; a new commitment to the name that is taken");
+    n.noted("other-miner", vec![net(&a, register(&a, "shared", 1, Some(SALT))), net(&c, register(&c, "shared", 2, Some(SALT))), net(&a, commit(&a, "shared", SALT_2, UNIT / 5, 2))], None, "alice lost the race and gets the deposit back; carol lost it too, with a deposit that was too low: it is burned. A new commitment to the name that is taken");
     n.noted("other-miner", vec![net(&a, register(&a, "shared", 3, Some(SALT_2)))], None, "a commitment made while the name was taken: the deposit is burned");
-    n.noted("other-miner", vec![net(&b, register(&b, "shared", 2, None)), net(&m, register(&m, "before", 4, None))], None, "plain renewals; the deposits of carol's two old commitments are burned at the end of this block");
+    n.noted("other-miner", vec![net(&b, register(&b, "shared", 2, None)), net(&m, register(&m, "before", 4, None))], None, "plain renewals; the deposit of carol's commitment to the name never is burned at the end of this block");
     n.block("other-miner", vec![net(&b, give_name(&b, "shared", &c.address, 3))], None);
-    n.block("other-miner", vec![], None);
+    n.block("other-miner", vec![net(&c, commit(&c, "shared", SALT_2, 0, 3))], None);
     n.refused("too-large", "blockMaxTxs is 1 from height 13 on", vec![net(&m, pay(&m, &a.address, 1, MIN_FEE, 5)), net(&m, pay(&m, &a.address, 1, MIN_FEE, 6))], None, |_| {});
+    n.noted("other-miner", vec![net(&c, register(&c, "shared", 4, Some(SALT_2)))], None, "a renewal through a commitment, by the owner: the least deposit is not asked for");
     n.block("other-miner", vec![net(&m, pay(&m, &a.address, 1, MIN_FEE, 5))], None);
     n.file("Names with commitments on a named network with the strict block form, block limits and a parameter change.")
 }
@@ -573,6 +602,13 @@ fn chain_finality() -> Value {
     let one = |v: Vote| Some(vec![fin::vote_record(&v)]);
     let early = merged(n.make(&n.tip(), "miner", vec![], None, |_| {}), json!({ "oylar": [] }));
     assert_eq!(n.give(&early, None, "the records field below finalityV2Height"), "oylar-height");
+    {
+        // another block at the height of the start checkpoint: such a branch is never the tip, and ends below H
+        let mut at = start["onceki"].as_str().unwrap().to_string();
+        for _ in 4..=5 { let x = n.make(&at, "other-miner", vec![], None, |_| {}); assert_eq!(n.give(&x, None, "a branch with another block at the start checkpoint's height"), "ok"); at = x["hash"].as_str().unwrap().into(); }
+        let x = n.make(&at, "other-miner", vec![], None, |_| {});
+        assert_eq!(n.give(&x, None, "that branch at finalityV2Height"), "v2-start");
+    }
     n.block("miner", vec![], None);
     let v = of(&n, &[1]);
     n.refused("oy-target", "a target below finalityV2Height", vec![], Some(v), |_| {});
@@ -609,7 +645,14 @@ fn chain_finality() -> Value {
         match h {
             9 => txs.push(probe(&p, &who[4].address, "mesaj", true, 5)),
             10 => { txs = [0, 1, 2, 3, 5].iter().map(|i| bond(&who[*i], "uye-ol", 0)).collect(); note = "bondHeight: five bonds; member-5 is a candidate now: its vote counts as activity, and it joins the set of epoch 2 at this snapshot"; }
-            11 => txs.push(bond(&who[4], "uye-ol", 0)),
+            11 => { n.refused("tx-no-bond", "asked to leave without a bond", vec![bond(&who[4], "uye-cik", 0)], None, |_| {}); txs.push(bond(&who[4], "uye-ol", 0)); }
+            13 => {
+                let c = key("carol");
+                let (x, y) = (own(&n, &c), vote(&c, &n.z.root, &s, &Checkpoint::new(t.height, &fake_hash(2))));
+                let late = vote(&c, &n.z.root, &s, &t);
+                assert!(x.link != late.link);
+                n.refused("kanit-member", "evidence against somebody who makes a bond in the same block: the state before the block counts", vec![pay(&m, &c.address, 2 * UNIT, MIN_FEE, 6), bond(&c, "uye-ol", 0)], Some(vec![fin::evidence_record(&Evidence { first: late, second: y })]), |_| {});
+            }
             12 => n.refused("tx-bond-exists", "a second bond", vec![bond(&who[0], "uye-ol", 1)], None, |_| {}),
             14 => note = "the first snapshot with the grace over: from here on sets hold only identities with a bond",
             18 => note = "member-6 has not voted in the 12 blocks up to this snapshot: it is out of the set of epoch 4",
@@ -640,6 +683,300 @@ fn chain_finality() -> Value {
     assert!(f.branch.mark(40).unwrap().recovery && !f.branch.mark(41).unwrap().recovery && f.branch.first_escape.is_some() && f.branch.highest_final().height == 46, "{:?}", f.branch.marks());
     assert_eq!(f.sets.bonded_from, Some(14));
     n.file("Finality v2 with bonds: H = 6, start checkpoint 4, epochs of 4 blocks, bondHeight 10. Links, sets, activity, inactivity, evidence, unbonding, a stall, RECOVERY and the choice between branches.")
+}
+/// a small random generator with a fixed sequence (xorshift), so that the files are the same at every run
+struct Dice(u64);
+impl Dice {
+    fn below(&mut self, n: usize) -> usize { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 11) as usize % n }
+    fn percent(&mut self, n: usize) -> bool { self.below(100) < n }
+}
+/// A long chain with everything that finality v2 and bonds have, mixed at random: twelve identities whose scores rise and fall, bonds that come and
+/// go, votes for the tip and for older blocks from different sources, stretches with few votes or none, evidence, side branches with more and with less work. What a
+/// reader gets wrong by one block, one member or one order shows here sooner or later.
+fn mixed(seed: u64, blocks: usize) -> (Value, BTreeMap<&'static str, usize>) {
+    const E: i64 = 5;
+    let mut seen: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let who: Vec<Account> = (1..=12).map(|i| key(&format!("member-{}", i))).collect();
+    let (p, m) = (key("prober-1"), key("miner"));
+    let mut n = Net::new(json!({ "probers": [p.address], "feeHeight": 1, "stateDepth": 4, "strictBlockHeight": 9, "finalityV2Height": 9, "finalityV2Start": { "height": 5, "hash": "0".repeat(64) }, "bondHeight": 34,
+        "params": [{ "height": 0, "values": { "finalityEpochBlocks": E, "finalityInactivityBlocks": 2 * E + 2, "finalitySpanEpochs": 2, "finalityActivityPerBlock": 2, "finalityChangeBps": 2000, "bondAmount": UNIT, "bondUnbondBlocks": 4 * E, "bondGraceEpochs": 1, "bondGraceMax": 4 } }] }), 2);
+    n.block("miner", who.iter().take(9).enumerate().map(|(s, a)| probe(&p, &a.address, "mesaj", true, s as i64)).collect(), None);
+    n.block("miner", vec![], None);
+    n.block("miner", who.iter().enumerate().map(|(s, a)| pay(&m, &a.address, UNIT / 2 + UNIT / 10, MIN_FEE, s as i64)).collect(), None);
+    n.block("miner", vec![], None);
+    let start = n.make(&n.tip(), "miner", vec![], None, |_| {});
+    n.z.config.finality_v2_start.as_mut().unwrap().1 = start["hash"].as_str().unwrap().into();
+    n.rules["finalityV2Start"]["hash"] = start["hash"].clone();
+    assert_eq!(n.give(&start, None, "the start checkpoint"), "ok");
+    n.block("miner", who.iter().enumerate().map(|(s, a)| pay(&m, &a.address, UNIT * 6 / 10, MIN_FEE, 12 + s as i64)).collect(), None);
+    let (mut d, mut cast, mut tops): (Dice, BTreeMap<usize, Vec<Vote>>, Vec<String>) = (Dice(0x9E37_79B9_7F4A_7C15 ^ seed), BTreeMap::new(), vec![n.tip()]);
+    while n.steps.len() < blocks {
+        // mostly on the tip, now and then on one of the last blocks, whose state is still there
+        let parent = match d.below(9) { 0 => tops[tops.len() - 1 - d.below(tops.len().min(4))].clone(), _ => n.tip() };
+        let Some(before) = n.z.states.get(&parent).cloned() else { continue };
+        let h = n.z.height_at(&parent) + 1;
+        let mut st = (*before).clone();
+        st.height = h;
+        chain::begin_block(&mut st, &n.z.config);
+        // transactions that the state takes
+        let mut txs = Vec::new();
+        for _ in 0..d.below(5) {
+            let i = d.below(who.len());
+            let (a, seq) = (&who[i], |st: &State, a: &Account| st.seq.get(&a.address).copied().unwrap_or(0));
+            let t = match d.below(8) {
+                0..=3 => probe(&p, &a.address, ["mesaj", "mesaj", "site", "mail"][d.below(4)], d.percent(62), seq(&st, &p)),
+                4 | 5 => bond(a, "uye-ol", seq(&st, a)),
+                6 => bond(a, "uye-cik", seq(&st, a)),
+                _ => pay(a, &who[d.below(12)].address, 1 + d.below(5000) as i64, MIN_FEE, seq(&st, a)),
+            };
+            if apply_tx(&mut st, &t, &n.z.config).is_none() { *seen.entry(match t["tur"].as_str().unwrap() { "uye-ol" => "bond", "uye-cik" => "exit", "deneme" => "probe", _ => "payment" }).or_default() += 1; txs.push(t); }
+        }
+        // votes: in stretches by almost all, by about half, or by nobody
+        let mut records: Vec<Value> = Vec::new();
+        if let Some(f) = n.z.finality_v2(&parent).cloned().filter(|_| h > 9) {
+            let share = [92, 92, 92, 45, 88, 92, 0, 92, 75][(h as usize / 9) % 9];
+            let rules = Rules::at(&n.z.config, h);
+            let cand = fin::candidates(&before, &n.z.config);
+            let (just, height) = (f.branch.justified(), f.branch.tip.height);
+            for (i, a) in who.iter().enumerate() {
+                if i == 11 && h % 15 > 4 || !d.percent(share) { continue; }
+                let t = if d.percent(12) { let x = height - d.below(3) as i64; if x < 9 { continue; } Checkpoint::new(x, &n.z.ancestor_at(&parent, x).unwrap()) } else { f.branch.tip.clone() };
+                let s = if d.percent(8) { just[d.below(just.len())].clone() } else { f.branch.highest_justified() };
+                if s.height >= t.height { continue; }
+                cast.entry(i).or_default().push(vote(a, &n.z.root, &s, &t));
+            }
+            let votes: Vec<Vote> = cast.values().flatten().filter(|v| v.link.target.height + 3 > height).cloned().collect();
+            let evidence: Vec<Evidence> = if d.percent(7) { fin::find_evidence(cast.values().flatten()) } else { vec![] };
+            let (v, e) = f.select(&n.z, &votes, &evidence[..evidence.len().min(1)], &rules, &cand, &|a| before.bonds.holds(a));
+            records = v.iter().map(fin::vote_record).chain(e.iter().map(fin::evidence_record)).collect();
+            if !e.is_empty() { *seen.entry("evidence").or_default() += 1; }
+        }
+        let more = d.percent(15) as i64;
+        let (miner, old) = (["miner", "other-miner"][d.below(2)], n.tip());
+        let b = n.make(&parent, miner, txs, (!records.is_empty()).then_some(records), |_| {});
+        // sometimes a block states, and has, twice the work
+        let b = if more == 1 { let mut b = b; b["zorluk"] = json!(3); find_work(&mut b, None, 3, 0, u64::MAX).unwrap(); b } else { b };
+        assert_eq!(n.give(&b, None, ""), "ok", "block {} of seed {}", h, seed);
+        assert!(!matches!(n.z.v2_choice(), Some(Err(_))), "seed {}: the votes of this chain make the node halt", seed);
+        // full states make the file large: every fourth block, and whenever the tip moved to another branch
+        let moved = n.z.tip != old && n.z.blocks[&n.z.tip].prev.text() != old;
+        if moved { *seen.entry("reorg").or_default() += 1; }
+        if n.steps.len() % 4 != 0 && !moved && n.steps.len() != blocks { n.steps.last_mut().unwrap().as_object_mut().unwrap().remove("state"); }
+        tops.push(b["hash"].as_str().unwrap().into());
+    }
+    let f = n.z.finality_v2_tip().unwrap();
+    for (_, x) in f.branch.marks() { *seen.entry(if x.recovery { "RECOVERY" } else { "final" }).or_default() += 1; }
+    if f.branch.first_escape.is_some() { seen.insert("escape", 1); }
+    if let Some(h) = f.sets.bonded_from { seen.insert("bonds required from", h as usize); }
+    let tip = n.tip();
+    let deep = n.z.ancestor_at(&tip, n.z.height_at(&tip) - 12).unwrap();
+    let mut b = n.make(&tip, "miner", vec![], None, |_| {});
+    let again = |b: &mut Value, n: &Net| { find_work(b, None, n.difficulty, 0, u64::MAX).unwrap(); };
+    b["yukseklik"] = json!(n.z.height_at(&tip) + 2);
+    again(&mut b, &n);
+    assert_eq!(n.give(&b, None, "a height that does not follow the parent's"), "height");
+    b["onceki"] = json!(fake_hash(7));
+    again(&mut b, &n);
+    assert_eq!(n.give(&b, None, "a parent that nobody knows"), "unknown-parent");
+    b["onceki"] = json!(deep);
+    b["yukseklik"] = json!(n.z.height_at(&deep) + 1);
+    again(&mut b, &n);
+    assert_eq!(n.give(&b, None, "a parent whose state is no longer kept"), "unknown-parent");
+    b["hash"] = json!(fake_hash(8));
+    assert_eq!(n.give(&b, None, "a hash that is not the block's"), "hash");
+    (n.file("Finality v2 and bonds, mixed at random (a fixed sequence): H = 9, start checkpoint 5, epochs of 5 blocks, bondHeight 34. Steps without `state`: the block is valid, the state is left out to keep the file small."), seen)
+}
+/// looks for a seed that has everything: cargo test --release --test spec_vectors -- --ignored --nocapture sweep     (JJ_SEEDS=<folder>: writes each chain there)
+#[test]
+#[ignore]
+fn sweep_seeds_of_the_mixed_chain() { for seed in 1..60u64 { match std::panic::catch_unwind(|| mixed(seed, 170)) { Ok((v, x)) => { println!("{seed}: {x:?}"); if let Ok(d) = std::env::var("JJ_SEEDS") { std::fs::write(format!("{}/chain-mixed-{}.json", d, seed), written(&v)).unwrap(); } } Err(_) => println!("{seed}: halts or fails") } } }
+/// members 1 to `members`, votes for the tip, and what one can do with them without bonds
+struct Voting { n: Net, who: Vec<Account> }
+impl Voting {
+    fn new(epoch: i64, depth: i64, members: usize, all: usize) -> Voting {
+        let who: Vec<Account> = (1..=all).map(|i| key(&format!("member-{}", i))).collect();
+        let p = key("prober-1");
+        let mut n = Net::new(json!({ "probers": [p.address], "feeHeight": 1, "stateDepth": depth, "strictBlockHeight": 6, "finalityV2Height": 6, "finalityV2Start": { "height": 4, "hash": "0".repeat(64) },
+            "params": [{ "height": 0, "values": { "finalityEpochBlocks": epoch, "finalityInactivityBlocks": 4 * epoch, "finalitySpanEpochs": 2, "finalityActivityPerBlock": 2 } }] }), 2);
+        n.block("miner", who[..members].iter().enumerate().map(|(s, a)| probe(&p, &a.address, "mesaj", true, s as i64)).collect(), None);
+        n.block("miner", vec![], None);
+        n.block("miner", vec![], None);
+        let start = n.make(&n.tip(), "miner", vec![], None, |_| {});
+        n.z.config.finality_v2_start.as_mut().unwrap().1 = start["hash"].as_str().unwrap().into();
+        n.rules["finalityV2Start"]["hash"] = start["hash"].clone();
+        assert_eq!(n.give(&start, None, "the start checkpoint"), "ok");
+        n.block("miner", who[members..].iter().enumerate().map(|(s, a)| probe(&p, &a.address, "mesaj", true, (members + s) as i64)).collect(), None);
+        n.block("miner", vec![], None);
+        Voting { n, who }
+    }
+    /// the votes of some members for the block `at`, from the highest justified block of its chain
+    fn votes(&self, at: &str, who: &[usize]) -> Vec<Value> {
+        let f = self.n.z.finality_v2(at).unwrap();
+        who.iter().map(|i| fin::vote_record(&vote(&self.who[i - 1], &self.n.z.root, &f.branch.highest_justified(), &f.branch.tip))).collect()
+    }
+    /// a block on `parent` with the votes of these members for `parent`
+    fn on(&mut self, parent: &str, miner: &str, who: &[usize], want: &str, note: &str) -> String {
+        let votes = if who.is_empty() { None } else { Some(self.votes(parent, who)) };
+        let b = self.n.make(parent, miner, vec![], votes, |_| {});
+        assert_eq!(self.n.give(&b, None, note), want, "{}", note);
+        self.n.time += 60_000;
+        b["hash"].as_str().unwrap().into()
+    }
+    /// the vote of everybody for a link between two heights of the tip's chain
+    fn link(&self, s: i64, t: i64) -> Vec<Value> {
+        let at = |h: i64| Checkpoint::new(h, &self.n.z.ancestor_at(&self.n.z.tip, h).unwrap());
+        self.who.iter().map(|a| fin::vote_record(&vote(a, &self.n.z.root, &at(s), &at(t)))).collect()
+    }
+    fn halted(&self) -> bool { matches!(self.n.z.v2_choice(), Some(Err(_))) }
+}
+/// the names of the checks for records that chain-finality does not reach
+fn chain_records() -> Value {
+    let mut v = Voting::new(4, 3, 5, 9);
+    let (root, tip) = (v.n.z.root.clone(), v.n.tip());
+    let (s, t) = { let f = v.n.z.finality_v2_tip().unwrap(); (f.branch.start.clone(), f.branch.tip.clone()) };
+    let other = Checkpoint::new(6, &fake_hash(1));
+    let twice = |a: &Account, root: &str| Evidence { first: vote(a, root, &s, &t), second: vote(a, root, &s, &other) };
+    let one = |e: &Evidence| Some(vec![fin::evidence_record(e)]);
+    let third = v.votes(&tip, &[6, 7, 8]);
+    v.n.refused("oy-activity-limit", "three votes of candidates, finalityActivityPerBlock is 2", vec![], Some(third), |_| {});
+    let bad = twice(&v.who[3], &fake_hash(0));
+    v.n.refused("kanit-root", "evidence from another network", vec![], one(&bad), |_| {});
+    let mut bad = twice(&v.who[3], &root);
+    bad.second.sig = bad.first.sig.clone();
+    v.n.refused("kanit-signature", "evidence whose second signature is the first one again", vec![], one(&bad), |_| {});
+    v.n.refused("kanit-member", "evidence against somebody who was never a member", vec![], one(&twice(&key("carol"), &root)), |_| {});
+    let tip = v.on(&tip, "miner", &[1, 2, 3, 4, 5, 6], "ok", "the vote of member-6, a candidate, is its one activity vote of this epoch");
+    let again = v.votes(&tip, &[6]);
+    v.n.refused("oy-activity-repeat", "the second one in the same epoch", vec![], Some(again), |_| {});
+    let e = twice(&v.who[3], &root);
+    let mut records = v.votes(&tip, &[1, 2, 3, 5]);
+    records.push(fin::evidence_record(&e));
+    v.n.noted("miner", vec![], Some(records), "evidence against member-4: without a bond it stays a member until a snapshot leaves it out");
+    v.n.refused("kanit-repeat", "evidence against the same identity again", vec![], one(&e), |_| {});
+    let (mut refused, mut gone) = (false, false);
+    let mut sets: BTreeMap<i64, MemberSet> = BTreeMap::new();
+    for h in 9..=60 {
+        let tip = v.n.tip();
+        let f = v.n.z.finality_v2_tip().unwrap().clone();
+        sets.extend(f.sets.sets.iter().map(|(e, m)| (*e, (**m).clone())));
+        // a source three epochs ago (finalitySpanEpochs is 2), by somebody who was in the set then and is not now
+        let (c, at) = ((h - 6) / 4, (h - 6) / 4 * 4 - 12 + 6);
+        if !gone && (h - 6) % 4 == 2 && sets.contains_key(&(c - 3)) {
+            let now = &sets[&c];
+            if let Some(a) = v.who.iter().find(|a| sets[&(c - 3)].contains(&a.address) && !now.contains(&a.address) && !f.branch.excluded().contains(&a.address)) {
+                let s = Checkpoint::new(at, &v.n.z.ancestor_at(&tip, at).unwrap());
+                let e = Evidence { first: vote(a, &root, &s, &Checkpoint::new(at + 1, &fake_hash(1))), second: vote(a, &root, &s, &Checkpoint::new(at + 1, &fake_hash(2))) };
+                v.n.refused("kanit-member", "evidence whose source lies three epochs back, where its signer was a member: that set does not count any more", vec![], one(&e), |_| {});
+                gone = true;
+            }
+        }
+        if refused && gone { break; }
+        let own = v.votes(&tip, &[4]);
+        let b = v.n.make(&tip, "miner", vec![], Some(own.clone()), |_| {});
+        let mut test = Chain::new_(v.n.z.config.clone());
+        for x in v.n.steps.iter().filter(|x| x["result"] == "ok") { test.add_block(&x["block"], i64::MAX).unwrap(); }
+        if !refused && test.add_block(&b, i64::MAX) == Err("oy-excluded") { refused = true; v.n.refused("oy-excluded", "member-4 is in no set any more: its votes are refused also as activity", vec![], Some(own), |_| {}); }
+        // exactly two thirds (4 of 6) are not enough
+        let who: &[usize] = if h % 4 == 1 { &[1, 2, 3] } else { &[1, 2, 3, 5] };
+        v.on(&tip, "miner", who, "ok", "");
+    }
+    assert!(refused && gone, "{} {}", refused, gone);
+    v.n.file("Finality v2 without bonds: the checks of records one by one, and evidence against a member. H = 6, start checkpoint 4, epochs of 4 blocks.")
+}
+/// two branches with conflicting normal finals
+fn chain_halt() -> Value {
+    let mut v = Voting::new(8, 7, 5, 5);
+    let all = [1, 2, 3, 4, 5];
+    let mut tip = v.n.tip();
+    tip = v.on(&tip, "miner", &all, "ok", "");
+    let mut other = tip.clone();
+    for _ in 8..=10 { tip = v.on(&tip, "miner", &all, "ok", ""); }
+    for h in 8..=10 {
+        assert!(!v.halted());
+        other = v.on(&other, "other-miner", &all, "ok", if h == 10 { "the same members made a block final on both branches: the node halts" } else { "another branch, with votes of the same members" });
+    }
+    assert!(v.halted());
+    let child = v.on(&tip, "miner", &all, "ok", "a child of the tip: checked and stored, but the tip stays");
+    assert!(v.n.z.tip == tip && v.halted());
+    v.on(&other, "other-miner", &all, "ok", "a child on the other branch, the same");
+    v.on(&child, "miner", &all, "ok", "");
+    assert_eq!(v.n.z.tip, tip);
+    v.n.file("Conflicting finals, both normal: the node halts. `halted`: the node is halted after this block.")
+}
+/// a branch with a RECOVERY final against ours with a normal one; then a fork that is older than W
+fn chain_ignored() -> Value {
+    let mut v = Voting::new(8, 7, 5, 5);
+    let all = [1, 2, 3, 4, 5];
+    let mut tip = v.n.tip();
+    tip = v.on(&tip, "miner", &all, "ok", "");
+    let low = tip.clone();
+    for _ in 8..=10 { tip = v.on(&tip, "miner", &all, "ok", ""); }
+    let mut other = low.clone();
+    let mut last = String::new();
+    for h in 8..=40 {
+        // the other branch: nobody votes for more than two epochs, then everybody
+        let who: &[usize] = if h < 32 { &[] } else { &all };
+        last = v.on(&other, "other-miner", who, "ok", if h == 8 { "another branch: much more work, no votes for a long time" } else { "" });
+        assert_eq!(v.n.z.tip, tip, "{}", h);
+        if v.n.z.is_ignored(&last) { break; }
+        other = last.clone();
+    }
+    assert!(v.n.z.is_ignored(&last) && !v.halted());
+    v.n.steps.last_mut().unwrap()["note"] = json!("its first final is RECOVERY, ours is normal: this branch is ignored from now on");
+    let x = v.n.make(&last, "other-miner", vec![], None, |_| {});
+    assert_eq!(v.n.give(&x, None, "a child on the ignored branch"), "ignored-branch");
+    let x = v.n.make(&low, "bob", vec![], None, |_| {});
+    for h in 11..=40 {
+        // the fork at 7 lies below 8, which block 10 made final: refused as older than W once the tip is more than 16 blocks above 10
+        if v.n.z.settled_fork(&low).is_some() { assert_eq!(v.n.give(&x, None, "a fork below a final that was decided more than W = 16 blocks ago"), "settled"); assert!(h > 20); return v.n.file("Conflicting finals, ours normal and the other one RECOVERY: the other branch is ignored and the node goes on. Then a fork older than W = 2E."); }
+        tip = v.on(&tip, "miner", &all, "ok", "");
+    }
+    panic!("never settled");
+}
+/// late first votes, two rounds in one block, a source below a final, and the depth rule
+fn chain_late() -> Value {
+    let mut v = Voting::new(8, 7, 5, 5);
+    let all = [1, 2, 3, 4, 5];
+    let mut tip = v.n.tip();
+    let final_height = |v: &Voting| v.n.z.finality_v2_tip().unwrap().branch.highest_final().height;
+    let justified = |v: &Voting, h: i64| v.n.z.finality_v2_tip().unwrap().branch.justified().iter().any(|c| c.height == h);
+    for _ in 7..=12 { tip = v.on(&tip, "miner", &[], "ok", ""); }
+    tip = v.on(&tip, "miner", &all, "ok", "the first votes: from the start checkpoint 4 to 12");
+    tip = v.on(&tip, "miner", &all, "ok", "12 is final: normal, for a stall is counted from H = 6, not from the start checkpoint");
+    assert!(final_height(&v) == 12 && !v.n.z.finality_v2_tip().unwrap().branch.mark(12).unwrap().recovery);
+    v.on(&tip, "miner", &[], "ok", "");
+    let mut records = v.link(14, 15);
+    records.extend(v.link(13, 14));
+    v.n.noted("miner", vec![], Some(records), "votes from 14 to 15 and from 13 to 14 in one block: 14 is justified in the first round, 15 in the second");
+    assert!(justified(&v, 15) && final_height(&v) == 14);
+    let records = v.link(13, 16);
+    v.n.noted("miner", vec![], Some(records), "everybody votes from 13, below the final 14, to 16: the votes are valid, but 16 is not justified");
+    assert!(!justified(&v, 16) && v.n.tip() != tip);
+    tip = v.n.tip();
+    let fork = v.n.z.ancestor_at(&tip, 16).unwrap();
+    let mut other = fork;
+    for _ in 18..=19 { tip = v.on(&tip, "miner", &[], "ok", ""); }
+    for h in 17..=24 {
+        other = v.on(&other, "other-miner", &[], "ok", if h == 17 { "another branch, from 16 on, without votes" } else { "" });
+        tip = v.on(&tip, "miner", &[], "ok", "");
+    }
+    assert!(v.n.z.tip == tip && v.n.z.height_at(&tip) == 27);
+    for h in 25..=30 { other = v.on(&other, "other-miner", &[], "ok", if h == 28 { "more work than the tip 27, but at height 27 - 8 it has another block and no final of its own: the tip stays" } else { "" }); }
+    assert_eq!(v.n.z.tip, tip);
+    v.n.file("Finality v2, the late start and the depth rule: H = 6, start checkpoint 4, epochs of 8 blocks.")
+}
+/// RECOVERY that shows only in the way a block was justified
+fn chain_surround() -> Value {
+    let mut v = Voting::new(8, 7, 5, 5);
+    for _ in 7..=23 { let tip = v.n.tip(); v.on(&tip, "miner", &[], "ok", ""); }
+    for (s, t, note) in [(4, 22, "from 4 to 22: three epochs, so only the set of the last one counts"), (4, 19, "from 4 to 19: the same members vote inside their own earlier vote; each of them could be excluded for it, but the votes count"),
+        (19, 20, "19 is final, as RECOVERY: 13 blocks without a final since H"), (22, 23, "22 is final 3 blocks after the final 19, and still RECOVERY: it was justified by the link over three epochs")] {
+        let records = v.link(s, t);
+        v.n.noted("miner", vec![], Some(records), note);
+    }
+    let b = &v.n.z.finality_v2_tip().unwrap().branch;
+    assert!(b.highest_final().height == 22 && b.mark(22).unwrap().recovery && b.mark(19).unwrap().recovery);
+    v.n.file("Finality v2: a final that is RECOVERY because of the justifications that lead to it. H = 6, start checkpoint 4, epochs of 8 blocks.")
 }
 fn chain_numbers() -> Value {
     let a = key("miner");
@@ -676,7 +1013,7 @@ fn parameters() -> Value { json!({ "about": "Each row of `params`: name, default
 fn all() -> Vec<(&'static str, Value)> {
     vec![("keys", keys()), ("json", json_text()), ("signatures", signatures()), ("transactions", transactions()), ("tx-checks", tx_checks()), ("names", names()), ("block-hash", block_hashes()), ("randomx", randomx()), ("difficulty", difficulty()),
         ("scores", score_updates()), ("payouts", payouts()), ("prober-records", prober_records()), ("finality", finality()), ("bonds", bonds()), ("parameters", parameters()),
-        ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-numbers", chain_numbers()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
+        ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-mixed-1", mixed(10, 170).0), ("chain-mixed-2", mixed(22, 170).0), ("chain-records", chain_records()), ("chain-halt", chain_halt()), ("chain-ignored", chain_ignored()), ("chain-late", chain_late()), ("chain-surround", chain_surround()), ("chain-numbers", chain_numbers()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
 }
 fn dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/spec") }
 /// one line per entry of a list, so that a diff shows what changed
@@ -713,14 +1050,18 @@ fn the_files_are_what_the_code_does() {
 /// The chains from their files alone, as another implementation reads them
 #[test]
 fn the_chain_files_replay() {
-    for name in ["chain-basic", "chain-names", "chain-probers", "chain-finality", "chain-numbers", "chain-randomx-v1", "chain-randomx-v2"] {
+    for name in ["chain-basic", "chain-names", "chain-probers", "chain-finality", "chain-mixed-1", "chain-mixed-2", "chain-records", "chain-halt", "chain-ignored", "chain-late", "chain-surround", "chain-numbers", "chain-randomx-v1", "chain-randomx-v2"] {
         let f: Value = serde_json::from_str(&read(name)).unwrap();
         let mut z = Chain::new_(config(&f["rules"], f["difficulty"].as_i64().unwrap()));
         assert_eq!(z.root, f["root"]);
         for (i, s) in f["steps"].as_array().unwrap().iter().enumerate() {
             let r = z.add_block(&s["block"], s["clock"].as_i64().unwrap_or(i64::MAX)).err().unwrap_or("ok");
             assert_eq!(r, s["result"], "{} step {}", name, i);
-            if r == "ok" { assert_eq!((json!(z.tip), dump(&z, s["block"]["hash"].as_str().unwrap())), (s["tip"].clone(), s["state"].clone()), "{} step {}", name, i); }
+            if r == "ok" {
+                assert_eq!(json!(z.tip), s["tip"], "{} step {}", name, i);
+                assert_eq!(matches!(z.v2_choice(), Some(Err(_))), s.get("halted").is_some(), "{} step {}", name, i);
+                if let Some(x) = s.get("state") { assert_eq!(dump(&z, s["block"]["hash"].as_str().unwrap()), *x, "{} step {}", name, i); }
+            }
         }
     }
 }

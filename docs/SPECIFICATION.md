@@ -240,7 +240,7 @@ The second rule depends on the moment. A block that is refused for it can be val
 ### 4.3 RandomX
 
 From `randomxHeight` on, if `timedHeight` is reached too. The algorithm is RandomX with the standard parameters: <https://github.com/tevador/RandomX>, commit
-`daecc162b91fd0b0af2da8520baf16a936c9f374`, its `doc/specs.md`. `third_party/RandomX/src` is the `src` of that commit (one file has other line ends). `randomxVersion` 2 selects the
+`6fe0e390acc28a50bfe7f59603c2a6effae4a7cd`, its `doc/specs.md`. `third_party/RandomX` is that commit (one file has other line ends); `scripts/check-randomx.sh` compares them. `randomxVersion` 2 selects the
 second version of the algorithm (`doc/design_v2.md` and the flag `RANDOMX_FLAG_V2` of the same commit); 1 and an absent key mean version 1.
 
 **Input**, 76 bytes:
@@ -661,7 +661,7 @@ Otherwise it is **normal**. The mark never changes. No guarantee rests on a RECO
 
 A block below or at a final has the mark of the first final at or above it: "kilit" if that is normal, "recovery" otherwise; above the highest final it is open.
 
-**Vectors:** `finality.json`, `chain-finality.json`.
+**Vectors:** `finality.json`, `chain-finality.json`, `chain-records.json`, `chain-late.json`, `chain-surround.json`, `chain-mixed-*.json`.
 
 ## 11. Bonds
 
@@ -701,7 +701,7 @@ are no members the first delta join, by height of their bond, then by rank. delt
 
 An identity that sends `uye-cik` in block h is so a member up to h + 2E - 2 at the latest, and its bond stays until h + 4E at the earliest: evidence always has at least W = 2E blocks after the last height of membership.
 
-**Vectors:** `bonds.json`, `chain-finality.json`.
+**Vectors:** `bonds.json`, `chain-finality.json`, `chain-mixed-*.json`.
 
 ## 12. Parameters
 
@@ -746,7 +746,7 @@ Nothing in this part makes a block invalid. It decides between valid ones. Nodes
 
 The total work of a block is the sum of the work (4.1, 4.3) of all blocks from the first one to it, added from the first on as doubles and compared as doubles. The root has 0.
 
-A node keeps the state of blocks down to `stateDepth` blocks below its tip, or down to the last final of section 15 if that is higher. States are kept from the height `tip - stateDepth` on, that one included. A block whose parent has no state is refused as `unknown-parent`. That is no judgement of the block, and nothing is remembered against it. So in the ordinary way it changes only to branches that fork
+A node keeps the state of blocks down to `stateDepth` blocks below its tip, or down to the last final of section 15 if that is higher. States are kept from the height `tip - stateDepth` on, that one included. That is the least a node keeps. It can keep the state of a lower block on a side branch a little longer, and then accepts a block on it, so nodes can differ about a fork at this limit. A block whose parent has no state is refused as `unknown-parent`. That is no judgement of the block, and nothing is remembered against it. So in the ordinary way it changes only to branches that fork
 within this depth. A deeper fork needs a deep resync (PROTOCOL.md, "Conflicting finals") or a new start.
 
 ### 13.2 Without finality v2, and before it
@@ -800,7 +800,7 @@ The check runs at every choice (13.3), over all leaves:
 In step 2 neither branch is the tip's: the one the tip lies on above their fork counts as "ours". If it lies on neither, a branch that alone is RECOVERY is ignored, and every other case halts. Work plays no part.
 
 From a halt on the tip does not move, not even to its own child, as long as the node knows both branches. Blocks are still checked and stored. A halted node neither mines nor votes until an operator names a block that the chain must contain (`--finality-checkpoint`). Near the limit W clocks and tips differ, so of two honest nodes one can halt and the other refuse the branch. What a node remembers, reports and loads in these cases
-is in PROTOCOL.md, "Conflicting finals".
+is in PROTOCOL.md, "Conflicting finals". **Vectors:** `chain-halt.json`, `chain-ignored.json`.
 
 ## 15. Finality v1
 

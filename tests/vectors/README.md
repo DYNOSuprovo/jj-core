@@ -27,7 +27,7 @@ All keys are throwaway keys with seeds that anybody can compute (`spec/keys.json
 | `chain-*.json` | small complete chains, one per group of rules | all |
 
 A chain file has `rules` (the rules file), `difficulty` (D), `root` and `steps`. Each step is a block given to the node, in this order, with `result` (`ok` or the name of the error) and, if it is valid, `tip` (the tip after it) and `state`
-(the state after this block, which need not be the tip). `clock` is the network clock in ms; without it the rule for times ahead of the clock is not applied. In a state, scores are the 64 bits of a double as 16 hexadecimal digits, addresses
+(the state after this block, which need not be the tip). `clock` is the network clock in ms; without it the rule for times ahead of the clock is not applied. `halted`: the halt rule (section 14) stops the node after this block; the tip stays. A valid step without `state` leaves it out only to keep the file small. In a state, scores are the 64 bits of a double as 16 hexadecimal digits, addresses
 are written `@name` (`keys.json`), and empty parts are left out, except `excluded`, `setsOfLaterEpochs` and `bondsRequiredFrom` (`null`: not yet) inside `finality`. `setsOfLaterEpochs` has only sets that the next block can still use. `final` lists height, mark and the height of the block that decided it.
 
 ## Third-party
