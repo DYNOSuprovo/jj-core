@@ -25,7 +25,7 @@
 //!        peer selection (peers.rs): [--seeds url,...] [--min-outgoing 8] [--max-outgoing 16] [--max-incoming 16] [--peer-groups 0]
 //!        (one discovered outgoing peer per /16 or /32 group unless 0) [--peer-drop s] (drop a silent found peer, default 600) [--stall-warn s]
 //!        for tests: [--cleanup-interval s] [--file-hold s] [--peer-interval s] [--exit-with-parent] (exits when the parent process exits)
-use crate::services::{content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
+use crate::services::{mail_stamp_text, message_stamp_text, ENVELOPE_FIELDS, content_type_ok, read_address, write_address, base64_decode, stamp_ok, file_hash, verify_mailbox_manifest, verify_site, site_proof, parse_percent, Identity, SiteFile, FILE_LIMIT, SITE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS};
 use crate::services::is_address;
 use crate::bridge::{bind_decode, bind_fresh, bind_state, check_owner, endpoints, is_bridge_name, tomb_decode, tomb_fresh, tomb_key_jj, BindState, BridgeConfig, TombBy, Verdict, BIND_FAIL_LIMIT, BIND_MAX_AGE_MS};
 use crate::randomx::{work_value, Light};
@@ -508,7 +508,6 @@ fn diff_trace(theirs: &Value, our: &Value) -> String {
 }
 /// X25519 SubjectPublicKeyInfo prefix of an envelope's ephemeral key (`gecici`), as the wallet writes it
 const SPKI_X: &str = "302a300506032b656e032100";
-const ENVELOPE_FIELDS: [&str; 4] = ["gecici", "iv", "etiket", "icerik"];
 /// A mail or message envelope arriving now must be in the one form wallets write, so the same envelope cannot be stored again
 /// under another spelling: an object with no fields other than gecici, iv, etiket, icerik; icerik present; every field that is
 /// present, other than icerik, a lower-case hex string of its exact size (gecici the X25519 SPKI prefix + 32 bytes, iv 12 bytes,
@@ -517,8 +516,7 @@ fn envelope_canonical(z: &Value) -> bool {
     let o = match z.as_object() { Some(o) => o, None => return false };
     if o.keys().any(|k| !ENVELOPE_FIELDS.contains(&k.as_str())) { return false; }
     let text = |name: &str| o.get(name).map(|v| v.as_str());
-    // icerik is covered by the stamp (its hash), so another spelling of it is another stamped record; its encoding is left to the
-    // client (wallets write hex, the prober base64). Only the unstamped fields must be canonical.
+    // the encoding of icerik is left to the client (wallets write hex, the prober base64); another spelling of it needs another stamp
     match text("icerik") { Some(Some(i)) if !i.is_empty() => {} _ => return false }
     let sized = |name: &str, n: usize| match text(name) { None => true, Some(Some(x)) => lower_hex(x, n), Some(None) => false };
     sized("iv", 24) && sized("etiket", 32) && match text("gecici") { None => true, Some(Some(g)) => g.len() == 88 && g.starts_with(SPKI_X) && lower_hex(g, 88), Some(None) => false }
@@ -1279,7 +1277,7 @@ impl Node {
     fn put_mail(&mut self, tag: &str, envelope: &Value, time_: i64, sender: Option<&str>, from_disk: bool, stamp: Option<Value>) -> Result<(), &'static str> {
         let content = match envelope["icerik"].as_str() { Some(i) if lower_hex(tag, 24) && i.encode_utf16().count() <= MAIL_ENVELOPE_CHARS.load(Ordering::Relaxed) => i, _ => return Err("invalid") };
         if !from_disk && self.strict() {
-            if !stamp_ok(&format!("mail|{}|{}", tag, sha(content)), stamp.as_ref(), MAIL_BITS) { return Err("stamp"); }
+            if !stamp_ok(&mail_stamp_text(tag, envelope), stamp.as_ref(), MAIL_BITS) { return Err("stamp"); }
             if self.mail_bytes > MAIL_BYTE_LIMIT { return Err("full"); }
         }
         if !from_disk && !envelope_canonical(envelope) { return Err("invalid"); }
@@ -1784,7 +1782,7 @@ impl Node {
             }
             // ---- message relay: stores the encrypted envelope by its tag, serves it on request. Cannot read its content or who sent it.
             (true, "/envelope") => {
-                let (tag, content) = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= MESSAGE_ENVELOPE_CHARS.load(Ordering::Relaxed) && envelope_canonical(&b["zarf"]) => (e.to_string(), i), _ => return error("invalid") };
+                let tag = match (b["etiket"].as_str(), b["zarf"]["icerik"].as_str()) { (Some(e), Some(i)) if lower_hex(e, 24) && !i.is_empty() && i.encode_utf16().count() <= MESSAGE_ENVELOPE_CHARS.load(Ordering::Relaxed) && envelope_canonical(&b["zarf"]) => e.to_string(), _ => return error("invalid") };
                 let env_key = envelope_key(&tag, &b["zarf"]);
                 if self.envelope_seen.contains(&env_key) { return ok_(); }                   // same envelope: stored once, propagated once
                 // an envelope from a peer carries the time it was first seen (so the one-week lifetime does not restart as it passes from node to node)
@@ -1794,7 +1792,7 @@ impl Node {
                 let who = short_id(&env_key);
                 let stamp = b.get("damga").cloned();
                 if self.strict() {
-                    if !stamp_ok(&format!("zarf|{}|{}", tag, sha(content)), stamp.as_ref(), MESSAGE_BITS) { return error("stamp"); }
+                    if !stamp_ok(&message_stamp_text(&tag, &b["zarf"]), stamp.as_ref(), MESSAGE_BITS) { return error("stamp"); }
                     if self.envelope_count() >= ENVELOPE_LIMIT { return error("full"); }
                 }
                 if self.envelope_seen.len() >= 100_000 { self.envelope_seen.clear(); }
@@ -2992,6 +2990,51 @@ mod tests {
             assert_eq!(post(&mut d, "/mail", body)["tamam"], true, "a sender's clock that is ahead does not lose the mail");
             assert!((before..=local_time()).contains(&mail_time(&d)), "{} ms ahead: stored as {}", ahead, mail_time(&d));
         }
+    }
+    #[test]
+    fn one_stamp_is_worth_one_envelope() {
+        type Text = fn(&str, &Value) -> String;
+        for (path_, old, text, bits) in [("/mail", "mail", mail_stamp_text as Text, MAIL_BITS), ("/envelope", "zarf", message_stamp_text as Text, MESSAGE_BITS)] {
+            let mut d = test_node(mpsc::channel().0);
+            d.rules = json!({ "feeHeight": 1 });
+            assert!(d.strict());
+            let z = json!({ "gecici": format!("{}{}", SPKI_X, "ab".repeat(32)), "iv": "01".repeat(12), "etiket": "02".repeat(16), "icerik": "abcd" });
+            let mut send = |z: &Value, stamp: u64| post(&mut d, path_, json!({ "etiket": TAG, "zarf": z, "damga": stamp }));
+            // the first form, over the content alone, counts for nothing
+            let first_form = (0u64..).find(|n| { let ok = |t: String| crate::chain::work_ok(&sha(&format!("{}|{}", t, n)), bits); ok(format!("{}|{}|{}", old, TAG, sha("abcd"))) && !ok(text(TAG, &z)) }).unwrap();
+            assert_eq!(send(&z, first_form)["hata"], "stamp", "{}", path_);
+            // one stamp and 500 envelopes with the same content: one is stored. (Another envelope can meet the stamp by chance, once in 2^bits)
+            let stamp = crate::wallet::prepare_stamp(&text(TAG, &z), bits);
+            assert_eq!(send(&z, stamp)["tamam"], true, "{}", path_);
+            let by_chance = |z: &Value| crate::services::stamp_ok(&text(TAG, z), Some(&json!(stamp)), bits);
+            let mut tried = 0;
+            for n in 0..499u32 {
+                let mut other = z.clone();
+                match n % 3 { 0 => other["iv"] = json!(format!("{:024x}", n)), 1 => other["gecici"] = json!(format!("{}{:064x}", SPKI_X, n)), _ => other["etiket"] = json!(format!("{:032x}", n)) }
+                if by_chance(&other) { continue; }
+                tried += 1;
+                assert_eq!(send(&other, stamp)["hata"], "stamp", "{} {}", path_, n);
+            }
+            let mut without = z.clone();
+            without.as_object_mut().unwrap().remove("iv");
+            if !by_chance(&without) { assert_eq!(send(&without, stamp)["hata"], "stamp", "{}", path_); }
+            assert!(tried > 480);
+            // the order in which the fields arrive does not matter
+            assert_eq!(text(TAG, &json!({ "icerik": z["icerik"], "etiket": z["etiket"], "iv": z["iv"], "gecici": z["gecici"] })), text(TAG, &z));
+            assert_eq!(d.mail_count() + d.envelope_count(), 1, "{}", path_);
+        }
+    }
+    /// What a node stored before, with a stamp of the first form, is still there after a start and is given out
+    #[test]
+    fn stored_mail_with_the_first_stamp_stays_readable() {
+        let mut d = test_node(mpsc::channel().0);
+        d.rules = json!({ "feeHeight": 1 });
+        let z = json!({ "gecici": format!("{}{}", SPKI_X, "ab".repeat(32)), "iv": "01".repeat(12), "etiket": "02".repeat(16), "icerik": "abcd" });
+        let stamp = crate::wallet::prepare_stamp(&format!("mail|{}|{}", TAG, sha("abcd")), MAIL_BITS);
+        d.load_services(&format!("{}\n", json!({ "t": "mail", "e": TAG, "zarf": z, "zaman": local_time() - 1000, "d": stamp })));
+        assert_eq!(d.mail_count(), 1);
+        let l: Value = serde_json::from_slice(&d.request("GET", &format!("/mail/{}", TAG), b"").body).unwrap();
+        assert_eq!(l[0]["zarf"], z);
     }
     #[test]
     fn mail_and_messages_dated_before_all_time_are_expired() {

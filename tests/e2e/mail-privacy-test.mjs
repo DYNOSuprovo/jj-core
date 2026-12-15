@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, sign as edSign } from 'node:crypto';
 import { findStamp, stampOk, hash, wallet, MESSAGE_BITS, MAIL_BITS, MAILBOX_BITS } from './lib/protocol.mjs';
 import { newMnemonic, seed, account, writeKeystore } from './lib/keystore.mjs';
-import { seal, deriveMailbox, deriveEpochMailbox, mailboxManifest, verifyMailboxManifest, mailTag, mailTagDay, messageTag, today, writeMail, openMail } from './lib/mailbox.mjs';
+import { seal, envelopeDigest, deriveMailbox, deriveEpochMailbox, mailboxManifest, verifyMailboxManifest, mailTag, mailTagDay, messageTag, today, writeMail, openMail } from './lib/mailbox.mjs';
 import { writeAddress } from './lib/address.mjs';
 import { joinArgs } from './lib/rules.mjs';
 
@@ -101,8 +101,8 @@ try {
 
   // ---------------------------------------------------------------- 2. tampering in transit, forged sender, wrong mailbox
   console.log('2) tampered, forged and misaddressed envelopes');
-  const mailStamp = (tag, content) => findStamp('mail|' + tag + '|' + hash(content), MAIL_BITS);
-  const zarfStamp = (tag, content) => findStamp('zarf|' + tag + '|' + hash(content), MESSAGE_BITS);
+  const mailStamp = (tag, z) => findStamp('mail2|' + tag + '|' + envelopeDigest(z), MAIL_BITS);
+  const zarfStamp = (tag, z) => findStamp('zarf2|' + tag + '|' + envelopeDigest(z), MESSAGE_BITS);
   const g = genuine.zarf, other = seal('x', B.mb.publicKey);
   const tampered = [
     ['icerik', { ...g, icerik: flipHex(g.icerik, 0) }],
@@ -112,20 +112,20 @@ try {
     ['gecici', { ...g, gecici: other.gecici }],
   ];
   const tamperReplies = [];
-  for (const [, z] of tampered) tamperReplies.push(await post(u(P) + '/mail', { etiket: tagB, zarf: z, damga: mailStamp(tagB, z.icerik) }));
+  for (const [, z] of tampered) tamperReplies.push(await post(u(P) + '/mail', { etiket: tagB, zarf: z, damga: mailStamp(tagB, z) }));
   check('the node relays tampered envelopes it cannot check (it cannot read them): no error', tamperReplies.every((r) => r.tamam === true), JSON.stringify(tamperReplies));
   // forged sender: an attacker who knows b's public mailbox key claims to be a, signs with his own key
   const attacker = wallet(), FORGED = 'privacy-forged-' + hex(6);
   const inner = JSON.stringify({ kimden: A.acc.address, konu: FORGED, metin: 'forged body', zaman: Date.now() });
   const forged = seal(JSON.stringify({ ic: inner, imza: edSign(null, Buffer.from(inner), attacker.privateKey).toString('hex') }), B.mb.publicKey);
-  check('a forged mail is accepted by the node (it cannot tell)', (await post(u(P) + '/mail', { etiket: tagB, zarf: forged, damga: mailStamp(tagB, forged.icerik) })).tamam === true);
+  check('a forged mail is accepted by the node (it cannot tell)', (await post(u(P) + '/mail', { etiket: tagB, zarf: forged, damga: mailStamp(tagB, forged) })).tamam === true);
   // wrong mailbox: sealed to a's mailbox but filed under b's tag; and b's mail filed under a random tag; and a message to a under b's message tag
   const WRONG = { mail: 'privacy-wrong-mail-' + hex(6), misfiled: 'privacy-misfiled-' + hex(6), msg: 'privacy-wrong-msg-' + hex(6) };
   const toA = writeMail(attacker, A.mb.publicKey, { subject: WRONG.mail, text: 'sealed to a, filed under b' });
   const misfiled = writeMail(attacker, B.mb.publicKey, { subject: WRONG.misfiled, text: 'sealed to b, filed under a random tag' }), randomTag = hex(12);
   const msgToA = writeMail(attacker, A.mb.publicKey, { subject: '', text: WRONG.msg });
-  const wr = [await post(u(P) + '/mail', { etiket: tagB, zarf: toA, damga: mailStamp(tagB, toA.icerik) }), await post(u(P) + '/mail', { etiket: randomTag, zarf: misfiled, damga: mailStamp(randomTag, misfiled.icerik) }),
-    await post(u(P) + '/envelope', { etiket: msgTagsB[0], zarf: msgToA, damga: zarfStamp(msgTagsB[0], msgToA.icerik) })];
+  const wr = [await post(u(P) + '/mail', { etiket: tagB, zarf: toA, damga: mailStamp(tagB, toA) }), await post(u(P) + '/mail', { etiket: randomTag, zarf: misfiled, damga: mailStamp(randomTag, misfiled) }),
+    await post(u(P) + '/envelope', { etiket: msgTagsB[0], zarf: msgToA, damga: zarfStamp(msgTagsB[0], msgToA) })];
   check('misaddressed mail and messages are accepted by the node (it cannot tell)', wr.every((r) => r.tamam === true), JSON.stringify(wr));
   const rb2 = rc('b', 'mail-read'), mb2 = rc('b', 'msg-read'), list2 = shownMail(rb2.output);
   check('none of the tampered envelopes is shown to b: the genuine mail is shown exactly once', list2.filter((m) => m.subject === SECRET.subject).length === 1 && !list2.find((m) => m.subject === SECRET.subject).invalid, rb2.output.slice(-400));
@@ -140,11 +140,11 @@ try {
   // ---------------------------------------------------------------- 3. stamps on the strict chain
   console.log('3) stamps required on the strict-fee chain');
   const newMail = () => { const z = seal('stamp test ' + hex(4), B.mb.publicKey); return { etiket: hex(12), zarf: z }; };
-  const m0 = newMail(), text0 = 'mail|' + m0.etiket + '|' + hash(m0.zarf.icerik);
+  const m0 = newMail(), text0 = 'mail2|' + m0.etiket + '|' + envelopeDigest(m0.zarf);
   check('unstamped mail is rejected ("stamp")', (await post(u(P) + '/mail', m0)).hata === 'stamp');
-  const wrongContent = findStamp('mail|' + m0.etiket + '|' + hash(m0.zarf.icerik + '00'), MAIL_BITS);
+  const wrongContent = findStamp('mail2|' + m0.etiket + '|' + envelopeDigest({ ...m0.zarf, icerik: m0.zarf.icerik + '00' }), MAIL_BITS);
   if (!stampOk(text0, wrongContent, MAIL_BITS)) check('mail with a stamp made for other content is rejected', (await post(u(P) + '/mail', { ...m0, damga: wrongContent })).hata === 'stamp');
-  const wrongTag = findStamp('mail|' + hex(12) + '|' + hash(m0.zarf.icerik), MAIL_BITS);
+  const wrongTag = findStamp('mail2|' + hex(12) + '|' + envelopeDigest(m0.zarf), MAIL_BITS);
   if (!stampOk(text0, wrongTag, MAIL_BITS)) check('mail with a stamp made for another tag is rejected', (await post(u(P) + '/mail', { ...m0, damga: wrongTag })).hata === 'stamp');
   let weak = 0; while (!(stampOk(text0, weak, MESSAGE_BITS) && !stampOk(text0, weak, MAIL_BITS))) weak++;
   check(`mail with an ${MESSAGE_BITS}-bit stamp (message work, not mail work) is rejected`, (await post(u(P) + '/mail', { ...m0, damga: weak })).hata === 'stamp');
@@ -152,11 +152,14 @@ try {
   const badTypes = await Promise.all([String(good0), -1, good0 + 0.5, null, [good0], { n: good0 }].map((d) => post(u(P) + '/mail', { ...m0, damga: d })));
   check('a stamp that is not a non-negative integer is rejected (string, -1, fraction, null, array, object)', badTypes.every((r) => r.hata === 'stamp'), JSON.stringify(badTypes.map((r) => r.hata)));
   check('control: the same mail with the right stamp is accepted', (await post(u(P) + '/mail', { ...m0, damga: good0 })).tamam === true);
-  const z0 = newMail(), ztext = 'zarf|' + z0.etiket + '|' + hash(z0.zarf.icerik);
+  const copies = [{ iv: hex(12) }, { gecici: other.gecici }, { etiket: hex(16) }, { iv: undefined }].map((x) => ({ ...m0, zarf: { ...m0.zarf, ...x }, damga: good0 }));
+  check('the stamp of a mail fits no other envelope with the same content', (await Promise.all(copies.map((m) => post(u(P) + '/mail', m)))).every((r) => r.hata === 'stamp') && ((await get(u(P) + '/mail/' + m0.etiket)) || []).length === 1);
+  const z0 = newMail(), ztext = 'zarf2|' + z0.etiket + '|' + envelopeDigest(z0.zarf);
   check('an unstamped message is rejected ("stamp")', (await post(u(P) + '/envelope', z0)).hata === 'stamp');
-  const zMailStamp = findStamp('mail|' + z0.etiket + '|' + hash(z0.zarf.icerik), MAIL_BITS);
+  const zMailStamp = findStamp('mail2|' + z0.etiket + '|' + envelopeDigest(z0.zarf), MAIL_BITS);
   if (!stampOk(ztext, zMailStamp, MESSAGE_BITS)) check('a message with a mail stamp (other prefix) is rejected', (await post(u(P) + '/envelope', { ...z0, damga: zMailStamp })).hata === 'stamp');
   check('control: the same message with the right stamp is accepted', (await post(u(P) + '/envelope', { ...z0, damga: findStamp(ztext, MESSAGE_BITS) })).tamam === true);
+  check('the stamp of a message fits no other envelope with the same content', (await post(u(P) + '/envelope', { ...z0, zarf: { ...z0.zarf, iv: hex(12) }, damga: findStamp(ztext, MESSAGE_BITS) })).hata === 'stamp' && ((await get(u(P) + '/envelope/' + z0.etiket)) || []).length === 1);
   // mailbox announcements: a third wallet c
   const C = { acc: wallet(), mb: deriveMailbox(randomBytes(64), 0) };
   const manC = mailboxManifest(C.acc, C.mb.publicKey, 1), kutuText = (m) => 'kutu|' + hash(JSON.stringify(m));
@@ -172,13 +175,13 @@ try {
   console.log('4) size limits');
   const sized = (n) => { const tag = hex(12); return { etiket: tag, zarf: { gecici: other.gecici, iv: hex(12), etiket: hex(16), icerik: 'ab'.repeat(Math.floor(n / 2)) + (n % 2 ? 'a' : '') } }; };
   const big = sized(400000), tooBig = sized(400001);
-  const rBig = await post(u(P) + '/mail', { ...big, damga: mailStamp(big.etiket, big.zarf.icerik) });
-  const rTooBig = await post(u(P) + '/mail', { ...tooBig, damga: mailStamp(tooBig.etiket, tooBig.zarf.icerik) });
+  const rBig = await post(u(P) + '/mail', { ...big, damga: mailStamp(big.etiket, big.zarf) });
+  const rTooBig = await post(u(P) + '/mail', { ...tooBig, damga: mailStamp(tooBig.etiket, tooBig.zarf) });
   check('mail at the limit (400,000 characters of content) is accepted', rBig.tamam === true && ((await get(u(P) + '/mail/' + big.etiket)) || []).length === 1, JSON.stringify(rBig));
   check('mail one character over the limit (400,001) is rejected ("invalid") even with a valid stamp', rTooBig.hata === 'invalid' && ((await get(u(P) + '/mail/' + tooBig.etiket)) || []).length === 0, JSON.stringify(rTooBig));
   const zBig = sized(20000), zTooBig = sized(20001);
-  const rzBig = await post(u(P) + '/envelope', { ...zBig, damga: zarfStamp(zBig.etiket, zBig.zarf.icerik) });
-  const rzTooBig = await post(u(P) + '/envelope', { ...zTooBig, damga: zarfStamp(zTooBig.etiket, zTooBig.zarf.icerik) });
+  const rzBig = await post(u(P) + '/envelope', { ...zBig, damga: zarfStamp(zBig.etiket, zBig.zarf) });
+  const rzTooBig = await post(u(P) + '/envelope', { ...zTooBig, damga: zarfStamp(zTooBig.etiket, zTooBig.zarf) });
   check('a message at the limit (20,000 characters) is accepted, one over (20,001) is rejected ("invalid")', rzBig.tamam === true && rzTooBig.hata === 'invalid', JSON.stringify([rzBig, rzTooBig]));
   const badTags = [hex(12).slice(1), hex(12) + 'a', hex(12).toUpperCase().replace(/^[0-9]/, 'A'), 'g'.repeat(24), ''];
   const rTags = await Promise.all(badTags.map((t) => post(u(P) + '/mail', { etiket: t, zarf: m0.zarf, damga: 0 })));
@@ -187,7 +190,7 @@ try {
 
   // ---------------------------------------------------------------- 5. replay
   console.log('5) replay of the same envelope');
-  const gStamp = mailStamp(tagB, genuine.zarf.icerik), mStamp = zarfStamp(genuineMsg.etiket, genuineMsg.zarf.icerik);
+  const gStamp = mailStamp(tagB, genuine.zarf), mStamp = zarfStamp(genuineMsg.etiket, genuineMsg.zarf);
   const replays = [
     await post(u(P) + '/mail', { etiket: tagB, zarf: genuine.zarf, damga: gStamp }), await post(u(Q) + '/mail', { etiket: tagB, zarf: genuine.zarf, damga: gStamp }),
     await post(u(P) + '/mail', { etiket: tagB, zarf: genuine.zarf, damga: gStamp, kimden: u(Q), zaman: genuine.zaman }),
@@ -231,7 +234,7 @@ try {
   console.log('7) plaintext search: disks, logs, served JSON');
   await sleep(2500);           // let the last broadcasts land on Q
   const plain = [SECRET.subject, SECRET.body, SECRET.message, SECRET.replySubject, SECRET.replyBody, FORGED, WRONG.mail, WRONG.misfiled, WRONG.msg];
-  const sentinel = await post(u(P) + '/mail', { etiket: tagB, zarf: { iv: hex(12), icerik: Buffer.from('privacy-sentinel').toString('hex') }, damga: mailStamp(tagB, Buffer.from('privacy-sentinel').toString('hex')) });
+  const marked = { iv: hex(12), icerik: Buffer.from('privacy-sentinel').toString('hex') }, sentinel = await post(u(P) + '/mail', { etiket: tagB, zarf: marked, damga: mailStamp(tagB, marked) });
   await sleep(1500);
   const diskHits = [];
   let fileCount = 0, sentinelSeen = false;

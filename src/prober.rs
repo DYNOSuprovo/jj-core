@@ -11,8 +11,7 @@
 //! The key file has the same format as the JavaScript prober's ({ gizli: PKCS8 hex }); its content is never printed anywhere.
 use crate::client::request;
 use crate::wallet::{prepare_stamp, account_from_seed, derive_mailbox, open_mail, write_mail, site_manifest, Account};
-use crate::services::{base64_encode, file_hash, random32, site_proof, Identity, MAIL_BITS, MESSAGE_BITS};
-use crate::chain::sha;
+use crate::services::{base64_encode, mail_stamp_text, message_stamp_text, file_hash, random32, site_proof, Identity, MAIL_BITS, MESSAGE_BITS};
 use crate::probes::{self, Answer, Outbox, View};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -80,7 +79,7 @@ impl Prober {
                 let (tag, r) = (random_hex(12), [random32(), random32()].concat());
                 let content = base64_encode(&r[..48]);
                 let mut g = json!({ "etiket": tag, "zarf": { "icerik": content } });
-                if stamped(url) { g["damga"] = json!(prepare_stamp(&format!("zarf|{}|{}", tag, sha(&content)), MESSAGE_BITS)); }
+                if stamped(url) { g["damga"] = json!(prepare_stamp(&message_stamp_text(&tag, &g["zarf"]), MESSAGE_BITS)); }
                 if send_(&format!("{}/envelope", url), &g, 2500).1["tamam"] == true {
                     std::thread::sleep(Duration::from_millis(200));
                     success = get_json(&format!("{}/envelope/{}", url, tag), 2500).and_then(|l| l.as_array().map(|l| l.iter().any(|z| z["icerik"] == content.as_str()))).unwrap_or(false);
@@ -126,7 +125,7 @@ impl Prober {
         if let Some(target) = target {
             if let Some(envelope) = write_mail(&self.k, &self.mail_public, "deneme", &text, now_()) {
                 let mut g = json!({ "etiket": tag, "zarf": envelope });
-                if stamped(&target) { g["damga"] = json!(prepare_stamp(&format!("mail|{}|{}", tag, sha(envelope["icerik"].as_str().unwrap_or(""))), MAIL_BITS)); }
+                if stamped(&target) { g["damga"] = json!(prepare_stamp(&mail_stamp_text(&tag, &envelope), MAIL_BITS)); }
                 if send_(&format!("{}/mail", target), &g, 4000).1["tamam"] == true { self.mail_queue.push_back(Pending { kind: self.kind, tag, text }); }
             }
         }

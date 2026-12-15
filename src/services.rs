@@ -84,6 +84,18 @@ pub fn read_address(text: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------- work stamp
+/// the fields of a mail or message envelope, in the order in which `envelope_digest` writes them
+pub const ENVELOPE_FIELDS: [&str; 4] = ["gecici", "iv", "etiket", "icerik"];
+/// sha256 of the whole envelope as compact JSON, its fields in the order above and missing ones left out. JSON keeps the fields apart, so two different
+/// envelopes never have the same text.
+fn envelope_digest(z: &Value) -> String {
+    let fields: serde_json::Map<String, Value> = ENVELOPE_FIELDS.iter().filter_map(|k| z.get(*k).map(|v| (k.to_string(), v.clone()))).collect();
+    sha(&Value::Object(fields).to_string())
+}
+/// What the stamp of a mail and of a message is made over. It covers the whole envelope: a stamp over `icerik` alone would fit any number of envelopes
+/// that differ only in `iv` or `gecici`, and each of them is a record of its own for the nodes. `2`: the first form (`mail|<tag>|sha256(icerik)`) did that.
+pub fn mail_stamp_text(tag: &str, envelope: &Value) -> String { format!("mail2|{}|{}", tag, envelope_digest(envelope)) }
+pub fn message_stamp_text(tag: &str, envelope: &Value) -> String { format!("zarf2|{}|{}", tag, envelope_digest(envelope)) }
 /// does the hash of `what|stamp` start with `bit` zero bits (stamp: non-negative integer)
 pub fn stamp_ok(what: &str, stamp: Option<&Value>, bit: i64) -> bool {
     match full(stamp) { Some(d) if d >= 0 => work_ok(&sha(&format!("{}|{}", what, d)), bit), _ => false }
