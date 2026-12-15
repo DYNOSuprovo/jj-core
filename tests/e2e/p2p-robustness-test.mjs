@@ -232,7 +232,7 @@ try {
   start(LOADING, ['--peers', u(DEAD), '--mine', '0']);      // no rules on disk, no --block-time: the legacy join asks the (dead) peer for ~5 s, then opens; with --rules-hash it would not start
   let saw503 = null, timeWhileOpening = null, readyAt = -1; const tl0 = Date.now();
   while (Date.now() - tl0 < 30000) {
-    const [s, t] = await Promise.all([raw(LOADING, 'GET /status HTTP/1.1\r\nHost: x\r\n\r\n', { timeout: 3000 }), raw(LOADING, 'GET /time HTTP/1.1\r\nHost: x\r\n\r\n', { timeout: 3000 })]);
+    const [s, t] = await Promise.all([raw(LOADING, `GET /status HTTP/1.1\r\nHost: 127.0.0.1:${LOADING}\r\n\r\n`, { timeout: 3000 }), raw(LOADING, 'GET /time HTTP/1.1\r\nHost: x\r\n\r\n', { timeout: 3000 })]);
     if (s.code === 503) { saw503 ??= s.json; if (t.code === 200 && typeof t.json?.saat === 'number') timeWhileOpening = t.json; }
     if (s.code === 200) { readyAt = Date.now() - tl0; break; }
     await sleep(100);
