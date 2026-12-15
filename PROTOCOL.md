@@ -240,6 +240,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
 | `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
+| `hizmet.jsonl.torn-<offset>` | a half-written last record cut off after a crash; the same for zarflar.jsonl |
+| `hizmet.jsonl.damaged` | a record file with damaged lines, put aside when its whole lines were taken over; the same for zarflar.jsonl |
 | `finality-halt.json` | a CONFLICTING FINALITY halt, and the operator's decision about it |
 | `oy-kaydi.jsonl.torn-<offset>` | a half-written last line cut off the vote log after a crash |
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |

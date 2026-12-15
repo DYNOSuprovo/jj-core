@@ -1,6 +1,6 @@
 // The chain file at start (src/chain_file.rs): what a crash leaves at its end is cut off and kept; damage anywhere else stops the start and names
 // the way back. Run: cargo test --release --test chain_file
-use jj_core::chain_file::{check, recover, Checked, TORN_KEPT};
+use jj_core::chain_file::{check, create, recover, replace, Checked, TORN_KEPT};
 use std::path::{Path, PathBuf};
 
 struct Dir(PathBuf);
@@ -45,6 +45,22 @@ fn a_torn_last_line_is_cut_at_every_length_and_its_bytes_are_kept() {
         assert!(matches!(check(&d.file()), Ok(Checked::Cut { offset, bytes, .. }) if offset == good.len() as u64 && bytes == tail.len()));
         assert_eq!(std::fs::read_to_string(d.file()).unwrap(), good);
     }
+}
+#[test]
+fn small_files_are_replaced_or_made_whole_or_not_at_all() {
+    let d = Dir::new("small");
+    let (key, next) = (d.0.join("key.json"), d.0.join("key.json.new"));
+    create(&key, b"one").unwrap();
+    assert_eq!(create(&key, b"two").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists, "a key is never overwritten");
+    assert_eq!((std::fs::read(&key).unwrap().as_slice(), names(&d.0).len()), (&b"one"[..], 1));
+    replace(&key, b"three").unwrap();
+    std::fs::create_dir(&next).unwrap();                                       // the new version cannot be written
+    assert!(replace(&key, b"four").is_err() && create(&d.0.join("other"), b"x").is_ok());
+    assert_eq!(std::fs::read(&key).unwrap(), b"three", "the earlier version stays");
+    std::fs::remove_dir(&next).unwrap();
+    std::fs::write(&next, b"half").unwrap();                                   // left by a crash
+    replace(&key, b"five").unwrap();
+    assert!(std::fs::read(&key).unwrap() == b"five" && names(&d.0) == ["key.json", "other"]);
 }
 #[test]
 fn only_the_newest_cut_off_ends_are_kept() {

@@ -515,6 +515,8 @@ struct Node {
     resync_last: Option<Value>,
     /// the files written by `add` that cannot be written at the moment
     appends: std::cell::RefCell<crate::appends::Appends>,
+    /// blocks of the chain that are not in the chain file yet, by hash (`store_blocks`)
+    unsaved: crate::appends::Waiting,
     data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
     /// v1 finality signatures: for blocks this node has, only checked signatures of their members · for others, see early_sigs.rs ·
     /// members by the state before the block (a small memory; `members_after`)
@@ -544,6 +546,8 @@ struct Node {
     vote_log: VoteLog, file_high: i64, sync_gate: SyncGate, catching_up: bool, withheld_logged: Option<Instant>, halted: Option<String>, seen_votes: VoteMemory, known_voters: (String, HashSet<String>), warned_no_finality: bool,
 }
 const RX_PUBLIC_BUDGET: u32 = 20;
+/// blocks written to the chain file in one go: a long backlog after a disk failure must not hold up the node
+const BLOCKS_AT_ONCE: usize = 500;
 /// a verified CONFLICTING FINALITY halt and the operator's decision about it (chain_file.rs)
 const HALT_FILE: &str = "finality-halt.json";
 fn lock_text(l: crate::finality::Lock) -> &'static str { match l { crate::finality::Lock::Open => "open", crate::finality::Lock::Final => "kilit", crate::finality::Lock::Recovery => "recovery" } }
@@ -602,14 +606,28 @@ impl Node {
     }
     fn chain_add(&mut self, b: &Value) -> Result<(), &'static str> {
         let r = self.z.add_block(b, self.now_());
-        // a chain is never on disk without its rules: a node that started without a rules file writes the rules it uses with the first block
-        // (a restart beside a chain without rules.json is refused)
-        if r.is_ok() && !self.rules_on_disk {
-            self.rules_on_disk = true;
-            if let Some(f) = self.file_("rules.json").filter(|f| !f.exists()) { if let Err(e) = std::fs::write(&f, crate::rules::canonical(&self.rules)) { self.write_(&format!("WARNING: cannot write {}: {}", f.display(), e)); } }
-        }
-        if r.is_ok() { self.add("zincir.jsonl", b); }
+        if let (Ok(()), Some(h), true) = (&r, b["hash"].as_str(), self.data.is_some()) { self.unsaved.push(h); self.store_blocks(); }
         r
+    }
+    /// Writes the blocks that are not in the chain file yet, oldest first: usually the one just added, after a disk failure also those it missed.
+    fn store_blocks(&mut self) {
+        // a chain is never on disk without its rules: a node that started without a rules file writes the rules it uses before the first block
+        // (a restart beside a chain without rules.json is refused)
+        if !self.rules_on_disk {
+            if self.file_("rules.json").map_or(false, |f| !f.exists()) && !self.replace_file("rules.json", &crate::rules::canonical(&self.rules)) { return; }
+            self.rules_on_disk = true;
+        }
+        let Some(f) = self.file_("zincir.jsonl") else { return };
+        let blocks = &self.z.blocks;
+        let said = self.unsaved.flush(&mut self.appends.borrow_mut(), "zincir.jsonl", &mut crate::appends::InFile(f), &|h| blocks.get(h).map(|b| b.value.to_string()), BLOCKS_AT_ONCE);
+        if let Some(m) = said { self.write_(&m); }
+    }
+    /// Replaces a small file of the data directory in one step (chain_file.rs). False: not possible, the earlier version stays; the log and /status say so.
+    fn replace_file(&self, name: &str, text: &str) -> bool {
+        let Some(f) = self.file_(name) else { return true };
+        let done = crate::chain_file::replace(&f, text.as_bytes());
+        if let Some(m) = self.appends.borrow_mut().whole(name, &done) { self.write_(&m); }
+        done.is_ok()
     }
     /// None: accepted
     /// Whether the proof of work of a block from the public port will be computed with RandomX (yes if the cheap pre-checks passed)
@@ -698,7 +716,7 @@ impl Node {
         if self.z.finality(h, &sigs) {
             let height = self.z.height_[h];
             self.write_(&format!("finalized {} {}", height, &h[..10]));
-            if self.z.finality_tip.as_deref() == Some(h.as_str()) { if let Some(d) = self.file_("kilit.json") { let _ = std::fs::write(d, json!({ "ozet": h, "yukseklik": height, "imzalar": sigs }).to_string()); } }
+            if self.z.finality_tip.as_deref() == Some(h.as_str()) { self.replace_file("kilit.json", &json!({ "ozet": h, "yukseklik": height, "imzalar": sigs }).to_string()); }
         }
     }
     /// A v1 finality signature from this node, a client or a peer. Kept and passed on only if its block is here, its signer is a member
@@ -1166,6 +1184,30 @@ impl Node {
             self.broadcast("/mail", object(vec![("etiket", Some(json!(tag))), ("zarf", Some(envelope.clone())), ("zaman", Some(json!(time_))), ("damga", stamp)]), sender);
         }
         Ok(())
+    }
+    /// Reads the message envelopes (`zarflar.jsonl`) back from disk and drops the expired ones from the file.
+    fn load_envelopes(&mut self) {
+        let text = self.stored_records("zarflar.jsonl");
+        let (now_, mut remaining) = (local_time(), String::new());
+        for line_ in text.lines() {
+            let x: Value = match serde_json::from_str(line_) { Ok(x) => x, Err(_) => continue };
+            let time_ = x["t"].as_i64().unwrap_or(0);
+            if now_.saturating_sub(time_) >= WEEK { continue; }
+            let tag = x["e"].as_str().unwrap_or("").to_string();
+            let env_key = envelope_key(&tag, &x["z"]);
+            let who = short_id(&env_key);
+            if !self.envelope_seen.insert(env_key) { continue; }                    // if the same envelope is in the file twice, one is kept
+            self.envelopes.entry(tag).or_default().push(EnvelopeRecord { envelope: x["z"].clone(), time_, stamp: x.get("d").cloned(), who });
+            remaining.push_str(line_); remaining.push('\n');
+        }
+        if remaining != text { self.replace_file("zarflar.jsonl", &remaining); }
+    }
+    fn load_service_file(&mut self) { let text = self.stored_records("hizmet.jsonl"); self.load_services(&text); }
+    /// the whole lines of a record file; damage is dealt with and said (chain_file.rs)
+    fn stored_records(&self, name: &str) -> String {
+        let Some((text, say)) = self.file_(name).map(|f| crate::chain_file::records(&f)) else { return String::new() };
+        for m in say { self.write_(&m); }
+        text
     }
     /// Reads the service records (`hizmet.jsonl`) back from disk.
     fn load_services(&mut self, text: &str) {
@@ -2055,7 +2097,7 @@ pub fn run(o: HashMap<String, String>) {
             }
         }
         // a rules file of another network is not left behind: the name is checked before it is written
-        if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = std::fs::write(d, crate::rules::canonical(&rules)) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); } } }
+        if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); std::process::exit(3); } } }
         println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);
     }
     let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2078,7 +2120,7 @@ pub fn run(o: HashMap<String, String>) {
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default() };
+        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default(), unsaved: Default::default() };
 
     // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
     {
@@ -2142,24 +2184,8 @@ pub fn run(o: HashMap<String, String>) {
         if let Some(m) = refused.warning(d.height()) { d.write_(&m); }
     }
     if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { for i in sigs { d.add_sig(hash_, i["adres"].as_str().unwrap_or(""), i["imza"].as_str().unwrap_or(""), None); } } }
-    if let Some(path_) = d.file_("zarflar.jsonl") {
-        if let Ok(text) = std::fs::read_to_string(&path_) {
-            let (now_, mut remaining) = (local_time(), String::new());
-            for line_ in text.lines() {
-                let x: Value = match serde_json::from_str(line_) { Ok(x) => x, Err(_) => continue };
-                let time_ = x["t"].as_i64().unwrap_or(0);
-                if now_.saturating_sub(time_) >= WEEK { continue; }
-                let tag = x["e"].as_str().unwrap_or("").to_string();
-                let env_key = envelope_key(&tag, &x["z"]);
-                let who = short_id(&env_key);
-                if !d.envelope_seen.insert(env_key) { continue; }                    // if the same envelope is in the file twice, one is kept
-                d.envelopes.entry(tag).or_default().push(EnvelopeRecord { envelope: x["z"].clone(), time_, stamp: x.get("d").cloned(), who });
-                remaining.push_str(line_); remaining.push('\n');
-            }
-            let _ = std::fs::write(&path_, remaining);                               // expired ones are dropped from the file too
-        }
-    }
-    if let Some(text) = d.file_("hizmet.jsonl").and_then(|h| std::fs::read_to_string(h).ok()) { d.load_services(&text); }
+    d.load_envelopes();
+    d.load_service_file();
 
     if d.z.config.finality_v2_height.is_some() {
         let (log, say) = VoteLog::open(d.data.as_deref(), &d.identity.address, &d.z.root, o.get("finality-vote-now").map(|k| k != "0").unwrap_or(false));
@@ -2444,7 +2470,10 @@ pub fn run(o: HashMap<String, String>) {
     let (mut last_tick, mut random, startup) = (Instant::now(), Rng::new_(), Instant::now());
     let (mut last_bind, mut last_cleanup, mut last_mail) = (Instant::now(), Instant::now(), Instant::now());
     let cleanup_interval = Duration::from_secs(if number("cleanup-interval", 0) != 0 { number("cleanup-interval", 0) as u64 } else { 300 });
+    let mut last_store = Instant::now();
     loop {
+        // blocks a failing disk did not take: tried again also when no new block comes
+        if !d.unsaved.is_empty() && last_store.elapsed() > Duration::from_secs(5) { last_store = Instant::now(); d.store_blocks(); }
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(Event::Request { method, path_, body, who, plain_net, response }) => { d.request_from = who; d.request_plain = plain_net; let y = d.request(&method, &path_, &body); d.request_from = None; d.request_plain = false; let _ = response.send(y); }
             Ok(Event::Block { block, sender, fetched_from, propagate, response }) => {
@@ -2576,7 +2605,7 @@ mod tests {
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default() }
+            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, appends: Default::default(), unsaved: Default::default() }
     }
     fn post(d: &mut Node, path_: &str, body: Value) -> Value { serde_json::from_slice(&d.request("POST", path_, body.to_string().as_bytes()).body).unwrap() }
 
@@ -2732,7 +2761,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("hizmet.jsonl");
         std::fs::write(&file, format!("{}\n", json!({ "t": "mail", "e": TAG, "zarf": mail(1), "zaman": local_time() + 366 * 86_400_000 }))).unwrap();
-        let load = || { let mut d = test_node(mpsc::channel().0); d.data = Some(dir.clone()); let text = std::fs::read_to_string(&file).unwrap(); d.load_services(&text); d };
+        let load = || { let mut d = test_node(mpsc::channel().0); d.data = Some(dir.clone()); d.load_service_file(); d };
         let before = local_time();
         let first = mail_time(&load());
         assert!((before..=local_time()).contains(&first), "stored as {}", first);
@@ -2767,6 +2796,99 @@ mod tests {
         std::fs::remove_dir(dir.join("zincir.jsonl")).unwrap();
         d.add("zincir.jsonl", &json!({}));
         assert!(status(&mut d).get("diskWarnings").is_none() && std::fs::read_to_string(dir.join("zincir.jsonl")).unwrap() == "{}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- data files on a failing disk, after a crash, and while they are replaced
+    fn data_dir(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("jj-data-files-{}-{}", name, std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    fn names(d: &PathBuf) -> Vec<String> { let mut l: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect(); l.sort(); l }
+    fn mine(d: &Node, who: &str) -> Value { let (mut b, work) = d.z.candidate(who, 200, local_time()); find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); b }
+    /// the chain a node without peers has after a restart
+    fn reloaded(dir: &PathBuf) -> Chain {
+        crate::chain_file::check(&dir.join("zincir.jsonl")).unwrap();
+        let mut z = Chain::new_(Config::from_rules(&json!({}), 1));
+        for l in std::fs::read_to_string(dir.join("zincir.jsonl")).unwrap().lines() { let _ = z.add_block(&serde_json::from_str(l).unwrap(), local_time()); }
+        z
+    }
+    #[test]
+    fn blocks_a_full_disk_did_not_take_are_written_when_it_works_again() {
+        let dir = data_dir("missed");
+        let (file, away) = (dir.join("zincir.jsonl"), dir.join("away"));
+        let mut d = test_node(mpsc::channel().0);
+        d.data = Some(dir.clone());
+        let (me, other) = (d.reward.clone(), Identity::new_().address);
+        for _ in 0..3 { let b = mine(&d, &me); assert_eq!(d.block_arrived(&b, None, false), None); }
+        std::fs::rename(&file, &away).unwrap(); std::fs::create_dir(&file).unwrap();                 // nothing can be written now
+        // a block that is the tip for a moment, and a branch beside it that wins: both arrive while the disk fails
+        let (a, b) = (mine(&d, &me), mine(&d, &other));
+        for x in [&a, &b] { assert_eq!(d.block_arrived(x, None, false), None); }
+        for _ in 0..4 { let b = mine(&d, &me); assert_eq!(d.block_arrived(&b, None, false), None); }
+        std::fs::remove_dir(&file).unwrap(); std::fs::rename(&away, &file).unwrap();
+        let last = mine(&d, &me); assert_eq!(d.block_arrived(&last, None, false), None);
+        assert_eq!(d.height(), 9);
+        let z = reloaded(&dir);
+        assert_eq!((z.height_[&z.tip], &z.tip, z.blocks.len()), (9, &d.z.tip, 10), "the file alone, without a peer, gives the whole chain, side block included");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Replaced, not overwritten: a second name of the old file still shows the old content, so there is no moment with half a file.
+    #[test]
+    fn files_that_matter_are_replaced_in_one_step() {
+        let dir = data_dir("replace");
+        let linked = |name: &str, text: &str| { std::fs::write(dir.join(name), text).unwrap(); std::fs::hard_link(dir.join(name), dir.join(format!("{name}.old"))).unwrap(); };
+        let (mut d, m, b) = node_with_members(4);
+        d.data = Some(dir.clone());
+        let expired = format!("{}\n", json!({ "e": "a", "z": {}, "t": 1 }));
+        linked("zarflar.jsonl", &expired);
+        linked("kilit.json", "earlier");
+        d.load_envelopes();
+        assert_eq!(std::fs::read_to_string(dir.join("zarflar.jsonl")).unwrap(), "", "the expired envelope is gone from the file");
+        let h = b["hash"].as_str().unwrap().to_string();
+        assert_eq!(d.block_arrived(&b, None, false), None);
+        for x in &m { post(&mut d, "/finality", sig_body(x, &h)); }
+        assert!(std::fs::read_to_string(dir.join("kilit.json")).unwrap().contains(&h));
+        let old = ["zarflar.jsonl.old", "kilit.json.old"].map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
+        assert_eq!(old, [expired, "earlier".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// loads both record files of `dir`: (envelopes, mails, node)
+    fn with_records(dir: &PathBuf) -> (usize, usize, Node) {
+        let mut d = test_node(mpsc::channel().0);
+        d.data = Some(dir.clone());
+        d.load_envelopes(); d.load_service_file();
+        (d.envelope_count(), d.mail_count(), d)
+    }
+    fn envelope_line(n: u32) -> String { json!({ "e": TAG, "z": mail(n), "t": local_time() }).to_string() }
+    fn mail_line(n: u32) -> String { json!({ "t": "mail", "e": TAG, "zarf": mail(n), "zaman": local_time() - 1000 }).to_string() }
+    #[test]
+    fn a_torn_last_record_is_cut_off_and_kept_and_the_next_one_is_not_lost() {
+        let dir = data_dir("torn-records");
+        let lines = [("zarflar.jsonl", envelope_line(1), envelope_line(2), envelope_line(3)), ("hizmet.jsonl", mail_line(1), mail_line(2), mail_line(3))];
+        for (f, one, two, _) in &lines { std::fs::write(dir.join(f), format!("{one}\n{}", &two[..30])).unwrap(); }
+        let (e, m, d) = with_records(&dir);
+        assert_eq!((e, m), (1, 1));
+        for (f, _, two, three) in &lines {
+            let kept = names(&dir).into_iter().find(|n| n.starts_with(&format!("{f}.torn-"))).unwrap_or_else(|| panic!("{f}: the cut-off bytes are kept: {:?}", names(&dir)));
+            assert_eq!(std::fs::read_to_string(dir.join(kept)).unwrap(), two[..30]);
+            d.add(f, &serde_json::from_str(three).unwrap());
+        }
+        let (e, m, _) = with_records(&dir);
+        assert_eq!((e, m), (2, 2), "the record written after the crash is there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_damaged_record_costs_only_itself() {
+        let dir = data_dir("damaged-records");
+        for (f, l) in [("zarflar.jsonl", [envelope_line(1), envelope_line(2), envelope_line(3), envelope_line(4)]), ("hizmet.jsonl", [mail_line(1), mail_line(2), mail_line(3), mail_line(4)])] {
+            let mut bytes = Vec::new();
+            for (i, x) in l.iter().enumerate() { match i { 1 => bytes.extend_from_slice(&x.as_bytes()[9..]), 2 => { bytes.extend_from_slice(&x.as_bytes()[..5]); bytes.push(0xff); bytes.extend_from_slice(&x.as_bytes()[6..]); } _ => bytes.extend_from_slice(x.as_bytes()) } bytes.push(b'\n'); }
+            std::fs::write(dir.join(f), &bytes).unwrap();
+        }
+        let (e, m, _) = with_records(&dir);
+        assert_eq!((e, m), (2, 2), "the two whole records of each file");
+        assert!(names(&dir).contains(&"zarflar.jsonl.damaged".to_string()) && names(&dir).contains(&"hizmet.jsonl.damaged".to_string()), "the damaged files are kept: {:?}", names(&dir));
+        let before = names(&dir);
+        let (e, m, _) = with_records(&dir);
+        assert_eq!((e, m, names(&dir)), (2, 2, before), "nothing left to say at the next start");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
