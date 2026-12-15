@@ -7,6 +7,7 @@
 #     --work     where to build (default: a new temporary directory, removed at the end)
 #     --working-tree   builds the files as they are here instead (a test of the method; says "no git metadata", cannot be used with --out)
 # Exit code 0: identical. 1: different, or a build failed. 2: usage, or not the pinned compiler.
+# Windows: started from a Visual Studio command prompt (vcvars64.bat), it takes the tools of that prompt; otherwise cc and rustc choose the newest ones.
 # JJ_ANY_COMPILER=1 compares with another compiler than the pinned one (a test of the method; not with --out).
 set -euo pipefail
 commit=HEAD out="" work="" jobs="" tree=0
@@ -86,12 +87,15 @@ if [ -n "$out" ]; then
   cp "$one" "$out/$name$exe"
   {   # what the compiler pin does not cover
     echo "commit: $commit"; echo "sha256: $h1"; echo "$compiler"
-    if [ "$system" = linux ]; then (. /etc/os-release; echo "system: $PRETTY_NAME"); gcc --version | head -1; ld --version | head -1; ldd --version | head -1; echo "openssl: $(pkg-config --modversion openssl)"
+    if [ "$system" = linux ]; then (. /etc/os-release; echo "system: $PRETTY_NAME"); for t in gcc ld ldd; do "$t" --version | sed -n 1p; done; echo "openssl: $(pkg-config --modversion openssl)"
     else
-      # cc and rustc choose the newest Visual Studio tools by themselves; these are the ones that were there
-      vs="$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Microsoft Visual Studio/Installer/vswhere.exe"
-      "$vs" -latest -products '*' -property installationPath | tr -d '\r' | while read -r p; do ls "$(cygpath -u "$p")/VC/Tools/MSVC" | sed 's/^/msvc tools installed: /'; done
-      ls "$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Windows Kits/10/Lib" | sed 's/^/windows sdk installed: /'
+      if [ -n "${VCToolsVersion:-}" ]; then echo "msvc tools used: $VCToolsVersion"; echo "windows sdk used: ${WindowsSDKVersion:-?}" | tr -d '\\'
+      else
+        # cc and rustc choose the newest Visual Studio tools by themselves; these are the ones that were there
+        vs="$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Microsoft Visual Studio/Installer/vswhere.exe"
+        "$vs" -latest -products '*' -property installationPath | tr -d '\r' | while read -r p; do ls "$(cygpath -u "$p")/VC/Tools/MSVC" | sed 's/^/msvc tools installed: /'; done
+        ls "$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Windows Kits/10/Lib" | sed 's/^/windows sdk installed: /'
+      fi
     fi
   } > "$out/BUILD-INFO-$system-x86_64.txt"
   cat "$out/BUILD-INFO-$system-x86_64.txt"
