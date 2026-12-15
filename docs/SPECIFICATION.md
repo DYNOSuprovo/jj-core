@@ -522,7 +522,7 @@ parameter at height h is that of the entry with the largest height <= h that nam
 | `transferHeight` | height | never | `devir` |
 | `nameCommitHeight` | height | never | commitments, deposits and grace of names |
 | `scoreHeight` | height | never | scores start at 0.5 instead of 0.7 |
-| `probers` | list of addresses | empty | 7 |
+| `probers` | list of addresses with the prefix of 2.6; another text is refused, here and in `proberSchedule` | empty | 7 |
 | `proberSchedule` | list | empty | 7 |
 | `proberSetHeight` | height | never | one score per prober, median |
 | `proberRecordHeight` | height | never | `denemeler` instead of `deneme` |
