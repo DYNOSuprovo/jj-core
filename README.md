@@ -68,7 +68,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 
 - `--network` names a new chain. A node refuses to start, or to talk to peers, if the network name does not match.
 - `--block-time` (in seconds) is only needed when the data directory is new. The node writes the chain's rules to
-  `rules.json` there.
+  `rules.json` there, the start difficulty (`--difficulty`, 16) included. A `--difficulty` that contradicts the rules stops the start.
 - The node mines by default; `--mine 0` turns mining off. `--reward <address>` sets where block rewards go.
 - More nodes join with `--peers http://127.0.0.1:7801`, the same `--network`, and the network's rules: either a copy of
   `rules.json` in the new data directory, or `--rules-hash <hash>`, which takes exactly that file from a peer. The first node

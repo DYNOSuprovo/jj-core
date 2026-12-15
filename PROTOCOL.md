@@ -557,7 +557,7 @@ A node starts with, in this order:
 3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
 
 Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
-(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A data directory that has a chain but no
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A `rules.json` with a malformed value does not start (`RULES INVALID`, with the key and what it needs). A data directory that has a chain but no
 `rules.json` does not start either, whatever a peer serves, unless `--rules-hash` is given.
 
 **Canonical form and hash.** The canonical form is the rules object as compact JSON (specification, 2.2): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is
@@ -759,6 +759,9 @@ Transport only; no consensus effect (`src/p2p.rs`).
 - **`/status` `p2p`.** `{ mode, encrypted, plain, refused }`: counts of encrypted requests, plain fallbacks and refusals.
 
 ## Block size
+
+**Blocks above 256 KB are not pushed** (node). A node reads at most 262,144 bytes of a `POST /block`, whatever `blockMaxBytes` says. It refuses a larger one (`too-large`) and fetches the block when it sees the peer's new tip, so such a block spreads more
+slowly. The log says so at most once in 10 minutes: `BLOCK TOO LARGE TO BE PUSHED`, with the size and the number of further ones. An operator who raises `blockMaxBytes` or `blockMaxTxs`, or sees this line often, should know that the limit does not follow them.
 
 Consensus: [specification](docs/SPECIFICATION.md), 2.2 (compact form), 3.4 (what is measured) and 3.5 (strict form).
 

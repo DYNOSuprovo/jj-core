@@ -185,8 +185,8 @@ fn tx_checks() -> Value {
 // ---------------------------------------------------------------- texts, numbers, signatures
 fn json_text() -> Value {
     let cases: Vec<Value> = ["{ \"b\" : 1, \"a\" : [ true, null ] }", "{\"a\":1,\"b\":2,\"a\":3}", "\"\\u00e9 \\/ \\u2028 \\ud83d\\ude00\"", "\"\\u0000\\u001f\\b\\t\\n\\f\\r\\\"\\\\\"", "\"\\u007f\"",
-        "9007199254740991", "18446744073709551615", "-1", "0", "5.0", "1e3", "[1,]", "01", "+1", "1.", "NaN", "\"\\ud800\"", "[1] 2"].iter().map(|s| json!({ "in": s, "out": serde_json::from_str::<Value>(s).ok().map(|v| v.to_string()) })).collect();
-    json!({ "about": "A JSON text as it arrives, and the compact form that is signed, hashed and measured. `out` null: the text is refused.", "cases": cases })
+        "9007199254740991", "9007199254740992", "18446744073709551615", "18446744073709551616", "-1", "0", "-0", "5.0", "5e0", "1e3", "9007199252738332e0", "9007199254740993.0", "1e15", "1e16", "1.5e300", "0.1", "0.00001", "0.000001", "1e-7", "1e23", "5e-324", "1e400", "[1,]", "01", "+1", "1.", "NaN", "\"\\ud800\"", "[1] 2"].iter().map(|s| { let v = serde_json::from_str::<Value>(s).ok(); json!({ "in": s, "out": v.as_ref().map(|v| v.to_string()), "plain": v.as_ref().map(chain::plain_numbers) }) }).collect();
+    json!({ "about": "A JSON text as it arrives, and the compact form that is signed, hashed and measured. `out` null: the text is refused. `plain`: all its numbers are plain integers.", "cases": cases })
 }
 fn signatures() -> Value {
     // the order L of the group, little-endian
@@ -640,6 +640,22 @@ fn chain_finality() -> Value {
     assert_eq!(f.sets.bonded_from, Some(14));
     n.file("Finality v2 with bonds: H = 6, start checkpoint 4, epochs of 4 blocks, bondHeight 10. Links, sets, activity, inactivity, evidence, unbonding, a stall, RECOVERY and the choice between branches.")
 }
+fn chain_numbers() -> Value {
+    let a = key("miner");
+    let spelled = |seq: i64, text: &str| { let t = pay(&a, &addr("bob"), 5, MIN_FEE, seq); changed(&a, &t, "miktar", Some(serde_json::from_str(text).unwrap())) };
+    let mut n = Net::new(json!({ "timedHeight": 1, "initialWork": 2, "feeHeight": 1, "strictBlockHeight": 4, "difficulty": 1 }), 1);
+    n.block("miner", vec![], None);
+    let b = n.make(&n.tip(), "miner", vec![spelled(0, "5e0")], None, |b| { b["yukseklik"] = json!(2.0); b["zaman"] = json!(1_700_000_060_000.0); });
+    assert_eq!(n.give(&b, None, "below strictBlockHeight the value counts: the height is 2.0, the amount arrived as 5e0"), "ok");
+    n.time += 60_000;
+    n.block("miner", vec![spelled(1, "5")], None);
+    n.refused("format", "strictBlockHeight: a height with a point", vec![], None, |b| b["yukseklik"] = json!(4.0));
+    n.refused("format", "a time with a point", vec![], None, |b| b["zaman"] = json!(b["zaman"].as_i64().unwrap() as f64));
+    n.refused("format", "an amount with a point in a transaction", vec![spelled(2, "5.0")], None, |_| {});
+    n.refused("format", "a sequence number -0", vec![changed(&key("bob"), &pay(&key("bob"), &a.address, 1, MIN_FEE, 0), "sira", Some(serde_json::from_str("-0").unwrap()))], None, |_| {});
+    n.block("miner", vec![spelled(2, "5")], None);
+    n.file("Numbers in other spellings below strictBlockHeight, and refused from it on.")
+}
 fn chain_randomx(version: i64) -> Value {
     let mut n = Net::new(json!({ "timedHeight": 1, "blockTime": 60_000, "window": 20, "initialWork": 4096, "randomxHeight": 3, "randomxVersion": version, "randomxEpoch": 4, "randomxLag": 1, "randomxInitialWork": 4, "strictBlockHeight": 1 }), 12);
     for h in 1..=9 { n.noted("miner", vec![], None, match h { 3 => "the first block with RandomX: work starts again from randomxInitialWork", 6 => "the first block whose key is the hash of block 4", 7 => "four blocks with RandomX are there: the work is computed from here on", _ => "" }); }
@@ -659,7 +675,7 @@ fn parameters() -> Value { json!({ "about": "Each row of `params`: name, default
 fn all() -> Vec<(&'static str, Value)> {
     vec![("keys", keys()), ("json", json_text()), ("signatures", signatures()), ("transactions", transactions()), ("tx-checks", tx_checks()), ("names", names()), ("block-hash", block_hashes()), ("randomx", randomx()), ("difficulty", difficulty()),
         ("scores", score_updates()), ("payouts", payouts()), ("prober-records", prober_records()), ("finality", finality()), ("bonds", bonds()), ("parameters", parameters()),
-        ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
+        ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-numbers", chain_numbers()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
 }
 fn dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/spec") }
 /// one line per entry of a list, so that a diff shows what changed
@@ -696,7 +712,7 @@ fn the_files_are_what_the_code_does() {
 /// The chains from their files alone, as another implementation reads them
 #[test]
 fn the_chain_files_replay() {
-    for name in ["chain-basic", "chain-names", "chain-probers", "chain-finality", "chain-randomx-v1", "chain-randomx-v2"] {
+    for name in ["chain-basic", "chain-names", "chain-probers", "chain-finality", "chain-numbers", "chain-randomx-v1", "chain-randomx-v2"] {
         let f: Value = serde_json::from_str(&read(name)).unwrap();
         let mut z = Chain::new_(config(&f["rules"], f["difficulty"].as_i64().unwrap()));
         assert_eq!(z.root, f["root"]);

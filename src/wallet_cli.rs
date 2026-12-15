@@ -286,7 +286,7 @@ fn name_terms(k: &Value, node_: &str) -> Outcome<Vec<(String, usize, Option<i64>
     for (i, address) in k["adresler"].as_array().cloned().unwrap_or_default().iter().enumerate() {
         for name in get_json(&format!("{}/names/{}", node_, address.as_str().unwrap_or(""))).and_then(|l| l.as_array().cloned()).unwrap_or_default() {
             let name = name.as_str().unwrap_or("").to_string();
-            let day = get_json(&format!("{}/name/{}", node_, name)).and_then(|x| x["bitis"].as_i64()).map(|b| ((b - tip["yukseklik"].as_i64().unwrap_or(0)) / day_blocks.max(1)).max(0));
+            let day = get_json(&format!("{}/name/{}", node_, name)).and_then(|x| x["bitis"].as_i64()).map(|b| ((b - crate::chain::height_of(&tip).unwrap_or(0)) / day_blocks.max(1)).max(0));
             o.push((name, i, day));
         }
     }
@@ -329,7 +329,7 @@ fn write_commits(p: &Path, v: &Value) -> Outcome<()> {
     crate::chain_file::replace(p, v.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {}", p.display(), e))
 }
 fn tip_height(node_: &str) -> Outcome<i64> {
-    get_json(&format!("{}/tip", node_)).and_then(|t| t["yukseklik"].as_i64()).ok_or_else(|| format!("cannot reach node: {}", node_))
+    get_json(&format!("{}/tip", node_)).and_then(|t| crate::chain::height_of(&t)).ok_or_else(|| format!("cannot reach node: {}", node_))
 }
 fn in_pending(node_: &str, sig: &str) -> bool {
     get_json(&format!("{}/pending", node_)).and_then(|l| l.as_array().map(|l| l.iter().any(|t| t["imza"] == sig))).unwrap_or(false)
@@ -339,7 +339,7 @@ fn mined_height(node_: &str, sig: &str, depth: usize) -> Option<i64> {
     let mut h = get_json(&format!("{}/tip", node_))?["tepe"].as_str()?.to_string();
     for _ in 0..depth {
         let b = get_json(&format!("{}/block/{}", node_, h))?;
-        if b["txler"].as_array().map(|l| l.iter().any(|t| t["imza"] == sig)).unwrap_or(false) { return b["yukseklik"].as_i64(); }
+        if b["txler"].as_array().map(|l| l.iter().any(|t| t["imza"] == sig)).unwrap_or(false) { return crate::chain::height_of(&b); }
         h = b["onceki"].as_str()?.to_string();
     }
     None
@@ -479,7 +479,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 println!("account {}  {}  {} JJ{}", i, short(name), jj(t), extra);
             }
             let warnings_ = name_terms(&k, &node_).unwrap_or_default();
-            let finalized_height = final_r.as_ref().and_then(|x| x["yukseklik"].as_i64()).unwrap_or(0);
+            let finalized_height = final_r.as_ref().and_then(crate::chain::height_of).unwrap_or(0);
             println!("chain height {}{}", d["yukseklik"], if final_known { format!(" · finalized block {}", finalized_height) } else if finalized_height > 0 { format!(" · finality is behind (finalized block {}): balances are not final yet", finalized_height) } else { " · no block finality on this network: no balance is final".into() });
             for (name, account_no, day) in warnings_ { if let Some(g) = day.filter(|g| *g < 30) { println!("WARNING: the name {}.jj expires in {} days (account {}); register it again to extend it.", name, g, account_no); } }
         }
@@ -782,7 +782,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let data_dir = pick.get("data").cloned().unwrap_or_else(|| keystore_path.parent().map(|p| p.join("zincir")).unwrap_or_default().to_string_lossy().to_string());
             println!("Mining starts. Reward address (account {}): {}\nChain data: {}\nPress Ctrl+C to stop.\n", no, write_address(&reward).unwrap_or_default(), data_dir);
             let mut o: HashMap<String, String> = pick.iter().filter(|(name, _)| !["keystore", "account", "node"].contains(&name.as_str())).map(|(a, d)| (a.clone(), d.clone())).collect();
-            for (name, value) in [("port", "7801"), ("name", "miner"), ("difficulty", "16")] { o.entry(name.into()).or_insert_with(|| value.into()); }
+            for (name, value) in [("port", "7801"), ("name", "miner")] { o.entry(name.into()).or_insert_with(|| value.into()); }
             // without peers it makes its own chain; with peers it joins theirs, and --block-time would make another one (rules.rs)
             if !o.contains_key("peers") && !o.contains_key("rules-hash") { for (name, value) in [("block-time", "60"), ("fee-height", "1")] { o.entry(name.into()).or_insert_with(|| value.into()); } }
             o.entry("mine".into()).or_insert_with(|| "1".into());          // also in a directory whose join.json says that the node does not mine
