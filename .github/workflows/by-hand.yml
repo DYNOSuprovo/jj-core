@@ -18,8 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-a, os: ubuntu-24.04, container: "" }
-          # another host system and kernel; the tools are Ubuntu 24.04's, as on the first one. Another Ubuntu's gcc would give other bytes and say nothing
+          # two host systems with the tools of one Ubuntu: both install them fresh, so both have the same versions
+          - { name: linux-a, os: ubuntu-24.04, container: "ubuntu:24.04" }
           - { name: linux-b, os: ubuntu-22.04, container: "ubuntu:24.04" }
           - { name: windows-a, os: windows-2022, container: "" }
           - { name: windows-b, os: windows-2025, container: "" }
@@ -47,9 +47,21 @@ jobs:
           rustc --version
 
       - name: Build
+        if: runner.os == 'Linux'
+        run: bash scripts/repro-build.sh --commit HEAD --work "$RUNNER_TEMP/repro" --out "$RUNNER_TEMP/dist"
+
+      # the two images have different Visual Studio versions; these tools and this SDK are on both. The bash of usr\bin leaves PATH alone: the linker must
+      # be found before the program "link" of Git
+      - name: Build
+        if: runner.os == 'Windows'
+        shell: cmd
         run: |
-          bash scripts/repro-build.sh --commit HEAD --work "$RUNNER_TEMP/repro" --out "$RUNNER_TEMP/dist"
-          mkdir info && cp "$RUNNER_TEMP"/dist/BUILD-INFO-* "info/${{ matrix.name }}.txt"
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          "C:\Program Files\Git\usr\bin\bash.exe" scripts/repro-build.sh --commit HEAD --work "%RUNNER_TEMP%\repro" --out "%RUNNER_TEMP%\dist"
+
+      - name: What was built, with what
+        run: mkdir info && cp "$RUNNER_TEMP"/dist/BUILD-INFO-* "info/${{ matrix.name }}.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
