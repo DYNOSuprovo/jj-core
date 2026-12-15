@@ -807,3 +807,78 @@ fn vote_log_replay_refuses_a_conflicting_vote_after_a_restart() {
     assert_eq!(parse_vote_log(&text, &a), Err(VoteLogError::OtherNetwork(1)), "the unnamed network's log on a named one");
     assert_eq!(parse_vote_log(&vote_log_line(&la), &a), Ok(vec![la]));
 }
+
+// ---------------------------------------------------------------- exact forms and boundaries
+
+#[test]
+fn evidence_record_has_exactly_its_fields() {
+    let a = acct(20);
+    let e = Evidence { first: vote(&a, &link(1, "s", 5, "p")), second: vote(&a, &link(1, "s", 5, "q")) };
+    let good = evidence_record(&e);
+    assert_eq!(parse_records(&json!([good.clone()])), Ok((vec![], vec![e])));
+    let mut extra = good.clone();
+    extra["fazla"] = json!("x");
+    assert_eq!(parse_records(&json!([extra])), Err("oylar-format"), "one field more");
+    for k in ["adres", "oy1", "imza1", "oy2", "imza2"] {
+        let mut less = good.clone();
+        less.as_object_mut().unwrap().remove(k);
+        assert_eq!(parse_records(&json!([less])), Err("oylar-format"), "without {}", k);
+        let mut typed = good.clone();
+        typed[k] = json!(1);
+        assert_eq!(parse_records(&json!([typed])), Err("oylar-format"), "{} is not a text", k);
+    }
+}
+
+#[test]
+fn the_activity_limit_follows_the_epoch_of_the_carrier() {
+    // E = 8: the carriers 6 and 7 are in epoch 0, 8 and 9 in epoch 1
+    let m = six();
+    let r: Vec<&Account> = m.iter().collect();
+    let members = set(&r[..3]);
+    let sets = move |_: &Checkpoint| members.clone();
+    let tree = line(10);
+    let rl = Rules { epoch_blocks: 8, ..rules() };
+    let outsider = r[3].address.clone();
+    let cand = move |a: &str| a == outsider;
+    let mut st = run(&tree, 4, &BTreeMap::new(), &sets, &rl).pop().unwrap();
+    st = st.extend_with(&tree, &b(5), &[vote(r[3], &link(0, "b0", 1, "b1"))], &[], &sets, &rl, &cand).unwrap();
+    let second = vote(r[3], &link(0, "b0", 2, "b2"));
+    for (carrier, want) in [(6, Err("oy-activity-repeat")), (7, Err("oy-activity-repeat")), (8, Ok(true))] {
+        assert_eq!(st.check_vote_next(&tree, &b(carrier - 1), &second, &sets, &rl, &cand), want, "carrier {}", carrier);
+        let votes = if carrier == 8 { vec![second.clone()] } else { vec![] };
+        st = st.extend_with(&tree, &b(carrier), &votes, &[], &sets, &rl, &cand).unwrap();
+    }
+    let third = vote(r[3], &link(0, "b0", 3, "b3"));
+    assert_eq!(st.check_vote_next(&tree, &b(8), &third, &sets, &rl, &cand), Err("oy-activity-repeat"), "carrier 9: epoch 1 has its record");
+}
+
+#[test]
+fn version_3_reports_whether_the_inactivity_rule_removed_someone() {
+    // L = 4, the last final is b0: the old inactivity rule starts at block 4. Four of six is enough only without the two silent ones.
+    let m = six();
+    let r: Vec<&Account> = m.iter().collect();
+    let all = set(&r);
+    let sets = move |_: &Checkpoint| all.clone();
+    let tree = line(5);
+    let v3 = Rules { inactivity_blocks: 4, checks: Checks::V3, ..rules() };
+    let v4 = Rules { inactivity_blocks: 4, ..rules() };
+    for (what, rl, at, voters, justified, used) in [
+        ("v3, below L, 4 of 6", v3, 3, 4, false, false),
+        ("v3, below L, 5 of 6", v3, 3, 5, true, false),
+        ("v3, at L, 4 of 6", v3, 4, 4, true, true),
+        ("v3, at L, 6 of 6", v3, 4, 6, true, false),
+        ("v4, at L, 4 of 6", v4, 4, 4, false, false),
+        ("v4, at L, 5 of 6", v4, 4, 5, true, false),
+    ] {
+        let t = at - 1;
+        let recs = BTreeMap::from([(at, votes(&r[..voters], &link(0, "b0", t, &format!("b{}", t))))]);
+        let s = run(&tree, at, &recs, &sets, &rl).pop().unwrap();
+        assert_eq!((s.is_justified(&b(t)), s.inactivity_used), (justified, used), "{}", what);
+    }
+}
+
+#[test]
+fn debug_output_of_a_branch_names_its_history_without_listing_it() {
+    let s = BranchState::start("0", b(0));
+    assert!(format!("{:?}", s).contains("history: Some(History)"));
+}

@@ -6,11 +6,14 @@ consensus rules, the node, the wallet and the end-to-end tests.
 
 ## Status
 
-- **Experimental.** There is no main network and no public test network. Nothing here has value.
-- The code runs on Windows and Linux. It has been tested on private networks only.
-- The data formats are frozen. Some field names are Turkish, because the project started in Turkish and existing data
+- **Experimental.** There is no public network. A private chain run by the author exists and its history is intended to
+  continue as the main network, which is why the data formats are frozen. It has only ever run on private machines.
+- The code runs on Windows and Linux.
+- Some field names are Turkish, because the project started in Turkish and existing data
   is signed over those names. Each one is listed with its meaning in [`src/wire.rs`](src/wire.rs) and
   [`PROTOCOL.md`](PROTOCOL.md). Everything else is in English.
+- [`THREAT_MODEL.md`](THREAT_MODEL.md): what JJ protects, against whom, what it does not protect, and the accepted risks.
+- [`SECURITY.md`](SECURITY.md): how to report a vulnerability privately.
 
 ## What is in here
 
