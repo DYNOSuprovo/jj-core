@@ -446,8 +446,21 @@ Block size): no spaces, keys in the order the file carries them, non-ASCII chara
 what `serde_json::Value::to_string` produces. The hash is the SHA-256 of these bytes, in lower-case hex. White space in the file
 does not change it; key order does. The node prints it at start (`rules hash: ...`) and shows it in `/status` as `rulesHash`.
 
-**Peers.** A peer's `/rules` is only compared with the node's own. A peer whose rules differ is dropped from the peer list and
-logged (`PEER REMOVED (other rules)` or `(other network)`).
+**Peers.** A peer's `/rules` is only compared with the node's own, as both apply at the node's current tip:
+
+- **In force:** every key without a height, every key ending in `Height` whose value is at or below the tip, and every entry of
+  `params` and `proberSchedule` (any key ending in `Schedule`) whose `height` is at or below the tip. A difference here drops the
+  peer and is logged (`PEER REMOVED (other rules)` or `(other network)`).
+- **Announced:** heights and entries above the tip. A difference only here keeps the peer. It is logged once per peer and shown in
+  `/status` `peerWarnings`: `peer announces rules from height H that this node does not have`, or the reverse, `this node has
+  rules from height H that the peer does not announce`.
+
+The comparison is repeated as the tip advances. Once the tip reaches H, the same difference is in force and drops the peer.
+
+**Planned changes.** This lets operators install a change one by one while the network stays connected. **At H the two sides
+diverge by design: every operator must upgrade before H.** A node that has not is on its own chain from H on, and the upgraded
+nodes drop it. A change that also adds or alters a key without a height (for example `minFee`, `futureLimit` or
+`randomxVersion`) is in force at once and drops peers at once, whatever height goes with it.
 
 **The legacy network is the weaker mode.** The live network from before named networks has neither `network` nor
 `p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
@@ -518,8 +531,9 @@ Transport only; no consensus effect (`src/p2p.rs`, design note `core-notlar/NOIS
     delete its entries from their `peer-ids.json`, or until 30 days pass.
 - **Plain on purpose.**
   - The wallet gateway port and every browser or wallet request, which are clients, not peers.
-  - The network check, when the encrypted `GET /rules` fails: a client-style plain read, because a node of another network
-    cannot complete our handshake. The answer is only compared, never adopted.
+  - The network check, when the encrypted `GET /rules` fails and the peer is not pinned: a client-style plain read, because a
+    node of another network cannot complete our handshake. The answer is only compared, never adopted. For a pinned peer only
+    the encrypted answer counts, so blocking Noise and faking a plain answer cannot get it dropped.
   - The `GET /rules` of a node joining with `--rules-hash`: the handshake needs the network root, which follows from the rules.
     The answer is taken only if it has that hash. (Legacy network: see "Where a node's rules come from".)
 

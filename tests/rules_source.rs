@@ -1,7 +1,7 @@
 // Where a node's rules come from (src/rules.rs): a local file, --rules-hash, the options of a new chain; never unchecked from a
-// peer, except legacy-shaped rules. The node uses exactly these calls at start (load) and in its network check (peer_mismatch).
+// peer, except legacy-shaped rules. The node uses exactly these calls at start (load) and in its network check and discovery (compare, may_admit).
 // Run: cargo test --release --test rules_source
-use jj_core::rules::{canonical, hash, is_legacy, load, peer_mismatch, Given, Start};
+use jj_core::rules::{canonical, compare, hash, is_legacy, load, may_admit, Given, Notes, Start, Verdict};
 use serde_json::{json, Value};
 
 fn named() -> Value { json!({ "timedHeight": 1, "blockTime": 1000, "p2pEncryption": "require", "network": "test-1" }) }
@@ -85,22 +85,105 @@ fn the_legacy_network_is_joined_as_before() {
     assert_eq!(run(Given { rounds: 6, ..Given::default() }, None), (Ok(Start::Bare), 0));
 }
 
+const TIP: i64 = 100;
+fn drops(ours: &Value, theirs: &Value, tip: i64) -> bool {
+    let d = matches!(compare(ours, theirs, tip), Verdict::Drop(_));
+    assert_eq!(d, matches!(compare(theirs, ours, tip), Verdict::Drop(_)), "both sides judge alike");
+    assert_eq!(d, !may_admit(ours, theirs, tip), "discovery and the running check judge alike");
+    d
+}
+fn with(key: &str, v: Value) -> Value { let mut k = named(); k[key] = v; k }
+
 #[test]
 fn a_peer_serving_altered_rules_is_dropped() {
     let ours = named();
-    assert_eq!(peer_mismatch(&ours, &named()), None);
-    for (key, value) in [("blockTime", json!(2000)), ("p2pEncryption", json!("off")), ("extra", json!(1))] {
-        let mut k = named(); k[key] = value;
-        let why = peer_mismatch(&ours, &k).unwrap();
+    assert_eq!(compare(&ours, &named(), TIP), Verdict::Same);
+    // keys without a height are in force always, malformed ones too
+    for (key, value) in [("blockTime", json!(2000)), ("p2pEncryption", json!("off")), ("extra", json!(1)), ("probers", json!(["x"])), ("feeHeight", json!("200")), ("params", json!([{ "values": {} }])), ("params", json!(7))] {
+        let k = with(key, value);
+        assert!(drops(&ours, &k, TIP), "{k}");
+        let Verdict::Drop(why) = compare(&ours, &k, TIP) else { unreachable!() };
         assert!(why.starts_with("other rules") && why.contains(&hash(&k)), "{why}");
-        assert!(peer_mismatch(&k, &ours).is_some());
     }
     let mut missing = named(); missing.as_object_mut().unwrap().shift_remove("p2pEncryption");
-    assert!(peer_mismatch(&ours, &missing).is_some());
-    let mut other = named(); other["network"] = json!("test-2");
-    assert!(peer_mismatch(&ours, &other).unwrap().starts_with("other network"));
-    // legacy with legacy: as before, only the network name counts; legacy with a new unnamed network: dropped
-    assert_eq!(peer_mismatch(&legacy(), &json!({})), None);
+    assert!(drops(&ours, &missing, TIP) && drops(&ours, &json!([]), TIP));
+    assert!(matches!(compare(&ours, &with("network", json!("test-2")), TIP), Verdict::Drop(w) if w.starts_with("other network")));
+    // legacy with legacy: as before, only the network name counts for a peer, and discovery wants equal rules; legacy with a new
+    // unnamed network: dropped
+    assert_eq!(compare(&legacy(), &json!({}), TIP), Verdict::Same);
+    assert!(!may_admit(&legacy(), &json!({}), TIP) && may_admit(&legacy(), &legacy(), TIP));
     let mut new_unnamed = legacy(); new_unnamed["p2pEncryption"] = json!("require");
-    assert!(peer_mismatch(&legacy(), &new_unnamed).is_some() && peer_mismatch(&new_unnamed, &legacy()).is_some());
+    assert!(drops(&legacy(), &new_unnamed, TIP));
+}
+
+/// (rules with a change from height 200, the same rules without it)
+fn future_changes() -> Vec<(Value, Value)> {
+    let entry = |h: i64, n: i64| json!({ "height": h, "values": { "blockMaxTxs": n } });
+    let probers = |h: i64, p: &str| json!({ "height": h, "probers": [p] });
+    vec![
+        (with("feeHeight", json!(200)), named()),
+        (with("aRuleOfALaterReleaseHeight", json!(200)), named()),
+        (with("params", json!([entry(10, 500), entry(200, 900)])), with("params", json!([entry(10, 500)]))),
+        (with("params", json!([entry(200, 900)])), named()),
+        (with("proberSchedule", json!([probers(200, "b"), probers(5, "a")])), with("proberSchedule", json!([probers(5, "a")]))),
+    ]
+}
+
+#[test]
+fn a_future_only_difference_keeps_the_peer_and_shows_a_warning() {
+    for (new, old) in future_changes() {
+        for tip in [0, TIP, 199] {
+            if tip == 0 && old != named() { continue; }          // at height 0 the older entries are still ahead too; equal on both sides
+            assert!(!drops(&old, &new, tip), "{new} at {tip}");
+            assert_eq!(compare(&old, &new, tip), Verdict::Future { theirs: Some(200), ours: None }, "{new} at {tip}");
+            assert_eq!(compare(&new, &old, tip), Verdict::Future { theirs: None, ours: Some(200) }, "the reverse, {new} at {tip}");
+        }
+    }
+    // the same key planned for two different heights: both sides have something the other lacks
+    assert_eq!(compare(&with("feeHeight", json!(300)), &with("feeHeight", json!(200)), TIP), Verdict::Future { theirs: Some(200), ours: Some(300) });
+    // the lowest future height counts; unset (0, null) and empty schedules are no difference
+    let mut two = with("feeHeight", json!(400)); two["timeHeight"] = json!(250);
+    assert_eq!(compare(&named(), &two, TIP), Verdict::Future { theirs: Some(250), ours: None });
+    for k in [with("feeHeight", json!(0)), with("feeHeight", Value::Null), with("params", json!([]))] { assert_eq!(compare(&named(), &k, TIP), Verdict::Same, "{k}"); }
+    // the lines in the log and /status: logged once per peer, shown as long as it lasts
+    let mut n = Notes::default();
+    let v = compare(&named(), &with("feeHeight", json!(200)), TIP);
+    let line = "http://a:1: peer announces rules from height 200 that this node does not have".to_string();
+    assert_eq!(n.set("http://a:1", &v), [line.clone()]);
+    assert!(n.set("http://a:1", &v).is_empty(), "not logged again");
+    assert_eq!(n.lines(), [line.clone()]);
+    let back = compare(&with("feeHeight", json!(200)), &named(), TIP);
+    assert_eq!(n.set("http://b:1", &back), ["http://b:1: this node has rules from height 200 that the peer does not announce"]);
+    assert_eq!(n.lines().len(), 2);
+    n.keep(&["http://b:1".to_string()]);          // a left the peer list
+    assert_eq!(n.lines().len(), 1);
+    n.set("http://b:1", &Verdict::Same);          // b has the same rules now
+    assert!(n.lines().is_empty());
+}
+
+#[test]
+fn the_same_difference_drops_the_peer_once_the_tip_reaches_it() {
+    for (new, old) in future_changes() {
+        assert!(!drops(&old, &new, 199), "{new}");
+        for tip in [200, 201, 10_000] { assert!(drops(&old, &new, tip), "{new} at {tip}"); }
+    }
+    // two different planned heights part at the lower one
+    let (a, b) = (with("feeHeight", json!(300)), with("feeHeight", json!(200)));
+    assert!(!drops(&a, &b, 199) && drops(&a, &b, 200));
+    // the warning goes with the peer
+    let mut n = Notes::default();
+    n.set("p", &compare(&a, &b, 199));
+    assert!(n.set("p", &compare(&a, &b, 200)).is_empty() && n.lines().is_empty());
+}
+
+#[test]
+fn a_past_height_difference_drops_at_once() {
+    assert!(drops(&named(), &with("feeHeight", json!(50)), TIP));
+    assert!(drops(&with("feeHeight", json!(40)), &with("feeHeight", json!(50)), TIP), "both in force now, but since different heights");
+    assert!(drops(&named(), &with("feeHeight", json!(TIP)), TIP), "at the tip counts as in force");
+    assert!(drops(&named(), &with("params", json!([{ "height": 50, "values": { "blockMaxTxs": 500 } }])), TIP));
+    assert!(drops(&named(), &with("proberSchedule", json!([{ "height": 50, "probers": ["a"] }])), TIP));
+    // a past difference is not hidden by a future one
+    let mut k = with("feeHeight", json!(50)); k["timeHeight"] = json!(200);
+    assert!(drops(&named(), &k, TIP));
 }

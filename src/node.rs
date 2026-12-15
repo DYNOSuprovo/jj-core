@@ -259,7 +259,7 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
 }
 // node-to-node requests: node/peer_http.rs is the only way out (the plain socket code is private to it)
 mod peer_http;
-use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain};
+use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain, rules_to_compare};
 
 // ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
 struct Reply { code_: u16, kind: String, body: Vec<u8>, extra: Vec<(&'static str, String)> }
@@ -466,6 +466,8 @@ struct Node {
     z: Chain, name: String, self_addr: String, port: u16, peers: Peers, candidates: Peers, rules: Value, difficulty: i64,
     /// peer selection (outgoing / incoming, groups, anchors); `peers` is always its all()
     peer_set: Arc<Mutex<PeerSet>>, tip_seen: (String, Instant), stall_warn_ms: i64, peer_warnings: Vec<String>,
+    /// peers whose rules differ from ours only above the tip (rules.rs)
+    rule_notes: Arc<Mutex<crate::rules::Notes>>,
     data: Option<PathBuf>, finality_on: bool, finality_min: usize, identity: Identity, reward: String, faucet: bool,
     sigs: HashMap<String, Vec<(String, String)>>, sig_order: VecDeque<String>, signed_by_me: HashMap<i64, String>,
     clock: ClockGuard, clock_offset: i64, mined: u64,
@@ -1168,7 +1170,8 @@ impl Node {
                     "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock.diff,
                     "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "p2p": crate::p2p::context().map(|c| c.status()), "rulesHash": crate::rules::hash(&self.rules), "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
-                if !self.peer_warnings.is_empty() { st["peerWarnings"] = json!(self.peer_warnings); }          // only while there is something to warn about
+                let warnings: Vec<String> = self.peer_warnings.iter().cloned().chain(self.rule_notes.lock().unwrap().lines()).collect();
+                if !warnings.is_empty() { st["peerWarnings"] = json!(warnings); }          // only while there is something to warn about
                 if let Some(w) = self.clock.warning() { st["clockWarning"] = w; }          // only while the clock is beyond the cap
                 j(200, st)
             }
@@ -1578,6 +1581,7 @@ pub fn run(o: HashMap<String, String>) {
     let peers: Vec<String> = peer_entries.iter().map(|(_, u)| u.clone()).collect();
     let self_addr = o.get("address").filter(|a| is_peer_address(a)).cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", port));
     let finality_height = Arc::new(AtomicI64::new(0));
+    let tip_height = Arc::new(AtomicI64::new(0));
     let difficulty = number("difficulty", 16);
     let data: Option<PathBuf> = o.get("data").map(PathBuf::from);
     // `--discovery 0` (tests only): the peer list stays exactly --peers (no announcements, no peers learned from /peers, no anchors,
@@ -1732,7 +1736,7 @@ pub fn run(o: HashMap<String, String>) {
     let block_time_ms = rules.get("blockTime").and_then(|v| v.as_f64()).unwrap_or(crate::chain::BLOCK_TIME);
     let stall_warn_ms = if o.contains_key("stall-warn") { number("stall-warn", 0).max(1).saturating_mul(1000) } else { ((30.0 * block_time_ms) as i64).max(600_000) };
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data,
-        peer_set: peer_set.clone(), tip_seen: (String::new(), Instant::now()), stall_warn_ms, peer_warnings: Vec::new(), finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
+        peer_set: peer_set.clone(), tip_seen: (String::new(), Instant::now()), stall_warn_ms, peer_warnings: Vec::new(), rule_notes: Arc::new(Mutex::new(crate::rules::Notes::default())), finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0,
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
@@ -1818,6 +1822,7 @@ pub fn run(o: HashMap<String, String>) {
 
     d.load_vote_log();
     d.write_(&format!("ready {} kind=rust address={} reward={} height={} finality={} sites={} load={} ms", d.self_addr, &d.identity.address[24..36], &d.reward[24..36], d.height(), d.z.finalized_height, d.sites.len(), t0.elapsed().as_millis()));
+    tip_height.store(d.height(), Ordering::Relaxed);
     // threads polling peers: tip (catches missed broadcasts and late joining), finality votes, clock, missing sites and mailboxes, discovery
     let pick = |peers: &Peers, r: &mut Rng| -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } };
     {
@@ -1825,7 +1830,7 @@ pub fn run(o: HashMap<String, String>) {
         // a node of another network cannot be a peer: every peer in the list (including those given with --peers) is polled now and then; if the network name in its rules
         // does not match ours, it is removed from the list. Blocks cannot be added anyway because of the root; this avoids useless traffic and reveals a wrong setup early.
         {
-            let (peers0, set0, my_rules, name0) = (common_peers.clone(), peer_set.clone(), d.rules.clone(), d.name.clone());
+            let (peers0, set0, my_rules, name0, notes0, tip0) = (common_peers.clone(), peer_set.clone(), d.rules.clone(), d.name.clone(), d.rule_notes.clone(), tip_height.clone());
             std::thread::spawn(move || {
                 let mut first_ = true;
                 loop {
@@ -1839,11 +1844,15 @@ pub fn run(o: HashMap<String, String>) {
                         }
                     }
                     let list: Vec<String> = peers0.lock().unwrap().clone();
+                    notes0.lock().unwrap().keep(&list);
                     for e in list {
-                        // compared, never adopted. Over the encrypted transport first; the client-style plain read is for a node of another
-                        // network, which cannot complete our Noise handshake (the network is in the prologue), and for old peers
-                        let k = match peer_json(&format!("{}/rules", e), 2000).or_else(|| read_rules_plain(&e, 2000)) { Some(k) => k, None => continue };
-                        if let Some(why) = crate::rules::peer_mismatch(&my_rules, &k) {
+                        // compared, never adopted. Over the encrypted transport; a plain answer counts only for a peer that never completed a
+                        // handshake: a node of another network cannot (the network is in the prologue), nor can an old peer
+                        let k = match rules_to_compare(&e, 2000) { Some(k) => k, None => continue };
+                        // as they apply at the tip now: a difference that starts above it is only shown, until the tip gets there
+                        let verdict = crate::rules::compare(&my_rules, &k, tip0.load(Ordering::Relaxed));
+                        for line_ in notes0.lock().unwrap().set(&e, &verdict) { println!("{} {} PEER WARNING: {}", clock_text(), name0, line_); }
+                        if let crate::rules::Verdict::Drop(why) = verdict {
                             { let mut set = set0.lock().unwrap(); set.remove(&e); *peers0.lock().unwrap() = set.all(); }
                             trusted_peers().lock().unwrap().retain(|x| *x != e);
                             println!("{} {} PEER REMOVED ({} [{}]", clock_text(), name0, why, e);
@@ -1964,7 +1973,7 @@ pub fn run(o: HashMap<String, String>) {
         // A new address is not added immediately: it is probed first (is it up) and its rules are compared with ours (a node of another network is not added).
         // In the same round the peer's pending txs are fetched too: a tx missed while down catches up this way.
         let (main5, peers5, candidates5, self_addr5, rules5, interval5) = (main_.clone(), common_peers.clone(), candidates.clone(), self_addr.clone(), d.rules.clone(), number("discovery-interval", 30).max(1) as u64);
-        let (set5, seeds5, anchors_file5, name5) = (peer_set.clone(), seeds.clone(), anchors_file.clone(), d.name.clone());
+        let (set5, seeds5, anchors_file5, name5, tip5) = (peer_set.clone(), seeds.clone(), anchors_file.clone(), d.name.clone(), tip_height.clone());
         std::thread::spawn(move || {
             if !discovery_on { return; }
             let mut r = Rng::new_();
@@ -1987,7 +1996,7 @@ pub fn run(o: HashMap<String, String>) {
                     let group = group_cache.get(&u);
                     if set5.lock().unwrap().check(&u, origin, &group).is_err() { continue; }       // the lock is taken once and released immediately
                     let alive = peer_json(&format!("{}/tip", u), 2000).map(|t| t["tepe"].is_string()).unwrap_or(false);
-                    if !alive || peer_json(&format!("{}/rules", u), 2000).as_ref() != Some(&rules5) { continue; }
+                    if !alive || !peer_json(&format!("{}/rules", u), 2000).map(|k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed))).unwrap_or(false) { continue; }
                     { let mut set = set5.lock().unwrap(); if set.admit(&u, origin, group, local_time()).is_err() { continue; } *peers5.lock().unwrap() = set.all(); }
                     report(&u);
                 }
@@ -2108,6 +2117,7 @@ pub fn run(o: HashMap<String, String>) {
             Err(_) => break,
         }
         finality_height.store(d.z.finalized_height, Ordering::Relaxed);
+        tip_height.store(d.height(), Ordering::Relaxed);
         if last_bind.elapsed() > Duration::from_secs(5) { last_bind = Instant::now(); d.reward_bind(); d.check_peer_warnings(); }
         if last_cleanup.elapsed() > cleanup_interval { last_cleanup = Instant::now(); d.clean_files(); d.check_site_stake(); }
         if last_mail.elapsed() > Duration::from_secs(3600) {           // mail older than a month is dropped

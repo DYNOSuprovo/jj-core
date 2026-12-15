@@ -91,6 +91,19 @@ pub(super) fn read_rules_plain(peer: &str, duration_ms: u64) -> Option<Value> {
     if path_ != "/rules" { return None; }
     json_of(exchange_plain(&address, &request_text("GET", server, path_, ""), Duration::from_millis(duration_ms)))
 }
+/// A peer's /rules for the running check (rules.rs compare), over Noise. A plain answer counts only for a peer that never
+/// completed a handshake (and is not pinned by the operator): otherwise someone on the path could block Noise, fake a plain
+/// answer and get a good peer dropped. None: nothing to compare now.
+pub(super) fn rules_to_compare(peer: &str, duration_ms: u64) -> Option<Value> { compare_rules(p2p::context()?, peer, duration_ms) }
+fn compare_rules(ctx: &Context, peer: &str, duration_ms: u64) -> Option<Value> {
+    let url = format!("{}/rules", peer);
+    let base = format!("http://{}", target(&url)?.0);
+    let pinned = || ctx.pins.lock().unwrap().pinned(&base, super::local_time());
+    if ctx.mode == p2p::Mode::Off && pinned() { return None; }          // "off" has no Noise answer to offer
+    if let Some(k) = json_of(send(Some(ctx), "GET", &url, None, duration_ms)) { return Some(k); }
+    // asked again after the attempt: it may just have completed the first handshake
+    if pinned() { None } else { read_rules_plain(peer, duration_ms) }
+}
 
 #[cfg(test)]
 mod tests {
@@ -152,12 +165,59 @@ mod tests {
         assert!(read_rules_plain(&format!("{url}/tip?x="), 3000).is_none());
         assert_eq!(*seen.lock().unwrap(), ["GET /rules HTTP/1.0"]);
     }
+    /// speaks Noise while `noise` is set, serving `real`; otherwise blocks it (503 to /p2p); plain /rules always gets `fake`
+    fn peer_on_a_hostile_path(real: &'static str, fake: &'static str) -> (String, Arc<std::sync::atomic::AtomicBool>, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let (noise, plain) = (Arc::new(std::sync::atomic::AtomicBool::new(true)), Arc::new(Mutex::new(Vec::new())));
+        let (n2, p2) = (noise.clone(), plain.clone());
+        let local = Local::new(&Identity::new_(), [2; 32], "0");
+        let answer = |body: &str| format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{}", body.len(), body);
+        std::thread::spawn(move || for c in l.incoming() {
+            let mut c = c.unwrap();
+            let (mut head, mut one) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") { if c.read(&mut one).unwrap_or(0) == 0 { break; } head.push(one[0]); }
+            let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+            if !line.starts_with("GET /p2p ") { p2.lock().unwrap().push(line); let _ = c.write_all(answer(fake).as_bytes()); continue; }
+            if !n2.load(Ordering::SeqCst) { let _ = c.write_all(b"HTTP/1.1 503 Status\r\n\r\n"); continue; }
+            let _ = c.write_all(p2p::UPGRADE_RESPONSE.as_bytes());
+            let Ok((mut ch, _)) = p2p::respond(&mut c, &local) else { continue };
+            if ch.recv_message(&mut c, 1 << 16, Instant::now() + Duration::from_secs(5)).is_ok() { let _ = ch.send_message(&mut c, answer(real).as_bytes()); }
+        });
+        (url, noise, plain)
+    }
+    #[test]
+    fn a_plain_rules_answer_counts_only_for_a_peer_that_never_completed_a_handshake() {
+        let (real, fake) = (serde_json::json!({ "network": "n" }), serde_json::json!({ "network": "evil" }));
+        for mode in [Mode::Prefer, Mode::Require] {
+            let (url, noise, plain) = peer_on_a_hostile_path(r#"{"network":"n"}"#, r#"{"network":"evil"}"#);
+            // Noise blocked, no handshake so far: the plain answer counts (this is how a node of another network is recognised)
+            noise.store(false, Ordering::SeqCst);
+            let c = ctx(mode);
+            assert_eq!(compare_rules(&c, &url, 3000), Some(fake.clone()));
+            assert_eq!(plain.lock().unwrap().len(), 1);
+            // a handshake completes: the Noise answer counts and the peer is pinned
+            noise.store(true, Ordering::SeqCst);
+            assert_eq!(compare_rules(&c, &url, 3000), Some(real.clone()));
+            // Noise blocked again: the faked plain answer is not even asked for, so the peer cannot be dropped with it
+            noise.store(false, Ordering::SeqCst);
+            assert_eq!(compare_rules(&c, &url, 3000), None);
+            assert_eq!(plain.lock().unwrap().len(), 1, "no plain read of a pinned peer");
+        }
+        // "off" never has a Noise answer: a peer pinned in an earlier run is not compared, any other one is, in plain
+        let (url, _, plain) = peer_on_a_hostile_path("{}", r#"{"network":"evil"}"#);
+        let c = ctx(Mode::Off);
+        assert_eq!(compare_rules(&c, &url, 3000), Some(fake));
+        c.pins.lock().unwrap().record(&url, &Identity::new_().address, &[3; 32], super::super::local_time());
+        assert_eq!(compare_rules(&c, &url, 3000), None);
+        assert_eq!(plain.lock().unwrap().len(), 1);
+    }
     /// A source-level guard: no other socket or HTTP client in node.rs, and no new caller of the plain exchange here.
     #[test]
     fn node_rs_has_no_other_way_to_reach_a_peer() {
         let node = include_str!("../node.rs");
         for way in ["TcpStream::connect", "crate::client", "client::request", "p2p::request("] { assert!(!node.contains(way), "node.rs uses {way}: peer calls go through peer_http"); }
-        assert_eq!(node.matches("read_rules_plain(").count(), 2, "plain /rules reads: first start and the network check, nothing else");
+        assert_eq!(node.matches("read_rules_plain(").count(), 1, "plain /rules read in node.rs: before the start (rules.rs load), nothing else");
         let own = include_str!("peer_http.rs").split("#[cfg(test)]").next().unwrap();
         assert_eq!(own.matches("exchange_plain(").count(), 3, "exchange_plain: its definition, send and read_rules_plain");
         assert_eq!(own.matches("TcpStream::connect").count(), 1);

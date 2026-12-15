@@ -1,9 +1,10 @@
-// Where a joining node gets its rules (src/rules.rs; Rust nodes on this machine, ports 7755-7758, gateways 7765-7768, temporary
+// Where a joining node gets its rules (src/rules.rs; Rust nodes on this machine, ports 7755-7758 and 7760, gateways 7765-7768 and 7770, temporary
 // folder; does not touch the live network). A (7755) makes the named network "rules-1". Then:
 //   J (7756)  joins it: with neither a rules file nor --rules-hash it must not start; with a wrong hash neither; with the hash from
 //             A's /status it starts, writes exactly A's rules and follows A; started again it needs no option
 //   X (7757)  same network name (so its Noise handshake with the others works) but an altered rules.json
 //   V (7758)  has A's rules as a file and peers A and X: it must drop X and keep A
+//   W (7760)  has A's rules plus a change from a height H ahead: V keeps it with a warning until the tip reaches H, then drops it
 // Usage: node tests/e2e/rules-source-test.mjs   (needs target/release/node; build with cargo build --release)
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -32,7 +33,7 @@ const start = (port, options) => {
 const stop = async (port) => { procs.get(port)?.kill(); procs.delete(port); await sleep(700); };
 const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
 const exitOf = (p) => Promise.race([p.done, sleep(30000).then(() => 'still-running')]);
-const [A, J, X, V] = [7755, 7756, 7757, 7758];
+const [A, J, X, V, W] = [7755, 7756, 7757, 7758, 7760];
 
 try {
   start(A, ['--network', 'rules-1', '--block-time', '1']); check('A made the network', (await ready(A)) >= 0);
@@ -64,6 +65,19 @@ try {
   start(V, ['--network', 'rules-1', '--mine', '0', '--peers', `${u(X)},${u(A)}`]); await ready(V);
   const dropped = await until(async () => { const l = await get(u(V) + '/peers'); return l && !l.includes(u(X)); }, 40000);
   check('V dropped X, logged why, and kept A', dropped >= 0 && /PEER REMOVED \(other rules\)/.test(logs.get(V)) && (await get(u(V) + '/peers')).includes(u(A)), JSON.stringify(await get(u(V) + '/peers')) + logs.get(V).slice(-300));
+
+  console.log('a peer with a planned change');
+  const H = (await get(u(V) + '/tip')).yukseklik + 60, warnings = async () => ((await get(u(V) + '/status'))?.peerWarnings || []).join(' | ');
+  writeFileSync(join(dir(W), 'rules.json'), JSON.stringify({ ...JSON.parse(file), params: [{ height: H, values: { blockMaxTxs: 900 } }] }));
+  start(W, ['--mine', '0', '--peers', u(V)]); await ready(W);
+  const note = `${u(W)}: peer announces rules from height ${H} that this node does not have`;
+  const warned = await until(async () => ((await get(u(V) + '/peers')) || []).includes(u(W)) && (await warnings()).includes(note), 45000);
+  check(`before height ${H} V took W as a peer and shows the warning`, warned >= 0 && (await get(u(V) + '/tip')).yukseklik < H, await warnings());
+  check('W shows the reverse', (await until(async () => ((await get(u(W) + '/status'))?.peerWarnings || []).some((x) => x.includes(`this node has rules from height ${H} that the peer does not announce`)), 30000)) >= 0);
+  const reached = await until(async () => (await get(u(V) + '/tip'))?.yukseklik >= H, 240000);
+  const gone = await until(async () => { const l = await get(u(V) + '/peers'); return l && !l.includes(u(W)) && l.includes(u(A)); }, 40000);
+  check(`once the tip reached ${H} V dropped W and the warning went away`, reached >= 0 && gone >= 0 && !(await warnings()).includes(note), await warnings());
+  check('the warning was logged once', logs.get(V).split('PEER WARNING: ' + note).length === 2);
   check('V kept its own rules', (await rulesHash(u(V))) === h && readFileSync(join(dir(V), 'rules.json'), 'utf8') === file);
 } finally {
   for (const p of procs.values()) p.kill();
