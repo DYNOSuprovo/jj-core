@@ -29,8 +29,8 @@ When the set changes at height H:
 - a prober that joins starts from the current effective score, so no score jumps at H.
 
 ### A prober goes offline
-- One silent prober out of three counts at the start value (0.5, below the threshold). With the lower median, the remaining two still decide, as long as they agree.
-- If it stays offline for more than a day, replace it by a schedule change. Two silent probers mean members slowly lose membership, so act before that.
+- Its last results keep counting. For a node it never tested it counts at the start value (0.5, below the threshold). With the lower median, the remaining two still decide, as long as they agree.
+- If it stays offline for more than a day, replace it by a schedule change. With two silent probers the scores are frozen: a node that stops working keeps its membership, and a new node cannot get in. Act before that.
 
 ### A prober key is compromised (or its operator acts against the network)
 1. Announce it.
@@ -47,4 +47,4 @@ Use the same schedule change, with notice. Ideally the replacement operator is r
 - The change is announced together with H, the old list and the new list.
 
 ## Later
-Bonded membership (rules key `bondHeight`, PROTOCOL.md "Bonded membership") makes finality membership depend on a locked bond as well as the score. Probers can then keep an identity out, but they cannot give anyone control. It is meant for test networks first; a chain without `bondHeight` relies on the prober rules above.
+Bonded membership (rules key `bondHeight`, PROTOCOL.md "Bonded membership") makes finality membership depend on a locked bond as well as the score. Probers can then no longer bring in an identity without a bond. A dishonest majority of them can still keep everyone else out until only its own bonded identities remain; see [`THREAT_MODEL.md`](../THREAT_MODEL.md). It is meant for test networks first; a chain without `bondHeight` relies on the prober rules above.
