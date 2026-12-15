@@ -91,14 +91,15 @@ the new rules are refused when the file is read again, and the right ones come f
 
 The order matters. Do not start a step before the one above it is confirmed.
 
-1. **The release everywhere.** Publish the release that supports the pinned start block (`finalityV2Start`; this version does not have it yet).
+1. **The release everywhere.** Publish the release that supports the pinned start block (`finalityV2Start`).
    Every operator installs it with the **old** rules file. An older program drops peers that announce the pin, and would not apply it.
 2. **Check the version, node by node.** Every known node must show the release's number in `/status` `version`, and its operator
    confirms the commit from `jjnet --version` or the start log; the commit is not public. `peerVersionClaims` on your own node shows peers you may have forgotten. An unknown node is a reason to wait, not to assume.
 3. **Enough members.** At least 5 scored finality members, run by at least 3 operators.
 4. **The rules file with the pinned start block.** Choose S: an existing, recent block, final under the old rule, whose state has those members.
-   `finalityV2Start` holds its height and hash.
-5. **The height in the future.** The same file sets `finalityV2Height` H, with time for every operator to install it. The program refuses a pin
+   `finalityV2Start` holds its height and hash. The node warns when the set at S has fewer members than `finalityMinMembers`.
+5. **The height in the future.** The same file sets `finalityV2Height` H, with time for every operator to install it, and `strictBlockHeight`
+   at or below H (if the network does not have it yet, the same future height: a past one would make old blocks invalid). The program refuses a pin
    without the height, so steps 4 and 5 are one file. Rehearse it on a copy of the chain with `verify-chain`. Publish the file and its rules
    hash in two places. Operators install it as in "Every upgrade", with `--rules-hash`.
 6. **Check again before H:** every known node reports the new `rulesHash` *and* the version of step 2. If one is missing, move H while it is

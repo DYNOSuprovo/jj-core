@@ -1,7 +1,7 @@
 // Peer selection against eclipse attacks (DESIGN-GAPS 3e): network groups, the outgoing / incoming split, anchors, the seed
 // fallback and the warnings. Tests the selection logic in src/peers.rs; the node uses exactly these calls (discovery thread,
 // tip polling, /status). Run: cargo test --release --test peer_selection
-use jj_core::peers::{group_of, group_of_ip, load_anchors, save_anchors, seed_list, Origin, PeerSet, PeerSettings};
+use jj_core::peers::{group_of, group_of_ip, load_anchors, save_anchors, seed_list, Origin, PeerSet, PeerSettings, REFUSED_PEERS};
 use serde_json::json;
 use std::net::IpAddr;
 
@@ -164,4 +164,17 @@ fn warnings_for_a_stalled_chain_and_a_single_group() {
     let mut l = set();
     for p in 7801..7805 { add(&mut l, &format!("http://127.0.0.1:{p}"), Origin::Outgoing).unwrap(); }
     assert!(l.warnings(None, 600_000).is_empty());
+}
+
+#[test]
+fn a_refused_peer_leaves_and_is_not_admitted_again_and_the_list_is_bounded() {
+    let mut s = set();
+    s.add_fixed("http://8.8.4.4:1", group_of("http://8.8.4.4:1"), T);
+    s.refuse("http://8.8.4.4:1");
+    assert!(s.all().is_empty() && s.fixed.is_empty());
+    for o in [Origin::Outgoing, Origin::Incoming] { assert_eq!(add(&mut s, "http://8.8.4.4:1", o), Err("refused")); }
+    assert_eq!(add(&mut s, "http://8.9.4.4:1", Origin::Outgoing), Ok(()));
+    for i in 0..REFUSED_PEERS { s.refuse(&format!("http://9.9.9.9:{}", i + 1)); }
+    assert_eq!(s.refused.len(), REFUSED_PEERS);
+    assert_eq!(add(&mut s, "http://8.8.4.4:1", Origin::Outgoing), Ok(()), "the oldest entry has gone");
 }

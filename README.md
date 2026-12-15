@@ -62,15 +62,36 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   slashing evidence (`POST /vote`, `/evidence`). `/status` has a `finalityV2` part; `/confirmed` reports the highest "kilit"
   block, and `/confirmed?h=<height>` the lock mark of one block (`open`, `kilit` or `recovery`). On CONFLICTING FINALITY the
   node stops mining and signing and says so in its log and `/status`; the operator picks the chain to follow and restarts with
-  `--finality-checkpoint <a block hash on it>`. `--finality-v2-height h` sets the key on a new test chain.
+  `--finality-checkpoint <a block hash on it>`.
+- Switching a running network to finality v2: pick a block S that is already on the chain and will not be reorganized, and at which the
+  nodes that should be members are scored (`puan.mesaj` at least 0.6, 3 or more of them). Give every operator a `rules.json` with
+  `"finalityV2Start": { "height": S, "hash": "<hash of block S>" }`, and a FUTURE
+  `"finalityV2Height": H`, far enough ahead for everyone to restart (days). `"strictBlockHeight"` must be at or below H: if the network does
+  not have it yet, set it to the same H. A node refuses rules without it. From H on a chain without block S is invalid. Peers of this release or later without the new keys stay connected until H; older ones drop out at once. Do the same on a new
+  network once it has members. `--finality-v2-height 1` starts a new test chain with finality from its first block, but such a chain
+  has no members at first: its first final comes after about 4 epochs and is RECOVERY, and forks from that time keep the limits of RECOVERY.
+- When a node has itself verified two branches with conflicting finals, it looks at the lowest final of each branch above their fork.
+  If only the other branch's was a RECOVERY one, the node ignores that branch and goes on, with a warning in the log and in `/status`
+  (`finalityV2.ignoredBranches`). In every other case it stops as CONFLICTING FINALITY. The message shows the total work of both
+  branches for information; the decision does not use it. Slashing evidence found in the two branches is submitted in all cases.
+  A new node has no chain of its own to compare with: if the first peers it meets serve such a branch it may take that one first and stop
+  when it learns the other. Start it with `--peers` you trust, or with `--finality-checkpoint` on the chain you know to be right.
 - Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
   `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
   `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
 - `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule. From `finalityV2Height` on a node never switches
   below max(its highest final block, tip - `finalityEpochBlocks`): the other chain must contain that final block and share the
   block E below the tip, unless it contains that final block, has a higher final, and none of its finals above ours is
-  RECOVERY (so after a partition longer than E the side that did not finalize follows the side that did). Use the flag only as a deliberate operator decision, for example to follow a
+  RECOVERY. Use the flag only as a deliberate operator decision, for example to follow a
   chain chosen after a CONFLICTING FINALITY halt; it applies to that node only and is not a consensus rule.
+- **A running node does not load a fork deeper than `stateDepth`** (300 blocks by default, always less than E): sync stops there and
+  older states are gone. So after a longer partition the side that did not finalize does NOT follow the other side on its own,
+  although the depth rule would allow it, and two sides that both finalized (through RECOVERY) stay split without a
+  CONFLICTING FINALITY halt; `--allow-deep-reorg` and `--finality-checkpoint` do not load the missing blocks either. What a node does is
+  warn, when a peer claims a final block that conflicts with its own, or one above it while its own final stands still: in the log and in
+  `/status` (`peerWarnings`, and `finalityV2.unverifiedFinals` with the peer's address and identity). A claim is not proof, and it
+  stops nothing. Find out from operators you trust which chain is right. To follow the other one, stop the node, move `zincir.jsonl` out
+  of the data directory (keep everything else, above all `kimlik.json` and `oy-kaydi.jsonl`) and start it with `--peers` on that chain.
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
 - For the other options, see the header of [`src/node.rs`](src/node.rs).
 

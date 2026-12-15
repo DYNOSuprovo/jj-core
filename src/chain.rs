@@ -54,8 +54,8 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     ("nameDepositBps", 1000, 0, 10_000),
     ("nameCommitsPerSender", 20, 1, 1000),
     ("nameGraceBlocks", 10_080, 0, 1_000_000),
-    // Finality v2 (`finality` module, version 4; read only from finalityV2Height on, which is not wired yet).
-    // finalityEpochBlocks E: the member set changes per epoch of E blocks, computed from the state at the snapshot height (e-1)*E.
+    // Finality v2 (`finality` module, version 4; read only from finalityV2Height H on).
+    // finalityEpochBlocks E: the member set changes per epoch of E blocks counted from H (`finality::Rules::snapshot`).
     // finalityChangeBps / finalityChangeMin: per epoch at most delta = max(min, floor(n * bps / 10000)) members join and at most
     // delta leave (n = size of the previous epoch's set). finalityInactivityBlocks L: members with no `oy` record in the L blocks
     // ending at a snapshot leave at that snapshot. finalitySpanEpochs K: a link must reach 2/3 in every epoch it spans; beyond K
@@ -215,9 +215,11 @@ pub struct Config {
     /// from this height on a block has exactly the fields the block hash covers, with exact types (integer `zorluk`,
     /// array `txler`, string `kazan`, integer `nonce`): nothing outside the hash can be changed by whoever relays it
     pub strict_block_height: Option<i64>,
-    /// finality version 4 (`finality` module) from this height on; the start block is the block at this height - 1. Not wired
-    /// yet: only `check_params` reads it.
+    /// finality version 4 (`finality` module) from this height H on
     pub finality_v2_height: Option<i64>,
+    /// the start checkpoint (`finalityV2Start`: { height, hash }), a block below H that every chain must contain from H on. None with
+    /// H = 1, where the network's root (height 0) is the start. A malformed entry reads as (-1, "") and `check_params` refuses it.
+    pub finality_v2_start: Option<(i64, String)>,
     /// bonded finality membership (`bond` module) from this height on: the tx kinds `uye-ol` and `uye-cik`, slashing by `kanit`, and
     /// after a grace only bonded candidates in the epoch sets. Needs finalityV2Height at or below it.
     pub bond_height: Option<i64>,
@@ -293,10 +295,19 @@ impl Config {
             block_limit_height: height("blockLimitHeight"),
             strict_block_height: height("strictBlockHeight"),
             finality_v2_height: height("finalityV2Height"),
+            finality_v2_start: k.get("finalityV2Start").filter(|v| !v.is_null()).map(|v| match (v.as_object().map(|o| o.len()), v["height"].as_i64(), v["hash"].as_str()) {
+                (Some(2), Some(h), Some(x)) => (h, x.to_string()),
+                _ => (-1, String::new()),
+            }),
             bond_height: height("bondHeight"),
             params: params_of(k).0,
             params_error: params_of(k).1,
         }
+    }
+    /// height and hash of the start checkpoint on the chain with root `root`
+    fn v2_start(&self, root: &str) -> Option<(i64, String)> {
+        self.finality_v2_height?;
+        Some(self.finality_v2_start.clone().unwrap_or_else(|| (0, root.to_string())))
     }
     /// finality v2 is on for a block at `height` (finalityV2Height set and reached)
     pub fn v2_on(&self, height: i64) -> bool { self.finality_v2_height.map(|h| height >= h).unwrap_or(false) }
@@ -327,9 +338,22 @@ impl Config {
         if n_max >= g_min { return Err(format!("params: every nameCommitMaxAge (largest {}) must be below every nameGraceBlocks (smallest {})", n_max, g_min)); }
         // finality v2: a running node switches only to forks whose blocks it still has states for, which reach stateDepth blocks
         // below its tip (see the finality module); every epoch must be longer, so that two branches a node can switch between
-        // share the snapshot blocks of the epochs they count with. The start block (height - 1) must be a real block.
+        // share the snapshot blocks of the epochs they count with. The start checkpoint must be one block for every chain: the root, or a
+        // block the rules name.
+        if self.finality_v2_height.is_none() && self.finality_v2_start.is_some() { return Err("finalityV2Start needs finalityV2Height".into()); }
         if let Some(f) = self.finality_v2_height {
-            if f < 2 { return Err(format!("finalityV2Height {} must be at least 2", f)); }
+            match &self.finality_v2_start {
+                _ if f < 1 => return Err(format!("finalityV2Height {} must be at least 1", f)),
+                None if f > 1 => return Err(format!("finalityV2Height {} needs finalityV2Start {{\"height\": S, \"hash\": ...}}, a block below it that is already on the chain (only a new network starts at height 1 without it)", f)),
+                Some(_) if f == 1 => return Err("finalityV2Start must not be set with finalityV2Height 1: the start is the network's root".into()),
+                Some((s, x)) if *s < 1 || *s >= f || x.len() != 64 || !lower_hex(x) => return Err(format!("finalityV2Start must be {{\"height\": S, \"hash\": <64 lower-case hex>}} with 1 <= S < finalityV2Height {}", f)),
+                _ => {}
+            }
+            // without the strict form one proof of work has several block hashes (RandomX covers the value of the nonce, the hash its
+            // spelling: 5 and 5.0), and the hash decides who may join a member set (`finality::change_rank`)
+            if !self.strict_block_height.map_or(false, |s| s <= f) {
+                return Err(format!("finalityV2Height {} needs strictBlockHeight at or below it (it is {}); on a running chain set both to the same future height", f, self.strict_block_height.map_or("not set".into(), |s| s.to_string())));
+            }
             let depth = self.state_depth.unwrap_or(300);
             if let Some(e) = all("finalityEpochBlocks").into_iter().find(|e| *e <= depth) { return Err(format!("params: finalityEpochBlocks {} must be above stateDepth {}", e, depth)); }
             // epochs are numbered floor(h / E) from the start block on: E (and K, which decides which epoch sets are kept) cannot
@@ -423,8 +447,8 @@ pub struct State {
     /// bonds of finality members, locked and unbonding; only filled from config.bond_height on.
     /// Supply = sum of balances + locked name deposits + bonds.
     pub bonds: Bonds,
-    /// finality v2 data of this block's branch (`finality::ChainFinality`): Some from the start block (finalityV2Height - 1) on,
-    /// None before it and whenever finalityV2Height is not set. Kept here so that it is cloned per block like the rest of the
+    /// finality v2 data of this block's branch (`finality::ChainFinality`): Some from the start checkpoint on, None before it, on a chain
+    /// without it, and whenever finalityV2Height is not set. It holds the first member set, so the state of the start block need not be kept. Kept here so that it is cloned per block like the rest of the
     /// state, follows reorgs and is pruned with the state by `prune_tree`.
     pub finality: Option<Rc<fin::ChainFinality>>,
 }
@@ -950,11 +974,19 @@ pub struct Chain {
     /// when a block is built
     pub pending_votes: Vec<fin::Vote>,
     pub pending_evidence: Vec<fin::Evidence>,
+    /// branches ignored by the halt rule (`finality::resolve_conflicts`): the blocks that decided their first final above the fork, oldest
+    /// first, at most IGNORED_BRANCHES. In memory only: a restart judges the stored blocks again.
+    pub ignored: VecDeque<String>,
+    /// blocks of ignored branches whose state is still kept (bounded by the kept states); a child of one is refused unvalidated
+    ignored_blocks: HashSet<String>,
+    /// conflicts that newly ignored a branch, for the node to report (and submit evidence for); taken with `take_ignored`
+    ignored_new: Vec<fin::Conflict>,
 }
+/// at most this many ignored branches are remembered
+pub const IGNORED_BRANCHES: usize = 1_000;
 /// at most this many votes / evidence records wait in the pools (a node's memory bound; more are refused with "pool-full")
 pub const VOTE_POOL: usize = 20_000;
 pub const EVIDENCE_POOL: usize = 1_000;
-fn d_has_finality(d: &State) -> bool { d.finality.is_some() }
 /// A block being checked by `add_block`, before it joins the maps: the finality module sees it as a child of its parent.
 struct WithBlock<'a> { z: &'a Chain, hash: &'a str, prev: &'a str, height: i64 }
 impl BlockTree for WithBlock<'_> {
@@ -982,8 +1014,11 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new() };
-        z.states.insert(root.clone(), Rc::new(State::empty()));
+        let mut z = Chain { config, root: root.clone(), blocks: HashMap::new(), states: HashMap::new(), height_: HashMap::new(), work: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new() };
+        let mut d = State::empty();
+        // a new network with finality v2 from block 1: its root is the start checkpoint
+        if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Rc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
+        z.states.insert(root.clone(), Rc::new(d));
         z.height_.insert(root.clone(), 0);
         z.work.insert(root, 0.0);
         z
@@ -1036,6 +1071,7 @@ impl Chain {
             if !(z >= self.config.difficulty as f64) || !work_ok(&hash, z as i64) { return Err("bad-pow"); }
         }
         let prev = text(b.get("onceki")).ok_or("unknown-parent")?.to_string();
+        if self.is_ignored(&prev) { return Err("ignored-branch"); }          // finality v2 only: the halt rule ignored this branch
         let before = self.states.get(&prev).ok_or("unknown-parent")?.clone();
         if height_field != self.height_[&prev] + 1 { return Err("height"); }
         let (mut time_, mut work) = (None, None);
@@ -1082,32 +1118,38 @@ impl Chain {
         self.height_.insert(hash.clone(), height_field);
         self.work.insert(hash.clone(), total_work);
         self.state_order.push_back((height_field, hash.clone()));
-        if self.config.finality_v2_height.is_some() && !self.old_tip_rule && (d_has_finality(&self.states[&hash]) || d_has_finality(&self.states[&self.tip])) {
+        if self.config.finality_v2_height.is_some() && !self.old_tip_rule && (self.finality_v2(&hash).is_some() || self.finality_v2(&self.tip).is_some()) {
+            self.ignore_branches();
             self.v2_retip(&hash, total_work);
+        } else if self.off_start(&hash) && !self.off_start(&self.tip) {
+            // below H: a chain that has another block at the start checkpoint's height is never taken, whatever its work ...
+        } else if self.off_start(&self.tip) && self.states[&hash].finality.is_some() && self.is_finalized(&hash) {
+            self.switch_tip(&hash);          // ... and is left for one that has the checkpoint
         } else if total_work > self.work[&self.tip] && self.is_finalized(&hash) && self.v2_switch_allowed(&hash) { self.switch_tip(&hash); }
         self.prune_tree();
         Ok(())
     }
     /// The tip from finality v2 on: the one fork choice `v2_choice` (also the vote choice and so the base of the next block).
-    /// While the tip itself is still below the start block, the chosen branch must also be heavier (the old rule's condition),
-    /// so the hand-over to v2 cannot jump to a lighter branch.
+    /// While the tip itself is still below H - 1, the chosen branch must also be heavier (the old rule's condition), so the hand-over
+    /// to v2 cannot jump to a lighter branch; a tip on a chain without the start checkpoint is left in any case.
     fn v2_retip(&mut self, hash: &str, total_work: f64) {
         let chosen = match self.v2_choice() { Some(Ok((tip, _))) => tip, _ => return };     // conflicting finals: keep the tip
         if chosen == self.tip { return; }
-        if !d_has_finality(&self.states[&self.tip]) && !(total_work > self.work[&self.tip] && chosen == hash) { return; }
+        if self.finality_v2(&self.tip).is_none() && !self.off_start(&self.tip) && !(total_work > self.work[&self.tip] && chosen == hash) { return; }
         self.switch_tip(&chosen);
     }
 
     // ---- finality v2 (`finality` module); everything here is inert without finalityV2Height
-    /// The finality data of a new block (state `d`, parent state `before`): None without finalityV2Height and below the start
-    /// block; the start block's data at height finalityV2Height - 1; otherwise the parent's data extended with the block's
-    /// records (`ChainFinality::extend`: `BranchState::extend_with` and the epoch sets). Err: a record breaks a rule.
+    /// The finality data of a new block (state `d`, parent state `before`): None without finalityV2Height, below the start checkpoint and
+    /// (below H) on a chain without it; fresh data at the start checkpoint; otherwise the parent's data extended with the block's
+    /// records (`ChainFinality::extend`: `BranchState::extend_with` and the epoch sets; no records below H).
+    /// Err: a record breaks a rule, or "v2-start": from H on the chain must contain the start checkpoint.
     #[allow(clippy::too_many_arguments)]
     fn finality_after(&self, before: &State, d: &State, hash: &str, prev: &str, height: i64, votes: &[fin::Vote], evidence: &[fin::Evidence]) -> Result<Option<Rc<fin::ChainFinality>>, &'static str> {
-        let start = match self.config.finality_v2_height { Some(h) => h - 1, None => return Ok(None) };
+        let (first, (start, start_hash)) = match (self.config.finality_v2_height, self.config.v2_start(&self.root)) { (Some(h), Some(s)) => (h, s), _ => return Ok(None) };
         if height < start { return Ok(None); }
-        if height == start { return Ok(Some(Rc::new(fin::ChainFinality::start(&self.root, fin::Checkpoint::new(height, hash), fin::candidates(d, &self.config))))); }
-        let parent = before.finality.as_ref().ok_or("v2-state")?;
+        if height == start && hash == start_hash { return Ok(Some(Rc::new(fin::ChainFinality::start(&self.root, fin::Checkpoint::new(height, hash), fin::candidates(d, &self.config))))); }
+        let parent = match before.finality.as_ref() { Some(p) => p, None if height < first => return Ok(None), None => return Err("v2-start") };
         let tree = WithBlock { z: self, hash, prev, height };
         let rules = fin::Rules::at(&self.config, height);
         let bonds = BondRules::at(&self.config, height).map(|rules| BondView { rules, before: &before.bonds, after: &d.bonds });
@@ -1118,13 +1160,34 @@ impl Chain {
     /// tip is below the start block, and when the block simply extends the tip.
     fn v2_switch_allowed(&self, hash: &str) -> bool {
         if self.config.finality_v2_height.is_none() || self.blocks[hash].prev == self.tip { return true; }
-        let current = match self.states.get(&self.tip).and_then(|d| d.finality.clone()) { Some(f) => f, None => return true };
-        let candidate = match self.states[hash].finality.clone() { Some(f) => f, None => return self.allow_deep_reorg };
+        let current = match self.finality_v2_tip() { Some(f) => f, None => return true };
+        let candidate = match self.finality_v2(hash) { Some(f) => f, None => return self.allow_deep_reorg };
         let rules = fin::Rules::at(&self.config, self.height_[&self.tip]);
         fin::reorg_allowed(self, &current.branch, &fin::Checkpoint::new(self.height_[hash], hash), &candidate.branch, &rules, self.allow_deep_reorg)
     }
-    /// finality v2 data of a block (None if the block is unknown, its state pruned, or v2 not active there)
-    pub fn finality_v2(&self, hash: &str) -> Option<&fin::ChainFinality> { self.states.get(hash).and_then(|d| d.finality.as_deref()) }
+    /// finality v2 data of a block (None if the block is unknown, its state pruned, or v2 not active there: it is active from H - 1 on,
+    /// the first block whose child can be finalized by votes)
+    pub fn finality_v2(&self, hash: &str) -> Option<&fin::ChainFinality> {
+        let first = self.config.finality_v2_height?;
+        if *self.height_.get(hash)? < first - 1 { return None; }
+        self.states.get(hash).and_then(|d| d.finality.as_deref())
+    }
+    /// What an operator should know about the start of finality v2 on this chain (log and /status): a network that starts at its root, or a
+    /// start checkpoint whose state has too few members. None if there is nothing to say, or the start block is not loaded yet.
+    pub fn v2_start_warning(&self) -> Option<String> {
+        let first = self.config.finality_v2_height?;
+        if first == 1 {
+            let e = self.config.param("finalityEpochBlocks", first);
+            return Some(format!("finalityV2Height is 1: the network's root has no members, so the first final comes only after about 4 epochs (around block {}) and is always RECOVERY, and forks before it can stop the network (CONFLICTING FINALITY). For a real network: start without finality v2 and, once enough members are scored, set finalityV2Start to a block of the chain and finalityV2Height to a future height", first + 4 * e));
+        }
+        let members = self.states.get(&self.tip)?.finality.as_ref()?.sets.init.len();
+        let min = self.config.param("finalityMinMembers", first);
+        ((members as i64) < min).then(|| format!("the finality start block {} has {} members, fewer than finalityMinMembers {}: no block can become final in the first two epochs after finalityV2Height {}, and the first final after that is RECOVERY. Use a start block at which at least {} members are scored", self.config.finality_v2_start.as_ref().map_or(0, |s| s.0), members, min, first, min))
+    }
+    /// this block is at or above the start checkpoint's height on a chain that does not contain it (false below it and without v2)
+    fn off_start(&self, hash: &str) -> bool {
+        match &self.config.finality_v2_start { Some((h, _)) if self.config.finality_v2_height.is_some() => self.height_[hash] >= *h && self.states.get(hash).map_or(false, |d| d.finality.is_none()), _ => false }
+    }
     /// finality v2 data of the tip
     pub fn finality_v2_tip(&self) -> Option<&fin::ChainFinality> { self.finality_v2(&self.tip) }
     /// leaf blocks whose state is kept (candidates for the honest fork choice)
@@ -1135,30 +1198,75 @@ impl Chain {
         l
     }
     /// The vote choice: `v2_choice` (the same function that sets the tip).
-    #[allow(clippy::type_complexity)]
-    pub fn vote_choice(&self) -> Option<Result<(String, fin::Checkpoint), (fin::Checkpoint, fin::Checkpoint)>> { self.v2_choice() }
+    pub fn vote_choice(&self) -> Option<Result<(String, fin::Checkpoint), Box<fin::Conflict>>> { self.v2_choice() }
     /// THE fork choice from finalityV2Height on (one function for the tip, so for the base of the next block, and for votes):
     /// `finality::honest_fork_choice` over the kept leaves that have v2 data, that keep the V1 final block (`is_finalized`) and
     /// that the depth rule allows from the current tip (`v2_switch_allowed`; the tip itself always takes part):
     /// 1. the branches containing the highest final block;
     /// 2. among them, those whose OWN state has the highest justified block justified;
     /// 3. among those, the most total work.
-    /// Ok((tip, source)), or Err((a, b)) when two conflicting finals are known (CONFLICTING FINALITY). None without v2 data.
+    /// Conflicting finals are settled before that by the halt rule (`finality::resolve_conflicts`): ignored branches take no part.
+    /// Ok((tip, source)), or Err(conflict) when the rule halts the node (CONFLICTING FINALITY). None without v2 data.
     /// Side effect, by design: votes of more than 2/3 of the members can make a branch with LESS work the tip, when only that
     /// branch has the highest justified block justified. A finality layer ranks justification above work; work decides only
     /// between branches equal in finality.
-    #[allow(clippy::type_complexity)]
-    pub fn v2_choice(&self) -> Option<Result<(String, fin::Checkpoint), (fin::Checkpoint, fin::Checkpoint)>> {
+    pub fn v2_choice(&self) -> Option<Result<(String, fin::Checkpoint), Box<fin::Conflict>>> {
         if self.config.finality_v2_height.is_none() { return None; }
-        let mut leaves: Vec<String> = self.leaves().into_iter().filter(|h| self.finality_v2(h).is_some() && self.keeps_checkpoint(h)).collect();
-        if self.finality_v2(&self.tip).is_some() && !leaves.contains(&self.tip) && self.keeps_checkpoint(&self.tip) { leaves.push(self.tip.clone()); }
+        let leaves = self.v2_leaves();
         if leaves.is_empty() { return None; }
-        let input: Vec<(fin::Checkpoint, &fin::BranchState)> = leaves.iter().map(|h| (fin::Checkpoint::new(self.height_[h], h), &self.finality_v2(h).unwrap().branch)).collect();
+        let input = self.branches_of(&leaves);
         let work = |c: &fin::Checkpoint| self.work.get(&c.hash).copied().unwrap_or(0.0);
         // a tip that is not on the operator's checkpoint chain no longer limits the switch (the operator decided)
         let tip_off_checkpoint = !self.keeps_checkpoint(&self.tip);
         let eligible = |i: usize| leaves[i] == self.tip || (self.is_finalized(&leaves[i]) && (tip_off_checkpoint || self.v2_switch_allowed(&leaves[i])));
-        Some(fin::honest_fork_choice_among(self, &input, &work, &eligible).map(|(i, j)| (leaves[i].clone(), j)))
+        fin::honest_fork_choice_among(self, &input, &work, &eligible, self.own_branch()).map(|x| x.map(|(i, j)| (leaves[i].clone(), j))).transpose()
+    }
+    /// the leaves that take part in the fork choice: with v2 data, on the operator's checkpoint chain, not ignored; and the tip
+    fn v2_leaves(&self) -> Vec<String> {
+        let mut leaves: Vec<String> = self.leaves().into_iter().filter(|h| self.finality_v2(h).is_some() && !self.ignored_blocks.contains(h) && self.keeps_checkpoint(h)).collect();
+        if self.finality_v2(&self.tip).is_some() && !leaves.contains(&self.tip) && self.keeps_checkpoint(&self.tip) { leaves.push(self.tip.clone()); }
+        leaves
+    }
+    fn branches_of(&self, leaves: &[String]) -> Vec<(fin::Checkpoint, &fin::BranchState)> {
+        leaves.iter().map(|h| (fin::Checkpoint::new(self.height_[h], h), &self.finality_v2(h).unwrap().branch)).collect()
+    }
+    /// the tip's branch, the one the halt rule calls ours (None once an operator's checkpoint excludes it)
+    fn own_branch(&self) -> Option<&fin::BranchState> { self.finality_v2(&self.tip).filter(|_| self.keeps_checkpoint(&self.tip)).map(|f| &f.branch) }
+    /// Remembers the branches the halt rule ignores now, so that they leave the fork choice and no further block on them is validated.
+    fn ignore_branches(&mut self) {
+        let leaves = self.v2_leaves();
+        if leaves.len() < 2 { return; }
+        let found = match fin::resolve_conflicts(self, &self.branches_of(&leaves), self.own_branch()) { Ok(l) => l, Err(_) => return };          // `v2_choice` reports a halt
+        for (i, c) in found {
+            let mut x = leaves[i].clone();
+            while self.states.contains_key(&x) && self.height_[&x] >= c.theirs.decided.height && self.ignored_blocks.insert(x.clone()) { x = self.blocks[&x].prev.clone(); }
+            if self.ignored.contains(&c.theirs.decided.hash) { continue; }
+            self.ignored.push_back(c.theirs.decided.hash.clone());
+            if self.ignored.len() > IGNORED_BRANCHES { self.ignored.pop_front(); }
+            self.ignored_new.push(c);
+        }
+    }
+    /// Is this block on a branch the halt rule ignored (as far as its blocks are remembered)
+    pub fn is_ignored(&self, h: &str) -> bool { !self.ignored.is_empty() && (self.ignored_blocks.contains(h) || self.ignored.iter().any(|x| x == h)) }
+    /// the conflicts that newly ignored a branch since the last call
+    pub fn take_ignored(&mut self) -> Vec<fin::Conflict> { std::mem::take(&mut self.ignored_new) }
+    /// What the log and /status say about a conflict. The total work of both branches is shown for the reader; nothing is decided by it.
+    pub fn conflict_text(&self, c: &fin::Conflict) -> String {
+        let side = |s: &fin::Side| format!("final {} {}{}, tip {} {}, total work {:.0}", s.first_final.height, &s.first_final.hash[..10], if s.mark.recovery { " (RECOVERY)" } else { "" },
+            s.tip.height, &s.tip.hash[..10], self.work.get(&s.tip.hash).copied().unwrap_or(0.0));
+        format!("conflicting finals above the fork at {}: this node's branch has {}; the other branch has {}; {}", c.fork, side(&c.ours), side(&c.theirs), c.case.text())
+    }
+    /// Slashing evidence from the votes in the blocks of both branches above the fork: at most one per voter.
+    pub fn conflict_evidence(&self, c: &fin::Conflict) -> Vec<fin::Evidence> {
+        let mut votes: Vec<fin::Vote> = Vec::new();
+        for s in [&c.ours, &c.theirs] {
+            let mut x = s.tip.hash.as_str();
+            while let Some(b) = self.blocks.get(x).filter(|b| b.height_field > c.fork) {
+                if let Some(r) = b.value.get(fin::RECORDS_FIELD) { if let Ok((v, _)) = fin::parse_records(r) { votes.extend(v); } }
+                x = &b.prev;
+            }
+        }
+        fin::evidence_per_voter(&votes)
     }
     /// with an operator checkpoint: a block below the checkpoint's height, or a block whose chain contains the checkpoint
     fn keeps_checkpoint(&self, h: &str) -> bool {
@@ -1240,6 +1348,7 @@ impl Chain {
         while self.state_order.front().map(|(y, _)| *y < threshold).unwrap_or(false) {
             let (_, h) = self.state_order.pop_front().unwrap();
             self.states.remove(&h);
+            self.ignored_blocks.remove(&h);
         }
         if threshold > 0 { self.states.remove(&self.root); }
     }

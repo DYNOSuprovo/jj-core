@@ -12,7 +12,7 @@
 //!   seeds    : addresses from the rules (`seeds`) and/or the --seeds option, none built in. They are the fallback source
 //!              whenever the node has fewer outgoing peers than `min_outgoing`.
 //!   warnings : no new block for a long time; all outgoing peers in one group (shown in /status `peerWarnings` and logged).
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 
@@ -68,9 +68,14 @@ pub struct Entry { pub url: String, pub origin: Origin, pub group: String, pub a
 
 /// The peer set: outgoing and incoming peers with their groups. `all()` is the list the node polls and sends to.
 #[derive(Clone, Debug, Default)]
-pub struct PeerSet { pub entries: Vec<Entry>, pub fixed: HashSet<String>, pub settings: PeerSettings }
+pub struct PeerSet {
+    pub entries: Vec<Entry>, pub fixed: HashSet<String>, pub settings: PeerSettings,
+    /// addresses that served blocks of an ignored branch: not admitted again until a restart; at most REFUSED_PEERS, oldest out
+    pub refused: VecDeque<String>,
+}
+pub const REFUSED_PEERS: usize = 256;
 impl PeerSet {
-    pub fn new(settings: PeerSettings) -> Self { PeerSet { entries: Vec::new(), fixed: HashSet::new(), settings } }
+    pub fn new(settings: PeerSettings) -> Self { PeerSet { entries: Vec::new(), fixed: HashSet::new(), settings, refused: VecDeque::new() } }
     /// operator-given peers (--peers): outgoing, kept, exempt from the group rule and the outgoing limit
     pub fn add_fixed(&mut self, url: &str, group: String, now_ms: i64) {
         if self.contains(url) { return; }
@@ -84,6 +89,7 @@ impl PeerSet {
     /// Could `url` (in `group`) be admitted with this origin? Err names the reason.
     pub fn check(&self, url: &str, origin: Origin, group: &str) -> Result<(), &'static str> {
         if self.contains(url) { return Err("known"); }
+        if self.refused.iter().any(|u| u == url) { return Err("refused"); }
         match origin {
             Origin::Incoming => if self.incoming().len() >= self.settings.max_incoming { return Err("incoming-full") },
             Origin::Outgoing => {
@@ -100,6 +106,13 @@ impl PeerSet {
         Ok(())
     }
     pub fn remove(&mut self, url: &str) { self.entries.retain(|e| e.url != url); self.fixed.remove(url); }
+    /// removes a peer (also a fixed one) and does not admit its address again
+    pub fn refuse(&mut self, url: &str) {
+        self.remove(url);
+        if self.refused.iter().any(|u| u == url) { return; }
+        self.refused.push_back(url.to_string());
+        if self.refused.len() > REFUSED_PEERS { self.refused.pop_front(); }
+    }
     pub fn mark_ok(&mut self, url: &str, now_ms: i64) { if let Some(e) = self.entries.iter_mut().find(|e| e.url == url) { e.last_ok_ms = Some(now_ms); } }
     /// non-fixed peers silent for longer than drop_after_ms (since their last answer, or since they were added)
     pub fn silent(&self, now_ms: i64) -> Vec<String> {

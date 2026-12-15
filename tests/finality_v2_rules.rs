@@ -26,7 +26,7 @@ fn line(n: i64) -> MapTree {
 }
 fn b(i: i64) -> Checkpoint { cp(i, &format!("b{}", i)) }
 /// one epoch for the whole test chain unless a test sets E
-fn rules() -> Rules { Rules { epoch_blocks: 1_000_000, inactivity_blocks: 2880, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
+fn rules() -> Rules { Rules { first: 0, epoch_blocks: 1_000_000, inactivity_blocks: 2880, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL } }
 
 /// Folds blocks b1..b<n> with the given records per height; returns the state after every block (index = height).
 fn run(tree: &MapTree, n: i64, recs: &BTreeMap<i64, Vec<Vote>>, sets: &Sets, r: &Rules) -> Vec<BranchState> {
@@ -191,7 +191,7 @@ fn finality_parameters() {
     assert_eq!(p("finalityInactivityBlocks"), ("finalityInactivityBlocks", 1440, 2, 1_000_000));
     assert_eq!(p("finalityMinMembers"), ("finalityMinMembers", 3, 1, 1000));
     let cfg = Config::from_rules(&json!({}), 1);
-    assert_eq!(Rules::at(&cfg, 5), Rules { epoch_blocks: 720, inactivity_blocks: 1440, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL });
+    assert_eq!(Rules::at(&cfg, 5), Rules { first: 0, epoch_blocks: 720, inactivity_blocks: 1440, min_members: 3, change_bps: 2500, change_min: 1, span_epochs: 3, activity_per_block: 16, checks: Checks::ALL });
     let cfg = Config::from_rules(&json!({ "params": [{ "height": 100, "values": { "finalityInactivityBlocks": 60, "finalityMinMembers": 1, "finalityEpochBlocks": 2000 } }] }), 1);
     assert!(cfg.check_params().is_ok());
     assert_eq!(Rules::at(&cfg, 99).inactivity_blocks, 1440);
@@ -206,7 +206,11 @@ fn finality_parameters() {
 
 #[test]
 fn epoch_length_must_exceed_the_state_depth_once_finality_v2_is_set() {
-    let ok = |k: serde_json::Value| Config::from_rules(&k, 1).check_params();
+    let ok = |mut k: serde_json::Value| {
+        if k["finalityV2Height"].as_i64().map_or(false, |h| h > 1) && k.get("finalityV2Start").is_none() { k["finalityV2Start"] = json!({ "height": 60, "hash": "ab".repeat(32) }); }
+        if k.get("finalityV2Height").is_some() { k["strictBlockHeight"] = json!(1); }
+        Config::from_rules(&k, 1).check_params()
+    };
     // without finalityV2Height nothing new is checked (existing rules files keep working byte for byte)
     assert!(ok(json!({ "stateDepth": 5000 })).is_ok());
     assert!(ok(json!({ "params": [{ "height": 1, "values": { "finalityEpochBlocks": 10, "finalityInactivityBlocks": 5 } }] })).is_ok());
@@ -223,28 +227,51 @@ fn epoch_length_must_exceed_the_state_depth_once_finality_v2_is_set() {
     assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityInactivityBlocks": 719 } }] })).is_err(), "L < E");
     assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 500, "values": { "finalityInactivityBlocks": 720 } }] })).is_ok(), "L = E");
     assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalityEpochBlocks": 2000 } }] })).is_err(), "E raised above L");
-    assert!(ok(json!({ "finalityV2Height": 1 })).is_err(), "start block would be height 0");
     assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalitySpanEpochs": 1 } }] })).is_err(), "K >= 2");
     assert!(ok(json!({ "finalityV2Height": 100, "params": [{ "height": 50, "values": { "finalitySpanEpochs": 2 } }] })).is_ok());
     assert!(ok(json!({ "params": [{ "height": 500, "values": { "finalitySpanEpochs": 1 } }] })).is_ok(), "not checked without finalityV2Height");
 }
 
 #[test]
+fn the_start_checkpoint_is_the_root_or_a_named_block_below_h() {
+    let h = "ab".repeat(32);
+    let ok = |mut k: serde_json::Value| { k["strictBlockHeight"] = json!(1); Config::from_rules(&k, 1).check_params().is_ok() };
+    assert!(ok(json!({ "finalityV2Height": 1 })), "a new network starts at its root");
+    assert!(ok(json!({ "finalityV2Height": 100, "finalityV2Start": { "height": 99, "hash": h } })) && ok(json!({ "finalityV2Height": 100_000, "finalityV2Start": { "height": 1, "hash": h } })), "any distance");
+    for bad in [json!({ "finalityV2Height": 100 }), json!({ "finalityV2Height": 2 }), json!({ "finalityV2Height": -1 }), json!({ "finalityV2Start": { "height": 5, "hash": h } }),
+        json!({ "finalityV2Height": 1, "finalityV2Start": { "height": 0, "hash": h } }), json!({ "finalityV2Height": 100, "finalityV2Start": { "height": 100, "hash": h } }),
+        json!({ "finalityV2Height": 100, "finalityV2Start": { "height": 0, "hash": h } }), json!({ "finalityV2Height": 100, "finalityV2Start": { "height": 60, "hash": "AB".repeat(32) } }),
+        json!({ "finalityV2Height": 100, "finalityV2Start": { "height": 60 } }), json!({ "finalityV2Height": 100, "finalityV2Start": h }), json!({ "finalityV2Height": 100, "finalityV2Start": { "height": 60, "hash": h, "x": 1 } })] {
+        assert!(!ok(bad.clone()), "{bad}");
+    }
+}
+
+#[test]
+fn finality_needs_the_strict_block_form_at_or_below_h() {
+    let check = |strict: serde_json::Value| Config::from_rules(&json!({ "finalityV2Height": 100, "finalityV2Start": { "height": 60, "hash": "ab".repeat(32) }, "strictBlockHeight": strict }), 1).check_params();
+    for s in [1, 60, 99, 100] { assert_eq!(check(json!(s)), Ok(()), "strictBlockHeight {s}"); }
+    for (s, shown) in [(json!(null), "not set"), (json!(0), "not set"), (json!(101), "101")] {
+        let e = check(s).unwrap_err();
+        assert!(e.contains("finalityV2Height 100 needs strictBlockHeight at or below it") && e.contains(shown), "{e}");
+    }
+    assert!(Config::from_rules(&json!({ "finalityV2Height": 1 }), 1).check_params().is_err() && Config::from_rules(&json!({ "finalityV2Height": 1, "strictBlockHeight": 1 }), 1).check_params().is_ok());
+    assert!(Config::from_rules(&json!({}), 1).check_params().is_ok(), "without finality v2 nothing changes");
+}
+
+#[test]
 fn epochs_and_snapshots() {
-    // E = 10, start block at height 5 (finalityV2Height 6)
-    let table = [(0, 0), (9, 0), (10, 1), (19, 1), (20, 2), (1439, 143), (1440, 144)];
-    for (h, e) in table { assert_eq!(epoch_of(h, 10), e, "height {}", h); }
-    assert_eq!(epoch_of(1440, 1440), 1);
-    assert_eq!(epoch_of(1439, 1440), 0);
-    // snapshot of epoch e: (e - 1) * E, never below the start block
-    assert_eq!(snapshot_height(0, 10, 5), 5);
-    assert_eq!(snapshot_height(1, 10, 5), 5);
-    assert_eq!(snapshot_height(2, 10, 5), 10);
-    assert_eq!(snapshot_height(3, 10, 5), 20);
-    assert_eq!(snapshot_height(3, 10, 25), 25, "activation late in epoch 2: epoch 3 still uses the start block");
-    assert_eq!(snapshot_height(4, 10, 25), 30);
-    // every height of epoch e is at least E above its snapshot once the snapshot is past the start block
-    for h in 0..200 { let e = epoch_of(h, 10); let s = snapshot_height(e, 10, 0); assert!(s <= h && (s == 0 || h - s >= 10)); }
+    // E = 10, H = 100, start checkpoint S = 37
+    let r = Rules { first: 100, epoch_blocks: 10, ..rules() };
+    for (h, e) in [(37, 0), (99, 0), (100, 0), (109, 0), (110, 1), (119, 1), (120, 2), (1439, 133), (1440, 134)] { assert_eq!(r.epoch(h), e, "height {}", h); }
+    for (e, s) in [(0, 37), (1, 37), (2, 110), (3, 120), (4, 130)] { assert_eq!(r.snapshot(e, 37), s, "epoch {}", e); }
+    // What the safety argument needs: for a fork at f and a first final a on one branch that is not RECOVERY (a < max(previous final, H) + E,
+    // the previous final being at or below f), the sets of epoch(a) and epoch(a + 1) come from blocks at or below f.
+    for f in 37..400i64 { for a in (f + 1).max(100)..(f.max(100) + 10) { for h in [a, a + 1] { assert!(r.snapshot(r.epoch(h), 37) <= f, "fork {}, final {}", f, a); } } }
+    // with block H as the snapshot of epoch 1 that would fail for forks between S and H
+    assert!(100 > 99 && r.epoch(109 + 1) == 1, "final 109, fork 99");
+    // a new network: H = 1, S = the root
+    let n = Rules { first: 1, epoch_blocks: 10, ..rules() };
+    for (h, e, s) in [(0, 0, 0), (1, 0, 0), (10, 0, 0), (11, 1, 0), (20, 1, 0), (21, 2, 11), (31, 3, 21)] { assert_eq!((n.epoch(h), n.snapshot(n.epoch(h), 0)), (e, s), "height {}", h); }
 }
 
 #[test]
@@ -254,23 +281,113 @@ fn change_limit_and_backlog() {
     // delta = max(1, floor(n / 4))
     for (len, d) in [(0, 1), (1, 1), (3, 1), (4, 1), (7, 1), (8, 2), (12, 3), (100, 25)] { assert_eq!(change_limit(len, &r), d, "n = {}", len); }
     assert_eq!(change_limit(10, &Rules { change_bps: 0, change_min: 0, ..r }), 0, "no change at all");
-    // 12 members; wanted: 5 leave (m000..m004), 4 join (x0..x3): 3 and 3 now, in address order, the rest at the next epochs
+    // 12 members; wanted: 5 leave (m000..m004), 4 join (x0..x3): 3 and 3 now, by rank at this snapshot, the rest at the next epochs
     let prev = n(12);
     let mut w = prev.0.clone();
     for i in 0..5 { w.remove(&format!("m{:03}", i)); }
     for i in 0..4 { w.insert(format!("x{}", i)); }
     let wanted = MemberSet(w);
-    let e1 = next_epoch_set(&prev, &wanted, &r);
-    assert!(!e1.contains("m000") && !e1.contains("m002") && e1.contains("m003") && e1.contains("m004"));
-    assert!(e1.contains("x0") && e1.contains("x2") && !e1.contains("x3"));
+    let (s1, s2, s3) = (h("snapshot 1"), h("snapshot 2"), h("snapshot 3"));
+    let e1 = next_epoch_set(&prev, &wanted, &s1, &r);
+    let by_rank = |l: Vec<String>| -> Vec<String> { let mut l: Vec<(String, String)> = l.into_iter().map(|a| (sha(&format!("{s1}{a}")), a)).collect(); l.sort(); l.into_iter().map(|x| x.1).collect() };
+    let (leave, join) = (by_rank((0..5).map(|i| format!("m{:03}", i)).collect()), by_rank((0..4).map(|i| format!("x{}", i)).collect()));
+    assert!(leave[..3].iter().all(|a| !e1.contains(a)) && leave[3..].iter().all(|a| e1.contains(a)));
+    assert!(join[..3].iter().all(|a| e1.contains(a)) && !e1.contains(&join[3]));
     assert_eq!(e1.len(), 12);
-    let e2 = next_epoch_set(&e1, &wanted, &r);
+    let e2 = next_epoch_set(&e1, &wanted, &s2, &r);
     assert_eq!(e2, wanted, "the backlog (2 leave, 1 join) goes through at the next epoch");
-    assert_eq!(next_epoch_set(&e2, &wanted, &r), wanted, "stable");
+    assert_eq!(next_epoch_set(&e2, &wanted, &s3, &r), wanted, "stable");
     // exactly delta changes at once are allowed
     let mut w = prev.0.clone();
     for i in 0..3 { w.remove(&format!("m{:03}", i)); w.insert(format!("y{}", i)); }
-    assert_eq!(next_epoch_set(&prev, &MemberSet(w.clone()), &r), MemberSet(w));
+    assert_eq!(next_epoch_set(&prev, &MemberSet(w.clone()), &s1, &r), MemberSet(w));
+}
+
+#[test]
+fn the_change_order_depends_on_the_snapshot_block_and_the_address() {
+    // computed outside this code base: sha256 of the 64 hex characters of the block hash followed by the 88 of the address
+    let addr = format!("302a300506032b6570032100{}", "cd".repeat(32));
+    assert_eq!(change_rank(&"ab".repeat(32), &addr), "8a61e90827d378d3766e8d5ab7bc26ee4cad5eff7d48acec1c5d9274118be18e");
+    let l: Vec<String> = (0..20).map(|i| acct(i).address).collect();
+    let order = |s: &str, l: &[String]| -> Vec<String> { change_order(s, l, &|_| 0).into_iter().cloned().collect() };
+    let first = order(&h("block 0"), &l);
+    let mut turned = l.clone();
+    turned.reverse();
+    assert_eq!(order(&h("block 0"), &turned), first, "the same snapshot: the same order, however the input is arranged");
+    // over many possible snapshot blocks every identity comes first about equally often: nothing about an address tells its rank
+    let mut wins: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..4000 { *wins.entry(order(&h(&format!("block {i}")), &l)[0].clone()).or_default() += 1; }
+    println!("times first in 4000 snapshots: {:?}", wins.values().collect::<Vec<_>>());
+    assert!(wins.len() == 20 && wins.values().all(|n| (120..=290).contains(n)), "200 each on average");
+}
+
+#[test]
+fn bonded_joiners_go_by_bond_height_and_then_by_rank() {
+    let r = rules();                                                    // delta 1 for up to 7 members
+    let prev = MemberSet::of(["p0", "p1", "p2", "p3"]);
+    let locked: BTreeMap<String, i64> = [("p0", 5), ("p1", 5), ("p2", 5), ("p3", 5), ("late", 90), ("early", 10), ("same-a", 40), ("same-b", 40)].map(|(a, h)| (a.to_string(), h)).into();
+    let wanted = MemberSet(locked.keys().cloned().collect());
+    let mut firsts = BTreeSet::new();
+    for i in 0..50 {
+        let s = |k: i32| h(&format!("snapshot {i} {k}"));
+        let one = next_bonded_set(&prev, &wanted, &locked, &s(1), &r);
+        assert!(one.contains("early") && one.len() == 5, "whatever the snapshot");
+        let two = next_bonded_set(&one, &wanted, &locked, &s(2), &r);
+        assert!(two.len() == 6 && !two.contains("late"));
+        firsts.insert(two.contains("same-a"));
+        let three = next_bonded_set(&two, &wanted, &locked, &s(3), &r);
+        assert!(three.contains("same-a") && three.contains("same-b") && !three.contains("late"));
+    }
+    assert_eq!(firsts.len(), 2, "one bond height: the snapshot decides");
+}
+
+#[test]
+fn the_order_of_leavers_never_pushes_out_a_wanted_member() {
+    let r = rules();
+    let prev = MemberSet::of((0..12).map(|i| format!("m{i}")));
+    let wanted = MemberSet::of((0..7).map(|i| format!("m{i}")));
+    let locked: BTreeMap<String, i64> = prev.0.iter().map(|a| (a.clone(), 1)).collect();
+    let mut left = BTreeSet::new();
+    for i in 0..300 {
+        let s = h(&format!("snapshot {i}"));
+        for next in [next_epoch_set(&prev, &wanted, &s, &r), next_bonded_set(&prev, &wanted, &locked, &s, &r)] {
+            assert!(wanted.0.is_subset(&next.0) && next.len() == 9, "exactly delta = 3 of the unwanted leave");
+            left.extend(prev.0.difference(&next.0).cloned());
+        }
+    }
+    assert_eq!(left.len(), 5, "which of the unwanted goes first is up to the snapshot");
+}
+
+#[test]
+fn waiting_time_with_a_steady_stream_of_newcomers() {
+    // 4 members that stay (delta 1). 10 candidates wait; every epoch one joins, one member leaves the wanted set (so the size stays), and one
+    // new candidate comes. `victim` sorts last by address and has the earliest bond.
+    let r = rules();
+    let wait = |bonded: bool, run: usize| -> usize {
+        let mut set = MemberSet::of(["a0", "a1", "a2", "a3"]);
+        let mut queue: BTreeMap<String, i64> = (0..9).map(|i| (format!("b{i}"), 2 + i)).collect();
+        queue.insert("zz-victim".into(), 1);
+        for e in 0..10_000usize {
+            let s = h(&format!("run {run} epoch {e}"));
+            let out = set.0.iter().find(|a| *a != "zz-victim").unwrap().clone();
+            let mut wanted = set.clone();
+            wanted.0.remove(&out);
+            wanted.0.extend(queue.keys().cloned());
+            let mut locked = queue.clone();
+            for a in &set.0 { locked.insert(a.clone(), 0); }
+            let next = if bonded { next_bonded_set(&set, &wanted, &locked, &s, &r) } else { next_epoch_set(&set, &wanted, &s, &r) };
+            if next.contains("zz-victim") { return e; }
+            for a in next.0.difference(&set.0) { queue.remove(a); }
+            queue.insert(format!("b{:06}", 100 + e), 100 + e as i64);              // sorts before the victim, bonds after it
+            set = next;
+        }
+        panic!("never let in");
+    };
+    let mut l: Vec<usize> = (0..400).map(|i| wait(false, i)).collect();
+    l.sort();
+    println!("by rank, 10 waiting for 1 place: average wait {:.1} epochs, 95% within {}, longest of 400 runs {}", l.iter().sum::<usize>() as f64 / 400.0, l[380], l[399]);
+    assert!((6..=13).contains(&(l.iter().sum::<usize>() / 400)) && l[380] <= 45);
+    assert!((0..50).all(|i| wait(true, i) == 0), "with bonds the earliest bond is next, whoever comes later");
 }
 
 #[test]
@@ -281,11 +398,11 @@ fn exclusion_and_inactivity_at_the_snapshot() {
     let excluded: BTreeSet<String> = [d.clone()].into();
     let last: BTreeMap<String, i64> = [(a.clone(), 140), (bb.clone(), 141), (d.clone(), 200)].into();
     // snapshot 200, L 60: window 141..=200. a (last record 140) is out, b (141) in, c never voted, d excluded.
-    assert_eq!(wanted_set(&cand, &excluded, &last, 200, 0, &r), MemberSet::of([bb.clone()]));
-    assert_eq!(wanted_set(&cand, &excluded, &last, 199, 0, &r), MemberSet::of([a.clone(), bb.clone()]), "window 140..=199");
-    // the window must lie after the start block: right after activation nobody counts as inactive
-    assert_eq!(wanted_set(&cand, &excluded, &last, 200, 141, &r), MemberSet::of([a.clone(), bb.clone(), c.clone()]));
-    assert_eq!(wanted_set(&cand, &excluded, &last, 200, 140, &r), MemberSet::of([bb.clone()]));
+    assert_eq!(wanted_set(&cand, &excluded, &last, 200, &r), MemberSet::of([bb.clone()]));
+    assert_eq!(wanted_set(&cand, &excluded, &last, 199, &r), MemberSet::of([a.clone(), bb.clone()]), "window 140..=199");
+    // the window must lie after H: right after activation nobody counts as inactive
+    assert_eq!(wanted_set(&cand, &excluded, &last, 200, &Rules { first: 141, ..r }), MemberSet::of([a.clone(), bb.clone(), c.clone()]));
+    assert_eq!(wanted_set(&cand, &excluded, &last, 200, &Rules { first: 140, ..r }), MemberSet::of([bb.clone()]));
 }
 
 fn six() -> Vec<Account> { (20..26).map(acct).collect() }
@@ -298,7 +415,7 @@ fn candidates_may_record_activity_votes_that_never_count() {
     let members = set(&r[..3]);
     let sets = move |_: &Checkpoint| members.clone();
     let tree = line(40);
-    let rl = Rules { epoch_blocks: 8, ..rules() };
+    let rl = Rules { first: 0, epoch_blocks: 8, ..rules() };
     let st = run(&tree, 3, &BTreeMap::new(), &sets, &rl);
     let cand_addrs: BTreeSet<String> = [r[3].address.clone(), r[4].address.clone()].into();
     let cand = move |a: &str| cand_addrs.contains(a);
@@ -353,7 +470,7 @@ fn recovery_marks_and_the_lock_mark() {
     let sets = move |_: &Checkpoint| all.clone();
     let tree = line(40);
     // E = 4: a finalization 3 above the previous final is normal, 4 above is RECOVERY
-    let rl = Rules { epoch_blocks: 4, ..rules() };
+    let rl = Rules { first: 0, epoch_blocks: 4, ..rules() };
     let mut recs = BTreeMap::new();
     recs.insert(4, votes(&r[..5], &link(0, "b0", 3, "b3")));
     recs.insert(5, votes(&r[..5], &link(3, "b3", 4, "b4")));      // 3 final: 3 above 0
@@ -378,7 +495,7 @@ fn recovery_marks_and_the_lock_mark() {
     // a finalization close to its previous final is still RECOVERY if its justification rests on the span escape.
     // E = 4, K = 2: (1 -> 13) spans epochs 0..3 (escape) and justifies 13; 11 is justified by (1 -> 11) (escape too) and made
     // final in block 16 (11 above 0: RECOVERY); 13 is then finalized in block 17, only 2 above 11: RECOVERY through the escape.
-    let rk = Rules { epoch_blocks: 4, span_epochs: 2, ..rules() };
+    let rk = Rules { first: 0, epoch_blocks: 4, span_epochs: 2, ..rules() };
     let mut recs = BTreeMap::new();
     recs.insert(2, votes(&r[..5], &link(0, "b0", 1, "b1")));
     recs.insert(14, votes(&r[..5], &link(1, "b1", 13, "b13")));
@@ -574,7 +691,7 @@ fn span_rule_every_epoch_from_source_to_target() {
     let (mx, my) = (set(&xr), set(&yr));
     let sets = move |c: &Checkpoint| if c.height == 4 { my.clone() } else { mx.clone() };
     let tree = line(24);
-    let r = Rules { epoch_blocks: 4, ..rules() };
+    let r = Rules { first: 0, epoch_blocks: 4, ..rules() };
     let endpoints = Rules { checks: Checks { span: false, ..Checks::ALL }, ..r };
     let target_only = Rules { checks: Checks { span: false, source_epoch: false, ..Checks::ALL }, ..r };
     let base = || { let mut m = BTreeMap::new(); m.insert(2, votes(&xr, &link(0, "b0", 1, "b1"))); m.insert(6, votes(&xr, &link(1, "b1", 5, "b5"))); m };
