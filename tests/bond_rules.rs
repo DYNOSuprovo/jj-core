@@ -1,6 +1,6 @@
 // Bonded finality membership (rules key bondHeight; PROTOCOL.md "Bonded membership") on real Chain blocks: the node's own path for votes,
 // evidence and txs (add_vote, add_evidence, add_tx, candidate, add_block), proof of work at difficulty 1.
-// E = 8, L = 16, K = 3, stateDepth 7, finalityV2Height 3, bondHeight 9, bondUnbondBlocks 32 (4E), grace 1 to 3 epochs, bond 1 JJ.
+// E = 8, L = 16, K = 3, stateDepth 7, finalityV2Height 8 (start checkpoint: block 2), bondHeight 9, bondUnbondBlocks 32 (4E), grace 1 to 3 epochs, bond 1 JJ.
 // So the first snapshot that can end the grace is block 24 (the first one at or after 9 + 8), and the hard end is block 40 (9 + 24 -> 40).
 //
 // After EVERY block `Net::block` checks: supply = balances + name deposits + bonds; supply = minted - burned; and, once the grace is
@@ -9,18 +9,23 @@
 // Run: cargo test --release --test bond_rules
 use jj_core::bond::Bond;
 use jj_core::chain::{find_work, reward, Chain, Config, MIN_FEE, UNIT};
-use jj_core::finality::{self as fin, epoch_of, Checkpoint, Evidence, Link, Lock, Vote};
+use jj_core::finality::{self as fin, Checkpoint, Evidence, Link, Lock, Vote};
 use jj_core::wallet::{account_from_seed, bond_tx, transfer_tx_, unbond_tx, Account};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const E: i64 = 8;
 const BOND: i64 = UNIT;
+/// `add_block`; the first block at the start checkpoint's height is made the one the rules name (a real network knows it beforehand)
+fn put(z: &mut Chain, b: &Value) -> Result<(), &'static str> {
+    if let Some(s) = z.config.finality_v2_start.as_mut().filter(|s| s.1.starts_with("00000000") && b["yukseklik"] == s.0) { s.1 = b["hash"].as_str().unwrap().into(); }
+    z.add_block(b, i64::MAX)
+}
 fn acct(n: u8) -> Account { account_from_seed([n; 32]) }
 fn rules(extra: Value, params: Value) -> Value {
     let mut p = json!({ "finalityEpochBlocks": E, "finalityInactivityBlocks": 16, "bondAmount": BOND, "bondUnbondBlocks": 32, "bondGraceEpochs": 1, "bondGraceMax": 3 });
     for (k, v) in params.as_object().unwrap() { p[k] = v.clone(); }
-    let mut r = json!({ "probers": [acct(9).address], "stateDepth": 7, "finalityV2Height": 3, "bondHeight": 9, "params": [{ "height": 0, "values": p }] });
+    let mut r = json!({ "probers": [acct(9).address], "stateDepth": 7, "strictBlockHeight": 8, "finalityV2Height": 8, "finalityV2Start": { "height": 2, "hash": "0".repeat(64) }, "bondHeight": 9, "params": [{ "height": 0, "values": p }] });
     for (k, v) in extra.as_object().unwrap() { r[k] = v.clone(); }
     r
 }
@@ -88,7 +93,7 @@ impl Net {
         let before = self.z.state().bonds.clone();
         let (mut b, work) = self.z.candidate(&self.miner.address, 200, 0);
         find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
-        self.z.add_block(&b, i64::MAX).expect("the honest block is valid");
+        put(&mut self.z, &b).expect("the honest block is valid");
         assert_eq!(self.z.tip, b["hash"].as_str().unwrap());
         self.minted += reward(self.height()) as i64;
         self.check(&before);
@@ -102,7 +107,7 @@ impl Net {
         assert_eq!(d.supply, self.minted - self.burned, "height {}: supply = minted - burned", h);
         if self.z.finality_v2_tip().is_none() { return; }
         let set = self.set();
-        let required = self.fin().sets.bonded_from.map_or(false, |s| epoch_of(h, E) > s / E);
+        let required = self.fin().sets.bonded_from.map_or(false, |s| self.rules().epoch(h) > self.rules().epoch(s));
         for a in &set.0 {
             if required { assert!(d.bonds.holds(a), "height {}: {} is counted without a bond", h, &a[80..]); }
             self.last_member.insert(a.clone(), h);
@@ -302,6 +307,22 @@ fn after_a_mass_exit_nobody_counts_without_a_bond() {
 }
 
 #[test]
+fn bonded_newcomers_enter_in_the_order_of_their_bonds() {
+    // 4 bonded members, delta 1; four more bond in four different blocks after the grace: one enters per epoch, the earliest bond first
+    let mut n = Net::new(&rules(json!({}), json!({})), 100..108);
+    for k in 100..104 { n.bond(&acct(k)); }
+    n.to(33);
+    for k in [106, 104, 107, 105] { n.bond(&acct(k)); n.block(); }
+    let all: Vec<String> = (104..108).map(|k| acct(k).address).collect();
+    let mut entered: Vec<String> = Vec::new();
+    while n.height() < 90 {
+        n.block();
+        for a in &all { if n.set().contains(a) && !entered.contains(a) { entered.push(a.clone()); } }
+    }
+    assert_eq!(entered, [106, 104, 107, 105].map(|k| acct(k).address));
+}
+
+#[test]
 fn the_grace_its_extension_and_its_hard_end() {
     // nobody bonds: scores decide until the hard end (snapshot 40), then the set is empty at once and finality stops
     let mut n = Net::new(&rules(json!({}), json!({})), 100..104);
@@ -436,7 +457,7 @@ fn one_identity_on_two_networks_is_slashable_on_neither() {
         let (mut b, work) = n.z.candidate(&n.miner.address, 10, 0);
         b["oylar"] = json!([record]);
         find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
-        assert_eq!(n.z.add_block(&b, i64::MAX), Err(error));
+        assert_eq!(put(&mut n.z, &b), Err(error));
     }
     nets[0].z.add_evidence(real).expect("on its own network it is evidence");
     for n in nets.iter_mut() {
@@ -465,7 +486,7 @@ fn params_bounds() {
     r["bondHeight"] = json!(null);
     assert!(Config::from_rules(&r, 1).check_params().is_ok(), "without bondHeight the bond parameters are not looked at");
     // the defaults: 10 JJ, 4E = 2880, 50%, 5%, 2 and 8 epochs
-    let d = Config::from_rules(&json!({ "finalityV2Height": 3, "bondHeight": 9 }), 1);
+    let d = Config::from_rules(&json!({ "strictBlockHeight": 3, "finalityV2Height": 3, "finalityV2Start": { "height": 2, "hash": "0".repeat(64) }, "bondHeight": 9 }), 1);
     assert_eq!(d.check_params(), Ok(()));
     let v: Vec<i64> = ["bondAmount", "bondUnbondBlocks", "bondSlashBps", "bondSlashRewardBps", "bondGraceEpochs", "bondGraceMax"].iter().map(|k| d.param(k, 9)).collect();
     assert_eq!(v, vec![10 * UNIT, 4 * d.param("finalityEpochBlocks", 9), 5000, 500, 2, 8]);
@@ -490,6 +511,6 @@ fn without_the_key_nothing_changes() {
     let (mut b, work) = n.z.candidate(&acct(1).address, 10, 0);
     b["txler"] = json!([bond_tx(&acct(100), MIN_FEE, 0, None)]);
     find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
-    assert_eq!(n.z.add_block(&b, i64::MAX), Err("tx-kind"));
+    assert_eq!(put(&mut n.z, &b), Err("tx-kind"));
     n.block();
 }
