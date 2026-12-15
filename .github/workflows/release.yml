@@ -1,5 +1,5 @@
 # A draft release, started by hand (docs/RELEASING.md). It never publishes: a maintainer checks the files, signs SHA256SUMS on a
-# computer of his own and presses "Publish". No key is stored here and none may be added.
+# computer of their own and presses "Publish". No key is stored here and none may be added.
 name: Release (draft)
 
 on:
