@@ -178,3 +178,15 @@ fn a_refused_peer_leaves_and_is_not_admitted_again_and_the_list_is_bounded() {
     assert_eq!(s.refused.len(), REFUSED_PEERS);
     assert_eq!(add(&mut s, "http://8.8.4.4:1", Origin::Outgoing), Ok(()), "the oldest entry has gone");
 }
+
+#[test]
+fn a_resync_asks_the_operators_peers_first_then_chosen_ones_then_announced_ones() {
+    let mut s = set();
+    assert_eq!(add(&mut s, "http://8.1.0.1:1", Origin::Incoming), Ok(()));
+    assert_eq!(add(&mut s, "http://8.2.0.1:1", Origin::Outgoing), Ok(()));
+    s.add_fixed("http://8.3.0.1:1", group_of("http://8.3.0.1:1"), T);
+    let mut all = s.all();
+    all.push("http://8.4.0.1:1".into());
+    assert_eq!(s.by_trust(&all), ["http://8.3.0.1:1", "http://8.2.0.1:1", "http://8.1.0.1:1"], "and never one that is not a peer");
+    assert_eq!(s.by_trust(&["http://8.1.0.1:1".into()]), ["http://8.1.0.1:1"]);
+}

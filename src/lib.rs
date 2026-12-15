@@ -16,4 +16,6 @@ pub mod randomx;
 pub mod chain;
 pub mod finality;
 pub mod final_claims;
+pub mod resync;
+pub mod chain_file;
 pub mod bond;
