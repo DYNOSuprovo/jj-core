@@ -150,7 +150,7 @@ impl Record {
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let node: serde_json::Map<String, Value> = self.node.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         let v = json!({ "checkpoint": self.checkpoint.as_ref().map(|(h, x)| json!({ "height": h, "hash": x })), "fromGenesis": self.from_genesis, "node": node });
-        std::fs::write(dir.join(FILE), serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| format!("cannot write {}: {}", FILE, e))
+        crate::chain_file::replace(&dir.join(FILE), (serde_json::to_string_pretty(&v).unwrap() + "\n").as_bytes()).map_err(|e| format!("cannot write {}: {}", FILE, e))
     }
     /// fills in the options the command line does not give
     pub fn fill(&self, o: &mut HashMap<String, String>) {

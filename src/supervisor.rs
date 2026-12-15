@@ -89,9 +89,9 @@ impl Supervisor {
         let (day, _) = local();
         let (source, target) = (self.jj.join("zincir"), self.jj.join("yedek").join(&day));
         if !source.join("zincir.jsonl").exists() { return "no chain".into(); }
-        if target.exists() { if !force { return "today's backup already exists".into(); } let _ = fs::remove_dir_all(&target); }
+        if target.exists() && !force { return "today's backup already exists".into(); }
         let result = (|| -> std::io::Result<String> {
-            copy_node_data(&source, &target)?;
+            backup_to(&source, &target)?;
             let mut olds: Vec<String> = fs::read_dir(self.jj.join("yedek"))?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|x| x.len() == 10 && x.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() })).collect();
             olds.sort();
             for e in olds.iter().take(olds.len().saturating_sub(7)) { let _ = fs::remove_dir_all(self.jj.join("yedek").join(e)); }
@@ -116,6 +116,16 @@ impl Supervisor {
 /// because peers refuse this identity with another transport key; `finality-halt.json` because a halt waits for the operator's decision;
 /// `join.json` because it names the entry checkpoint (join.rs).
 pub const BACKUP_FILES: [&str; 11] = ["zincir.jsonl", "rules.json", "join.json", "kilit.json", "kimlik.json", "noise-key.json", "peer-ids.json", "hizmet.jsonl", "zarflar.jsonl", "finality-halt.json", crate::votelog::LOG_FILE];
+/// Takes the backup `target`, beside an earlier one of the same name until it is whole: if it fails, the earlier one stays, and there is never half of one.
+pub fn backup_to(source: &Path, target: &Path) -> std::io::Result<()> {
+    let (new, old) = (target.with_extension("new"), target.with_extension("old"));
+    for d in [&new, &old] { if d.exists() { fs::remove_dir_all(d)?; } }
+    if let Err(e) = copy_node_data(source, &new).and_then(|_| sync_all(&new)) { let _ = fs::remove_dir_all(&new); return Err(e); }
+    if target.exists() { fs::rename(target, &old)?; }
+    fs::rename(&new, target)?;
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
 /// Copies the node's data directory `source` into the backup `target`.
 pub fn copy_node_data(source: &Path, target: &Path) -> std::io::Result<()> {
     fs::create_dir_all(target)?;
@@ -134,6 +144,14 @@ fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
     for e in fs::read_dir(source)?.flatten() {
         let (k, h) = (e.path(), target.join(e.file_name()));
         if k.is_dir() { copy_dir(&k, &h)?; } else { fs::copy(&k, &h)?; }
+    }
+    Ok(())
+}
+/// every file below `dir` is on the disk, so that a power cut after the swap cannot leave an incomplete backup in place of the earlier one
+fn sync_all(dir: &Path) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let p = e?.path();
+        if p.is_dir() { sync_all(&p)?; } else { fs::OpenOptions::new().append(true).open(&p)?.sync_all()?; }
     }
     Ok(())
 }

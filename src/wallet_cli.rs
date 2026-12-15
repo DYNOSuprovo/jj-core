@@ -301,7 +301,7 @@ fn read_commits(p: &Path) -> Value {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object()).unwrap_or_else(|| json!({}))
 }
 fn write_commits(p: &Path, v: &Value) -> Outcome<()> {
-    std::fs::write(p, v.to_string()).map_err(|e| format!("cannot write {}: {}", p.display(), e))
+    crate::chain_file::replace(p, v.to_string().as_bytes()).map_err(|e| format!("cannot write {}: {}", p.display(), e))
 }
 fn tip_height(node_: &str) -> Outcome<i64> {
     get_json(&format!("{}/tip", node_)).and_then(|t| t["yukseklik"].as_i64()).ok_or_else(|| format!("cannot reach node: {}", node_))
@@ -420,8 +420,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let mnemonic = ready.unwrap_or_else(new_mnemonic);
             let k = write_keystore(&mnemonic, &p1, 5).map_err(String::from)?;
             if let Some(parent_) = keystore_path.parent() { std::fs::create_dir_all(parent_).map_err(|e| e.to_string())?; }
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&keystore_path).map_err(|e| e.to_string())?;       // NEVER overwrites an existing keystore
-            f.write_all(serde_json::to_string_pretty(&k).unwrap().as_bytes()).map_err(|e| e.to_string())?;
+            crate::chain_file::create(&keystore_path, serde_json::to_string_pretty(&k).unwrap().as_bytes()).map_err(|e| e.to_string())?;       // NEVER overwrites an existing keystore
             if command == "restore" {
             } else if input.terminal {
                 let k24: Vec<&str> = mnemonic.split(' ').collect();
@@ -800,6 +799,18 @@ mod tests {
     #[test]
     fn the_amount_in_the_refusal_can_be_used_as_the_option() {
         for (unit, text) in [(50 * UNIT, "50"), (1234 * UNIT + UNIT / 2, "1234.5"), (FEE_CAP + 1, "0.01000001"), (0, "0")] { assert_eq!(plain_jj(unit), text); }
+    }
+    #[test]
+    fn pending_commitments_are_replaced_in_one_step() {          // they hold the salts: without them a paid commitment cannot be revealed
+        let dir = std::env::temp_dir().join(format!("jj-commits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = commits_path(&dir.join("cuzdan.json"));
+        write_commits(&p, &json!({ "one": 1 })).unwrap();
+        std::fs::hard_link(&p, dir.join("old")).unwrap();
+        write_commits(&p, &json!({ "two": 2 })).unwrap();
+        assert_eq!((read_commits(&p), read_commits(&dir.join("old"))), (json!({ "two": 2 }), json!({ "one": 1 })), "the old version was not written over");
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn only_this_machine_gets_no_plain_http_warning() {

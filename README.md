@@ -145,7 +145,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 - **Chain file.** A last line that was cut off by a crash is removed at the next start, with a warning, and kept beside the file as
   `zincir.jsonl.torn-<offset>`. Damage anywhere else stops the start, naming the place; `jjnet repair-chain --data <dir>` keeps the part before it and puts the
   damaged file aside. Blocks in the file that the chain does not take, above the height it reaches, get one warning with the first line and the reason. A disk that cannot be
-  written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`. A data directory with a chain but without `rules.json` does not start
+  written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`; blocks wait in memory and are written when it works again. A data directory with a chain but without `rules.json` does not start
   either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
   Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's

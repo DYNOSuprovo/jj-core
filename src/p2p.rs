@@ -142,8 +142,7 @@ pub fn load_or_create_key(path: Option<&Path>) -> Result<[u8; 32], String> {
         return v["secret"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| b.try_into().ok()).ok_or_else(|| "noise-key.json is broken".to_string());
     }
     let k = random32();
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p).map_err(|e| e.to_string())?;
-    f.write_all(json!({ "secret": hex::encode(k) }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+    crate::chain_file::create(p, json!({ "secret": hex::encode(k) }).to_string().as_bytes()).map_err(|e| e.to_string())?;
     Ok(k)
 }
 
@@ -305,8 +304,7 @@ impl PinStore {
         let Some(p) = &self.path else { return true };
         let pins: serde_json::Map<String, Value> = self.urls.iter().map(|(u, x)| (u.clone(), json!({ "id": x.id, "seen": x.seen }))).collect();
         let keys: serde_json::Map<String, Value> = self.keys.iter().map(|(i, x)| (i.clone(), json!({ "key": x.key, "seen": x.seen }))).collect();
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, json!({ "pins": pins, "keys": keys }).to_string()).and_then(|_| std::fs::rename(&tmp, p)).is_ok()
+        crate::chain_file::replace(p, json!({ "pins": pins, "keys": keys }).to_string().as_bytes()).is_ok()
     }
     pub fn prune(&mut self, now: i64) {
         self.urls.retain(|_, x| now - x.seen <= PIN_EXPIRY_MS);

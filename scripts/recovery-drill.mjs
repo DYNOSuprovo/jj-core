@@ -77,7 +77,12 @@ function check(dir, wantedHash) {
   } else if (!marker) notes.push('no vote log and no vote-log-marker.json: with finality v2 in the rules, a node started on this directory withholds its finality votes until that is safe (docs/UPGRADING.md)');
   if (marker) notes.push('vote-log-marker.json is here: right in the directory the node always used. If this is a copy or a restored disk image, delete it before the node starts');
   if (has('finality-halt.json')) notes.push('finality-halt.json is here: the node stopped on conflicting finals, or an operator decided about it (README.md, "The limit W")');
-  const aside = readdirSync(dir).filter((f) => /^(zincir|oy-kaydi)\.jsonl\.(torn|damaged)/.test(f));
+  for (const f of ['hizmet.jsonl', 'zarflar.jsonl'].filter(has)) {          // independent records (chain_file.rs `records`)
+    const all = lines(readFileSync(path(f))), bad = all.filter((l) => !object(parse(l.text))), end = bad.length > 0 && bad.at(-1) === all.at(-1);
+    if (end) notes.push(`${f}: the last line was cut off by a crash. The node removes it and keeps it beside the file`);
+    if (bad.length - end > 0) notes.push(`${f}: ${bad.length - end} damaged lines, the first is line ${bad[0].n}. The node skips them, uses the rest, and keeps the damaged file`);
+  }
+  const aside = readdirSync(dir).filter((f) => /^(zincir|oy-kaydi|hizmet|zarflar)\.jsonl\.(torn|damaged)/.test(f));
   if (aside.length) info.push('kept from earlier repairs: ' + aside.join(', '));
   return { problems, notes, info };
 }

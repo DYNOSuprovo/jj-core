@@ -256,8 +256,7 @@ impl Identity {
             return Ok(Identity::from_seed(seed));
         }
         let seed = random32();
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path_).map_err(|e| e.to_string())?;
-        std::io::Write::write_all(&mut f, serde_json::json!({ "gizli": format!("{}{}", PKCS8, hex::encode(seed)) }).to_string().as_bytes()).map_err(|e| e.to_string())?;
+        crate::chain_file::create(path_, serde_json::json!({ "gizli": format!("{}{}", PKCS8, hex::encode(seed)) }).to_string().as_bytes()).map_err(|e| e.to_string())?;
         Ok(Identity::from_seed(seed))
     }
     pub fn sign_(&self, message: &[u8]) -> String {
