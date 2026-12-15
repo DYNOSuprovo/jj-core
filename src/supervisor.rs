@@ -91,11 +91,7 @@ impl Supervisor {
         if !source.join("zincir.jsonl").exists() { return "no chain".into(); }
         if target.exists() { if !force { return "today's backup already exists".into(); } let _ = fs::remove_dir_all(&target); }
         let result = (|| -> std::io::Result<String> {
-            fs::create_dir_all(&target)?;
-            if source.join("dosya").is_dir() { copy_dir(&source.join("dosya"), &target.join("dosya"))?; }
-            for a in ["zincir.jsonl", "rules.json", "kilit.json", "kimlik.json", "hizmet.jsonl"] { if source.join(a).exists() { fs::copy(source.join(a), target.join(a))?; } }
-            let z = fs::read(target.join("zincir.jsonl"))?;                    // a half-written last line is dropped
-            if let Some(last_) = z.iter().rposition(|c| *c == b'\n') { if last_ < z.len() - 1 { fs::write(target.join("zincir.jsonl"), &z[..last_ + 1])?; } }
+            copy_node_data(&source, &target)?;
             let mut olds: Vec<String> = fs::read_dir(self.jj.join("yedek"))?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|x| x.len() == 10 && x.bytes().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() })).collect();
             olds.sort();
             for e in olds.iter().take(olds.len().saturating_sub(7)) { let _ = fs::remove_dir_all(self.jj.join("yedek").join(e)); }
@@ -114,6 +110,23 @@ impl Supervisor {
         let pids: Vec<u32> = self.jobs.lock().unwrap().iter().filter_map(|work| work.pid).collect();
         for p in pids { close_tree(p); }
     }
+}
+/// The node's files in a backup. A restore is copying them back into an empty data directory. `vote-log-marker.json` is left out on
+/// purpose: without it the node knows that its vote log comes from a backup and may miss votes (votelog.rs). `noise-key.json` is in it
+/// because peers refuse this identity with another transport key; `finality-halt.json` because a halt waits for the operator's decision.
+pub const BACKUP_FILES: [&str; 10] = ["zincir.jsonl", "rules.json", "kilit.json", "kimlik.json", "noise-key.json", "peer-ids.json", "hizmet.jsonl", "zarflar.jsonl", "finality-halt.json", crate::votelog::LOG_FILE];
+/// Copies the node's data directory `source` into the backup `target`.
+pub fn copy_node_data(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(target)?;
+    if source.join("dosya").is_dir() { copy_dir(&source.join("dosya"), &target.join("dosya"))?; }
+    for a in BACKUP_FILES { if source.join(a).exists() { fs::copy(source.join(a), target.join(a))?; } }
+    for a in ["zincir.jsonl", "hizmet.jsonl", "zarflar.jsonl", crate::votelog::LOG_FILE] {              // a half-written last line is dropped
+        if !target.join(a).exists() { continue; }
+        let z = fs::read(target.join(a))?;
+        let whole = z.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);
+        if whole < z.len() { fs::write(target.join(a), &z[..whole])?; }
+    }
+    Ok(())
 }
 fn copy_dir(source: &Path, target: &Path) -> std::io::Result<()> {
     fs::create_dir_all(target)?;

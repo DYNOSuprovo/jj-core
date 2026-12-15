@@ -49,8 +49,15 @@ The vote text is `kilit2|<root>|<target height>|<target hash>|<source height>|<s
 decimal, hashes as 64 lowercase hex characters. `<root>` is the chain root, the `onceki` of the network's first block:
 sha256 of `JJ ag <name>` on a named network, `0` on the unnamed one. A vote for another root is refused (`oy-root`), and so is evidence
 with one (`kanit-root`); a block carrying either is invalid. A node also refuses to vote with a vote log that has an entry for another
-root. Finality v2 has not been active on any live network, so the earlier text without the root is not accepted anywhere and
+root. Finality v2 has only been active on test networks, so the earlier text without the root is not accepted anywhere and
 there is no transition.
+
+`GET /votes-of?voter=<address>` returns the `oy` records a node holds for one voter, highest target first, at most 64. A node that
+lost its vote log, or starts from a backup of it, reads its own votes back this way and from the blocks. It signs nothing until it
+has a justified source above B + 2E, where B is the highest of: its stored blocks after the sync, the peers' tips (one whose blocks
+nobody delivers counts at most 2E above the stored blocks), and the targets of its own votes found. A vote with its source at or above
+another's target is neither a double nor a surrounding vote with it. This is a rule of the node, not of consensus (`src/votelog.rs`). B
+is set once two peers have answered (the highest answer counts), or one after 10 minutes, with a warning in `/status`.
 
 | Name | Meaning |
 |---|---|
@@ -58,6 +65,23 @@ there is no transition.
 | `kanit` | slashing evidence record (two signed votes of one member) |
 
 ## Bonded membership
+
+Before `bondHeight` is set, a network should run at least 5 members, run by at least 3 operators. This is a readiness gate, not a
+consensus rule. The reason: a member restored without its newest votes is silent for at least 2E blocks (see `votes-of` above), and a set
+needs more than 2/3 of its votes and at least `finalityMinMembers` (3) members. Measured with the finality rules (L = 2E; silent
+until a block more than 2E above the restore is justified):
+
+| Members | Restored at once | Finality |
+|---|---|---|
+| 3 | 1 | stops for good |
+| 4 | 1 | goes on; the member votes again after 2E + 2 blocks |
+| 4 | 2 | stops for good |
+| 5 | 1 | goes on; votes again after 2E + 2 blocks |
+| 5 or 6 | 2 | stalls, returns through RECOVERY; they vote again after about 3.2 to 4.1 E |
+| 7 | 2 | goes on; votes again after 2E + 2 blocks |
+
+"Stops for good" concerns finality only: blocks go on, and it ends when an operator steps in (README, "Restoring a node").
+
 
 From `bondHeight` on (needs `finalityV2Height` at or below it) finality members put up a bond. Without the key nothing below applies.
 
@@ -212,6 +236,8 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | `zincir.jsonl` | chain |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
+| `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
+| `oy-kaydi.jsonl.torn-<offset>` | a half-written last line cut off the vote log after a crash |
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
 | `peer-ids.json` | node-to-node transport: pinned peers (URL -> identity, identity -> Noise static key, last contact) |
 | `kimlik.json` | node identity key |
@@ -505,8 +531,9 @@ diverge by design: every operator must upgrade before H.** A node that has not i
 nodes drop it. A change that also adds or alters a key without a height (for example `minFee`, `futureLimit` or
 `randomxVersion`) is in force at once and drops peers at once, whatever height goes with it.
 
-**The legacy network is the weaker mode.** The live network from before named networks has neither `network` nor
-`p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
+**The legacy network is the weaker mode.** There is no public network. A private chain run by the author exists and its history is
+intended to continue as the main network, which is why the data formats are frozen. It has only ever run on private machines. It is
+from before named networks and has neither `network` nor `p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
 takes rules of that shape from a peer over plain HTTP, unchecked, and between two legacy nodes only the network name is
 compared. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
 there too. A node given `--network` never takes this path.
@@ -537,7 +564,7 @@ Node settings only; no consensus effect (`src/peers.rs`).
 
 ## Node-to-node transport (Noise)
 
-Transport only; no consensus effect (`src/p2p.rs`, design note `core-notlar/NOISE-DESIGN.md`).
+Transport only; no consensus effect (`src/p2p.rs`).
 
 - **Pattern.** `Noise_XX_25519_ChaChaPoly_SHA256` (snow 0.10.3) and nothing else: no negotiation. Prologue
   `jj-noise/1|<network root hash>`, so nodes of different networks fail the handshake.
@@ -638,7 +665,7 @@ Tunable consensus values come from the rules file. Each value has a default, whi
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|
-| `blockMaxTxs` | 1000 | txs per block | 1 to 100000 | `blockLimitHeight` | 5x the largest block seen on the running chain (200 txs), small enough that a block verifies in well under a second. |
+| `blockMaxTxs` | 1000 | txs per block | 1 to 100000 | `blockLimitHeight` | 5x the largest block seen on the private chain (200 txs), small enough that a block verifies in well under a second. |
 | `blockMaxBytes` | 1000000 | bytes of compact block JSON | 10000 to 100000000 | `blockLimitHeight` | 12x the largest block seen (78603 bytes), and the size a slow link still relays within one block interval. |
 | `nameCommitMinAge` | 3 | blocks | 1 to 10000 | `nameCommitHeight` | A reveal needs its commitment this deep, so a name seen in the queue cannot be answered with a fresh commitment in the next blocks. |
 | `nameCommitMaxAge` | 1440 | blocks | 2 to 1000000 | `nameCommitHeight` | About one day: an unrevealed commitment's deposit burns after this, so keeping a standing ambush costs a deposit per day. |
@@ -731,7 +758,7 @@ Bonded membership (rules key `bondHeight`; see "Bonded membership" above). When 
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|
-| `bondAmount` | 1000000000 | units (10 JJ) | 1 to 100000000000000 | `bondHeight` | A test-network amount: enough to lose, small enough for every tester. The running chain sets no `bondHeight`. A bond keeps the amount it was locked with when the parameter changes. |
+| `bondAmount` | 1000000000 | units (10 JJ) | 1 to 100000000000000 | `bondHeight` | A test-network amount: enough to lose, small enough for every tester. The private chain sets no `bondHeight`. A bond keeps the amount it was locked with when the parameter changes. |
 | `bondUnbondBlocks` | 2880 | blocks | 8 to 100000000 (at least 4E with the key) | `bondHeight` | 4E: membership lasts up to 2E - 2 blocks after `uye-cik`, then W = 2E remains for evidence. Fixed for a bond when its unbonding starts. |
 | `bondSlashBps` | 5000 | basis points of the bond | 1 to 10000 | `bondHeight` | Half: a double vote by mistake (a restored backup) hurts but does not ruin, and it still deters. |
 | `bondSlashRewardBps` | 500 | basis points of the slashed part | 0 to 5000 | `bondHeight` | 5%: a reason to include evidence. At most half, so a member that mines the evidence against itself still loses. |

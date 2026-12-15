@@ -22,6 +22,7 @@
 use jj_core::bond::{BondRules, BondView, Bonds};
 use jj_core::chain::sha;
 use jj_core::finality::*;
+use jj_core::votelog::{floor_of, Guard, VoteLog, LOG_FILE};
 use jj_core::wallet::{account_from_seed, Account};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -80,6 +81,11 @@ impl World {
         }
         self.memo_state.borrow_mut().clear();
         self.memo_set.borrow_mut().clear();
+    }
+    /// `vote` into a block whose state nobody has asked for yet: the computed states stay valid (long chains)
+    fn vote_fresh(&mut self, carrier: &str, who: &[&Account], l: &Link) {
+        assert!(!self.memo_state.borrow().keys().any(|(_, h)| *h == sha(carrier)), "the state of {} is already computed", carrier);
+        for a in who { self.recs.entry(sha(carrier)).or_default().push(Vote { link: l.clone(), voter: a.address.clone(), sig: a.sign_(l.text().as_bytes()) }); }
     }
     fn name(&self, c: &Checkpoint) -> String { self.names.get(&c.hash).cloned().unwrap_or_else(|| c.hash[..8].into()) }
     fn key(r: &Rules) -> String { format!("{:?}", r) }
@@ -856,6 +862,8 @@ mod sim {
         /// every honest vote is followed by a vote of the same identity for ANOTHER network, same heights, other blocks; everyone
         /// here sees those votes too and miners offer them as votes and as evidence
         pub second_network: bool,
+        /// one honest node loses its newest votes and starts again
+        pub restore: Option<Restore>,
         /// a coordinated scenario in which the Byzantine members produce conflicting finals on purpose (they do not act otherwise)
         pub conflict: Option<Scenario>,
     }
@@ -874,11 +882,26 @@ mod sim {
         /// the same, but the public stall lasts until the minority has its own final, so the branch is shown within W
         ForkInStallWithinW,
     }
+    /// The floor a restored node votes above.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum After {
+        /// none (votes at once)
+        Nothing,
+        /// the highest block it has after the sync
+        SyncedTip,
+        /// the rule: B + 2E (`votelog::floor_of`)
+        Floor,
+    }
+    /// Node `node` keeps the log and the blocks it had at tick `backup`, is off from tick `down` to `up`, and then starts on the side
+    /// of `peer` in a running partition, with that peer's blocks up to `lag` below its tip; the rest comes later. It finds its
+    /// lost votes only in the blocks it has (the worst case: no peer returns any).
+    #[derive(Clone, Debug)]
+    pub struct Restore { pub node: usize, pub backup: i64, pub down: i64, pub up: i64, pub peer: usize, pub lag: i64, pub after: After }
     impl Setup {
         pub fn base(name: &str, seed: u64) -> Setup {
             Setup { name: name.into(), seed, honest: 6, spare: 0, byz: 1, rules: rules(10), ticks: 500, p_block: 0.3, max_delay: 3,
                 partitions: vec![], random_partitions: 0, max_partition: 0, crash: vec![], withholder: 0.0, churn: 0.0,
-                big_change: None, boundary_forks: false, byz_activity: 0.5, bonds: None, second_network: false, conflict: None }
+                big_change: None, boundary_forks: false, byz_activity: 0.5, bonds: None, second_network: false, conflict: None, restore: None }
         }
     }
     /// version 4 with E, L = 2E, K = 3, delta = max(1, n/4), at least 3 members
@@ -891,7 +914,7 @@ mod sim {
     struct Node {
         known: Vec<bool>, leaves: BTreeSet<usize>, orphans: Vec<usize>,
         votes_by_height: BTreeMap<i64, Vec<usize>>, known_votes: HashSet<usize>,
-        own: Vec<Link>, last_target: i64, tip: usize, halted: bool, halt_case: Option<ConflictCase>, ignored: usize, detected: bool, fresh: bool,
+        own: Vec<Link>, last_target: i64, floor: i64, tip: usize, halted: bool, halt_case: Option<ConflictCase>, ignored: usize, detected: bool, fresh: bool,
     }
 
     /// The result of one run.
@@ -934,7 +957,13 @@ mod sim {
         /// slashed bonds and returned bonds over all branches, refused attempts of a slashed identity to bond, and the epoch sets
         /// computed with the bond required
         pub slashed: usize, pub returned: usize, pub refused: usize, pub bonded_sets: usize,
+        /// with `Setup::restore`
+        pub restored: Restored,
     }
+    /// What the restored node forgot (count, highest target), the highest block it had after the sync, its floor, its votes after
+    /// the start, the source height of the first, and its slashable pairs
+    #[derive(Clone, Debug, Default)]
+    pub struct Restored { pub forgotten: usize, pub forgotten_top: i64, pub synced: i64, pub floor: i64, pub votes: usize, pub first_source: Option<i64>, pub pairs: usize }
 
     pub struct Sim {
         s: Setup, r: Rules, rng: Rng,
@@ -954,6 +983,7 @@ mod sim {
         activity_records: usize,
         /// per block, with bonds: the bonds of its state and the epoch sets of its branch, as the chain keeps them
         bonds: Vec<Bonds>, esets: Vec<EpochSets>, bond_breaks: Vec<String>, slashed: usize, returned: usize, refused: usize,
+        saved: Option<(Vec<bool>, Vec<Link>)>, restored: Restored,
         // conflict scenarios
         /// per block: 0 before the fork, 1 the public side (side_a of the partition), 2 the other side
         side_of: Vec<u8>,
@@ -988,7 +1018,7 @@ mod sim {
             let mut sim = Sim { r: s.rules, rng, accts, addrs, byz, tree: MapTree::new(), blocks: vec![], by_hash: HashMap::new(), states: vec![],
                 set_memo: RefCell::new(HashMap::new()), precond: RefCell::new((true, None)), delta_ok: RefCell::new(true),
                 votes: vec![], by_voter: HashMap::new(), evidence: vec![], queue: BTreeMap::new(), seq: 0,
-                nodes: (0..total_nodes).map(|_| Node::default()).collect(), parts, withholder_node, now: 0, report_ft: vec![], report_ht: vec![], big_done: false, activity_records: 0, bonds: vec![Bonds::default()], esets: vec![], bond_breaks: vec![], slashed: 0, returned: 0, refused: 0,
+                nodes: (0..total_nodes).map(|_| Node { floor: -1, ..Node::default() }).collect(), parts, withholder_node, now: 0, report_ft: vec![], report_ht: vec![], big_done: false, activity_records: 0, bonds: vec![Bonds::default()], esets: vec![], bond_breaks: vec![], saved: None, restored: Restored::default(), slashed: 0, returned: 0, refused: 0,
                 side_of: vec![0], logs: BTreeMap::new(), private: None, hold: false, held: vec![], late: s.seed % 2 == 0, resumed: false, verdicts: RefCell::new(BTreeMap::new()), flips: RefCell::new(0), looks: RefCell::new(0), s };
             let h0 = sha(&format!("sim-start-{}", sim.s.seed));
             sim.tree.add(&h0, None, 0);
@@ -1002,7 +1032,9 @@ mod sim {
         fn n_honest(&self) -> usize { self.s.honest + self.s.spare }
         fn is_byz(&self, i: usize) -> bool { i >= self.n_honest() && i < self.n_honest() + self.s.byz }
         fn is_honest(&self, i: usize) -> bool { i < self.n_honest() }
-        fn alive(&self, i: usize) -> bool { !self.s.crash.iter().any(|(n, t)| *n == i && self.now >= *t) }
+        fn alive(&self, i: usize) -> bool {
+            !self.s.restore.as_ref().map_or(false, |r| r.node == i && r.down <= self.now && self.now < r.up) && !self.s.crash.iter().any(|(n, t)| *n == i && self.now >= *t)
+        }
         fn cp(&self, b: usize) -> Checkpoint { Checkpoint::new(self.blocks[b].height, &self.blocks[b].hash) }
 
         // ---- epoch sets, as the chain computes them
@@ -1308,7 +1340,12 @@ mod sim {
             if self.muted(th) || th < self.r.first { return; }          // votes target blocks from H on
             // members vote; so do candidates that are not members yet (their records count as activity only)
             if !self.epoch_set_at(tip, th).contains(&self.addrs[i]) && !self.is_candidate(tip, &self.addrs[i]) { return; }
+            if j.height <= self.nodes[i].floor { return; }
             if let Some(link) = honest_vote("0", &self.nodes[i].own, &self.cp(tip), &j) {
+                if self.s.restore.as_ref().map_or(false, |r| r.node == i && self.now >= r.up) {
+                    self.restored.votes += 1;
+                    self.restored.first_source.get_or_insert(link.source.height);
+                }
                 self.nodes[i].own.push(link.clone());
                 self.nodes[i].last_target = th;
                 let (s, t) = (link.source.clone(), link.target.clone());
@@ -1445,7 +1482,42 @@ mod sim {
             idx
         }
 
+        /// `Restore`: the copy is taken, and the node starts again from it
+        fn restore_step(&mut self) {
+            let r = match &self.s.restore { Some(r) => r.clone(), None => return };
+            let i = r.node;
+            if self.now == r.backup { self.saved = Some((self.nodes[i].known.clone(), self.nodes[i].own.clone())); }
+            if self.now != r.up { return; }
+            let (known, own) = self.saved.take().unwrap();
+            let lost: Vec<Link> = self.nodes[i].own[own.len()..].to_vec();
+            self.nodes[i] = Node { own, floor: -1, ..Node::default() };
+            for p in &mut self.parts { if p.start <= r.up && r.up < p.end { p.side_a[i] = p.side_a[r.peer]; } }
+            for b in 0..known.len() { if known[b] { self.learn_block(i, b); } }
+            let top = self.blocks[self.nodes[r.peer].tip].height - r.lag;
+            let late = self.parts.iter().map(|p| p.end).max().unwrap_or(0).max(self.now) + 5;
+            for b in 0..self.blocks.len() {
+                let at = if !self.knows(r.peer, b) { late } else if self.blocks[b].height > top { self.now + self.rng.range(1, 10) } else { self.learn_block(i, b); continue };
+                self.seq += 1;
+                self.queue.insert((at, self.seq), (i, Kind::Block(b)));
+            }
+            for v in 0..self.votes.len() { if self.votes[v].voter != self.addrs[i] { self.seq += 1; self.queue.insert((late, self.seq), (i, Kind::Vote(v))); } }
+            // its own votes in the blocks it has
+            let mut back: Vec<Link> = Vec::new();
+            for b in &self.nodes[i].leaves { for (l, who) in self.states[*b].tally() {
+                if who.contains(&self.addrs[i]) && !self.nodes[i].own.contains(&l) && !back.contains(&l) { back.push(l); }
+            } }
+            self.nodes[i].own.extend(back);
+            let own = &self.nodes[i].own;
+            let own_top = own.iter().map(|l| l.target.height).max().unwrap_or(0);
+            let forgotten: Vec<i64> = lost.iter().filter(|l| !own.contains(l)).map(|l| l.target.height).collect();
+            let synced = (0..self.blocks.len()).filter(|b| self.knows(i, *b)).map(|b| self.blocks[b].height).max().unwrap_or(0);
+            let floor = match r.after { After::Nothing => -1, After::SyncedTip => synced, After::Floor => floor_of(synced, 0, own_top, self.r.epoch_blocks) };
+            self.nodes[i].floor = floor;
+            self.restored = Restored { forgotten: forgotten.len(), forgotten_top: forgotten.into_iter().max().unwrap_or(0), synced, floor, ..Restored::default() };
+        }
+
         fn step(&mut self) {
+            self.restore_step();
             // deliver
             let due: Vec<((i64, u64), (usize, Kind))> = self.queue.range(..(self.now + 1, 0)).map(|(k, v)| (*k, *v)).collect();
             for (k, (to, kind)) in due {
@@ -1580,6 +1652,8 @@ mod sim {
             rep.height_over_time = self.report_ht.clone();
             rep.delta_ok = *self.delta_ok.borrow();
             rep.slashable = slashers.len();
+            rep.restored = self.restored.clone();
+            if let Some(r) = &self.s.restore { rep.restored.pairs = self.evidence.iter().filter(|(a, _)| self.votes[*a].voter == self.addrs[r.node]).count(); }
             rep.activity_records = self.activity_records;
             rep.bond_breaks.extend(self.bond_breaks.iter().cloned());
             (rep.slashed, rep.returned, rep.refused) = (self.slashed, self.returned, self.refused);
@@ -2053,4 +2127,151 @@ fn sim_change_at_delta_with_backlog() {
     let top = sim.top_set();
     for i in 8..12 { assert!(top.contains(&sim.addr(i)), "spare {} joined in the end (backlog done)", i); }
     assert!(r.precondition && r.conflicts == 0 && r.final_kilit > 0);
+}
+
+// ---------------------------------------------------------------- a node restored with an old vote log
+
+/// Honest nodes; node 0 votes on the smaller side of a partition, loses those votes, and starts again on the other side, synced to
+/// a lagging peer. The lost votes are known to nobody it asks.
+fn restored_setup(seed: u64, after: sim::After) -> sim::Setup {
+    let mut g = sim::Rng::new(seed.wrapping_mul(6007));
+    let mut s = sim::Setup::base("restored", seed);
+    let side = 3 + g.below(2);
+    (s.honest, s.byz) = (8 + g.below(2), 0);
+    s.rules = sim::rules(10);
+    (s.ticks, s.p_block, s.max_delay) = (700, 0.4, 1 + g.below(4) as i64);
+    let start = g.range(60, 90);
+    s.partitions = vec![sim::Partition { start, end: start + g.range(40, 70), side_a: (0..s.honest).map(|i| i < side).collect() }];
+    let down = start + g.range(15, 30);
+    s.restore = Some(sim::Restore { node: 0, backup: g.range(20, start), down, up: down + g.range(1, 10), peer: s.honest - 1, lag: g.range(0, 6), after });
+    s
+}
+
+/// With the floor B + 2E no seed has a slashable pair. That the runs really have forgotten votes that matter is asserted too: many
+/// have forgotten targets above the synced tip, and the same seeds break without a rule and with the synced tip as the floor.
+#[test]
+fn sim_restored_node_never_signs_a_slashable_pair() {
+    let (mut forgot, mut above, mut voted, mut nothing, mut tip_only) = (0, 0, 0, 0, 0);
+    for seed in 1..=40 {
+        let r = sim::run(restored_setup(seed, sim::After::Floor));
+        check_safe("restored", &r);
+        let x = &r.restored;
+        forgot += (x.forgotten > 0) as usize;                 // in a few runs every old vote is in the blocks it has
+        assert!(x.forgotten_top <= x.floor, "seed {}: outside the bound (the documented rest): {:?}", seed, x);
+        assert_eq!(r.slashable, 0, "seed {}: {:?}", seed, x);
+        above += (x.forgotten_top > x.synced) as usize;
+        voted += (x.votes > 0) as usize;
+        if let Some(s) = x.first_source { assert!(s > x.floor); }
+        nothing += (sim::run(restored_setup(seed, sim::After::Nothing)).restored.pairs > 0) as usize;
+        tip_only += (sim::run(restored_setup(seed, sim::After::SyncedTip)).restored.pairs > 0) as usize;
+    }
+    println!("40 seeds: votes forgotten in {}, forgotten target above the synced tip in {}, voting again in {}; slashable pairs: no rule {}, synced tip as floor {}, B + 2E 0", forgot, above, voted, nothing, tip_only);
+    assert!(forgot >= 35 && above >= 8 && voted >= 35 && nothing >= 8 && tip_only >= 1);
+}
+
+/// The deterministic cases, through `VoteLog` itself. m0 signed up to height `forgotten_to` on fork A, or on B further than the
+/// peers have it now; it is restored with the log of c2 and syncs to height 4 of B, where m1..m3 justify every block.
+/// Returns (floor, first source voted from, slashable pairs). `tip_rule`: the synced tip as the floor instead of B + 2E.
+fn restored_world(forgotten_to: i64, same_chain: bool, e: i64, tip_rule: bool) -> (i64, i64, usize) {
+    let m = group(10, 4);
+    let a: Vec<&Account> = m.iter().collect();
+    let all = set_of(&a);
+    let r = v4(e);
+    let (synced, n) = (4, 4 + 4 * e + forgotten_to);
+    let mut w = World::new("s", &all);
+    w.lenient = true;
+    w.blocks("s", &["c1", "c2"], &all);
+    w.vote("c2", &a, "s", "c1");
+    for (p, to) in [("a", forgotten_to), ("b", n)] {
+        let names: Vec<String> = (3..=to).map(|h| format!("{}{}", p, h)).collect();
+        w.blocks("c2", &names.iter().map(|x| x.as_str()).collect::<Vec<_>>(), &all);
+    }
+    let choose = |w: &World, tip: &str| {
+        let st = w.state(tip, &r);
+        let (_, j) = honest_fork_choice(&w.tree, &[(w.cp(tip), &st)], &|c| c.height as f64, Some(&jj_core::finality::Ours { branch: &st, settled: None })).unwrap().unwrap();
+        (w.cp(tip), j)
+    };
+    let sign = |w: &World, own: &[Link], tip: &str| { let (t, j) = choose(w, tip); honest_vote("0", own, &t, &j) };
+    for h in 3..n { let (t, j) = choose(&w, &format!("b{}", h)); w.vote_fresh(&format!("b{}", h + 1), &a[1..], &Link::new("0", j, t)); }
+    let mut own = vec![w.link("s", "c1")];
+    own.push(sign(&w, &own, "c2").unwrap());
+    let backup = own.clone();
+    for h in 3..=forgotten_to { let l = sign(&w, &own, &format!("{}{}", if same_chain { "b" } else { "a" }, h)).unwrap(); own.push(l); }
+    let forgotten = &own[backup.len()..];
+    assert!(forgotten.iter().any(|l| l.target.height > synced), "the case must have forgotten votes above the synced tip");
+
+    let dir = std::env::temp_dir().join(format!("jj-restored-{}-{}-{}-{}", std::process::id(), forgotten_to, same_chain, tip_rule));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(LOG_FILE), backup.iter().map(|l| vote_log_line(l) + "\n").collect::<String>()).unwrap();
+    let mut log = VoteLog::open(Some(&dir), &a[0].address, "0", tip_rule).0;
+    log.synced(synced, 0, e, false, 1);
+    let floor = match log.guard() { Guard::Floor(_, f) => *f, _ => synced };
+    let (mut first, mut pairs) = (0, 0);
+    for h in synced..=n {
+        let tip = format!("b{}", h);
+        let (_, j) = choose(&w, &tip);
+        if !log.may_vote_from(j.height) || j.height <= floor { continue; }
+        if let Some(l) = sign(&w, log.votes(), &tip) {
+            if first == 0 { first = l.source.height; }
+            pairs += forgotten.iter().filter(|o| is_slashable(o, &l)).count();
+            assert!(log.append(&[l]));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(first > 0, "the node must vote again");
+    (floor, first, pairs)
+}
+#[test]
+fn restored_node_with_forgotten_votes_on_the_same_chain_and_on_a_higher_fork() {
+    let e = 4;
+    for same_chain in [true, false] { for to in [6, 8, 12] {                 // 12 = synced tip 4 + 2E: the bound itself
+        assert_eq!(restored_world(to, same_chain, e, false), (12, 13, 0), "same chain {}, forgotten up to {}", same_chain, to);
+    } }
+    // with the synced tip as the floor the fork case is slashable
+    let (floor, first, pairs) = restored_world(8, false, e, true);
+    assert!((floor, first) == (4, 5) && pairs > 0);
+    // the documented rest: a fork more than 2E above everything seen
+    assert!(restored_world(16, false, e, false).2 > 0, "beyond 2E nothing local protects");
+}
+
+/// `n` members, `quiet` of them in quarantine from height `at` on (floor at + 2E); everybody else votes on every block. Returns the
+/// first height the quarantined ones vote at again, whether a final above `at` is RECOVERY, and the highest final at the end.
+fn quarantine_liveness(n: u8, quiet: usize, e: i64, at: i64, end: i64) -> (Option<i64>, bool, i64) {
+    let m = group(100, n);
+    let a: Vec<&Account> = m.iter().collect();
+    let all = set_of(&a);
+    let r = v4(e);
+    let mut w = World::new("0", &all);
+    w.lenient = true;
+    let mut back = None;
+    for i in 1..=end {
+        let (p, t) = ((i - 1).to_string(), i.to_string());
+        w.block(&t, &p, &all);
+        if i == 1 { continue; }
+        let src = w.state(&p, &r).highest_justified();
+        if src.height >= i - 1 { continue; }
+        let free = i - 1 <= at || src.height > at + 2 * e;
+        if i - 1 > at && free && back.is_none() { back = Some(i - 1); }
+        let l = Link::new("0", src, w.cp(&p));
+        w.vote_fresh(&t, if free { &a[..] } else { &a[quiet..] }, &l);
+    }
+    let st = w.state(&end.to_string(), &r);
+    let recovery = st.marks().range(at + 1..).any(|(_, m)| m.recovery);
+    (back, recovery, st.highest_final().height)
+}
+/// What a quarantine does to a small network (L = 2E, at least 3 members). Finality goes on if the others are more than 2/3, and comes
+/// back (RECOVERY) if at least 3 members are left once the quiet ones are out for inactivity. Otherwise it stops for good: no
+/// RECOVERY, and the quarantine waits for a justification that can never come.
+#[test]
+fn quarantine_on_small_networks() {
+    let e = 8;
+    for (n, quiet, stops, recovery) in [(3, 1, true, false), (4, 1, false, false), (4, 2, true, false), (5, 1, false, false), (5, 2, false, true), (6, 2, false, true), (7, 2, false, false)] {
+        for at in [33, 36, 40, 44, 47] {
+            let (back, rec, fin) = quarantine_liveness(n, quiet, e, at, 200);
+            println!("{} members, {} quarantined at {}: votes again after {:?} blocks ({:.1} E), RECOVERY {}, final {}", n, quiet, at, back.map(|b| b - at), back.map_or(0.0, |b| (b - at) as f64 / e as f64), rec, fin);
+            assert_eq!((back.is_none(), rec), (stops, recovery), "{} members, {} quarantined at {}", n, quiet, at);
+            if stops { assert!(fin <= at, "finality stopped"); } else { assert!(fin > 180, "finality goes on"); }
+        }
+    }
 }

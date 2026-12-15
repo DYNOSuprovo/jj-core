@@ -7,8 +7,7 @@ needed, and what is known about its review status. Versions are pinned in `Cargo
 
 - **License:** Apache-2.0 OR MIT.
 - **Repository:** https://github.com/mcginty/snow. MSRV 1.87.
-- **Why:** node-to-node encrypted and authenticated transport, design gap 3d. See `core-notlar/NOISE-DESIGN.md`,
-  `src/p2p.rs` and PROTOCOL.md "Node-to-node transport (Noise)". We do not write our own handshake or AEAD framing.
+- **Why:** node-to-node encrypted and authenticated transport, see `src/p2p.rs` and PROTOCOL.md "Node-to-node transport (Noise)". We do not write our own handshake or AEAD framing.
 - **Used for:** one pattern only, `Noise_XX_25519_ChaChaPoly_SHA256`. There is no negotiation; `src/p2p.rs` parses only that
   name.
 - **Features:** `default-features = false`, then `std`, `use-curve25519`, `use-chacha20poly1305`, `use-sha2`,

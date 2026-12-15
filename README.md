@@ -6,11 +6,14 @@ consensus rules, the node, the wallet and the end-to-end tests.
 
 ## Status
 
-- **Experimental.** There is no main network and no public test network. Nothing here has value.
-- The code runs on Windows and Linux. It has been tested on private networks only.
-- The data formats are frozen. Some field names are Turkish, because the project started in Turkish and existing data
+- **Experimental.** There is no public network. A private chain run by the author exists and its history is intended to
+  continue as the main network, which is why the data formats are frozen. It has only ever run on private machines.
+- The code runs on Windows and Linux.
+- Some field names are Turkish, because the project started in Turkish and existing data
   is signed over those names. Each one is listed with its meaning in [`src/wire.rs`](src/wire.rs) and
   [`PROTOCOL.md`](PROTOCOL.md). Everything else is in English.
+- [`THREAT_MODEL.md`](THREAT_MODEL.md): what JJ protects, against whom, what it does not protect, and the accepted risks.
+- [`SECURITY.md`](SECURITY.md): how to report a vulnerability privately.
 
 ## What is in here
 
@@ -75,6 +78,38 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   branches for information; the decision does not use it. Slashing evidence found in the two branches is submitted in all cases.
   A new node has no chain of its own to compare with: if the first peers it meets serve such a branch it may take that one first and stop
   when it learns the other. Start it with `--peers` you trust, or with `--finality-checkpoint` on the chain you know to be right.
+- Restoring a node that signs finality votes. The supervisor's daily backup has the vote log, but votes signed after the backup are not in
+  it, and a vote that conflicts with a forgotten one costs half the bond. **With a bond at stake, do not restore the identity:
+  start the node with a new one, bond that, and unbond the old one.** If the old identity is used anyway, the node notices and
+  withholds every finality vote (also the activity votes of a candidate) until it is safe: it syncs, asks its peers for its own
+  votes (`GET /votes-of?voter=<address>`), and votes again only from a justified block more than 2E (`finalityEpochBlocks`)
+  above everything it has seen. That is 2E blocks or more, about a day with the default values; a quiet member leaves the set for
+  inactivity meanwhile and comes back by voting. `/status` (`finalityV2.voteLog`, `voteQuarantine`) and the log say so;
+  `voteWarning` names every other reason why a node's votes do not count (not a candidate, epoch set too small, halted).
+  - It notices by `vote-log-marker.json`, which is written after every vote and is never in a backup. Do not copy that file. A
+    disk image or a copy of the whole directory carries it along: delete the marker after restoring one. If you forget, the node
+    still notices when the chain is more than 2E above the tip noted in the marker; a younger image looks like a log that simply
+    went on. A node that was only switched off for longer than 2E is quarantined too; it had left the set for inactivity anyway.
+  - An identity made by the node itself starts with an empty marker and votes at once. Any other identity without a marker is
+    quarantined, also a node updated from a version without it: start it
+    with `finalityV2Height` H in its rules while the chain is still more than 2E blocks below H (a day and more with the default
+    values), with peers connected. No vote can exist before H, so the quarantine ends as soon as the node has synced. With a closer
+    H ALL such members would be quarantined together and finality could not start without `--finality-vote-now`.
+  - After a crash a half-written last line of the log is cut off and kept as `oy-kaydi.jsonl.torn-<offset>`; the node goes on, because
+    the log is synced before a vote is sent, so that vote never left it. With damage anywhere else in the log the node does not
+    vote, and `/status` names the line and the offset.
+  - It waits for the answers of two peers; with only one it goes on after 10 minutes, with a warning in `/status` (`voteWarning`).
+  - Not covered: a forgotten vote that is in no block here and that no answering peer has, on a fork more than 2E above
+    everything seen.
+  - On a small network (3 or 4 members, or a whole network restored at once) the quarantine can stop finality: it ends only if the
+    OTHER members can justify blocks, and fewer than `finalityMinMembers` (3) cannot. What you see: `finalityV2.final` stays where
+    it is while `yukseklik` grows, and `/status` of the restored node names the identity and the height it waits for
+    (`finalityV2.voteQuarantine`: `identity`, `why`, `waitsForJustified`). It does not end by itself. Two ways out: start that node
+    once with `--finality-vote-now` (if a forgotten vote conflicts, half the bond is lost), or bond a fresh identity on a new
+    node, which votes at once and joins at a later epoch, and retire the old one. Run at least 5 members, by at least 3 operators,
+    before using bonds (PROTOCOL.md, "Bonded membership", has the numbers).
+  - `--finality-vote-now` skips the quarantine. Dangerous with a bond: use it once, only if you know that no vote was forgotten
+    or accept the loss, and never leave it in a start script.
 - Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
   `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
   `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
