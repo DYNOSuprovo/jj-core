@@ -10,7 +10,7 @@
 use serde_json::{Map, Value};
 use std::path::Path;
 
-/// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, isim-niyet, devir, bag, deneme, uye-ol, uye-cik) and
+/// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, isim-niyet, devir, bag, deneme, denemeler, uye-ol, uye-cik) and
 /// service record kinds (`t` field in hizmet.jsonl: site, kutu, bag, bag-sil, mail).
 pub const TX_KINDS: &[(&str, &str)] = &[
     ("para", "transfer"),
@@ -23,7 +23,8 @@ pub const TX_KINDS: &[(&str, &str)] = &[
     ("bag-sil", "remove a bind"),
     ("kutu", "mailbox announcement"),
     ("site", "site announcement"),
-    ("deneme", "probe result (written by a prober)"),
+    ("deneme", "probe result (written by a prober; below proberRecordHeight)"),
+    ("denemeler", "probe results of one round (written by a prober; from proberRecordHeight on)"),
 ];
 
 /// Finality v2 record kinds (`tur` field of the records in a block's `oylar` field; from `finalityV2Height` on).
@@ -43,6 +44,7 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("JJ ag {}", "root hash input of a named network"),
     ("kilit|{}", "finality vote text, signed by a finality member"),
     ("kilit2|{}|{}|{}|{}|{}", "finality v2 vote text (chain root, target height, target hash, source height, source hash), signed by a member"),
+    ("JJ dugum listesi|{}", "digest input of a prober's node list (the addresses in the order of their numbers), in its records"),
     ("JJ RandomX tohum 0", "RandomX key of the first epoch"),
     ("jj posta kutusu", "HMAC label that derives a mailbox key from the seed"),
     ("jj-zarf", "HKDF label of the envelope key"),

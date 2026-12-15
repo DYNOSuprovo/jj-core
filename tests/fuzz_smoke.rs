@@ -378,6 +378,46 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
     }
 }
 
+/// The same for the compact prober record: edits that break the signature never apply; edits that are signed again reach the checks behind
+/// it, and what applies has the one exact form.
+#[test]
+fn a_changed_prober_record_applies_only_in_the_exact_form() {
+    use jj_core::probes;
+    let mut r = Rng::new(0x5eed_0018);
+    let (prober, mut n) = (acct(4), (1..=4u8).map(|i| acct(i).address).collect::<Vec<_>>());
+    n.sort();
+    let cfg = Config { difficulty: 1, probers: vec![prober.address.clone()], fee_height: Some(1), score_height: Some(1), prober_set_height: Some(1), prober_record_height: Some(1), ..Default::default() };
+    let mut base = State::empty();
+    base.height = 10;
+    base.probe_lists.insert(prober.address.clone(), probes::ProbeList { last: 9, nodes: std::sync::Arc::new(vec![(n[0].as_str().into(), 9), (n[1].as_str().into(), 9)]) });
+    let fields = |sonuc: &str, yeni: &str| vec![("tur", json!(probes::KIND)), ("gon", json!(prober.address)), ("liste", json!(base.probe_lists[&prober.address].digest())), ("sonuc", json!(sonuc)), ("yeni", json!(yeni)), ("sira", json!(0))];
+    let t = prober.signed(fields("8061", &format!("{}80{}12", n[2], n[3])));
+    assert_eq!(apply_tx(&mut base.clone(), &t, &cfg), None, "template must be valid");
+    let (mut applied, mut refused) = (0, 0);
+    for i in 0..N {
+        let mut m = match r.below(10) { 0..=3 => mutate_value(&t, &mut r), 4 => mutate_json_text(&t, &mut r).unwrap_or(Value::Null), 5 => random_json(&mut r, 0),
+            // close to valid: random bytes and addresses in the two result fields
+            _ => {
+                let hex = |r: &mut Rng, k: usize| (0..r.below(k)).map(|_| format!("{:02x}", [0x00, 0x80, 0x55, 0xaa, 0x03, 0x10][r.below(6)])).collect::<String>();
+                let sonuc = hex(&mut r, 4);
+                let yeni: String = (0..r.below(4)).map(|_| n[r.below(4)].clone() + &hex(&mut r, 3)).collect();
+                prober.signed(fields(&sonuc, &yeni))
+            } };
+        if i % 2 == 0 { if let Some(o) = m.as_object().cloned() { let mut o = o; o.shift_remove("imza"); m = prober.signed(o.iter().map(|(k, v)| (k.as_str(), v.clone())).collect()); } }
+        let mut d = base.clone();
+        if guard("apply_tx", &m.to_string(), || apply_tx(&mut d, &m, &cfg)).is_some() { assert!(d.prober_score.is_empty() && d.seq.is_empty()); refused += 1; continue; }
+        if !probes::is_record(&m) { continue; }          // an edit turned it into another kind
+        applied += 1;
+        let x = probes::parse(m.as_object().unwrap(), false, probes::size_limit(5000)).unwrap();
+        assert_eq!(m["sonuc"], json!(hex::encode(&x.numbered)));
+        assert_eq!(m["yeni"], json!(x.new.iter().map(|(n, b)| format!("{}{:02x}", n, b)).collect::<String>()));
+        let names: std::collections::BTreeSet<_> = d.probe_lists[&prober.address].nodes.iter().map(|x| x.0.clone()).collect();
+        assert_eq!(names.len(), 2 + x.new.len(), "a node twice: {}", m);
+        assert!(d.prober_score.values().flat_map(|w| w.values()).flat_map(|c| c.values()).all(|p| (0.0..=1.0).contains(p)));
+    }
+    assert!(applied > 100 && refused > 1000, "{} applied, {} refused", applied, refused);
+}
+
 // ---------------------------------------------------------------- add_block
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
     let height = z.height_[parent] + 1;

@@ -164,7 +164,7 @@ try {
   console.log('1) malformed, oversized and truncated requests on the internal port');
   const idle = raw(N1, [], { timeout: 20000 });                                              // sends nothing
   const stalled = raw(N1, 'POST /peer HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n{"kimden":', { timeout: 20000 });     // body never completed
-  const LIMITS = [['/tx', 8192], ['/mail', 600 * 1024], ['/file', 9 * 1024 * 1024], ['/site', 9 * 1024 * 1024], ['/peer', 256 * 1024], ['/envelope', 256 * 1024], ['/block', 256 * 1024], ['/mailbox-of', 256 * 1024]];
+  const LIMITS = [['/tx', 48 * 1024], ['/mail', 600 * 1024], ['/file', 9 * 1024 * 1024], ['/site', 9 * 1024 * 1024], ['/peer', 256 * 1024], ['/envelope', 256 * 1024], ['/block', 256 * 1024], ['/mailbox-of', 256 * 1024]];
   for (const [path, limit] of LIMITS) {
     const at = await raw(N1, request('POST', path, padded(limit)), { timeout: 30000 });
     const over = await raw(N1, headOnly('POST', path, limit + 1));
@@ -172,8 +172,8 @@ try {
   }
   const getOver = await raw(N1, headOnly('GET', '/status', 256 * 1024 + 1));
   check('GET with a 256 KB + 1 Content-Length -> 400 "too-large"', getOver.code === 400 && getOver.json?.hata === 'too-large', JSON.stringify([getOver.code, getOver.json]));
-  const viaQuery = await raw(N1, request('POST', '/tx?via=query', padded(8193)));
-  check('#33 the 8 KB /tx limit also holds with a query string (POST /tx?via=query, 8193 bytes -> "too-large")', viaQuery.json?.hata === 'too-large', JSON.stringify([viaQuery.code, viaQuery.json]));
+  const viaQuery = await raw(N1, request('POST', '/tx?via=query', padded(48 * 1024 + 1)));
+  check('#33 the 48 KB /tx limit also holds with a query string (POST /tx?via=query, 49153 bytes -> "too-large")', viaQuery.json?.hata === 'too-large', JSON.stringify([viaQuery.code, viaQuery.json]));
   const [h16, h16p, h40] = [await raw(N1, headerBlock(16384)), await raw(N1, headerBlock(16385)), await raw(N1, headerBlock(40000))];
   check('a header block of exactly 16384 bytes is accepted (GET /tip -> 200)', h16.code === 200, JSON.stringify(h16));
   check('#34 a header block of 16385 bytes is refused (connection closed, no reply)', h16p.bytes === 0 && !h16p.timedOut, `reply ${h16p.code} ${JSON.stringify(h16p)}`);

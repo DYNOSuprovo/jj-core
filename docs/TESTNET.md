@@ -111,7 +111,7 @@ Every operator gives the others a way to be reached that does not depend on the 
 
 **New nodes of other people:** they can sync and mine without asking. To be scored, and so to become a finality member, a node needs an open port
 and must be in the list of at least two probers. Its operator sends the address; the prober operators change `PROBE_NODES` and restart the
-prober. One prober can have 100 results waiting, about 25 nodes per round. Beyond that the program needs a change first.
+prober. One record of a prober has room for 5000 nodes; with more than about 125 new ones at once its first round takes several blocks.
 
 ## Phase 2: finality v2
 
@@ -254,7 +254,7 @@ a new RandomX key every 40 blocks; about 105 blocks and 1,680 transactions. Memo
 |---|---|---|
 | Memory, RandomX | 271 MB with one key, 540 MB from the second key on (block 2,113), 815 MB for a moment at each key change on a node that mines | always |
 | Memory, chain | about 6.3 bytes for each byte of chain. **The whole chain stays in memory** | grows every day, see below |
-| Transaction of a prober | 404 bytes; up to 4 per node, prober and round | the largest part of the chain |
+| Transaction of a prober | 404 bytes; up to 4 per node, prober and round. That was before `proberRecordHeight`, which `rules.mjs` sets now: one record per prober and round, 349 bytes and 2 per node | was the largest part of the chain; now about 0.1 MB a day at 900 s |
 | Empty block | about 450 bytes | 0.6 MB a day |
 | Mining | 30 hashes per second and thread | one thread keeps one processor fully busy. Nothing in the node lowers its priority on Linux |
 | Processor without mining | about 5 % of one core at 20 times the block rate | small (estimate: 1 to 2 %) |
@@ -262,7 +262,7 @@ a new RandomX key every 40 blocks; about 105 blocks and 1,680 transactions. Memo
 | Start with a full check: the first one after a restore, after the chain file was changed by anything but the node, or with `--recheck` | 17 to 33 ms per block more | 25 to 50 s per day of chain; after 90 days 40 to 70 minutes on this laptop, on a small server more (estimate). Plan for it in the restore drill |
 | Sent | 1.8 kB/s with 4 peers without transactions, plus about 14 times the new bytes of the chain | about 0.2 GB a day with 4 peers; 10 to 50 GB a month with more peers and people who join (estimate) |
 
-Growth with three probers (estimate from the numbers above, without other transactions):
+Growth with three probers (estimate from the numbers above, without other transactions, **with single results**; `proberRecordHeight` takes 2.3 MB a day off at 5 nodes and 900 s, 7 MB at 300 s, twice that at 10 nodes):
 
 | Interval of the probers | Nodes | Chain per day | Memory per day | Days until 3 GB of memory |
 |---|---|---|---|---|

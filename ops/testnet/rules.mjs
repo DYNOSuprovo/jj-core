@@ -27,6 +27,7 @@ const RULES = (network, probers, initialWork) => ({
   scoreHeight: 1,                 // an untested node starts at 0.5, below the threshold of 0.6
   probers,                        // the keys that may write scores
   proberSetHeight: 1,             // one score column per prober; the middle one counts
+  proberRecordHeight: 1,          // one record per prober and round instead of one transaction per result: 0.1 MB a day instead of 2.4 at 5 nodes
   finalityMin: 3,                 // smallest member set that makes a block final before finality v2. The private chain has 2; 3 is the program's default
   feeHeight: 1,                   // fees, strict transaction form, work stamps for mail and messages
   minFee: 100000,                 // 0.001 JJ, as there
