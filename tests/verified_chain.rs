@@ -154,7 +154,7 @@ fn the_other_rules_are_checked_for_verified_blocks_too() {
     let mut r = rules(); r["blockTime"] = 120_000.into();
     let (z, n, refused) = start_with(&d, &d.me(), &r, false);
     assert_eq!(n, 0);
-    assert!(refused[0].1 == "bad-pow" && refused[0].0 >= 4 && z.height_[&z.tip] == refused[0].0 as i64, "{refused:?}");
+    assert!(refused[0].1 == "bad-pow" && refused[0].0 >= 4 && z.height_at(&z.tip) == refused[0].0 as i64, "{refused:?}");
 }
 
 #[test]
@@ -204,11 +204,11 @@ fn blocks_that_wait_for_the_disk_are_not_in_the_statement_until_they_are_in_the_
     // a stop now: the next start has three blocks, none is computed again
     let crash = Dir::new("waiting-crash");
     for f in ["zincir.jsonl", FILE, "kimlik.json"] { std::fs::copy(d.0.join(f), crash.0.join(f)).unwrap(); }
-    let (z, n, _) = start(&crash); assert_eq!((z.height_[&z.tip], n), (3, 0));
+    let (z, n, _) = start(&crash); assert_eq!((z.height_at(&z.tip), n), (3, 0));
     // room again: what waited comes first, then the new one
     disk.to.room = usize::MAX; store(&mut v, &mut disk, Some(&blocks()[6]));
     assert_eq!((d.text(), v.write()), (file_of(&blocks()[..7]), None));
-    let (z, n, refused) = start(&d); assert_eq!((z.height_[&z.tip], n, refused.len()), (7, 0, 0));
+    let (z, n, refused) = start(&d); assert_eq!((z.height_at(&z.tip), n, refused.len()), (7, 0, 0));
 }
 /// many waiting blocks go to the disk in one go, past a point where the statement is renewed: it is renewed once, for the file as it is then
 #[test]

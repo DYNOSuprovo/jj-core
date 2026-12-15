@@ -50,7 +50,7 @@ fn main() {
             blocks.push(b);
         }
         let duration = t.elapsed().as_secs_f64();
-        s.check(&format!("40 blocks mined and accepted (5 old method, 35 RandomX; {:.1} s)", duration), all_ && a.height_[&a.tip] == 40, "");
+        s.check(&format!("40 blocks mined and accepted (5 old method, 35 RandomX; {:.1} s)", duration), all_ && a.height_at(&a.tip) == 40, "");
         s.check("required work resets at the switch to RandomX (64 with the old method, 8 with RandomX)", blocks[4]["is"] == json!(64) && blocks[5]["is"] == json!(8), &format!("{} {}", blocks[4]["is"], blocks[5]["is"]));
         s.check("key changes every 8 blocks (5 distinct keys in 35 blocks)", keys_.len() == 5, &keys_.len().to_string());
         a.rx_release();

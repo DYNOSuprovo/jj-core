@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 /// the next block of `z`, empty; `change` edits it before the proof of work
 fn block(z: &Chain, change: impl FnOnce(&mut Value)) -> Value {
     let (mut b, work) = z.candidate("m", 0, 0);
-    b["zaman"] = json!(1_700_000_000_000i64 + (z.height_[&z.tip] + 1) * 60_000);
+    b["zaman"] = json!(1_700_000_000_000i64 + (z.height_at(&z.tip) + 1) * 60_000);
     change(&mut b);
     find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
     b

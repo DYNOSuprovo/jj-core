@@ -35,7 +35,7 @@ fn locked(d: &State) -> i64 { d.commits.values().map(|c| c.deposit).sum() }
 fn invariant(d: &State) { assert_eq!(d.supply, d.balance.values().sum::<i64>() + locked(d), "supply = balances + locked deposits (height {})", d.height); }
 fn key(a: &Account, name: &str, salt: &str) -> (String, String) { (a.address.clone(), name_commit_hash(name, salt, &a.address)) }
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
@@ -72,7 +72,7 @@ fn state_with(height: i64, funded: &[(&Account, i64)]) -> State {
     d
 }
 fn owner<'a>(d: &'a State, name: &str) -> Option<&'a str> { d.names.get(name).filter(|k| k.expiry >= d.height).map(|k| k.owner.as_str()) }
-fn height(z: &Chain) -> i64 { z.height_[&z.tip] }
+fn height(z: &Chain) -> i64 { z.height_at(&z.tip) }
 fn bal(d: &State, a: &Account) -> i64 { d.balance.get(&a.address).copied().unwrap_or(0) }
 /// supply invariant on a state built with apply_tx: commitment fees left the balances but no block paid them to a miner
 fn invariant_fees(d: &State, fees: i64) { assert_eq!(d.supply, d.balance.values().sum::<i64>() + locked(d) + fees, "supply = balances + locked deposits + unpaid fees"); }

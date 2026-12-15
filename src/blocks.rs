@@ -45,6 +45,8 @@ fn key(hash: &str) -> Option<Key> { let mut k = [0; 32]; hex::decode_to_slice(ha
 #[derive(Clone, Copy)]
 struct Place { offset: u64, len: u32, check: u32 }
 impl Place { fn of(offset: u64, line: &[u8]) -> Place { Place { offset, len: line.len() as u32, check: check(line) } } }
+/// Only for comparison within this run: a place lives in memory alone, is made anew at every start, and is never written to a file or sent. The standard
+/// hasher may give other values in another Rust version, so a check value that outlives the process needs a fixed function (SHA-256) instead.
 fn check(line: &[u8]) -> u32 { let mut h = DefaultHasher::new(); h.write(line); h.finish() as u32 }
 
 /// The places in a new version of the chain file, noted while it is written (`replace`)

@@ -230,7 +230,7 @@ fn id(b: &Value) -> &str { b["hash"].as_str().unwrap() }
 /// `n` blocks on the tip, each with `bits` of work
 fn grow(z: &mut Chain, n: usize, who: usize, bits: i64) -> Vec<Value> {
     (0..n).map(|_| {
-        let h = z.height_[&z.tip] + 1;
+        let h = z.height_at(&z.tip) + 1;
         let pay: Map<String, Value> = payouts_sorted(z.state(), &z.config, h, MINER[who], 0).into_iter().map(|(k, v)| (k, json!(v))).collect();
         let mut b = json!({ "yukseklik": h, "onceki": z.tip, "kazan": MINER[who], "zorluk": bits, "txler": [], "odeme": pay, "nonce": 0 });
         find_work(&mut b, None, bits, 0, u64::MAX).unwrap();
@@ -259,7 +259,7 @@ fn a_new_node_cannot_settle_on_another_chain_first() {
         z.pin = Some(Pin::new(height, hash));
         assert!(z.awaits_pin());
         assert_eq!(add_all(&mut z, &wrong)[..6], ["checkpoint"; 6]);
-        assert_eq!((z.blocks.len(), z.height_[&z.tip]), (0, 0), "v2 {v2}");
+        assert_eq!((z.blocks.len(), z.height_at(&z.tip)), (0, 0), "v2 {v2}");
         assert_eq!(path_to(&wrong, height, hash), None, "its blocks say themselves that they are another chain");
         // the right chain: not before its blocks are known to lead to the checkpoint
         assert_eq!(add_all(&mut z, &right[..5]), ["checkpoint"; 5]);
@@ -427,9 +427,9 @@ fn the_blocks_of_a_branch_that_was_left_go_into_a_file_beside_the_chain_file() {
     z.pin = Some(p);
     let mut aside = Aside::default();
     let mut other = 0;
-    for b in &all { if let Err(why) = z.add_block(b, i64::MAX) { if !aside.note(b, why, b["onceki"].as_str().and_then(|p| z.work.get(p).copied()), 256.0) { other += 1; } } }
+    for b in &all { if let Err(why) = z.add_block(b, i64::MAX) { if !aside.note(b, why, b["onceki"].as_str().and_then(|p| z.work_of(p)), 256.0) { other += 1; } } }
     assert_eq!((z.tip.as_str(), other), (id(&r[4]), 0));
-    let left = aside.left(z.work[&z.tip]).unwrap();
+    let left = aside.left(z.work_at(&z.tip)).unwrap();
     assert_eq!((left.tip.as_str(), left.height, left.after, left.blocks.len()), (id(&w[3]), 7, 3, 4));
     assert!(aside.left(1e12).is_none(), "a lighter side branch was never followed: nothing to say");
     // out of the chain file, whole, in order, none lost

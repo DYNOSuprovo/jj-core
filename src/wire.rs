@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use std::path::Path;
 
 /// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, isim-niyet, devir, bag, deneme, denemeler, uye-ol, uye-cik) and
-/// service record kinds (`t` field in hizmet.jsonl: site, kutu, bag, bag-sil, mail).
+/// service record kinds (`t` field in hizmet.jsonl: site, kutu, bag, bag-sil, mail, and mail-gone: the identities of expired mail).
 pub const TX_KINDS: &[(&str, &str)] = &[
     ("para", "transfer"),
     ("isim", "name registration"),

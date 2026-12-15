@@ -36,7 +36,7 @@ impl Disk {
             let mut lines = Lines::open(file).unwrap();
             while let Some((n, at, l)) = lines.read().unwrap() {
                 let Ok(b) = serde_json::from_str::<Value>(l) else { continue };
-                if let Err(why) = store.loading(at, l, || z.add_block(&b, i64::MAX)) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| z.height_.get(p).copied()), height(&z)); }
+                if let Err(why) = store.loading(at, l, || z.add_block(&b, i64::MAX)) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| z.height_of(p)), height(&z)); }
             }
         }
         let said = refused.warning(height(&z));
@@ -51,9 +51,9 @@ impl Disk {
 }
 fn empty() -> Chain { Chain::new_(Config::from_rules(&json!({}), 1)) }
 fn id(b: &Value) -> &str { b["hash"].as_str().unwrap() }
-fn height(z: &Chain) -> i64 { z.height_[&z.tip] }
+fn height(z: &Chain) -> i64 { z.height_at(&z.tip) }
 fn next(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let (height, fees) = (z.height_[parent] + 1, txs.iter().map(tx_fee).sum());
+    let (height, fees) = (z.height_at(parent) + 1, txs.iter().map(tx_fee).sum());
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": 1, "txler": txs, "odeme": payouts, "nonce": 0 });
     find_work(&mut b, None, 1, 0, u64::MAX).unwrap();
@@ -118,7 +118,7 @@ fn both_ways_of_keeping_blocks_give_the_same_chain() {
             if tips.len() > 12 { tips.remove(0); }
             assert_eq!((&m.tip, &m.pending), (&f.z.tip, &f.z.pending), "round {round}, step {step}");
             if step % 40 == 39 {
-                for h in m.blocks.keys() { assert_eq!(m.block(h).as_deref(), f.z.block(h).as_deref()); }
+                for (h, _) in m.blocks.iter() { assert_eq!(m.block(&h).as_deref(), f.z.block(&h).as_deref()); }
                 f.room = usize::MAX; f.flush();
                 let (again, said) = Disk::start(&d.chain(), 3);
                 assert_eq!((said, &again.z.tip, again.z.blocks.len(), again.z.finalized_height), (None, &m.tip, m.blocks.len(), m.finalized_height));

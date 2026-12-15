@@ -23,7 +23,7 @@ fn setup() -> &'static Setup {
         base.height = 10;
         for x in &a { base.balance.insert(x.address.clone(), 1000 * UNIT); }
         base.supply = 4000 * UNIT;
-        base.names.insert("beta".into(), Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
+        base.names.insert("beta", Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
         let plain = Config { difficulty: 1, probers: vec![a[3].address.clone()], transfer_height: Some(1), ..Default::default() };
         let strict = Config { fee_height: Some(1), ..plain.clone() };
         let compact = Config { score_height: Some(1), prober_set_height: Some(1), prober_record_height: Some(1), ..strict.clone() };

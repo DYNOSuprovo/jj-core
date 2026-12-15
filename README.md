@@ -24,6 +24,8 @@ consensus rules, the node, the wallet and the end-to-end tests.
 |---|---|
 | `src/chain.rs` | Consensus rules: transactions, blocks, rewards, difficulty, RandomX proof of work, finality. |
 | `src/blocks.rs` | Where the contents of the blocks are: in memory, or in the chain file with the last ones in memory. |
+| `src/headers.rs` | What stays in memory of every block: parent, height, time, work. |
+| `src/pmap.rs` | The map the states of the last blocks are kept in: what they have in common is in memory once. |
 | `src/node.rs` | The node: storage, sync, block and tx relay, finality votes, mining, sites, mail, names, HTTP API, site gateway. |
 | `src/wallet.rs`, `src/wallet_cli.rs` | Keystore (24 words, scrypt + AES-256-GCM), key derivation, encrypted envelopes, the wallet commands. |
 | `src/hidden_input.rs` | Turns the terminal echo off while a secret is typed. |
@@ -158,7 +160,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   damaged file aside. The proof of work of blocks that this node verified before is not computed again at a start (`verified-chain.json`; `--recheck` computes
   all of it). Blocks in the file that the chain does not take, above the height it reaches, get one warning with the first line and the reason. A disk that cannot be
   written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`; blocks wait in memory and are written when it works again.
-  In memory the node keeps the headers of all blocks and the contents of the last `stateDepth` ones (at most 64 MB); older blocks are read from the chain file
+  In memory the node keeps the headers of all blocks and the contents of the last `stateDepth` ones (at most 64 MB), and the state after each of these blocks: one whole, of the others what they changed (about 0.2 MB per 1,000 addresses); older blocks are read from the chain file
   when they are needed, so do not edit or replace that file while the node runs. A block that cannot be read back (a bad disk) is not served: one
   `WARNING: CANNOT READ BACK`, and `diskWarnings`. A data directory with a chain but without `rules.json` does not start
   either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".

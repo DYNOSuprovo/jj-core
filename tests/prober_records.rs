@@ -16,7 +16,7 @@ fn node(n: usize) -> String { format!("302a300506032b6570032100{}", sha(&format!
 fn sorted_nodes(n: usize) -> Vec<String> { let mut l: Vec<String> = (0..n).map(node).collect(); l.sort(); l }
 fn chain(rules: Value) -> Chain { let c = Config::from_rules(&rules, 1); c.check_params().expect("rules"); Chain::new_(c) }
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
@@ -73,7 +73,7 @@ fn config(probers: &[&Account]) -> Config { let c = Config::from_rules(&rules(pr
 fn at(height: i64) -> State { let mut d = State::empty(); d.height = height; d }
 /// every column with the bits of its score
 fn bits(d: &State) -> Vec<(String, String, String, u64)> {
-    d.prober_score.iter().flat_map(|(w, m)| m.iter().flat_map(move |(n, c)| c.iter().map(move |(q, p)| (w.clone(), n.clone(), q.clone(), p.to_bits())))).collect()
+    d.prober_score.iter().flat_map(|(w, m)| m.iter().flat_map(move |(n, c)| c.iter().map(move |(q, p)| (w.to_string(), n.to_string(), q.to_string(), p.to_bits())))).collect()
 }
 fn median_bits(z: &Chain) -> Vec<(String, String, u64)> { all_scores(z.state(), &z.config).into_iter().flat_map(|(w, m)| m.into_iter().map(move |(n, p)| (w.clone(), n, p.to_bits()))).collect() }
 
@@ -258,7 +258,7 @@ impl Net {
             "params": [{ "height": 0, "values": { "proberNodeIdle": idle, "proberNodeIdleRounds": need } }] }));
         Net { z, idle, need, p }
     }
-    fn height(&self) -> i64 { self.z.height_[&self.z.tip] }
+    fn height(&self) -> i64 { self.z.height_at(&self.z.tip) }
     /// the record of prober `i` for the next block: a `mesaj` result for each node
     fn record(&mut self, i: usize, nodes: &[(&String, bool)]) -> Value {
         let h = self.height() + 1;
@@ -401,7 +401,7 @@ fn a_deletion_is_the_same_on_every_path() {
     for _ in 0..3 { tip = on(&mut t.z, &tip, vec![]); }
     assert_eq!((&t.z.tip, bits(t.z.state())), (&tip, after));
     // a start reads the file, branches and all, in the order the blocks came; another node has only the main chain
-    let mut file: Vec<(i64, String)> = t.z.blocks.iter().map(|(h, b)| (b.height_field, t.z.block(h).unwrap().to_string())).collect();
+    let mut file: Vec<(i64, String)> = t.z.blocks.iter().map(|(h, b)| (b.height_field, t.z.block(&h).unwrap().to_string())).collect();
     file.sort();
     let main: Vec<String> = t.z.path_(&t.z.tip).iter().rev().map(|h| t.z.block(h).unwrap().to_string()).collect();
     for lines in [file.into_iter().map(|x| x.1).collect::<Vec<_>>(), main] {
@@ -636,7 +636,7 @@ fn what_a_record_costs() {
         let names = sorted_nodes(n);
         let mut d = at(9);
         d.seq.insert(p.address.clone(), seq);
-        for m in KINDS { for x in &names { d.prober_score.entry(m.into()).or_default().entry(x.clone()).or_default().extend((1..=3).map(|q| (acct(q).address, 0.9))); } }
+        for m in KINDS { for x in &names { d.prober_score.entry(m).or_default().entry(x.clone()).or_default().extend((1..=3).map(|q| (acct(q).address, 0.9))); } }
         let mut one = d.clone();
         d.height = 10;
         let list = jj_core::probes::ProbeList { first: 9, last: 9, records: 1, only: false, nodes: std::sync::Arc::new(names.iter().map(|x| jj_core::probes::Seen { node: x.as_str().into(), height: 9, record: 1 }).collect()) };

@@ -16,7 +16,7 @@ fn acct(n: u8) -> Account { account_from_seed([n; 32]) }
 /// every chain here uses rules that pass the load-time check
 fn chain(rules: Value) -> Chain { let c = Config::from_rules(&rules, DIFF); c.check_params().expect("rules"); Chain::new_(c) }
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
@@ -55,7 +55,7 @@ fn column(z: &Chain, work: &str, node: &str, prober: &str) -> Option<f64> {
 }
 fn close(a: f64, b: f64) -> bool { (a - b).abs() < 1e-12 }
 /// the payout list of the next block (what the reward split gives each address)
-fn next_payouts(z: &Chain, miner: &str) -> BTreeMap<String, i64> { compute_payouts(z.state(), &z.config, z.height_[&z.tip] + 1, miner, 0) }
+fn next_payouts(z: &Chain, miner: &str) -> BTreeMap<String, i64> { compute_payouts(z.state(), &z.config, z.height_at(&z.tip) + 1, miner, 0) }
 
 const OLD_FIRST: f64 = 0.7;   // start value without scoreHeight
 const FIRST: f64 = 0.5;       // start value from scoreHeight on (the running chain is past its scoreHeight)
@@ -290,7 +290,7 @@ fn reward_split_uses_the_effective_score() {
     assert_eq!(Some(e1), column(&z, "mesaj", &n1.address, &p1.addr()));
     assert_eq!(Some(e2), column(&z, "mesaj", &n2.address, &p2.addr()), "n2: the median is p2's column");
     assert!(column(&z, "mesaj", &n2.address, &p1.addr()).unwrap() > e2, "not the highest column");
-    let height = z.height_[&z.tip] + 1;
+    let height = z.height_at(&z.tip) + 1;
     let pool = (reward(height) * 2000.0 / 10000.0).floor();
     let sum = e1 + e2;
     let pay = next_payouts(&z, &m.address);
@@ -371,7 +371,7 @@ fn members(z: &Chain, hash: &str) -> Vec<String> {
 /// the block at the tip changes nothing in the effective scores or the member set compared with its parent
 fn assert_unchanged_at_tip(z: &Chain, what: &str) {
     let tip = z.tip.clone();
-    let parent = z.blocks[&tip].prev.clone();
+    let parent = z.blocks[&tip].prev.text();
     assert_eq!(all_scores(&z.states[&tip], &z.config), all_scores(&z.states[&parent], &z.config), "{what}: effective scores");
     assert_eq!(members(z, &tip), members(z, &parent), "{what}: member set");
 }
@@ -398,10 +398,10 @@ fn joins_keep_every_effective_score_one_to_two_to_three() {
     assert_ne!(column(&z, "mesaj", &n1, &a.addr()), column(&z, "mesaj", &n1, &b.addr()));
     mine(&mut z, &m.address, vec![]).unwrap();                                                                      // height 9: 2 -> 3
     assert_unchanged_at_tip(&z, "2 -> 3");
-    let parent = z.blocks[&z.tip].prev.clone();
+    let parent = z.blocks[&z.tip].prev.text();
     for (n, p) in scores(&z.states[&parent], &z.config, "mesaj") { assert_eq!(column(&z, "mesaj", &n, &c.addr()), Some(p)); }
     mine(&mut z, &m.address, vec![c.rep(&n1, "mesaj", true)]).unwrap();                                            // height 10
-    assert_eq!(column(&z, "mesaj", &n1, &a.addr()), z.states[&z.blocks[&z.tip].prev].prober_score["mesaj"][&n1].get(&a.addr()).copied());
+    assert_eq!(column(&z, "mesaj", &n1, &a.addr()), z.states[&z.blocks[&z.tip].prev.text()].prober_score["mesaj"][&n1].get(&a.addr()).copied());
 }
 
 #[test]
@@ -443,7 +443,7 @@ fn leave_three_to_two_gives_the_lower_of_the_remaining_columns() {
     assert!(close(score(&z, "mesaj", &agree_down).unwrap(), down), "a and b agree down: still not a member");
     assert!(close(score(&z, "mesaj", &split).unwrap(), down), "a and b disagree: the lower one, membership is lost");
     let tip = z.tip.clone();
-    let parent = z.blocks[&tip].prev.clone();
+    let parent = z.blocks[&tip].prev.text();
     let (now, before) = (members(&z, &tip), members(&z, &parent));
     assert!(now.contains(&agree_up) && before.contains(&agree_up));
     assert!(!now.contains(&agree_down) && !before.contains(&agree_down));

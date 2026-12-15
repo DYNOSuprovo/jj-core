@@ -14,7 +14,7 @@ fn put(z: &mut Chain, b: &Value) -> Result<(), &'static str> {
 }
 fn acct(n: u8) -> Account { account_from_seed([n; 32]) }
 fn add(z: &mut Chain, parent: &str, txs: Vec<Value>, records: Vec<Value>, who: u8) -> String {
-    let (h, who) = (z.height_[parent] + 1, acct(who).address);
+    let (h, who) = (z.height_at(parent) + 1, acct(who).address);
     let pay: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, h, &who, 0).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": h, "onceki": parent, "kazan": who, "zorluk": 1, "txler": txs, "odeme": pay, "nonce": 0 });
     if !records.is_empty() { b["oylar"] = json!(records); }
@@ -29,7 +29,7 @@ fn chain() -> (Chain, Vec<String>, String) {
     let mut z = Chain::new_(Config::from_rules(&r, 1));
     let txs = m.iter().enumerate().map(|(i, a)| p.signed(vec![("tur", json!("deneme")), ("gon", json!(p.address)), ("dugum", json!(a.address)), ("is", json!("mesaj")), ("basari", json!(true)), ("sira", json!(i))])).collect();
     let votes = |z: &Chain, s: &str, t: &str| -> Vec<Value> { m.iter().map(|a| {
-        let link = Link::new("0", Checkpoint::new(z.height_[s], s), Checkpoint::new(z.height_[t], t));
+        let link = Link::new("0", Checkpoint::new(z.height_at(s), s), Checkpoint::new(z.height_at(t), t));
         vote_record(&Vote { voter: a.address.clone(), sig: a.sign_(link.text().as_bytes()), link })
     }).collect() };
     let root = z.root.clone();

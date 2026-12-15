@@ -4,6 +4,7 @@
 // All chains are in memory with SHA-256 proof of work at difficulty 1 or a tiny `is` value; no RandomX hash is computed.
 // The difficulty formula is checked on synthetic blocks (Block structs inserted directly: next_work reads only height, time and work).
 // Run: cargo test --release --test block_rules            known defects: cargo test --release --test block_rules -- --ignored
+use jj_core::headers::Id;
 use jj_core::chain::{block_hash, payouts_sorted, tx_fee, work_enough, work_enough_bytes, work_ok, Block, Chain, Config, State, FUTURE_LIMIT, FUTURE_TIGHT, MIN_FEE, UNIT};
 use jj_core::wallet::{account_from_seed, transfer_tx_, Account};
 use serde_json::{json, Map, Value};
@@ -35,7 +36,7 @@ fn seal(b: &mut Value, diff: i64) {
 /// Block on `parent` holding exactly `txs` with the correct payout list. `time`: Some(t) writes the timed fields (zaman = t, is = next_work).
 /// A parent whose state was pruned is treated as having no scores (only the miner is paid), so a block can still be built on it.
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>, time: Option<i64>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let empty = State::empty();
     let d = z.states.get(parent).map(|r| &**r).unwrap_or(&empty);
@@ -66,10 +67,9 @@ fn bal(z: &Chain, a: &Account) -> i64 { *z.state().balance.get(&a.address).unwra
 
 /// Appends a synthetic block (no proof of work, no state): enough for next_work, which reads only height, time and work.
 fn synth(z: &mut Chain, parent: &str, time: Option<i64>, work: Option<i64>) -> String {
-    let height = z.height_[parent] + 1;
-    let h = format!("synthetic-{}-{}", height, z.blocks.len());
-    z.blocks.insert(h.clone(), Block { height_field: height, prev: parent.to_string(), time_: time, work });
-    z.height_.insert(h.clone(), height);
+    let height = z.height_at(parent) + 1;
+    let h = jj_core::chain::sha(&format!("synthetic-{}-{}", height, z.blocks.len()));
+    z.blocks.insert(&h, Block::new(height, Id::of(parent).unwrap(), time, work, 0.0));
     h
 }
 /// synthetic timed chain from the root: one block per (time, work)
@@ -103,9 +103,9 @@ fn wrong_height_rejected() {
     }
     let missing = edited(&good, DIFF, |o| { o.remove("yukseklik"); });
     assert_eq!(add(&mut z, &missing), Err("height"));
-    assert_eq!(z.height_[&z.tip], 2, "nothing was added");
+    assert_eq!(z.height_at(&z.tip), 2, "nothing was added");
     assert_eq!(add(&mut z, &good), Ok(()));
-    assert_eq!(z.height_[&z.tip], 3);
+    assert_eq!(z.height_at(&z.tip), 3);
 
     // timed chain: the height check comes before the time and work checks
     let mut t = chain(json!({ "timedHeight": 1, "initialWork": 4 }));
@@ -380,12 +380,12 @@ fn timewarp_run(strategy: &dyn Fn(usize, i64, i64) -> i64, blocks: usize) -> (f6
         let w = z.next_work(&tip);
         lowest = lowest.min(w);
         now += w / RATE;
-        let parent_time = z.blocks[&tip].time_.unwrap();
+        let parent_time = z.blocks[&tip].time_().unwrap();
         let clock = now.floor() as i64;
         let t = strategy(k, parent_time, clock).min(clock + FUTURE_TIGHT).max(parent_time + 1);
         tip = synth(&mut z, &tip, Some(t), Some(w as i64));
     }
-    let last = z.blocks[&tip].work.unwrap() as f64;
+    let last = z.blocks[&tip].work().unwrap() as f64;
     (lowest / w_star, blocks as f64 * 60_000.0 / (now - start), last / w_star)
 }
 #[test]
@@ -428,13 +428,13 @@ fn fractional_difficulty_should_not_inflate_chain_work() {
     let (honest, attacker) = (acct(1), acct(2));
     let mut z = chain(json!({}));
     let h1 = mine(&mut z, &honest, vec![], None);
-    assert_eq!(z.work[&h1], 2.0);
+    assert_eq!(z.work_at(&h1), 2.0);
     // a competing block at the same height with the same kind of proof (1 zero bit), claiming zorluk 1.99
     let mut b = block_on(&z, "0", &attacker.address, vec![], None);
     b["zorluk"] = json!(1.99);
     seal(&mut b, 1);
     let r = add(&mut z, &b);
-    let credited = if r.is_ok() { Some(z.work[&hash(&b)]) } else { None };
+    let credited = if r.is_ok() { Some(z.work_at(&hash(&b))) } else { None };
     assert!(r.is_err() || credited <= Some(2.0), "a 1-bit proof claiming zorluk 1.99 was accepted and credited {credited:?} work (expected rejection, or at most 2)");
     assert_eq!(z.tip, h1, "an equal-proof block at the same height displaced the first seen block (credited {credited:?})");
 }
@@ -455,8 +455,8 @@ fn timed_prefix(first_miner: &Account, miner: &Account) -> (Chain, String) {
 fn heavier_fork_wins_even_if_shorter_and_double_spend_follows_the_winner() {
     let (a, c, d, e, m) = (acct(1), acct(3), acct(4), acct(5), acct(9));
     let (mut z, p) = timed_prefix(&a, &m);
-    assert!(z.path_(&p).iter().all(|h| z.blocks[h].work == Some(64)));
-    assert_eq!(z.work[&p], 256.0);
+    assert!(z.path_(&p).iter().all(|h| z.blocks[h].work() == Some(64)));
+    assert_eq!(z.work_at(&p), 256.0);
     let to_c = transfer_tx_(&a, &c.address, UNIT, MIN_FEE, 0, None);
     let to_d = transfer_tx_(&a, &d.address, UNIT, MIN_FEE, 0, None); // same sender, same sira: a double spend
     let side = transfer_tx_(&m, &e.address, UNIT, MIN_FEE, 0, None);
@@ -464,17 +464,17 @@ fn heavier_fork_wins_even_if_shorter_and_double_spend_follows_the_winner() {
     let a5 = add_on(&mut z, &p, &m, vec![to_c.clone(), side.clone()], Some(T0 + 5 * MIN));
     let a6 = add_on(&mut z, &a5, &m, vec![], Some(T0 + 5 * MIN + 10_000_000));
     let a7 = add_on(&mut z, &a6, &m, vec![], Some(T0 + 6 * MIN + 10_000_000));
-    assert_eq!([a5.clone(), a6.clone(), a7.clone()].map(|h| z.blocks[&h].work), [Some(64), Some(64), Some(16)]);
-    assert_eq!((z.tip.clone(), z.work[&a7]), (a7.clone(), 400.0));
+    assert_eq!([a5.clone(), a6.clone(), a7.clone()].map(|h| z.blocks[&h].work()), [Some(64), Some(64), Some(16)]);
+    assert_eq!((z.tip.clone(), z.work_at(&a7)), (a7.clone(), 400.0));
     assert_eq!((bal(&z, &c), bal(&z, &e)), (UNIT, UNIT));
 
     let b5 = add_on(&mut z, &p, &m, vec![to_d.clone()], Some(T0 + 4 * MIN + 1));
     assert_eq!(z.tip, a7, "B5 alone is lighter");
     let b6 = add_on(&mut z, &b5, &m, vec![], Some(T0 + 4 * MIN + 2));
-    assert_eq!([b5.clone(), b6.clone()].map(|h| z.blocks[&h].work), [Some(64), Some(85)]);
-    assert_eq!(z.work[&b6], 405.0);
+    assert_eq!([b5.clone(), b6.clone()].map(|h| z.blocks[&h].work()), [Some(64), Some(85)]);
+    assert_eq!(z.work_at(&b6), 405.0);
     assert_eq!(z.tip, b6, "the heavier fork wins although it has fewer blocks");
-    assert_eq!(z.height_[&z.tip], 6);
+    assert_eq!(z.height_at(&z.tip), 6);
     // balances follow the winner: A's payment to c is undone, the payment to d stands
     assert_eq!((bal(&z, &a), bal(&z, &c), bal(&z, &d), bal(&z, &e)), (4 * UNIT - MIN_FEE, 0, UNIT, 0));
     let sum: i64 = z.state().balance.values().sum();
@@ -488,8 +488,8 @@ fn heavier_fork_wins_even_if_shorter_and_double_spend_follows_the_winner() {
 
     // fork A grows by one light block and wins back: everything follows again
     let a8 = add_on(&mut z, &a7, &m, vec![], Some(T0 + 7 * MIN + 10_000_000));
-    assert_eq!(z.blocks[&a8].work, Some(16));
-    assert_eq!((z.tip.clone(), z.work[&a8]), (a8.clone(), 416.0));
+    assert_eq!(z.blocks[&a8].work(), Some(16));
+    assert_eq!((z.tip.clone(), z.work_at(&a8)), (a8.clone(), 416.0));
     assert_eq!((bal(&z, &a), bal(&z, &c), bal(&z, &d), bal(&z, &e)), (4 * UNIT - MIN_FEE, UNIT, 0, UNIT));
     assert!(in_queue(&z, &to_d) && !in_queue(&z, &to_c) && !in_queue(&z, &side));
     assert_eq!(z.add_tx(&to_d), Some("seq"), "the double spend is dead on this fork too");
@@ -508,7 +508,7 @@ fn equal_work_keeps_first_seen() {
         assert_eq!(z.add_block(first, i64::MAX), Ok(()));
         assert_eq!(z.add_block(second, i64::MAX), Ok(()));
         assert_eq!(z.tip, hash(first), "first seen stays the tip");
-        assert_eq!(z.work[&hash(first)], z.work[&hash(second)]);
+        assert_eq!(z.work_at(&hash(first)), z.work_at(&hash(second)));
         // one more block on the second one makes it heavier
         let next = block_on(&z, &hash(second), &m.address, vec![], Some(T0 + 6 * MIN));
         assert_eq!(z.add_block(&next, i64::MAX), Ok(()));
@@ -543,7 +543,7 @@ fn reorg_deeper_than_state_depth_is_impossible() {
     // a fork from height 7 (exactly state_depth below the tip) can be built and wins once heavier: a reorg of depth 5
     let mut p = h[7].clone();
     for _ in 8..=13 { p = add_on(&mut z, &p, &x, vec![], None); }
-    assert_eq!((z.tip.clone(), z.height_[&z.tip]), (p.clone(), 13));
+    assert_eq!((z.tip.clone(), z.height_at(&z.tip)), (p.clone(), 13));
     assert_eq!(*z.state().balance.get(&x.address).unwrap(), 6 * 5 * UNIT);
     assert_eq!(*z.state().balance.get(&m.address).unwrap(), 7 * 5 * UNIT);
     // the old branch above the fork point is still stored, but its states below the new threshold (13 - 5 = 8) are gone
@@ -616,7 +616,7 @@ fn malformed_blocks_rejected() {
         let bad = edited(&good, DIFF, |b| { b.insert("txler".into(), json!([t.clone()])); });
         assert_eq!(add(&mut z, &bad), Err("tx-sig"), "tx {t}");
     }
-    assert_eq!(z.height_[&z.tip], 2, "none of them was added");
+    assert_eq!(z.height_at(&z.tip), 2, "none of them was added");
 
     // payout ORDER is not a rule: the same payouts written in reverse order are valid (a different block id, same content)
     let reversed = edited(&good, DIFF, |b| {

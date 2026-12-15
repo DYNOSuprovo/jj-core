@@ -6,6 +6,7 @@
 //
 // Every key is a throwaway key: its seed is sha256("JJ TEST SEED " + name), public by design. Nothing comes from an existing chain.
 use jj_core::bond::{Bond, BondRules, Bonds};
+use jj_core::pmap::PMap;
 use jj_core::chain::{self, apply_tx, block_hash, block_hash_legacy, find_work, name_commit_hash, name_free_at, name_price, name_taken, payouts_sorted, reward, rx_blob_with, rx_enough, scores, sha, sig_valid, tx_fee, Chain, Config, Name, State, MIN_FEE, PARAMS, UNIT};
 use jj_core::finality::{self as fin, BlockTree, Checkpoint, Evidence, Link, MemberSet, Rules, Vote};
 use jj_core::probes;
@@ -239,7 +240,7 @@ fn score_updates() -> Value {
         let c = config(&json!({ "scoreHeight": 1, "proberSetHeight": 1, "probers": all[..allowed].iter().map(|n| addr(n)).collect::<Vec<_>>() }), 1);
         let mut d = State::empty();
         d.height = 1;
-        for (i, v) in values.iter().enumerate() { d.prober_score.entry("mesaj".into()).or_default().entry(node(1)).or_default().insert(addr(all[i]), *v); }
+        for (i, v) in values.iter().enumerate() { d.prober_score.entry("mesaj").or_default().entry(node(1)).or_default().insert(addr(all[i]), *v); }
         json!({ "allowedProbers": allowed, "values": values.iter().map(|v| bits(*v)).collect::<Vec<_>>(), "effective": bits(scores(&d, &c, "mesaj")[&node(1)]) })
     }).collect();
     json!({ "about": "Scores as the 64 bits of the double, sign first.", "updates": [run("0.7 (below scoreHeight)", json!({}), &r[..8]), run("0.5 (from scoreHeight on)", json!({ "scoreHeight": 1 }), &r)], "threshold": bits(chain::THRESHOLD), "median": median })
@@ -253,9 +254,9 @@ fn payouts() -> Value {
         for (i, a) in bound { d.reward_address.insert(node(*i), addr(a)); }
         let paid = payouts_sorted(&d, &c, height, &addr(miner), fees);
         assert_eq!(paid.iter().map(|x| x.1).sum::<i64>(), reward(height) as i64 + fees);
-        let of = |m: &BTreeMap<String, f64>| m.iter().map(|(a, p)| (a.clone(), json!(bits(*p)))).collect::<Map<_, _>>();
-        json!({ "what": what, "height": height, "fees": fees, "miner": addr(miner), "scores": d.score.iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.clone(), json!(of(m)))).collect::<Map<_, _>>(),
-            "rewardAddresses": d.reward_address, "odeme": paid.into_iter().map(|(a, m)| (a, json!(m))).collect::<Map<_, _>>() })
+        let of = |m: &PMap<str, f64>| m.iter().map(|(a, p)| (a.to_string(), json!(bits(*p)))).collect::<Map<_, _>>();
+        json!({ "what": what, "height": height, "fees": fees, "miner": addr(miner), "scores": d.score.iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.to_string(), json!(of(m)))).collect::<Map<_, _>>(),
+            "rewardAddresses": d.reward_address.json(), "odeme": paid.into_iter().map(|(a, m)| (a, json!(m))).collect::<Map<_, _>>() })
     };
     // scores as they come from updates, so that their sum depends on its order
     let s = |n: usize| (0..n).fold(0.5, |p, i| p * 0.9 + if i % 5 != 4 { 0.1 } else { 0.0 });
@@ -400,7 +401,7 @@ impl Net {
     fn tip(&self) -> String { self.z.tip.clone() }
     /// a block on `parent`; `tweak` changes it before the proof of work is searched
     fn make(&self, parent: &str, miner: &str, txs: Vec<Value>, records: Option<Vec<Value>>, tweak: impl FnOnce(&mut Value)) -> Value {
-        let height = self.z.height_[parent] + 1;
+        let height = self.z.height_at(parent) + 1;
         let fees: i64 = txs.iter().map(tx_fee).sum();
         let paid: Map<String, Value> = payouts_sorted(&self.z.states[parent], &self.z.config, height, &addr(miner), fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
         let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": addr(miner), "zorluk": self.difficulty, "txler": txs, "odeme": paid, "nonce": 0 });
@@ -445,20 +446,20 @@ impl Net {
 fn dump(z: &Chain, hash: &str) -> Value {
     let d = &z.states[hash];
     let mut o = Map::new();
-    o.insert("height".into(), json!(z.height_[hash]));
-    o.insert("totalWork".into(), json!(z.work[hash] as i64));
+    o.insert("height".into(), json!(z.height_at(hash)));
+    o.insert("totalWork".into(), json!(z.work_at(hash) as i64));
     o.insert("supply".into(), json!(d.supply));
     let mut put = |k: &str, v: Map<String, Value>| if !v.is_empty() { o.insert(k.into(), Value::Object(v)); };
-    let numbers = |m: &BTreeMap<String, f64>| json!(m.iter().map(|(a, p)| (a.clone(), json!(bits(*p)))).collect::<Map<_, _>>());
-    put("balances", d.balance.iter().map(|(a, m)| (a.clone(), json!(m))).collect());
-    put("sequence", d.seq.iter().map(|(a, m)| (a.clone(), json!(m))).collect());
-    put("rewardAddresses", d.reward_address.iter().map(|(a, m)| (a.clone(), json!(m))).collect());
-    put("names", d.names.iter().map(|(n, k)| (n.clone(), json!({ "owner": k.owner, "expiry": k.expiry, "registeredAt": k.reg, "previousEnd": k.prev_end }))).collect());
+    fn numbers<A: ToString>(m: impl Iterator<Item = (A, f64)>) -> Value { json!(m.map(|(a, p)| (a.to_string(), json!(bits(p)))).collect::<Map<_, _>>()) }
+    put("balances", d.balance.iter().map(|(a, m)| (a.to_string(), json!(m))).collect());
+    put("sequence", d.seq.iter().map(|(a, m)| (a.to_string(), json!(m))).collect());
+    put("rewardAddresses", d.reward_address.iter().map(|(a, m)| (a.to_string(), json!(m))).collect());
+    put("names", d.names.iter().map(|(n, k)| (n.to_string(), json!({ "owner": k.owner, "expiry": k.expiry, "registeredAt": k.reg, "previousEnd": k.prev_end }))).collect());
     put("commitments", d.commits.iter().map(|((a, h), c)| (format!("{} {}", a, h), json!({ "height": c.height, "deposit": c.deposit, "used": c.used }))).collect());
-    put("scores", chain::all_scores(d, &z.config).iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.clone(), numbers(m))).collect());
-    put("scoresOfProbers", d.prober_score.iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.clone(), json!(m.iter().map(|(a, c)| (a.clone(), numbers(c))).collect::<Map<_, _>>()))).collect());
-    put("lists", d.probe_lists.iter().map(|(p, l)| (p.clone(), json!({ "firstRecord": l.first, "records": l.records, "nodeHeightRecord": l.nodes.iter().map(|x| json!([&*x.node, x.height, x.record])).collect::<Vec<_>>() }))).collect());
-    put("bonds", d.bonds.0.iter().map(|(a, b)| (a.clone(), json!({ "amount": b.amount, "since": b.since, "returnsAt": b.until }))).collect());
+    put("scores", chain::all_scores(d, &z.config).iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.clone(), numbers(m.iter().map(|(a, p)| (a, *p))))).collect());
+    put("scoresOfProbers", d.prober_score.iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.to_string(), json!(m.iter().map(|(a, c)| (a.to_string(), numbers(c.iter().map(|(q, p)| (q, *p))))).collect::<Map<_, _>>()))).collect());
+    put("lists", d.probe_lists.iter().map(|(p, l)| (p.to_string(), json!({ "firstRecord": l.first, "records": l.records, "nodeHeightRecord": l.nodes.iter().map(|x| json!([&*x.node, x.height, x.record])).collect::<Vec<_>>() }))).collect());
+    put("bonds", d.bonds.0.iter().map(|(a, b)| (a.to_string(), json!({ "amount": b.amount, "since": b.since, "returnsAt": b.until }))).collect());
     if let Some(f) = &d.finality {
         o.insert("finality".into(), json!({ "justified": f.branch.justified().iter().map(|c| c.height).collect::<Vec<_>>(), "final": f.branch.marks().iter().map(|(h, m)| json!([h, if m.recovery { "RECOVERY" } else { "normal" }, m.decided_at])).collect::<Vec<_>>(),
             "excluded": f.branch.excluded(), "setOfEpochs0And1": f.sets.init.0, "setsOfLaterEpochs": f.sets.sets.iter().map(|(e, m)| (e.to_string(), json!(m.0))).collect::<Map<_, _>>(), "bondsRequiredFrom": f.sets.bonded_from }));
@@ -631,7 +632,7 @@ fn chain_finality() -> Value {
         }
         n.noted("miner", txs, (!records.is_empty()).then_some(records), note);
         if h == 8 {
-            let late = { let f = n.z.finality_v2_tip().unwrap(); vote(&who[5], "0", &f.branch.start, &Checkpoint::new(6, n.z.ancestor_at(&n.z.tip, 6).unwrap())) };
+            let late = { let f = n.z.finality_v2_tip().unwrap(); vote(&who[5], "0", &f.branch.start, &Checkpoint::new(6, &n.z.ancestor_at(&n.z.tip, 6).unwrap())) };
             n.refused("oy-final", "a target that is final already", vec![], one(late), |_| {});
         }
     }

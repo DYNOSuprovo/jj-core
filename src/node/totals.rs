@@ -18,7 +18,7 @@ impl Part {
     /// `b`: None if the contents cannot be read back; then only what the header says counts
     fn of(z: &Chain, hash: &str, b: Option<&Value>) -> Part {
         let head = &z.blocks[hash];
-        let mut p = Part { hash: hash.to_string(), height: head.height_field, time: head.time_, work: head.work, ..Part::default() };
+        let mut p = Part { hash: hash.to_string(), height: head.height_field, time: head.time_(), work: head.work(), ..Part::default() };
         let Some(b) = b else { return p };
         p.miner = b["kazan"].as_str().unwrap_or("").to_string();
         p.printed = b["odeme"].as_object().map_or(0, |o| o.values().filter_map(|v| full(Some(v))).sum());
@@ -59,12 +59,12 @@ impl Totals {
     pub fn follow(&mut self, z: &Chain, b: Option<&Value>) {
         let mut at = self.recent.back().map_or(z.root.clone(), |p| p.hash.clone());
         if at == z.tip { return; }
-        let (mut up, mut x, mut h) = (Vec::new(), z.tip.clone(), z.height_[&z.tip]);
+        let (mut up, mut x, mut h) = (Vec::new(), z.tip.clone(), z.height_at(&z.tip));
         while x != at {
-            if h > z.height_.get(&at).copied().unwrap_or(0) { up.push(x.clone()); x = z.blocks[&x].prev.clone(); h -= 1; continue; }
+            if h > z.height_of(&at).unwrap_or(0) { up.push(x.clone()); x = z.blocks[&x].prev.text(); h -= 1; continue; }
             // `at` is not below the tip: taken back
             let p = match self.recent.pop_back() { Some(p) => p, None => Part::of(z, &at, z.block(&at).as_deref()) };
-            at = z.blocks[&at].prev.clone();
+            at = z.blocks[&at].prev.text();
             self.add(&p, -1);
             if self.recent.is_empty() && at != z.root { self.recent.push_back(Part::of(z, &at, z.block(&at).as_deref())); }
         }
@@ -80,7 +80,7 @@ impl Totals {
         self.follow(z, None);
         // after a reorg deeper than SPARE the lists below need blocks that were dropped from `recent`
         while (self.recent.len() as i64) < self.blocks.min(RECENT as i64) {
-            let Some(prev) = self.recent.front().map(|p| z.blocks[&p.hash].prev.clone()).filter(|p| *p != z.root) else { break };
+            let Some(prev) = self.recent.front().map(|p| z.blocks[&p.hash].prev.text()).filter(|p| *p != z.root) else { break };
             self.recent.push_front(Part::of(z, &prev, z.block(&prev).as_deref()));
         }
         let short = |a: &str| write_address(a).map(|j| if j.chars().count() > 20 { format!("{}…{}", j.chars().take(10).collect::<String>(), j.chars().skip(j.chars().count() - 6).collect::<String>()) } else { j }).unwrap_or_default();

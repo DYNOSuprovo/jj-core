@@ -17,7 +17,7 @@ fn acct(n: u8) -> Account { account_from_seed([n; 32]) }
 fn config(rules: Value) -> Config { Config::from_rules(&rules, DIFF) }
 fn chain(rules: Value) -> Chain { Chain::new_(config(rules)) }
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
@@ -176,7 +176,7 @@ fn payout_sum_and_bounds_on_random_tables() {
         // payees are exactly: the miner and the (redirected) qualifying nodes
         let mut want: BTreeSet<String> = BTreeSet::new();
         for (kind, _) in SHARE {
-            for (a, p) in &d.score[kind] { if *p >= THRESHOLD { want.insert(d.reward_address.get(a).filter(|s| !s.is_empty()).unwrap_or(a).clone()); } }
+            for (a, p) in &d.score[kind] { if *p >= THRESHOLD { want.insert(d.reward_address.get(a).filter(|s| !s.is_empty()).map_or(a.to_string(), |s| s.clone())); } }
         }
         want.insert(miner.clone());
         assert_eq!(names.into_iter().cloned().collect::<BTreeSet<_>>(), want, "{ctx}: payee set");

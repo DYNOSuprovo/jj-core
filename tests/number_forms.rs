@@ -25,7 +25,7 @@ fn bind() -> Value {
 }
 /// the next block of `z`; `change` edits it before the proof of work
 fn block(z: &Chain, txs: Vec<Value>, change: impl FnOnce(&mut Value)) -> Value {
-    let h = z.height_[&z.tip] + 1;
+    let h = z.height_at(&z.tip) + 1;
     let fees = txs.iter().map(tx_fee).sum();
     let pay: Map<String, Value> = payouts_sorted(z.state(), &z.config, h, &acct(1).address, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": h, "onceki": z.tip, "kazan": acct(1).address, "zorluk": 1, "txler": txs, "odeme": pay, "nonce": 0 });

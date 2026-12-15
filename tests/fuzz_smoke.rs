@@ -342,7 +342,7 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
     base.height = 10;
     for x in &a { base.balance.insert(x.address.clone(), 1000 * UNIT); }
     base.supply = 4000 * UNIT;
-    base.names.insert("beta".into(), Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
+    base.names.insert("beta", Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
     let plain = Config { difficulty: 1, probers: vec![prober.address.clone()], transfer_height: Some(1), ..Default::default() };
     let strict = Config { fee_height: Some(1), ..plain.clone() };
     let named = Config { network: Some("fuzznet".into()), network_sig_height: Some(1), ..plain.clone() };
@@ -420,7 +420,7 @@ fn a_changed_prober_record_applies_only_in_the_exact_form() {
 
 // ---------------------------------------------------------------- add_block
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
@@ -455,8 +455,8 @@ fn add_block_keeps_invariants_for_any_accepted_block() {
         if res.is_ok() {
             accepted += 1;
             let h = b["hash"].as_str().unwrap().to_string();
-            let prev = z.blocks[&h].prev.clone();
-            assert_eq!(z.height_[&h], z.height_[&prev] + 1);
+            let prev = z.blocks[&h].prev.text();
+            assert_eq!(z.height_at(&h), z.height_at(&prev) + 1);
             assert_eq!(z.block(&h).as_deref(), Some(&b));
             if let Some(d) = z.states.get(&h) { sum_ok(d).unwrap_or_else(|e| panic!("{} after accepting {}", e, text)); }
         }

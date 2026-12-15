@@ -54,7 +54,7 @@ impl NodeOwn {
                 let from = next.clone();
                 let part = read(&self.main_, move |z| {
                     let (mut l, mut x) = (Vec::new(), from);
-                    while l.len() < HASHES_PER_READ { match z.blocks.get(&x) { Some(b) => { l.push(x); x = b.prev.clone(); } None => break } }
+                    while l.len() < HASHES_PER_READ { match z.blocks.get(&x) { Some(b) => { l.push(x); x = b.prev.text(); } None => break } }
                     (l, x)
                 })?;
                 next = part.1;
@@ -69,7 +69,7 @@ impl NodeOwn {
     }
 }
 impl Own for NodeOwn {
-    fn known(&mut self, hash: &str) -> Option<(i64, bool)> { let h = hash.to_string(); read(&self.main_, move |z| z.height_.get(&h).map(|y| (*y, z.is_ignored(&h))))? }
+    fn known(&mut self, hash: &str) -> Option<(i64, bool)> { let h = hash.to_string(); read(&self.main_, move |z| z.height_of(&h).map(|y| (y, z.is_ignored(&h))))? }
     fn chain(&mut self, upto: &str, from: i64) -> Option<Vec<Value>> {
         let l: Vec<String> = self.path(upto)?.iter().skip((from - 1).max(0) as usize).take(BLOCKS_PER_READ).cloned().collect();
         fn take<'a>(l: &[String], get: impl Fn(&str) -> Option<std::borrow::Cow<'a, Value>>) -> Option<Vec<Value>> {
@@ -81,7 +81,7 @@ impl Own for NodeOwn {
     }
     // a fork below the entry checkpoint (pin.rs) would be refused by `Chain::attach`, so it is not looked at either
     fn settled(&mut self) -> Option<Checkpoint> { read(&self.main_, |z| [z.settled(), z.pinned()].into_iter().flatten().max_by_key(|c| c.height))? }
-    fn settled_fork(&mut self, hash: &str) -> Option<Checkpoint> { let h = hash.to_string(); read(&self.main_, move |z| z.pinned().filter(|p| z.height_.get(&h).map_or(false, |y| *y < p.height)).or_else(|| z.settled_fork(&h)))? }
+    fn settled_fork(&mut self, hash: &str) -> Option<Checkpoint> { let h = hash.to_string(); read(&self.main_, move |z| z.pinned().filter(|p| z.height_of(&h).map_or(false, |y| y < p.height)).or_else(|| z.settled_fork(&h)))? }
     fn final_age(&mut self, peer_tip: i64) -> Option<(i64, i64)> { read(&self.main_, move |z| z.own_final_age(peer_tip))? }
 }
 /// a peer over Noise; every answer must come from the same identity
@@ -154,8 +154,8 @@ impl Node {
     /// Blocks that are not in the file of the new chain but may still be asked for, the likeliest first: the branch that is left (its tip was `old_tip`), for
     /// evidence and for the way back, and every other block whose state is kept
     fn only_in_the_old_file(&self, old_tip: &str, fork: i64) -> Vec<String> {
-        let low = self.z.states.keys().filter_map(|h| self.z.height_.get(h)).min().copied().unwrap_or(0).min(fork);
-        let chain = |from: &str, low: i64| { let (mut l, mut x) = (Vec::new(), from.to_string()); while let Some(b) = self.z.blocks.get(&x).filter(|b| b.height_field > low) { l.push(x); x = b.prev.clone(); } l };
+        let low = self.z.states.keys().filter_map(|h| self.z.height_of(h)).min().unwrap_or(0).min(fork);
+        let chain = |from: &str, low: i64| { let (mut l, mut x) = (Vec::new(), from.to_string()); while let Some(b) = self.z.blocks.get(&x).filter(|b| b.height_field > low) { l.push(x); x = b.prev.text(); } l };
         let new: HashSet<String> = chain(&self.z.tip, low).into_iter().collect();
         let mut l = chain(old_tip, fork);
         let mut others: Vec<(i64, String)> = self.z.states.keys().filter(|h| !new.contains(*h) && !l.contains(h)).filter_map(|h| Some((self.z.blocks.get(h)?.height_field, h.clone()))).collect();

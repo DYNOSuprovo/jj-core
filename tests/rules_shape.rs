@@ -55,7 +55,7 @@ fn the_start_difficulty_comes_from_the_rules_if_they_have_it() {
     find_work(&mut low, None, 2, 0, u64::MAX);
     assert_eq!(z.add_block(&low, i64::MAX), Err("bad-pow"));
     let b = z.decode_("m", 1, 0);
-    assert_eq!((b["zorluk"].as_i64(), z.add_block(&b, i64::MAX), z.work[&z.tip]), (Some(3), Ok(()), 8.0));
+    assert_eq!((b["zorluk"].as_i64(), z.add_block(&b, i64::MAX), z.work_at(&z.tip)), (Some(3), Ok(()), 8.0));
     let first = |r: Value| { let z = chain(r); z.next_work(&z.root) };
     assert_eq!(first(json!({ "difficulty": 3, "timedHeight": 1 })), 8.0);
     assert_eq!(first(json!({ "difficulty": 3, "timedHeight": 1, "initialWork": 100 })), 100.0);

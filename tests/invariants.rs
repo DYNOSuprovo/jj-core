@@ -30,7 +30,7 @@ impl Rng {
 }
 
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
@@ -106,11 +106,11 @@ fn check(z: &Chain, at: &str) {
     assert_eq!(d.supply, sum, "height {}: supply = sum of balances", d.height);
     assert_eq!(d.supply + burned, minted, "height {}: supply + burned = minted", d.height);
     assert!(d.balance.values().all(|&x| x >= 0), "height {}: negative balance", d.height);
-    let state_seq: BTreeMap<String, i64> = d.seq.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.clone(), *v)).collect();
+    let state_seq: BTreeMap<String, i64> = d.seq.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.to_string(), *v)).collect();
     assert_eq!(state_seq, seq, "height {}: seq = number of included txs per sender", d.height);
-    let nonzero = |m: &BTreeMap<String, i64>| m.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.clone(), *v)).collect::<BTreeMap<_, _>>();
-    assert_eq!(nonzero(&d.balance), nonzero(&ledger), "height {}: balances = independent replay", d.height);
-    let names: BTreeMap<String, (String, i64)> = d.names.iter().map(|(k, n)| (k.clone(), (n.owner.clone(), n.expiry))).collect();
+    let balances: BTreeMap<&str, i64> = d.balance.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k, *v)).collect();
+    assert_eq!(balances, ledger.iter().filter(|x| *x.1 != 0).map(|(k, v)| (k.as_str(), *v)).collect(), "height {}: balances = independent replay", d.height);
+    let names: BTreeMap<String, (String, i64)> = d.names.iter().map(|(k, n)| (k.to_string(), (n.owner.clone(), n.expiry))).collect();
     assert_eq!(names, owners, "height {}: names = independent replay", d.height);
 }
 
@@ -129,7 +129,7 @@ fn offer_random_txs(z: &mut Chain, users: &[Account], outsiders: &[String], prob
             5 | 6 => name_tx(a, *rng.pick(&NAMES[..]), seq, None),
             7 => {
                 let d = z.state();
-                let mine: Vec<String> = d.names.iter().filter(|(_, n)| n.owner == a.address && n.expiry > d.height).map(|(k, _)| k.clone()).collect();
+                let mine: Vec<String> = d.names.iter().filter(|(_, n)| n.owner == a.address && n.expiry > d.height).map(|(k, _)| k.to_string()).collect();
                 if mine.is_empty() { continue; }
                 let name = rng.pick(&mine).clone();
                 transfer_tx(a, &name, &rng.pick(users).address, MIN_FEE, seq, None)
@@ -152,7 +152,7 @@ fn offer_random_txs(z: &mut Chain, users: &[Account], outsiders: &[String], prob
 /// Fork blocks carry txs valid on the fork, often reusing sequence numbers already spent on the main chain.
 fn fork(z: &mut Chain, users: &[Account], rng: &mut Rng, seen: &mut Seen) {
     let tip = z.tip.clone();
-    let tip_height = z.height_[&tip];
+    let tip_height = z.height_at(&tip);
     let depth = (1 + rng.below(3) as i64).min(tip_height);
     let path = z.path_(&tip);
     let base = if (depth as usize) < path.len() { path[depth as usize].clone() } else { z.root.clone() };
@@ -161,7 +161,7 @@ fn fork(z: &mut Chain, users: &[Account], rng: &mut Rng, seen: &mut Seen) {
     let mut parent = base;
     for _ in 0..len {
         let mut s = (*z.states[&parent]).clone();
-        s.height = z.height_[&parent] + 1;
+        s.height = z.height_at(&parent) + 1;
         let mut txs = Vec::new();
         for _ in 0..rng.below(4) {
             let a = rng.pick(users);
@@ -203,14 +203,14 @@ fn random_blocks_keep_all_invariants() {
         let on_chain: std::collections::HashSet<String> = z.path_(&z.tip).iter().flat_map(|h| txs_of(&z.block(h).unwrap()).iter().map(|t| t["imza"].to_string()).collect::<Vec<_>>()).collect();
         assert!(z.pending.iter().all(|t| !on_chain.contains(&t["imza"].to_string())), "a mined tx is still queued");
         offer_random_txs(&mut z, &users, &outsiders, &prober, &mut rng, &mut seen);
-        if z.height_[&z.tip] >= 4 && rng.chance(10) { fork(&mut z, &users, &mut rng, &mut seen); refresh(&mut z); }
+        if z.height_at(&z.tip) >= 4 && rng.chance(10) { fork(&mut z, &users, &mut rng, &mut seen); refresh(&mut z); }
         let miner = rng.pick(&users).address.clone();
         let (mut b, work) = z.candidate(&miner, 200, 0);
         find_work(&mut b, work, DIFF, 0, u64::MAX).expect("pow");
         let parent = z.tip.clone();
         z.add_block(&b, i64::MAX).expect("the honest candidate must be valid");
         let h = b["hash"].as_str().unwrap().to_string();
-        assert_eq!(z.blocks[&h].prev, parent);
+        assert_eq!(z.blocks[&h].prev.text(), parent);
         assert_eq!(z.tip, h, "a block on the tip extends it");
         check(&z, &h);
     }
@@ -223,8 +223,8 @@ fn random_blocks_keep_all_invariants() {
     let kinds = |k: &str| path.iter().map(|h| txs_of(&z.block(h).unwrap()).iter().filter(|t| t["tur"] == k).count()).sum::<usize>();
     let shared = path.iter().filter(|h| z.block(*h).unwrap()["odeme"].as_object().unwrap().len() > 1).count();
     eprintln!("blocks {}, stored states {}, {:?} (queue rejections {}), para {}, isim {}, devir {}, deneme {}, blocks paying nodes {}",
-        z.height_[&z.tip], all.len(), seen, seen.rejected, kinds("para"), kinds("isim"), kinds("devir"), kinds("deneme"), shared);
-    assert!(z.height_[&z.tip] >= BLOCKS as i64);
+        z.height_at(&z.tip), all.len(), seen, seen.rejected, kinds("para"), kinds("isim"), kinds("devir"), kinds("deneme"), shared);
+    assert!(z.height_at(&z.tip) >= BLOCKS as i64);
     assert!(seen.reorgs >= 2 && seen.ties >= 1, "{seen:?}");
     assert!(kinds("para") >= 50 && kinds("isim") >= 2 && kinds("devir") >= 1 && kinds("deneme") >= 5, "too few txs of some kind");
     assert!(shared >= 10, "node shares were paid in only {shared} blocks");

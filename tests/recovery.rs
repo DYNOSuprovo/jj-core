@@ -24,7 +24,7 @@ impl Drop for Dir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0
 
 fn empty() -> Chain { Chain::new_(Config::from_rules(&json!({}), DIFF)) }
 fn next(z: &Chain) -> Value {
-    let height = z.height_[&z.tip] + 1;
+    let height = z.height_at(&z.tip) + 1;
     let payouts: Map<String, Value> = payouts_sorted(z.state(), &z.config, height, MINER, 0).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": z.tip, "kazan": MINER, "zorluk": DIFF, "txler": [], "odeme": payouts, "nonce": 0 });
     find_work(&mut b, None, DIFF, 0, u64::MAX).expect("pow");
@@ -35,7 +35,7 @@ fn start_on(mut z: Chain, file: &Path) -> Result<(Chain, Option<String>), Damage
     check(file)?;
     let mut refused = Refused::default();
     for (n, l) in std::fs::read_to_string(file).unwrap().lines().enumerate() { if let Ok(b) = serde_json::from_str::<Value>(l) {
-        if let Err(why) = z.add_block(&b, i64::MAX) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| z.height_.get(p).copied()), height(&z)); }
+        if let Err(why) = z.add_block(&b, i64::MAX) { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| z.height_of(p)), height(&z)); }
     } }
     let said = refused.warning(height(&z));
     Ok((z, said))
@@ -45,7 +45,7 @@ fn start(file: &Path) -> Result<Chain, Damage> { start_on(empty(), file).map(|(z
 fn append(file: &Path, b: &Value) { assert_eq!(Appends::default().add("chain", &mut InFile(file.to_path_buf()), &b.to_string()), None); }
 /// mines `n` blocks on z and appends them, as a node does
 fn grow(z: &mut Chain, file: &Path, n: usize) { for _ in 0..n { let b = next(z); z.add_block(&b, i64::MAX).unwrap(); append(file, &b); } }
-fn height(z: &Chain) -> i64 { z.height_[&z.tip] }
+fn height(z: &Chain) -> i64 { z.height_at(&z.tip) }
 
 #[test]
 fn the_node_still_loads_and_appends_this_way() {
