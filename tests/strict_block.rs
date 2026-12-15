@@ -46,6 +46,19 @@ fn time_fields_are_not_allowed_on_an_untimed_block() {
 }
 
 #[test]
+fn a_timed_block_has_the_time_fields_and_no_others() {
+    const T0: i64 = 1_800_000_000_000;
+    let mut z = chain(json!({ "strictBlockHeight": 1, "timedHeight": 1, "initialWork": 4 }));
+    let (mut b, work) = z.candidate(&account_from_seed([3; 32]).address, 10, T0);
+    find_work(&mut b, work, DIFF, 0, u64::MAX).expect("pow");
+    assert!(b.get("zaman").is_some() && b.get("is").is_some());
+    let mut extra = b.clone();
+    extra["ek"] = json!(1);                        // outside the hash
+    assert_eq!(z.add_block(&extra, i64::MAX), Err("format"), "the timed form allows zaman and is, nothing else");
+    assert_eq!(z.add_block(&b, i64::MAX), Ok(()), "zaman and is are part of the timed form");
+}
+
+#[test]
 fn fractional_difficulty_is_rejected() {
     let mut z = chain(json!({ "strictBlockHeight": 1 }));
     let b = block(&z, |b| { b["zorluk"] = json!(1.99) });

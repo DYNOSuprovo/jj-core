@@ -625,6 +625,40 @@ fn refund_only_for_honest_lost_race() {
     invariant_fees(&d, 4 * MIN_FEE);
 }
 
+// ---------------------------------------------------------------- 17b. the last height of the previous ownership is not free, the next one is
+#[test]
+fn lost_race_starts_one_block_after_the_previous_ownership() {
+    let (a, x, y, w) = (acct(1), acct(2), acct(3), acct(4));
+    let c = on();
+    let mut d = alice_registered(&a, &[&x, &y, &w]);
+    d.height = E + G;                                                              // the last covered height
+    assert_eq!(apply_tx(&mut d, &commit(&x, "alice", S1, P, 0), &c), None);
+    d.height = E + G + 1;                                                          // the first free height
+    assert_eq!(apply_tx(&mut d, &commit(&y, "alice", S2, P, 0), &c), None);
+    assert_eq!(apply_tx(&mut d, &commit(&w, "alice", S3, P, 0), &c), None);
+    d.height = E + G + 4;
+    assert_eq!(apply_tx(&mut d, &reveal(&y, "alice", S2, 1), &c), None);
+    assert_eq!((owner_any(&d, "alice"), d.names["alice"].prev_end), (y.address.as_str(), E + G));
+    d.height = E + G + 5;
+    let supply = d.supply;
+    assert_eq!(apply_tx(&mut d, &reveal(&x, "alice", S1, 1), &c), None);
+    assert_eq!((bal(&d, &x), d.supply), (10 * UNIT - MIN_FEE - P, supply - P), "c == prev_end: burned");
+    assert_eq!(apply_tx(&mut d, &reveal(&w, "alice", S3, 1), &c), None);
+    assert_eq!((bal(&d, &w), d.supply), (10 * UNIT - MIN_FEE, supply - P), "c == prev_end + 1: refunded");
+    invariant_fees(&d, 4 * MIN_FEE);
+}
+
+#[test]
+fn name_free_at_boundaries() {
+    let c = on();
+    let k = Name { owner: acct(1).address, expiry: 100 + NAME_YEAR, reg: 100, prev_end: 50 };
+    let end = 100 + NAME_YEAR + G;
+    for (at, free) in [(49, false), (50, false), (51, true), (99, true), (100, false), (101, false), (end - 1, false), (end, false), (end + 1, true)] {
+        assert_eq!(jj_core::chain::name_free_at(Some(&k), &c, at, at + K), free, "commitment at {at}");
+    }
+    assert!(jj_core::chain::name_free_at(None, &c, 50, 50 + K), "never registered");
+}
+
 // ---------------------------------------------------------------- 18. an ambusher on an owned name: the owner renews, the ambusher's deposit burns
 #[test]
 fn ambush_on_owned_name_burns() {
