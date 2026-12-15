@@ -1,7 +1,7 @@
 # Threat model
 
 What JJ tries to protect, against whom, what it does not protect, and which risks are accepted for now. It describes the code in
-this repository. The rules themselves are in [`PROTOCOL.md`](PROTOCOL.md). To report a weakness, see [`SECURITY.md`](SECURITY.md).
+this repository. The rules themselves are in [`docs/SPECIFICATION.md`](docs/SPECIFICATION.md). To report a weakness, see [`SECURITY.md`](SECURITY.md).
 
 ## Read this first
 

@@ -32,6 +32,7 @@ use crate::blocks::{Changed, ChainFile};
 use crate::finality as fin;
 use crate::votelog::{AtTip, Sync, SyncGate, VoteLog, VoteMemory};
 use crate::peers::{GroupCache, Origin, PeerSet, PeerSettings};
+use crate::headers::Id;
 use crate::chain::{name_end, name_taken, block_hash, block_hash_legacy, find_work, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -628,7 +629,7 @@ impl Node {
             std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); });
         }
     }
-    fn height(&self) -> i64 { self.z.height_[&self.z.tip] }
+    fn height(&self) -> i64 { self.z.height_at(&self.z.tip) }
     /// peer selection warnings (no new block for a long time; all outgoing peers in one group): kept for /status, logged when they change
     fn check_peer_warnings(&mut self) {
         if self.tip_seen.0 != self.z.tip { self.tip_seen = (self.z.tip.clone(), Instant::now()); }
@@ -765,7 +766,7 @@ impl Node {
         if let Some(k) = rx_from { if !self.rx_budget(&k) { return Some("busy".into()); } }
         // plausible height: tip + (blocks expected in the time since the last block) x 10 + 1000. A made-up high chain is not followed.
         let tip_height = self.height();
-        let ceiling = match self.z.blocks.get(&self.z.tip).and_then(|x| x.time_) {
+        let ceiling = match self.z.blocks.get(&self.z.tip).and_then(|x| x.time_()) {
             Some(tz) => { let duration = self.z.config.block_time.unwrap_or(crate::chain::BLOCK_TIME).max(1.0); tip_height + (((self.now_() - tz).max(0) as f64 / duration) * 10.0) as i64 + 1000 }
             None => tip_height + 2_000_000,
         };
@@ -796,7 +797,7 @@ impl Node {
     }
     // ---- block finality: working nodes (message score above the threshold) sign every new block; a block is finalized once more than two thirds have signed
     fn members(&self, h: &str) -> Vec<String> {
-        self.z.blocks.get(h).map(|b| self.members_from(&b.prev)).unwrap_or_default()
+        self.z.blocks.get(h).map(|b| self.members_from(&b.prev.text())).unwrap_or_default()
     }
     /// the members of a block whose parent is `prev`, in address order; empty without that state or with fewer than finality_min
     fn members_from(&self, prev: &str) -> Vec<String> {
@@ -813,7 +814,7 @@ impl Node {
         m
     }
     fn finality_check(&mut self, h: &String) {
-        if !self.finality_on || self.z.finality_votes.contains(h) || !self.z.blocks.contains_key(h) { return; }
+        if !self.finality_on || self.z.voted_final(h) || !self.z.blocks.contains_key(h) { return; }
         let l = match self.sigs.get(h) { Some(l) => l, None => return };
         let members = self.members(h);
         // `sigs` holds one signature per member, so too few of them cannot make the block final: the chain need not check them all each time
@@ -822,7 +823,7 @@ impl Node {
         self.z.config.finality_members = members;
         let sigs = Value::Array(sigs);
         if self.z.finality(h, &sigs) {
-            let height = self.z.height_[h];
+            let height = self.z.height_at(h);
             self.write_(&format!("finalized {} {}", height, &h[..10]));
             if self.z.finality_tip.as_deref() == Some(h.as_str()) { self.replace_file("kilit.json", &json!({ "ozet": h, "yukseklik": height, "imzalar": sigs }).to_string()); }
         }
@@ -834,7 +835,7 @@ impl Node {
         if !lower_hex(h, 64) || !is_address(address) || !lower_hex(sig, 128) { return; }
         if self.sigs.get(h).map(|l| l.iter().any(|(a, _)| a == address)).unwrap_or(false) { return; }
         let valid = || crate::chain::sig_valid(address, sig, format!("kilit|{}", h).as_bytes());
-        let prev = match self.z.blocks.get(h) { Some(b) => b.prev.clone(), None => {
+        let prev = match self.z.blocks.get(h) { Some(b) => b.prev.text(), None => {
             let tip = self.z.tip.clone();
             let member = self.members_after(&tip).binary_search_by(|m| m.as_str().cmp(address)).is_ok();
             self.early.offer(h, address, sig, sender.filter(|s| is_peer_address(s)), member, valid);
@@ -858,7 +859,7 @@ impl Node {
     fn judge_early(&mut self, h: &str) {
         let early = self.early.take(h);
         if early.is_empty() { return; }
-        let members = match self.z.blocks.get(h).map(|b| b.prev.clone()) { Some(prev) => self.members_after(&prev), None => return };
+        let members = match self.z.blocks.get(h).map(|b| b.prev.text()) { Some(prev) => self.members_after(&prev), None => return };
         for x in early { if members.binary_search(&x.address).is_ok() { self.keep_sig(h, &x.address, &x.sig, x.sender.as_deref()); } }
     }
     /// sign the new block at the tip: only one block is signed per height (the first one seen)
@@ -923,7 +924,7 @@ impl Node {
         if let Some(m) = self.vote_log.learned(own, e) { self.write_(&m); }
         if !self.vote_log.is_waiting() { return; }
         for (peer, h, y) in tips { self.sync_gate.answer(peer, h, *y); }
-        let stored = self.z.height_.values().copied().max().unwrap_or(0).max(self.file_high);
+        let stored = self.z.blocks.values().map(|b| b.height_field).max().unwrap_or(0).max(self.file_high);
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let now = START.get_or_init(Instant::now).elapsed().as_secs();
         let (busy, blocks) = (self.busy.load(Ordering::SeqCst), &self.z.blocks);
@@ -941,7 +942,7 @@ impl Node {
         // the marker knows a height before the first vote
         if self.finality_on {
             let block_time = self.z.config.block_time.unwrap_or(crate::chain::BLOCK_TIME).max(1000.0);
-            let recent = self.z.blocks.get(&self.z.tip).and_then(|b| b.time_).map_or(true, |t| (self.now_() - t) as f64 <= 10.0 * block_time);
+            let recent = self.z.blocks.get(&self.z.tip).and_then(|b| b.time_()).map_or(true, |t| (self.now_() - t) as f64 <= 10.0 * block_time);
             let e = fin::Rules::at(&self.z.config, self.height()).epoch_blocks;
             let at = self.vote_log.at_tip(self.height(), recent, e);
             self.catching_up = at == AtTip::CatchingUp;
@@ -954,7 +955,7 @@ impl Node {
         };
         if let Some(f) = self.z.finality_v2_tip() {
             let rules = fin::Rules::at(&self.z.config, self.height());
-            let gap = self.z.height_[&self.z.tip] - f.branch.last_finality_block().max(rules.first - 1);
+            let gap = self.z.height_at(&self.z.tip) - f.branch.last_finality_block().max(rules.first - 1);
             let half = rules.epoch_blocks / 2;
             if gap > half && !self.warned_no_finality { self.warned_no_finality = true; self.write_(&format!("WARNING: no finality for {} blocks (more than E/2 = {}); still signing", gap, half)); }
             if gap <= half { self.warned_no_finality = false; }
@@ -967,7 +968,7 @@ impl Node {
             return;
         }
         if self.withheld_logged.take().is_some() { self.write_(&format!("finality vote quarantine over (highest justified {}): voting again", j.height)); }
-        let t = fin::Checkpoint::new(self.z.height_[&tip], &tip);
+        let t = fin::Checkpoint::new(self.z.height_at(&tip), &tip);
         let link = match fin::honest_vote(&self.z.root, self.vote_log.votes(), &t, &j) { Some(l) => l, None => return };
         if !self.vote_log.append(std::slice::from_ref(&link)) { self.write_("WARNING: could not write the finality vote log; vote not sent"); return; }
         let v = fin::Vote { voter: self.identity.address.clone(), sig: self.identity.sign_(link.text().as_bytes()), link };
@@ -1022,7 +1023,7 @@ impl Node {
         use crate::finality::BlockTree;
         let Some(h) = self.stored_halt.clone() else { return };
         let option = self.z.checkpoint.clone().filter(|c| h.resolved.as_ref() != Some(c));
-        let on_chain = |x: &str| self.z.height(x).filter(|y| self.z.ancestor_at(&self.z.tip, *y) == Some(x));
+        let on_chain = |x: &str| self.z.height(x).filter(|y| self.z.ancestor_at(&self.z.tip, *y).as_deref() == Some(x));
         match h.state(option.as_deref(), on_chain) {
             Stored::None => {}
             Stored::Halted(why) => {
@@ -1454,7 +1455,7 @@ impl Node {
         let chain_ = self.totals.borrow_mut().json(&self.z);
         let required = if self.z.timed(height + 1) { self.z.next_work(&self.z.tip) } else { 2f64.powi(self.difficulty as i32) };
         let duration = self.rules.get("blockTime").and_then(|v| v.as_f64()).filter(|x| *x > 0.0).unwrap_or(60_000.0);
-        let live = json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": duration as i64,
+        let live = json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_()), "agSaati": self.now_(), "blockTime": duration as i64,
             "arz": d.supply, "hesap": d.balance.values().filter(|m| **m > 0).count(), "isim": d.names.values().filter(|k| name_taken(k, &self.z.config, height)).count(), "site": self.sites.len(),
             "duranMesaj": self.envelope_count(), "duranMail": self.mail_count(), "postaKutusu": self.mailboxes.len(), "disIsim": self.binds.len(), "bekleyenIslem": self.z.pending.len(),
             "kilitUyesi": self.members(&self.z.tip).len(), "bilinenEs": self.peers.lock().unwrap().len(), "gerekenIs": required as i64, "kazmaGucu": required / (duration / 1000.0),
@@ -1466,7 +1467,7 @@ impl Node {
     fn network_status(&self) -> Value {
         let (d, height) = (self.z.state(), self.height());
         let valid: Vec<(&str, i64)> = d.names.iter().filter(|(_, k)| name_taken(k, &self.z.config, height)).map(|(i, k)| (i, k.expiry)).collect();
-        json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "blockTime": self.rules.get("blockTime").filter(|v| v.as_f64().unwrap_or(0.0) != 0.0),
+        json!({ "yukseklik": height, "kesin": self.z.finalized_height, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_()), "agSaati": self.now_(), "blockTime": self.rules.get("blockTime").filter(|v| v.as_f64().unwrap_or(0.0) != 0.0),
             "dugum": self.members(&self.z.tip).len(), "isimSayisi": valid.len(), "sonIsim": valid.iter().max_by_key(|(_, b)| *b).map(|(i, _)| i), "siteSayisi": self.sites.len(), "zarf": self.envelope_count(), "mail": self.mail_count() })
     }
 
@@ -1526,7 +1527,7 @@ impl Node {
         const RUN: usize = 4 * 1024 * 1024;
         let path_ = full_path.split('?').next().unwrap_or("");
         let part = |pre: &str| path_.strip_prefix(pre).filter(|x| lower_hex(x, 64));
-        let run = |from: &str, most: usize| { let (mut l, mut x) = (Vec::new(), from); while let Some(b) = self.z.blocks.get(x).filter(|_| l.len() < most) { l.push(x.to_string()); x = &b.prev; } l };
+        let run = |from: &str, most: usize| { let (mut l, mut x) = (Vec::new(), from.to_string()); while let Some(b) = self.z.blocks.get(&x).filter(|_| l.len() < most) { l.push(x); x = b.prev.text(); } l };
         let (hashes, one, limit) = if let Some(h) = part("/blocks/") { (run(h, 500), false, RUN) } else if let Some(h) = part("/block/") { (run(h, 1), true, RUN) }
             else if path_ == "/chain" { let mut l = self.z.path_(&self.z.tip); l.reverse(); (l, false, usize::MAX) } else { return None };
         if hashes.first().map_or(path_ != "/chain", |h| path_ != "/chain" && self.z.is_ignored(h)) { return Some(Answer::Now(none())); }
@@ -1590,7 +1591,7 @@ impl Node {
                     "zarf": self.envelope_count(), "kutu": 0, "bekleyen": self.z.pending.len(), "kilit": self.finality_on, "kilitYuksekligi": self.z.finalized_height, "uye": self.members(&self.z.tip).contains(&self.identity.address),
                     "odul": self.reward, "odulAdres": write_address(&self.reward), "bag": d.reward_address.get(&self.identity.address), "kilitEnAz": self.finality_min, "kapi": self.port + 10, "isimSayisi": d.names.len(),
                     "siteSayisi": self.sites.len(), "siteIstek": self.site_request, "mailSayisi": self.mail_count(), "adresKutu": self.mailboxes.len(), "kesinOdul": final_reward, "kural": self.rules,
-                    "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_), "agSaati": self.now_(), "saatFarki": self.clock.diff,
+                    "gerekenIs": required as i64, "sonZaman": self.z.blocks.get(&self.z.tip).and_then(|b| b.time_()), "agSaati": self.now_(), "saatFarki": self.clock.diff,
                     "bagSayisi": self.binds.len(), "kopru": self.bridge_on, "p2p": crate::p2p::context().map(|c| c.status()), "rulesHash": crate::rules::hash(&self.rules), "esSayisi": self.peers.lock().unwrap().len(), "trafik": { "giden": OUTGOING.load(Ordering::Relaxed), "gelen": INCOMING.load(Ordering::Relaxed) } });
                 if self.z.config.finality_v2_height.is_some() { st["finalityV2"] = self.v2_status(); }          // without the key /status is unchanged
                 let warnings: Vec<String> = self.peer_warnings.iter().cloned().chain(self.rule_notes.lock().unwrap().lines()).chain(self.final_claims.lines(local_time())).collect();
@@ -1627,9 +1628,9 @@ impl Node {
             (_, "/finality-votes") => {
                 // ?after=<height>: the asking node already knows the finality votes up to this height; only newer ones are sent (less traffic)
                 let after: i64 = query.split('&').find_map(|p| p.strip_prefix("after=")).and_then(|x| x.parse().ok()).unwrap_or(-1);
-                let mut last_: Vec<&String> = self.z.finality_votes.iter().filter(|h| self.z.height_.get(*h).copied().unwrap_or(0) > after).collect();
-                last_.sort_by_key(|h| -self.z.height_.get(*h).copied().unwrap_or(0));
-                j(200, Value::Array(last_.into_iter().take(4).map(|h| json!({ "ozet": h, "yukseklik": self.z.height_.get(h), "imzalar": self.sigs.get(h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
+                let mut last_: Vec<(i64, &Id)> = self.z.finality_votes.iter().filter_map(|h| Some((self.z.blocks.at(h)?.height_field, h))).filter(|x| x.0 > after).collect();
+                last_.sort_by_key(|x| -x.0);
+                j(200, Value::Array(last_.into_iter().take(4).map(|(height, h)| (height, h.text())).map(|(height, h)| json!({ "ozet": h, "yukseklik": height, "imzalar": self.sigs.get(&h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
             }
             // the votes this node holds for one voter, highest target first, at most 64 (a node that lost its vote log asks for its own)
             (_, "/votes-of") => {
@@ -2320,7 +2321,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             count = n + 1;
             let Ok(b) = serde_json::from_str::<Value>(line_) else { continue };
             let taken = store.loading(offset, line_, || match verified.as_mut() { Some(v) => v.add(&mut d.z, n, &b, now_), None => d.z.add_block(&b, now_) });
-            if let Err(why) = taken { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_.get(p).copied()), d.height()); aside.note(&b, why, b["onceki"].as_str().and_then(|p| d.z.work.get(p).copied()), d.z.own_work(&b)); }
+            if let Err(why) = taken { refused.note(n + 1, &b, why, b["onceki"].as_str().and_then(|p| d.z.height_of(p)), d.height()); aside.note(&b, why, b["onceki"].as_str().and_then(|p| d.z.work_of(p)), d.z.own_work(&b)); }
             else { d.totals.borrow_mut().follow(&d.z, Some(&b)); d.note_votes(&b); }
             d.file_high = d.file_high.max(b["yukseklik"].as_i64().unwrap_or(0));
             if !finality_loaded { if let Some((hash_, sigs)) = &file_lock { if d.z.blocks.contains_key(hash_) {
@@ -2332,7 +2333,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         if verified.is_some() && count > 0 { d.write_(&format!("chain file: {} lines read, the proof of work of {} blocks computed, {} ms", count, d.z.rx_checks.get(), t0.elapsed().as_millis())); }
         d.verified = verified;
         // the file also holds the branch this node followed until now (the checkpoint is new, and its block came as a side branch)
-        if !d.z.awaits_pin() { if let Some(l) = aside.left(d.z.work[&d.z.tip]) { d.branch_left(l); } }
+        if !d.z.awaits_pin() { if let Some(l) = aside.left(d.z.work_at(&d.z.tip)) { d.branch_left(l); } }
         if let Some(m) = d.verified.as_mut().and_then(|v| v.write()) { d.write_(&m); }          // after the branch is out of the file, before any refusal below
     } else { d.verified = verified; }
     if let Some(p) = late_pin {
@@ -3018,7 +3019,7 @@ mod tests {
         let last = mine(&d, &me); assert_eq!(d.block_arrived(&last, None, false), None);
         assert_eq!(d.height(), 9);
         let z = reloaded(&dir);
-        assert_eq!((z.height_[&z.tip], &z.tip, z.blocks.len()), (9, &d.z.tip, 10), "the file alone, without a peer, gives the whole chain, side block included");
+        assert_eq!((z.height_at(&z.tip), &z.tip, z.blocks.len()), (9, &d.z.tip, 10), "the file alone, without a peer, gives the whole chain, side block included");
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// a node that keeps its blocks in the chain file of `dir`, with a cache of two blocks
@@ -3118,9 +3119,9 @@ mod tests {
             let miner = value["kazan"].as_str().unwrap_or("").to_string();
             let txs = value["txler"].as_array().unwrap();
             printed += value["odeme"].as_object().map(|o| o.values().filter_map(|v| v.as_f64()).sum::<f64>()).unwrap_or(0.0);
-            let g = b.time_.map(|z| z.div_euclid(86_400_000));
+            let g = b.time_().map(|z| z.div_euclid(86_400_000));
             if let Some(g) = g { day.entry(g).or_insert([0; 4])[0] += 1; }
-            if let Some(z) = b.time_ { if times.len() <= 100 { times.push(z); } }
+            if let Some(z) = b.time_() { if times.len() <= 100 { times.push(z); } }
             for t in txs {
                 let tr = t["tur"].as_str().unwrap_or("?");
                 *kind.entry(tr.to_string()).or_insert(0) += 1;
@@ -3129,7 +3130,7 @@ mod tests {
                 if let Some(g) = g { let k = day.entry(g).or_insert([0; 4]); if tr == "deneme" { k[2] += 1; } else if tr == "para" || tr == "isim" || tr == "devir" { k[1] += 1; } if tr == "isim" { k[3] += 1; } }
             }
             if !miner.is_empty() { if seq < 1000 { last_miners.insert(miner.clone()); } miners.insert(miner.clone()); }
-            if seq < 15 { last_blocks.push(json!({ "yukseklik": b.height_field, "zaman": b.time_, "kazan": short(&miner), "islem": txs.len(), "is": b.work })); }
+            if seq < 15 { last_blocks.push(json!({ "yukseklik": b.height_field, "zaman": b.time_(), "kazan": short(&miner), "islem": txs.len(), "is": b.work() })); }
         }
         let last_day = day.keys().next_back().copied().unwrap_or(0);
         let days: Vec<Value> = (0..14).rev().map(|k| { let g = last_day - k; let v = day.get(&g).copied().unwrap_or([0; 4]); json!({ "gun": g * 86_400_000, "blok": v[0], "islem": v[1], "deneme": v[2], "isim": v[3] }) }).collect();
@@ -3150,7 +3151,7 @@ mod tests {
             let mut at = parent;
             for i in 0..n {
                 let m = &who[(i / 7 + n) % 4];
-                let (s, height, time) = (z.states[&at].clone(), z.height_[&at] + 1, z.blocks.get(&at).and_then(|b| b.time_).unwrap_or(1_760_000_000_000) + 600_000 + slow);
+                let (s, height, time) = (z.states[&at].clone(), z.height_at(&at) + 1, z.blocks.get(&at).and_then(|b| b.time_()).unwrap_or(1_760_000_000_000) + 600_000 + slow);
                 let mut txs = vec![];
                 let (p, seq) = (&who[0], |a: &crate::wallet::Account, k: i64| s.seq.get(&a.address).copied().unwrap_or(0) + k);
                 if i % 3 == 0 { txs.push(p.signed(vec![("tur", json!("deneme")), ("gon", json!(p.address)), ("dugum", json!(m.address)), ("is", json!("mesaj")), ("basari", json!(true)), ("sira", json!(seq(p, 0)))])); }

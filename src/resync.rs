@@ -166,7 +166,7 @@ pub fn attempt(config: &Config, src: &mut dyn Source, own: &mut dyn Own, goal: &
         if !z.finality_v2_tip().map_or(false, |f| f.branch.is_final(c)) { return lie(format!("the claimed final block {} is not final on its chain", c.height)); }
     }
     if let Goal::Checkpoint(c) = goal {
-        if !z.height(c).map_or(false, |h| z.ancestor_at(&tip, h) == Some(c.as_str())) { return later("its chain does not contain the checkpoint"); }
+        if !z.height(c).map_or(false, |h| z.ancestor_at(&tip, h).as_ref() == Some(c)) { return later("its chain does not contain the checkpoint"); }
     }
     let states = side.iter().filter_map(|b| z.states.get(hash_of(b)).map(|d| (hash_of(b).to_string(), d.clone()))).collect();
     Ok(Verified { branch: Branch { blocks: side, states }, fork, tip: last, claim })

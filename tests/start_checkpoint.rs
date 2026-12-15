@@ -27,7 +27,7 @@ fn probes(m: &[Account], first: i64) -> Vec<Value> {
     m.iter().zip(first..).map(|(a, i)| p.signed(vec![("tur", json!("deneme")), ("gon", json!(p.address)), ("dugum", json!(a.address)), ("is", json!("mesaj")), ("basari", json!(true)), ("sira", json!(i))])).collect()
 }
 fn block(z: &Chain, parent: &str, txs: Vec<Value>, who: u8) -> Value {
-    let (h, who) = (z.height_[parent] + 1, acct(who).address);
+    let (h, who) = (z.height_at(parent) + 1, acct(who).address);
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let pay: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, h, &who, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": h, "onceki": parent, "kazan": who, "zorluk": 1, "txler": txs, "odeme": pay, "nonce": 0 });
@@ -43,7 +43,7 @@ fn rounds(z: &mut Chain, n: usize, voters: &[Account], log: &mut Vec<Vote>, who:
     (0..n).map(|_| {
         if let Some(x) = z.vote_choice() {
             let (tip, j) = x.unwrap();
-            let t = Checkpoint::new(z.height_[&tip], &tip);
+            let t = Checkpoint::new(z.height_at(&tip), &tip);
             for a in voters.iter().filter(|_| z.config.v2_on(t.height)).collect::<Vec<_>>() {
                 let own: Vec<Link> = log.iter().filter(|v| v.voter == a.address).map(|v| v.link.clone()).collect();
                 if let Some(link) = fin::honest_vote(&z.root, &own, &t, &j) {
@@ -99,7 +99,7 @@ fn an_ordinary_fork_below_or_at_h_is_settled_by_work_and_then_by_votes() {
         let tip = a.tip.clone();
         let mut p = id(lb.last().unwrap()).to_string();
         for _ in 0..12 { let x = block(&a, &p, vec![], 2); if add(&mut a, &x).is_err() { break; } p = id(&x).into(); }
-        assert!(a.work[&p] > a.work[&tip] && a.tip == tip && halt(&a).is_none(), "fork {f}");
+        assert!(a.work_at(&p) > a.work_at(&tip) && a.tip == tip && halt(&a).is_none(), "fork {f}");
     }
 }
 
@@ -167,8 +167,8 @@ fn a_rollout_far_longer_than_the_state_depth_and_the_inactivity_window() {
     let more = rounds(&mut z, 5 * E as usize, &m, &mut log, 1);
     let (v, mark) = voted(&z).unwrap();
     assert!(v.height <= 61 && !mark.recovery && branch(&z).marks().iter().all(|(_, m)| !m.recovery), "first voted final {}", v.height);
-    let r = fin::Rules::at(&z.config, z.height_[&z.tip]);
-    assert_eq!(z.finality_v2_tip().unwrap().epoch_set_for(&z, &Checkpoint::new(z.height_[&z.tip], &z.tip), &r).len(), 4, "nobody was dropped as inactive");
+    let r = fin::Rules::at(&z.config, z.height_at(&z.tip));
+    assert_eq!(z.finality_v2_tip().unwrap().epoch_set_for(&z, &Checkpoint::new(z.height_at(&z.tip), &z.tip), &r).len(), 4, "nobody was dropped as inactive");
     // a restart replays the file and arrives at the same finality
     let all: Vec<Value> = c.iter().chain(&more).cloned().collect();
     let again = load(60, 2, &all);
@@ -211,7 +211,7 @@ fn a_new_network_with_early_forks_does_not_halt() {
     let first: Vec<Value> = (1..4).map(|w| block(&z, &root, probes(&m, 0), w)).collect();
     for b in &first { add(&mut z, b).unwrap(); }
     for (b, w) in first[1..].iter().zip([2, 3]) { let x = block(&z, id(b), vec![], w); add(&mut z, &x).unwrap(); }
-    assert!(halt(&z).is_none() && z.height_[&z.tip] == 2);
+    assert!(halt(&z).is_none() && z.height_at(&z.tip) == 2);
     let x = block(&z, &z.tip, vec![], 1);
     add(&mut z, &x).unwrap();
     assert_eq!(z.tip, id(&x), "work decides");
@@ -225,7 +225,7 @@ fn young(m: &[Account], n: usize, who: u8) -> (Chain, Vec<usize>, Vec<Vote>) {
     let (mut log, mut sizes) = (Vec::new(), Vec::new());
     for _ in 1..n {
         rounds(&mut z, 1, m, &mut log, who);
-        let h = z.height_[&z.tip];
+        let h = z.height_at(&z.tip);
         let r = fin::Rules::at(&z.config, h);
         if (h - 1) % E == 0 || h == 2 { sizes.push(z.finality_v2_tip().unwrap().epoch_set_for(&z, &Checkpoint::new(h, &z.tip), &r).len()); }
     }
@@ -245,7 +245,7 @@ fn a_new_network_gets_its_first_members_one_per_epoch_and_its_first_final_throug
     let path = z.path_(&z.tip);
     let mut set: Vec<String> = Vec::new();
     for k in 1..=3 {
-        let snapshot = &path[(z.height_[&z.tip] - (1 + k * E)) as usize];
+        let snapshot = &path[(z.height_at(&z.tip) - (1 + k * E)) as usize];
         let waiting: Vec<String> = m.iter().map(|a| a.address.clone()).filter(|a| !set.contains(a)).collect();
         set.push(fin::change_order(snapshot, &waiting, &|_| 0)[0].clone());
     }

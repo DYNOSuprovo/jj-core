@@ -16,7 +16,7 @@ fn block_at(file: &str, rules: &Value, difficulty: i64, height: i64) -> Option<S
     let mut z = Chain::new_(Config::from_rules(&r, difficulty));
     for line in std::fs::read_to_string(file).ok()?.lines() { if let Ok(b) = serde_json::from_str::<Value>(line) { let _ = z.add_block(&b, i64::MAX); } }
     use jj_core::finality::BlockTree;
-    z.ancestor_at(&z.tip, height).filter(|_| height > 0).map(String::from)
+    z.ancestor_at(&z.tip, height).filter(|_| height > 0)
 }
 
 fn main() {
@@ -62,7 +62,7 @@ fn main() {
         "justified": f.branch.highest_justified().height, "final": f.branch.highest_final().height,
     }));
     let output = json!({
-        "tepe": z.tip, "yukseklik": z.height_[&z.tip], "toplamIs": z.work[&z.tip], "kabul": accept, "ret": ret,
+        "tepe": z.tip, "yukseklik": z.height_at(&z.tip), "toplamIs": z.work_at(&z.tip), "kabul": accept, "ret": ret,
         "arz": d.supply, "bakiye": d.balance.json(), "sira": d.seq.json(), "odulAdres": d.reward_address.json(), "puan": jj_core::chain::all_scores(d, &z.config),
         "isimler": d.names.iter().map(|(k, v)| (k, json!({ "sahip": v.owner, "bitis": v.expiry }))).collect::<BTreeMap<_, _>>(),
     });
@@ -70,7 +70,7 @@ fn main() {
     if z.config.bond_height.is_some() { output["bonds"] = d.bonds.0.iter().map(|(a, b)| (a, json!({ "amount": b.amount, "since": b.since, "until": b.until }))).collect::<BTreeMap<_, _>>().into_iter().collect(); }
     if rehearsal.is_some() { output["finalityV2"] = kilit2.unwrap_or(Value::Null); }
     std::fs::write(&a[3], serde_json::to_string(&output).unwrap()).expect("could not write output");
-    println!("rust: {} blocks accepted, rejected {:?}, height {}, {} ms", accept, ret, z.height_[&z.tip], ms);
+    println!("rust: {} blocks accepted, rejected {:?}, height {}, {} ms", accept, ret, z.height_at(&z.tip), ms);
     if let Some(f) = z.finality_v2_tip() {
         println!("finality v2 rehearsal: start block {} ({}), first epoch members {}, highest justified {}, highest final {}",
             f.branch.start.height, &f.branch.start.hash[..12.min(f.branch.start.hash.len())], f.sets.init.len(), f.branch.highest_justified().height, f.branch.highest_final().height);

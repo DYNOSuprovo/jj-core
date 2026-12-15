@@ -28,6 +28,7 @@
 //     restores the span. The rate never exceeds the target (lagging slows the chain). Only if EVERY miner lags (p = 1) does the
 //     work grow without bound (x4 per step at the span clamp) and the chain stalls; one honest block ends it. That needs all
 //     miners to slow themselves down; it is not a gain for anyone.
+use jj_core::headers::Id;
 use jj_core::chain::{block_hash, payouts_sorted, work_enough, Block, Chain, Config, State, FUTURE_LIMIT, FUTURE_TIGHT};
 use jj_core::wallet::account_from_seed;
 use serde_json::{json, Map, Value};
@@ -43,10 +44,9 @@ enum Attack { PushAhead, Lag }
 struct Run { lowest: f64, highest: f64, last: f64, rate: f64, max_lead_ms: i64 }
 
 fn synth(z: &mut Chain, parent: &str, time: i64, work: i64) -> String {
-    let height = z.height_[parent] + 1;
-    let h = format!("synthetic-{}-{}", height, z.blocks.len());
-    z.blocks.insert(h.clone(), Block { height_field: height, prev: parent.to_string(), time_: Some(time), work: Some(work) });
-    z.height_.insert(h.clone(), height);
+    let height = z.height_at(parent) + 1;
+    let h = jj_core::chain::sha(&format!("synthetic-{}-{}", height, z.blocks.len()));
+    z.blocks.insert(&h, Block::new(height, Id::of(parent).unwrap(), Some(time), Some(work), 0.0));
     h
 }
 /// p: the attacker's share of blocks; ahead: the future limit of the rule
@@ -63,7 +63,7 @@ fn run(p: f64, attack: Attack, ahead: i64) -> Run {
         lowest = lowest.min(w);
         highest = highest.max(w);
         now += w / RATE;
-        let parent_time = z.blocks[&tip].time_.unwrap();
+        let parent_time = z.blocks[&tip].time_().unwrap();
         let clock = now.floor() as i64;
         let attacker = ((k + 1) as f64 * p).floor() > (k as f64 * p).floor();
         let wanted = match (attacker, attack) { (false, _) => clock, (true, Attack::PushAhead) => clock + ahead, (true, Attack::Lag) => parent_time + 1 };
@@ -71,7 +71,7 @@ fn run(p: f64, attack: Attack, ahead: i64) -> Run {
         max_lead = max_lead.max(t - clock);
         tip = synth(&mut z, &tip, t, w as i64);
     }
-    let last = z.blocks[&tip].work.unwrap() as f64;
+    let last = z.blocks[&tip].work().unwrap() as f64;
     Run { lowest: lowest / w_star, highest: highest / w_star, last: last / w_star, rate: BLOCKS as f64 * 60_000.0 / (now - start), max_lead_ms: max_lead }
 }
 
@@ -81,10 +81,9 @@ fn untimed_rule_has_no_time_to_play_with() {
     let mut z = Chain::new_(Config::from_rules(&json!({ "timedHeight": 1_000, "initialWork": 64 }), 1));
     let mut tip = z.root.clone();
     for i in 0..30 {
-        let height = z.height_[&tip] + 1;
-        let h = format!("u{i}");
-        z.blocks.insert(h.clone(), Block { height_field: height, prev: tip.clone(), time_: None, work: None });
-        z.height_.insert(h.clone(), height);
+        let height = z.height_at(&tip) + 1;
+        let h = jj_core::chain::sha(&format!("u{i}"));
+        z.blocks.insert(&h, Block::new(height, Id::of(&tip).unwrap(), None, None, 0.0));
         tip = h;
     }
     assert_eq!(z.next_work(&tip), 64.0, "untimed blocks give no time span to the difficulty");
@@ -151,7 +150,7 @@ fn seal(b: &mut Value) {
     }
 }
 fn block(z: &Chain, parent: &str, miner: &str, time: Option<i64>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let empty = State::empty();
     let d = z.states.get(parent).map(|r| &**r).unwrap_or(&empty);
     let payouts: Map<String, Value> = payouts_sorted(d, &z.config, height, miner, 0).into_iter().map(|(k, v)| (k, json!(v))).collect();

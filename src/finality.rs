@@ -307,21 +307,13 @@ impl Rules {
 
 /// The block tree as the rules see it: parent and height of a known block.
 pub trait BlockTree {
-    fn parent(&self, hash: &str) -> Option<&str>;
+    fn parent(&self, hash: &str) -> Option<String>;
     fn height(&self, hash: &str) -> Option<i64>;
-    /// `hash` as a reference owned by the tree (None if the block is unknown)
-    fn key(&self, hash: &str) -> Option<&str>;
     /// the ancestor-or-self of `hash` at `height` (None if `height` is above it or the walk leaves the known tree)
-    fn ancestor_at(&self, hash: &str, height: i64) -> Option<&str> {
-        let mut h = self.height(hash)?;
-        if height > h { return None; }
-        let mut x = self.key(hash)?;
-        while h > height { x = self.parent(x)?; h -= 1; }
-        Some(x)
-    }
+    fn ancestor_at(&self, hash: &str, height: i64) -> Option<String>;
     /// `a` is an ancestor of `b` or the same block
     fn is_ancestor_or_self(&self, a: &Checkpoint, b: &Checkpoint) -> bool {
-        a.height <= b.height && self.ancestor_at(&b.hash, a.height) == Some(a.hash.as_str())
+        a.height <= b.height && self.ancestor_at(&b.hash, a.height).as_ref() == Some(&a.hash)
     }
 }
 /// neither is an ancestor of the other
@@ -350,21 +342,20 @@ impl MapTree {
     pub fn checkpoint(&self, hash: &str) -> Option<Checkpoint> { self.nodes.get(hash).map(|(_, h)| Checkpoint::new(*h, hash)) }
 }
 impl BlockTree for MapTree {
-    fn parent(&self, hash: &str) -> Option<&str> { self.nodes.get(hash).and_then(|(p, _)| p.as_deref()) }
+    fn parent(&self, hash: &str) -> Option<String> { self.nodes.get(hash).and_then(|(p, _)| p.clone()) }
     fn height(&self, hash: &str) -> Option<i64> { self.nodes.get(hash).map(|(_, h)| *h) }
-    fn key(&self, hash: &str) -> Option<&str> { self.nodes.get_key_value(hash).map(|(k, _)| k.as_str()) }
-    fn ancestor_at(&self, hash: &str, height: i64) -> Option<&str> {
+    fn ancestor_at(&self, hash: &str, height: i64) -> Option<String> {
         let mut h = self.height(hash)?;
         if height > h { return None; }
-        let mut x = self.key(hash)?;
+        let mut x = hash;
         while h > height {
             let d = h - height;
             let j = self.jumps.get(x)?;
             let k = ((63 - (d as u64).leading_zeros()) as usize).min(j.len().checked_sub(1)?);
-            x = self.key(&j[k])?;
+            x = &j[k];
             h -= 1i64 << k;
         }
-        Some(x)
+        Some(x.to_string())
     }
 }
 
@@ -566,7 +557,7 @@ impl BranchState {
     /// the snapshot block of the epoch of `height`, on the chain of `on` (a block at or above the snapshot)
     fn snapshot<T: BlockTree + ?Sized>(&self, tree: &T, on: &str, height: i64, rules: &Rules) -> Option<Checkpoint> {
         let h = rules.snapshot(rules.epoch(height), self.start.height);
-        tree.ancestor_at(on, h).map(|x| Checkpoint::new(h, x))
+        tree.ancestor_at(on, h).map(|hash| Checkpoint { height: h, hash })
     }
     /// The sets a link is counted with, and whether it goes through the span escape.
     /// v4: S(e) for every e in epoch(h_s)..=epoch(h_t); beyond K epochs only S(epoch(h_t)) (escape).
@@ -581,7 +572,7 @@ impl BranchState {
         let (es, et) = (rules.epoch(s.height), rules.epoch(t.height));
         let set_of = |e: i64| {
             let h = rules.snapshot(e, self.start.height);
-            tree.ancestor_at(&t.hash, h).map(|x| sets(&Checkpoint::new(h, x)))
+            tree.ancestor_at(&t.hash, h).map(|hash| sets(&Checkpoint { height: h, hash }))
         };
         let epochs: Vec<i64> = if rules.checks.span {
             if et - es + 1 > rules.span_epochs { return (set_of(et).into_iter().collect(), true); }
@@ -608,7 +599,7 @@ impl BranchState {
     /// toward a link; it only shows the identity is active for the inactivity rule.
     pub fn check_vote_with<T: BlockTree + ?Sized>(&self, tree: &T, carrier: &Checkpoint, v: &Vote, sets: &Sets, rules: &Rules, candidate: &Candidates) -> Result<bool, &'static str> {
         let parent = tree.parent(&carrier.hash).ok_or("parent")?;
-        self.check_vote_next(tree, &Checkpoint::new(carrier.height - 1, parent), v, sets, rules, candidate)
+        self.check_vote_next(tree, &Checkpoint::new(carrier.height - 1, &parent), v, sets, rules, candidate)
     }
     /// `check_vote_with` for a block not built yet: the carrier is the next block on `parent` (height parent + 1). This is
     /// how a node checks a vote for its pool and its next block.
@@ -616,10 +607,10 @@ impl BranchState {
         // cheap checks first, the signature last (the order only decides which error a broken record reports)
         if v.link.root != self.root { return Err("oy-root"); }
         let (s, t) = (&v.link.source, &v.link.target);
-        if t.height < rules.first || t.height > parent.height || tree.ancestor_at(&parent.hash, t.height) != Some(t.hash.as_str()) { return Err("oy-target"); }
+        if t.height < rules.first || t.height > parent.height || tree.ancestor_at(&parent.hash, t.height).as_ref() != Some(&t.hash) { return Err("oy-target"); }
         if rules.vote_height(t.height) != Some(t.height) { return Err("oy-checkpoint"); }
         if !rules.checks.finality_sets && t.height <= self.highest_final().height { return Err("oy-final"); }
-        if s.height < self.start.height || tree.ancestor_at(&t.hash, s.height) != Some(s.hash.as_str()) { return Err("oy-source"); }
+        if s.height < self.start.height || tree.ancestor_at(&t.hash, s.height).as_ref() != Some(&s.hash) { return Err("oy-source"); }
         if self.voted.contains_key(&(v.voter.clone(), t.height)) { return Err("oy-repeat"); }
         if !v.sig_ok() { return Err("oy-signature"); }
         let mut both = *rules;
@@ -648,7 +639,7 @@ impl BranchState {
     /// late by design, at least W = 2E after the last height of membership (`bond` module).
     pub fn check_evidence_record<T: BlockTree + ?Sized>(&self, tree: &T, carrier: &Checkpoint, e: &Evidence, sets: &Sets, rules: &Rules) -> Result<(), &'static str> {
         let parent = tree.parent(&carrier.hash).ok_or("parent")?;
-        self.check_evidence_next(tree, &Checkpoint::new(carrier.height - 1, parent), e, sets, rules)
+        self.check_evidence_next(tree, &Checkpoint::new(carrier.height - 1, &parent), e, sets, rules)
     }
     /// `check_evidence_record` for the next block on `parent`
     pub fn check_evidence_next<T: BlockTree + ?Sized>(&self, tree: &T, parent: &Checkpoint, e: &Evidence, sets: &Sets, rules: &Rules) -> Result<(), &'static str> {
@@ -666,7 +657,7 @@ impl BranchState {
         let mut heights = vec![carrier_height];
         for v in [&e.first, &e.second] {
             let s = &v.link.source;
-            if s.height >= self.start.height && s.height <= parent.height && tree.ancestor_at(&parent.hash, s.height) == Some(s.hash.as_str()) { heights.push(s.height); }
+            if s.height >= self.start.height && s.height <= parent.height && tree.ancestor_at(&parent.hash, s.height).as_ref() == Some(&s.hash) { heights.push(s.height); }
         }
         let member = heights.iter().any(|&h| {
             if rules.checks.finality_sets { sets(&self.f1(h)).contains(voter) || sets(&self.f2(h)).contains(voter) }
@@ -740,7 +731,7 @@ impl BranchState {
     }
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn extend_inner<T: BlockTree + ?Sized>(&self, tree: &T, block: &Checkpoint, votes: &[Vote], evidence: &[Evidence], sets: &Sets, rules: &Rules, candidate: &Candidates, bonded: &Candidates, strict: bool) -> Result<(BranchState, Vec<Vote>, Vec<Evidence>), &'static str> {
-        if tree.parent(&block.hash) != Some(self.tip.hash.as_str()) || block.height != self.tip.height + 1 { return Err("parent"); }
+        if tree.parent(&block.hash).as_ref() != Some(&self.tip.hash) || block.height != self.tip.height + 1 { return Err("parent"); }
         let mut st = self.clone();
         let parent = st.tip.clone();
         let (vin, ein, touched) = st.apply_records(tree, &parent, votes, evidence, sets, rules, candidate, bonded, strict)?;
@@ -960,7 +951,7 @@ impl ChainFinality {
     /// S(epoch of `target`), the set a vote for `target` (a block on this data's chain) is counted with in its target epoch
     pub fn epoch_set_for<T: BlockTree + ?Sized>(&self, tree: &T, target: &Checkpoint, rules: &Rules) -> MemberSet {
         let h = rules.snapshot(rules.epoch(target.height), self.branch.start.height);
-        match tree.ancestor_at(&target.hash, h) { Some(x) => self.sets.get(&Checkpoint::new(h, x), rules), None => MemberSet::default() }
+        match tree.ancestor_at(&target.hash, h) { Some(x) => self.sets.get(&Checkpoint { height: h, hash: x }, rules), None => MemberSet::default() }
     }
     /// `select_records` for the next block on this data's tip
     pub fn select<T: BlockTree + ?Sized>(&self, tree: &T, votes: &[Vote], evidence: &[Evidence], rules: &Rules, candidates: &MemberSet, bonded: &Candidates) -> (Vec<Vote>, Vec<Evidence>) {
@@ -1145,7 +1136,7 @@ pub struct Conflict { pub fork: i64, pub ours: Side, pub theirs: Side, pub case:
 fn fork_below<T: BlockTree + ?Sized>(tree: &T, a: &Checkpoint, b: &Checkpoint) -> Option<i64> {
     let mut h = a.height.min(b.height);
     let (mut x, mut y) = (tree.ancestor_at(&a.hash, h)?, tree.ancestor_at(&b.hash, h)?);
-    while x != y { x = tree.parent(x)?; y = tree.parent(y)?; h -= 1; }
+    while x != y { x = tree.parent(&x)?; y = tree.parent(&y)?; h -= 1; }
     Some(h)
 }
 /// The node's own side for the halt rule: the branch of its tip and the highest final on it that was decided more than W ago
@@ -1178,7 +1169,7 @@ impl BranchState {
     }
     fn side<T: BlockTree + ?Sized>(&self, tree: &T, fork: i64) -> Option<Side> {
         let (first_final, mark) = self.first_final_above(fork)?;
-        let decided = Checkpoint::new(mark.decided_at, tree.ancestor_at(&self.tip.hash, mark.decided_at)?);
+        let decided = Checkpoint { height: mark.decided_at, hash: tree.ancestor_at(&self.tip.hash, mark.decided_at)? };
         Some(Side { tip: self.tip.clone(), first_final, mark, decided })
     }
 }

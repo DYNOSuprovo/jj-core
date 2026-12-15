@@ -14,7 +14,7 @@ fn chain(rules: Value) -> Chain { Chain::new_(Config::from_rules(&rules, DIFF)) 
 fn config(rules: Value) -> Config { Config::from_rules(&rules, DIFF) }
 /// Builds a block on `parent` holding exactly `txs` with the correct payout list, and finds its proof of work.
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();

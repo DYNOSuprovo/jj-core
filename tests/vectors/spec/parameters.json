@@ -1,0 +1,29 @@
+{
+"about": "Each row of `params`: name, default, smallest and largest value.",
+"params": [
+["blockMaxTxs",1000,1,100000],
+["blockMaxBytes",1000000,10000,100000000],
+["nameCommitMinAge",3,1,10000],
+["nameCommitMaxAge",1440,2,1000000],
+["nameDepositBps",1000,0,10000],
+["nameCommitsPerSender",20,1,1000],
+["nameGraceBlocks",10080,0,1000000],
+["finalityEpochBlocks",720,2,1000000],
+["finalityCheckpointEvery",1,1,1],
+["finalityChangeBps",2500,0,10000],
+["finalityChangeMin",1,0,1000],
+["finalitySpanEpochs",3,1,1000],
+["finalityActivityPerBlock",16,0,1000],
+["finalityInactivityBlocks",1440,2,1000000],
+["finalityMinMembers",3,1,1000],
+["bondAmount",1000000000,1,100000000000000],
+["bondUnbondBlocks",2880,8,100000000],
+["bondSlashBps",5000,1,10000],
+["bondSlashRewardBps",500,0,5000],
+["bondGraceEpochs",2,0,1000],
+["bondGraceMax",8,0,1000],
+["proberNodesMax",5000,1,20000],
+["proberNodeIdle",10080,1,1000000],
+["proberNodeIdleRounds",50,2,100000]
+]
+}

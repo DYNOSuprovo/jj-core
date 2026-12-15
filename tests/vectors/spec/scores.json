@@ -1,0 +1,16 @@
+{
+"about": "Scores as the 64 bits of the double, sign first.",
+"updates": [
+{"start":"0.7 (below scoreHeight)","goodAndScoreAfter":[[true,"3fe75c28f5c28f5c"],[true,"3fe8395810624dd3"],[true,"3fe90068db8bac71"],[true,"3fe9b39192641b32"],[false,"3fe7219c9d5a187a"],[false,"3fe4d1735a6aafa1"],[true,"3fe5efb49e2cd144"],[false,"3fe3be228e5b8924"]]},
+{"start":"0.5 (from scoreHeight on)","goodAndScoreAfter":[[true,"3fe199999999999a"],[true,"3fe30a3d70a3d70b"],[true,"3fe45604189374bd"],[true,"3fe5809d495182aa"],[false,"3fe35a272862f599"],[false,"3fe16abcd78c4370"],[true,"3fe2e0105b97d64b"],[false,"3fe0fcdb85a240dd"],[true,"3fe27d2bf8453a61"],[true,"3fe3d70df90b1af1"],[true,"3fe50e596023983f"],[true,"3fe62683a3533c39"],[true,"3fe722a9ac97b633"],[true,"3fe80598b4eef0c7"],[true,"3fe8d1d63c70a580"],[true,"3fe989a7366561c0"],[true,"3fea2f167dc1a4c6"],[true,"3feac3faa4617ab2"],[true,"3feb49fb2d8aee6d"],[true,"3febc2954296a362"],[false,"3fe8fbecbbedf972"],[false,"3fe67c550f896080"],[false,"3fe43cb2f4620a0d"],[false,"3fe236a10f25090c"],[false,"3fe0645dc0d48825"],[false,"3fdd81758e4b5b76"],[false,"3fda8e1d00109f1e"]]}
+],
+"threshold": "3fe3333333333333",
+"median": [
+{"allowedProbers":3,"values":["3feccccccccccccd","3fc999999999999a","3fe6666666666666"],"effective":"3fe6666666666666"},
+{"allowedProbers":3,"values":["3feccccccccccccd","3fc999999999999a"],"effective":"3fe0000000000000"},
+{"allowedProbers":3,"values":["3feccccccccccccd"],"effective":"3fe0000000000000"},
+{"allowedProbers":2,"values":["3feccccccccccccd","3fc999999999999a"],"effective":"3fc999999999999a"},
+{"allowedProbers":2,"values":["3feccccccccccccd"],"effective":"3fe0000000000000"},
+{"allowedProbers":1,"values":["3feccccccccccccd"],"effective":"3feccccccccccccd"}
+]
+}

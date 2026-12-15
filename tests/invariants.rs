@@ -30,7 +30,7 @@ impl Rng {
 }
 
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
@@ -152,7 +152,7 @@ fn offer_random_txs(z: &mut Chain, users: &[Account], outsiders: &[String], prob
 /// Fork blocks carry txs valid on the fork, often reusing sequence numbers already spent on the main chain.
 fn fork(z: &mut Chain, users: &[Account], rng: &mut Rng, seen: &mut Seen) {
     let tip = z.tip.clone();
-    let tip_height = z.height_[&tip];
+    let tip_height = z.height_at(&tip);
     let depth = (1 + rng.below(3) as i64).min(tip_height);
     let path = z.path_(&tip);
     let base = if (depth as usize) < path.len() { path[depth as usize].clone() } else { z.root.clone() };
@@ -161,7 +161,7 @@ fn fork(z: &mut Chain, users: &[Account], rng: &mut Rng, seen: &mut Seen) {
     let mut parent = base;
     for _ in 0..len {
         let mut s = (*z.states[&parent]).clone();
-        s.height = z.height_[&parent] + 1;
+        s.height = z.height_at(&parent) + 1;
         let mut txs = Vec::new();
         for _ in 0..rng.below(4) {
             let a = rng.pick(users);
@@ -203,14 +203,14 @@ fn random_blocks_keep_all_invariants() {
         let on_chain: std::collections::HashSet<String> = z.path_(&z.tip).iter().flat_map(|h| txs_of(&z.block(h).unwrap()).iter().map(|t| t["imza"].to_string()).collect::<Vec<_>>()).collect();
         assert!(z.pending.iter().all(|t| !on_chain.contains(&t["imza"].to_string())), "a mined tx is still queued");
         offer_random_txs(&mut z, &users, &outsiders, &prober, &mut rng, &mut seen);
-        if z.height_[&z.tip] >= 4 && rng.chance(10) { fork(&mut z, &users, &mut rng, &mut seen); refresh(&mut z); }
+        if z.height_at(&z.tip) >= 4 && rng.chance(10) { fork(&mut z, &users, &mut rng, &mut seen); refresh(&mut z); }
         let miner = rng.pick(&users).address.clone();
         let (mut b, work) = z.candidate(&miner, 200, 0);
         find_work(&mut b, work, DIFF, 0, u64::MAX).expect("pow");
         let parent = z.tip.clone();
         z.add_block(&b, i64::MAX).expect("the honest candidate must be valid");
         let h = b["hash"].as_str().unwrap().to_string();
-        assert_eq!(z.blocks[&h].prev, parent);
+        assert_eq!(z.blocks[&h].prev.text(), parent);
         assert_eq!(z.tip, h, "a block on the tip extends it");
         check(&z, &h);
     }
@@ -223,8 +223,8 @@ fn random_blocks_keep_all_invariants() {
     let kinds = |k: &str| path.iter().map(|h| txs_of(&z.block(h).unwrap()).iter().filter(|t| t["tur"] == k).count()).sum::<usize>();
     let shared = path.iter().filter(|h| z.block(*h).unwrap()["odeme"].as_object().unwrap().len() > 1).count();
     eprintln!("blocks {}, stored states {}, {:?} (queue rejections {}), para {}, isim {}, devir {}, deneme {}, blocks paying nodes {}",
-        z.height_[&z.tip], all.len(), seen, seen.rejected, kinds("para"), kinds("isim"), kinds("devir"), kinds("deneme"), shared);
-    assert!(z.height_[&z.tip] >= BLOCKS as i64);
+        z.height_at(&z.tip), all.len(), seen, seen.rejected, kinds("para"), kinds("isim"), kinds("devir"), kinds("deneme"), shared);
+    assert!(z.height_at(&z.tip) >= BLOCKS as i64);
     assert!(seen.reorgs >= 2 && seen.ties >= 1, "{seen:?}");
     assert!(kinds("para") >= 50 && kinds("isim") >= 2 && kinds("devir") >= 1 && kinds("deneme") >= 5, "too few txs of some kind");
     assert!(shared >= 10, "node shares were paid in only {shared} blocks");

@@ -23,7 +23,7 @@ fn chain(start: &str) -> Chain {
 }
 fn id(b: &Value) -> String { b["hash"].as_str().unwrap().to_string() }
 fn block(z: &Chain, txs: Vec<Value>, who: u8) -> Value {
-    let (h, who) = (z.height_[&z.tip] + 1, acct(who).address);
+    let (h, who) = (z.height_at(&z.tip) + 1, acct(who).address);
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let pay: Map<String, Value> = payouts_sorted(z.state(), &z.config, h, &who, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": h, "onceki": z.tip, "kazan": who, "zorluk": 1, "txler": txs, "odeme": pay, "nonce": 0 });
@@ -49,7 +49,7 @@ fn rounds(z: &mut Chain, n: usize, voters: &[Account], log: &mut Vec<Vote>, who:
     for _ in 0..n {
         if let Some(x) = z.vote_choice() {
             let (tip, j) = x.unwrap();
-            let t = Checkpoint::new(z.height_[&tip], &tip);
+            let t = Checkpoint::new(z.height_at(&tip), &tip);
             for a in voters.iter().filter(|_| t.height >= 3) {
                 let own: Vec<Link> = log.iter().filter(|v| v.voter == a.address).map(|v| v.link.clone()).collect();
                 if let Some(link) = fin::honest_vote(&z.root, &own, &t, &j) {
@@ -65,6 +65,12 @@ fn rounds(z: &mut Chain, n: usize, voters: &[Account], log: &mut Vec<Vote>, who:
 }
 /// the blocks of the tip's chain, lowest first
 fn blocks(z: &Chain) -> Vec<Value> { z.path_(&z.tip).iter().rev().map(|h| z.block(h).unwrap().into_owned()).collect() }
+/// a block that the chain holds without having looked at it, on its tip
+fn put_unchecked(z: &mut Chain, b: &Value) {
+    z.contents.put(&id(b), b);
+    let head = jj_core::chain::Block::new(z.height_at(&z.tip) + 1, jj_core::headers::Id::of(&z.tip).unwrap(), None, None, 0.0);
+    z.blocks.insert(&id(b), head);
+}
 fn copy(z: &Chain) -> Chain { let mut c = chain(&z.config.finality_v2_start.as_ref().unwrap().1); for b in blocks(z) { add(&mut c, &b); } c }
 fn final_of(z: &Chain) -> Checkpoint { z.finality_v2_tip().unwrap().branch.highest_final() }
 fn halt(z: &Chain) -> Option<ConflictCase> { match z.vote_choice() { Some(Err(c)) => Some(c.case), _ => None } }
@@ -86,7 +92,7 @@ impl Source for Peer<'_> {
 /// block 1: once for the headers (the forks here are shallow enough), the second time for the replay.
 struct Ours<'a> { z: &'a Chain, reads: usize, stop_at: usize, stop: &'a AtomicBool, from_root: usize }
 impl Own for Ours<'_> {
-    fn known(&mut self, hash: &str) -> Option<(i64, bool)> { self.tick(); self.z.height_.get(hash).map(|h| (*h, self.z.is_ignored(hash))) }
+    fn known(&mut self, hash: &str) -> Option<(i64, bool)> { self.tick(); self.z.height_of(hash).map(|h| (h, self.z.is_ignored(hash))) }
     fn chain(&mut self, upto: &str, from: i64) -> Option<Vec<Value>> {
         self.tick();
         if from == 1 { self.from_root += 1; }
@@ -136,7 +142,7 @@ fn the_lagging_side_of_a_partition_longer_than_e_follows_after_a_resync() {
     assert_eq!((v.tip.hash.clone(), v.claim), (most.tip.clone(), Some(final_of(&most))));
     alone.attach(v.branch).unwrap();
     assert!(alone.tip == most.tip && halt(&alone).is_none() && final_of(&alone) == final_of(&most));
-    assert_eq!((alone.state().balance.clone(), alone.state().supply, alone.work[&alone.tip]), (most.state().balance.clone(), most.state().supply, most.work[&most.tip]));
+    assert_eq!((alone.state().balance.clone(), alone.state().supply, alone.work_at(&alone.tip)), (most.state().balance.clone(), most.state().supply, most.work_at(&most.tip)));
     // and from here on it goes on like any node: blocks of the others, its own blocks, votes
     let m = group(4);
     for _ in 0..12 {
@@ -240,7 +246,7 @@ fn our_own_final_older_than_w_needs_the_operator() {
 fn a_claim_that_does_not_verify_is_a_lie_and_changes_nothing() {
     let (most, alone, _) = lagging(14);
     let before = print(&alone);
-    let (tip, h) = (most.tip.clone(), most.height_[&most.tip]);
+    let (tip, h) = (most.tip.clone(), most.height_at(&most.tip));
     for claim in [Checkpoint::new(h, &tip), Checkpoint::new(h + 900, &"ab".repeat(32)), Checkpoint::new(final_of(&most).height, &"cd".repeat(32))] {
         let mut p = peer(&most);
         p.claim = claim;
@@ -254,7 +260,7 @@ fn a_claim_that_does_not_verify_is_a_lie_and_changes_nothing() {
 fn an_invalid_block_anywhere_is_a_lie() {
     let (most, alone, _) = lagging(13);
     let before = print(&alone);
-    let bad_at = most.height_[&most.tip] - 5;
+    let bad_at = most.height_at(&most.tip) - 5;
     // each change is made to one block; with a new hash and proof of work, so that only the rule named is broken
     let sealed = |f: fn(&mut Value)| move |mut b: Value| { f(&mut b); b["nonce"] = json!(0); find_work(&mut b, None, 1, 0, u64::MAX).unwrap(); b };
     let cases: Vec<(&str, bool, Box<dyn Fn(Value) -> Value>)> = vec![
@@ -275,8 +281,7 @@ fn an_invalid_block_anywhere_is_a_lie() {
         b["nonce"] = json!(0);
         find_work(&mut b, None, 1, 0, u64::MAX).unwrap();
         assert_eq!(b["hash"], block_hash(&b));
-        z.height_.insert(id(&b), z.height_[&z.tip] + 1);
-        z.contents.put(&id(&b), &b); z.blocks.insert(id(&b), jj_core::chain::Block { height_field: 0, prev: z.tip.clone(), time_: None, work: None });
+        put_unchecked(&mut z, &b);
         z.tip = id(&b);
         z
     };
@@ -371,7 +376,7 @@ fn the_age_of_our_own_final_counts_blocks_of_both_tips_and_the_clock() {
 fn on_a_timed_chain_required_work_and_time_are_checked_before_any_state_work() {
     let r = json!({ "timedHeight": 1, "blockTime": 1000, "initialWork": 16, "stateDepth": 7 });
     let config = Config::from_rules(&r, 1);
-    let grow = |z: &mut Chain, n: usize, who: u8, t0: i64| for _ in 0..n { let h = z.height_[&z.tip]; let b = z.decode_(&acct(who).address, 10, t0 + 1000 * h); add(z, &b); };
+    let grow = |z: &mut Chain, n: usize, who: u8, t0: i64| for _ in 0..n { let h = z.height_at(&z.tip); let b = z.decode_(&acct(who).address, 10, t0 + 1000 * h); add(z, &b); };
     let mut ours = Chain::new_(config.clone());
     grow(&mut ours, 5, 1, 100_000_000);
     let mut theirs = Chain::new_(config.clone());
@@ -399,7 +404,7 @@ fn on_a_timed_chain_required_work_and_time_are_checked_before_any_state_work() {
         let (mut b, work) = z.candidate(&acct(2).address, 10, 100_020_000);
         b[field] = value;
         find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
-        z.contents.put(&id(&b), &b); z.blocks.insert(id(&b), jj_core::chain::Block { height_field: 0, prev: z.tip.clone(), time_: None, work: None });
+        put_unchecked(&mut z, &b);
         z.tip = id(&b);
         let (r, replayed) = attempt_at(&z, i64::MAX);
         assert!(matches!(&r, Err(Fail::Lie(w)) if w.ends_with(if field == "is" { "bad-pow" } else { "time-behind" })) && !replayed, "{field}: {r:?}");

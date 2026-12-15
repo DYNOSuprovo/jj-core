@@ -52,7 +52,7 @@ fn every_round_reaches_the_chain_once_and_in_order_across_the_height() {
             // the prober asks one of the two nodes; its txs reach the other one most of the time
             let from_b = step < 150 && r.chance(25);
             let (asked, other) = if from_b { (&mut b, &mut a) } else { (&mut a, &mut b) };
-            if asked.height_[&asked.tip] < other.height_[&other.tip] { behind += 1; }
+            if asked.height_at(&asked.tip) < other.height_at(&other.tip) { behind += 1; }
             let view = View::from_json(&asked.probe_view(&p.address).json()).unwrap();
             out.step(&p, &view, Some("box"), |tx| {
                 if r.chance(5) { return Answer::Unknown; }                                             // it never arrived
@@ -62,7 +62,7 @@ fn every_round_reaches_the_chain_once_and_in_order_across_the_height() {
                 match answer { None => Answer::Taken, Some(why) => Answer::Refused(why.into()) }
             });
             if r.chance(6) { a.pending.clear(); b.pending.clear(); lost += 1; }                        // both nodes started again
-            if a.height_[&a.tip] == h - 1 && a.pending.iter().any(|t| t["tur"] == "deneme") { switched_with_old_waiting += 1; }
+            if a.height_at(&a.tip) == h - 1 && a.pending.iter().any(|t| t["tur"] == "deneme") { switched_with_old_waiting += 1; }
             if r.chance(50) {
                 let block = next_block(&a, if r.chance(30) { 0 } else { 7 });                           // some miners leave txs out, and 7 cuts a round into pieces
                 a.add_block(&block, i64::MAX).unwrap();
@@ -71,7 +71,7 @@ fn every_round_reaches_the_chain_once_and_in_order_across_the_height() {
             while !late.is_empty() && (late.len() > 2 || r.chance(50)) { b.add_block(&late.remove(0), i64::MAX).unwrap(); }
         }
         assert!(out.is_empty(), "seed {}: something still waits", seed);
-        assert!(a.height_[&a.tip] > h);
+        assert!(a.height_at(&a.tip) > h);
         assert_eq!(in_chain(&a), wanted, "seed {}", seed);
     }
     assert!(switched_with_old_waiting > 15 && behind > 100 && lost > 100, "{} {} {}", switched_with_old_waiting, behind, lost);

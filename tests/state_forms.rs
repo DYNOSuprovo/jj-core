@@ -101,7 +101,7 @@ fn name(i: usize) -> String { format!("somename{i}") }
 fn empty(config: &Config) -> Chain {
     let mut z = Chain::new_(config.clone());
     let root = z.root.clone();
-    z.height_.insert(root.clone(), ROOT);
+    z.blocks.root_height = ROOT;
     z.states.insert(root, std::sync::Arc::new(first_state()));
     z
 }
@@ -197,7 +197,7 @@ impl History {
     }
     /// the finality records for a block after `parent`: votes of the members that are awake, seldom a proof against one of them
     fn records(&mut self, z: &Chain, parent: &str) -> Vec<Value> {
-        let height = z.height_[parent] + 1;
+        let height = z.height_at(parent) + 1;
         let (Some(f), true) = (z.finality_v2(parent), z.config.v2_on(height)) else { return vec![] };
         let (rules, tip) = (fin::Rules::at(&z.config, height), fin::Checkpoint::new(height - 1, parent));
         let (mut votes, mut evidence) = (vec![], vec![]);
@@ -272,7 +272,7 @@ impl History {
     fn compare(&self, z: &Chain) {
         // (the finality data is written out as text to compare it: of the other states only at times)
         let all = self.blocks.len() % 8 == 0;
-        for (h, d) in &z.states { if let Some(what) = self.plain[h].differs(d, all || *h == z.tip) { panic!("tip {}: the state of block {} differs: {what}", z.height_[&z.tip], z.height_[h]); } }
+        for (h, d) in &z.states { if let Some(what) = self.plain[h].differs(d, all || *h == z.tip) { panic!("tip {}: the state of block {} differs: {what}", z.height_at(&z.tip), z.height_at(h)); } }
     }
     /// The queue and the next block of the miner, which work on copies of the tip's state
     fn queue(&mut self, z: &mut Chain) {
@@ -333,7 +333,7 @@ impl History {
         assert!(new.states.len() > 1);
         self.note("restart");
         if !same_tip || self.gap { return; }
-        assert_eq!((&new.tip, new.work[&new.tip]), (&z.tip, z.work[&z.tip]));
+        assert_eq!((&new.tip, new.work_at(&new.tip)), (&z.tip, z.work_at(&z.tip)));
         new.pending = std::mem::take(&mut z.pending);
         *z = new;
     }
@@ -347,12 +347,12 @@ fn history(finality: Finality, seed: u64, blocks: i64) -> BTreeMap<String, usize
     let mut h = History { dice: Dice(seed), plain: HashMap::from([(root, Plain::of(&first_state()))]), blocks: HashMap::new(), file: vec![], promised: vec![], votes: HashMap::new(), awake: 10, stamps: 1, gap: false, seen: BTreeMap::new() };
     let mut rival: Option<String> = None;                                      // the tip of a branch that grows until it wins or is left behind
     let mut tries = 0;
-    while z.height_[&z.tip] < ROOT + blocks {
+    while z.height_at(&z.tip) < ROOT + blocks {
         tries += 1;
-        assert!(tries < 6 * blocks, "the chain stands still at {}", z.height_[&z.tip]);
-        let height = z.height_[&z.tip];
+        assert!(tries < 6 * blocks, "the chain stands still at {}", z.height_at(&z.tip));
+        let height = z.height_at(&z.tip);
         if h.dice.one_in(60) { h.awake = [10, 10, 9, 5][h.dice.below(4)]; }
-        if rival.as_ref().map_or(true, |x| !z.states.contains_key(x) || height - z.height_[x] > DEPTH as i64) { rival = None; }
+        if rival.as_ref().map_or(true, |x| !z.states.contains_key(x) || height - z.height_at(x) > DEPTH as i64) { rival = None; }
         if rival.is_none() && h.dice.one_in(14) { let back = 1 + h.dice.below(DEPTH); rival = z.path_(&z.tip).get(back).filter(|x| z.states.contains_key(*x)).cloned(); }
         let racing = rival.is_some() && !h.dice.one_in(4);
         let parent = if racing { rival.clone().unwrap() } else if h.dice.one_in(12) { let mut l: Vec<&String> = z.states.keys().collect(); l.sort(); l[h.dice.below(l.len())].clone() } else { z.tip.clone() };

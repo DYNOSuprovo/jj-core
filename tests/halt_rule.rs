@@ -58,7 +58,7 @@ impl Branch {
         for _ in 0..n {
             if let Some(x) = self.z.vote_choice() {
                 let (tip, j) = x.unwrap();
-                let t = Checkpoint::new(self.z.height_[&tip], &tip);
+                let t = Checkpoint::new(self.z.height_at(&tip), &tip);
                 for a in voters {
                     let own: Vec<Link> = self.log.iter().filter(|v| v.voter == a.address).map(|v| v.link.clone()).collect();
                     if let Some(link) = fin::honest_vote(&self.z.root, &own, &t, &j) {
@@ -214,7 +214,7 @@ fn near_w_one_block_decides_between_a_halt_and_a_refusal() {
         let mut z = chain();
         z.config.state_depth = Some(100_000);                              // only the limit W is asked here
         for x in p.a.blocks[..p.f].iter().chain(&p.b.blocks[p.f..last - 1]).chain(&p.a.blocks[p.f..(decided + n) as usize]) { put(&mut z, x).unwrap(); }
-        assert_eq!(z.height_[&z.tip], decided + n);
+        assert_eq!(z.height_at(&z.tip), decided + n);
         assert_eq!(halt_case(&z), None);
         assert_eq!((put(&mut z, &p.b.blocks[last - 1]), halt_case(&z)), (said, halts), "{n} blocks after our first final above the fork");
     }
@@ -239,8 +239,8 @@ fn a_final_is_settled_by_blocks_or_by_the_clock() {
     let t0 = 1_800_000_000_000i64;
     let mut log: Vec<Vote> = Vec::new();
     for n in 1..60 {
-        if let Some(Ok((tip, j))) = z.vote_choice() { if z.height_[&tip] >= 1 {
-            let t = Checkpoint::new(z.height_[&tip], &tip);
+        if let Some(Ok((tip, j))) = z.vote_choice() { if z.height_at(&tip) >= 1 {
+            let t = Checkpoint::new(z.height_at(&tip), &tip);
             for a in &m {
                 let own: Vec<Link> = log.iter().filter(|v| v.voter == a.address).map(|v| v.link.clone()).collect();
                 if let Some(link) = fin::honest_vote(&z.root, &own, &t, &j) { let v = Vote { voter: a.address.clone(), sig: a.sign_(link.text().as_bytes()), link }; log.push(v.clone()); let _ = z.add_vote(v); }

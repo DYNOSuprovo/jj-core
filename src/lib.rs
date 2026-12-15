@@ -24,6 +24,7 @@ pub mod bridge;
 pub mod randomx;
 pub mod blocks;
 pub mod chain;
+pub mod headers;
 pub mod finality;
 pub mod votelog;
 pub mod final_claims;

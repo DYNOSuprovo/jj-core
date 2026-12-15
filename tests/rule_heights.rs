@@ -24,7 +24,7 @@ fn state_with(height: i64, funded: &[(&Account, i64)]) -> State {
 /// Block on `parent`. `timed`: write the timed fields (zaman = `time`, is = next_work) or the old untimed form, regardless of the rules,
 /// so a block of the wrong form can be built on purpose.
 fn block_on(z: &Chain, parent: &str, miner: &str, timed: bool, time: i64) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let txs: Vec<Value> = vec![];
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
@@ -122,8 +122,8 @@ fn timed_height_switches_block_form() {
     // height 3 = H: the old form is rejected, the timed form accepted
     assert_eq!(add(&mut z, false, 0, T0), Err("rules"));
     assert_eq!(add(&mut z, true, T0, T0), Ok(()));
-    assert_eq!(z.height_[&z.tip], 3);
-    assert_eq!(z.blocks[&z.tip].work, Some(4), "first timed block uses initialWork");
+    assert_eq!(z.height_at(&z.tip), 3);
+    assert_eq!(z.blocks[&z.tip].work(), Some(4), "first timed block uses initialWork");
 }
 
 // ---------------------------------------------------------------- timeHeight: future limit tightens from 2 h to 3 min
@@ -139,7 +139,7 @@ fn time_height_tightens_future_limit() {
     let now6 = now5 + FUTURE_LIMIT;
     assert_eq!(add(&mut z, true, now6 + FUTURE_TIGHT + 1, now6), Err("time-ahead"));
     assert_eq!(add(&mut z, true, now6 + FUTURE_TIGHT, now6), Ok(()));
-    assert_eq!(z.height_[&z.tip], 6);
+    assert_eq!(z.height_at(&z.tip), 6);
 }
 
 // ---------------------------------------------------------------- randomxHeight: rule switch and work schedule only (no RandomX hashing)

@@ -54,7 +54,7 @@ impl Net {
         n.block();                                                        // 9 = bondHeight
         n
     }
-    fn height(&self) -> i64 { self.z.height_[&self.z.tip] }
+    fn height(&self) -> i64 { self.z.height_at(&self.z.tip) }
     fn seq(&self, a: &str) -> i64 { self.z.state().seq.get(a).copied().unwrap_or(0) + self.z.pending.iter().filter(|t| t["gon"] == a).count() as i64 }
     fn balance(&self, a: &str) -> i64 { self.z.state().balance.get(a).copied().unwrap_or(0) }
     fn bond_of(&self, a: &str) -> Option<Bond> { self.z.state().bonds.get(a).cloned() }
@@ -78,7 +78,7 @@ impl Net {
     fn block(&mut self) {
         if self.z.finality_v2_tip().is_some() {
             let (tip, source) = self.z.vote_choice().unwrap().unwrap();
-            let tip = Checkpoint::new(self.z.height_[&tip], &tip);
+            let tip = Checkpoint::new(self.z.height_at(&tip), &tip);
             for i in 0..self.voters.len() {
                 let a = &self.voters[i];
                 if !self.z.v2_may_vote(&a.address) { continue; }
@@ -86,7 +86,7 @@ impl Net {
                 if let Some(link) = fin::honest_vote(&self.z.root, own, &tip, &source) {
                     own.push(link.clone());
                     let v = Vote { voter: a.address.clone(), sig: a.sign_(link.text().as_bytes()), link };
-                    if self.z.v2_may_vote(&v.voter) && self.z.config.v2_on(self.z.height_[&self.z.tip] + 1) { let _ = self.z.add_vote(v); }
+                    if self.z.v2_may_vote(&v.voter) && self.z.config.v2_on(self.z.height_at(&self.z.tip) + 1) { let _ = self.z.add_vote(v); }
                 }
             }
         }
@@ -167,7 +167,7 @@ fn bond_unbond_and_the_return() {
     let (da, dp) = (n.balance(&a.address) - b1, n.balance(&peer) - p1);
     assert!(da >= BOND && da - BOND <= dp, "the whole bond is back");
     // another branch from the parent has its own bonds: there the bond is still held before the return block
-    let prev = n.z.blocks[&n.z.tip].prev.clone();
+    let prev = n.z.blocks[&n.z.tip].prev.text();
     assert!(n.z.states[&prev].bonds.holds(&a.address) && !n.z.state().bonds.holds(&a.address));
     n.bond(&a);
     n.block();

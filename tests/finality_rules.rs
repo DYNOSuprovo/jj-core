@@ -36,7 +36,7 @@ fn all_votes(m: &[Account], h: &str) -> Value { Value::Array(m.iter().map(|a| vo
 
 /// Builds a block on `parent` with the correct payout list and finds its proof of work.
 fn block_on(z: &Chain, parent: &str, who: &str) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let txs: Vec<Value> = vec![];
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, who, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
@@ -76,7 +76,7 @@ fn threshold_case(n: usize, signers: usize) -> bool {
     let h = add_on_root(&mut z, &miner().address);
     let s: Vec<&Account> = m.iter().take(signers).collect();
     let ok = z.finality(&h, &votes(&s, &h));
-    assert_eq!(z.finality_votes.contains(&h), ok, "finality_votes follows the result");
+    assert_eq!(z.voted_final(&h), ok, "finality_votes follows the result");
     assert_eq!(z.finalized_height, if ok { 1 } else { 0 });
     ok
 }
@@ -219,8 +219,8 @@ fn heavier_fork_without_finalized_block_is_not_switched_to() {
     assert_eq!((z.finalized_height, z.finality_tip.as_deref(), z.tip.as_str()), (3, Some(a[2].as_str()), a[2].as_str()));
     // the B branch grows well past A in work: its blocks are accepted (stored) but never become the tip
     let b = branch(&mut z, &b2, &acct(2).address, 5);              // B3..B7
-    assert_eq!(z.height_[&b[4]], 7);
-    assert!(z.work[&b[4]] > z.work[&a[2]]);
+    assert_eq!(z.height_at(&b[4]), 7);
+    assert!(z.work_at(&b[4]) > z.work_at(&a[2]));
     assert_eq!(z.tip, a[2], "heavier fork that does not contain the finalized block must not become the tip");
     assert!(!z.is_finalized(&b[4]));
     assert!(z.blocks.contains_key(&b[4]), "observed: the fork's blocks are stored");
@@ -254,7 +254,7 @@ fn finalized_height_only_grows() {
         assert!(z.finality(older, &all_votes(&m, older)));
         assert_eq!((z.finalized_height, z.finality_tip.clone()), (4, Some(a[3].clone())), "after lock on {}", short(older));
     }
-    assert!(z.finality_votes.contains(&a[0]));
+    assert!(z.voted_final(&a[0]));
     assert_eq!(z.tip, a[4], "locks on ancestors of the tip do not move the tip");
     assert!(z.finality(&a[4], &all_votes(&m, &a[4])));
     assert_eq!(z.finalized_height, 5);
@@ -279,7 +279,7 @@ fn lock_on_side_block_that_extends_finality_moves_tip_even_with_less_work() {
     // C4 has more work than the tip (C3) and contains the finalized C3: it becomes the tip although A6 has more work
     let c4 = add_on(&mut z, &c3, &acct(2).address);
     assert_eq!(z.tip, c4);
-    assert!(z.work[&a6] > z.work[&c4]);
+    assert!(z.work_at(&a6) > z.work_at(&c4));
 }
 
 // ---------------------------------------------------------------- 4. KNOWN DEFECTS: equivocation and conflicting locks
@@ -306,10 +306,10 @@ fn double_vote_same_height_is_counted_for_both_blocks_observed() {
     let second = z.finality(&b2, &votes(&[&m[1], &m[2], &m[3]], &b2));
     println!("(a) 4 members; A2 voted by m0 m1 m2 -> {}; B2 (same height 2) voted by m1 m2 m3 -> {}", first, second);
     println!("(a) finality_votes has A2: {}, has B2: {}; finality_tip={:?} finalized_height={} tip={}",
-        z.finality_votes.contains(&a2), z.finality_votes.contains(&b2), z.finality_tip.as_deref().map(short), z.finalized_height, short(&z.tip));
+        z.voted_final(&a2), z.voted_final(&b2), z.finality_tip.as_deref().map(short), z.finalized_height, short(&z.tip));
     // today's behaviour: both locks succeed; m1 and m2 signed two conflicting blocks and nothing records it
     assert!(first && second);
-    assert!(z.finality_votes.contains(&a2) && z.finality_votes.contains(&b2));
+    assert!(z.voted_final(&a2) && z.voted_final(&b2));
     assert_eq!(z.finality_tip.as_deref(), Some(a2.as_str()));
     assert_eq!(z.finalized_height, 2);
     assert_eq!(z.tip, b2, "observed: the second (conflicting) lock moved the tip, see (b) below");
@@ -322,7 +322,7 @@ fn double_vote_same_height_conflicting_lock_refused() {
     assert!(z.finality(&a2, &votes(&[&m[0], &m[1], &m[2]], &a2)));
     // DESIRED: m1 and m2 already voted for A2 at height 2; their votes for B2 are equivocation and must not lock B2
     assert!(!z.finality(&b2, &votes(&[&m[1], &m[2], &m[3]], &b2)), "conflicting lock at the same height must be refused");
-    assert!(!z.finality_votes.contains(&b2));
+    assert!(!z.voted_final(&b2));
     assert_eq!(z.tip, a2);
 }
 
@@ -352,7 +352,7 @@ fn conflicting_lock_same_height_observed() {
     let ok = z.finality(&b4, &all_votes(&m, &b4));
     println!("(b) A4={} finalized; finality(B4={}) with 3/3 equivocating votes returned {}", short(&a4), short(&b4), ok);
     println!("(b) after: tip={} (on B: {}) finality_tip={:?} finalized_height={} is_finalized(tip)={} finality_votes has B4: {}",
-        short(&z.tip), z.tip == b4, z.finality_tip.as_deref().map(short), z.finalized_height, z.is_finalized(&z.tip), z.finality_votes.contains(&b4));
+        short(&z.tip), z.tip == b4, z.finality_tip.as_deref().map(short), z.finalized_height, z.is_finalized(&z.tip), z.voted_final(&b4));
     assert!(ok);
     assert_eq!(z.finality_tip.as_deref(), Some(a4.as_str()), "finality_tip unchanged");
     assert_eq!(z.finalized_height, 4);
@@ -389,7 +389,7 @@ fn conflicting_lock_same_height_does_not_move_tip() {
     assert_eq!(z.tip, a4, "tip must stay on the finalized branch");
     assert!(z.is_finalized(&z.tip));
     assert!(!ok, "a lock that conflicts with finality_tip must be refused");
-    assert!(!z.finality_votes.contains(&b4));
+    assert!(!z.voted_final(&b4));
     assert_eq!(z.finality_tip.as_deref(), Some(a4.as_str()));
 }
 

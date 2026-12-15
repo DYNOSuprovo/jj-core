@@ -41,7 +41,7 @@ fn probe(seq: i64, node: &str) -> Value {
 }
 /// a block on `parent` with `txs` and, if given, the records field; proof of work found
 fn block(z: &Chain, parent: &str, txs: Vec<Value>, records: Option<Vec<Value>>, who: &str) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, who, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
@@ -65,7 +65,7 @@ fn add_by(z: &mut Chain, parent: &str, records: Option<Vec<Value>>, who: &str) -
     let b = block(z, parent, vec![], records, who);
     z.add_block(&b, i64::MAX).map(|_| hash_of(&b))
 }
-fn cp(z: &Chain, h: &str) -> Checkpoint { Checkpoint::new(z.height_[h], h) }
+fn cp(z: &Chain, h: &str) -> Checkpoint { Checkpoint::new(z.height_at(h), h) }
 fn vote(a: &Account, s: &Checkpoint, t: &Checkpoint) -> Vote {
     let l = Link::new("0", s.clone(), t.clone());
     Vote { voter: a.address.clone(), sig: a.sign_(l.text().as_bytes()), link: l }
@@ -424,7 +424,7 @@ fn a_candidate_without_our_final_is_refused() {
 
 fn snapshot(z: &Chain) -> Value {
     let d = z.state();
-    json!({ "tip": z.tip, "height": z.height_[&z.tip], "work": z.work[&z.tip], "supply": d.supply, "balance": d.balance.json(), "seq": d.seq.json(),
+    json!({ "tip": z.tip, "height": z.height_at(&z.tip), "work": z.work_at(&z.tip), "supply": d.supply, "balance": d.balance.json(), "seq": d.seq.json(),
         "score": jj_core::chain::all_scores(d, &z.config), "names": d.names.keys().collect::<Vec<_>>(), "blocks": z.blocks.len() })
 }
 
@@ -481,7 +481,7 @@ fn rehearsal_on_old_blocks_then_new_blocks_with_votes_advance() {
     let mut old = chain(&rules(None, json!({})));
     let b = base(&mut old);
     grow(&mut old, &b[1], 4);
-    let mut list: Vec<(i64, Value)> = old.blocks.iter().map(|(h, x)| (x.height_field, old.block(h).unwrap().into_owned())).collect();
+    let mut list: Vec<(i64, Value)> = old.blocks.iter().map(|(h, x)| (x.height_field, old.block(&h).unwrap().into_owned())).collect();
     list.sort_by_key(|x| x.0);
     let mut z = chain(&rules(Some(3), json!({})));
     for (_, x) in &list { put(&mut z, x).expect("old block valid after activation"); }
@@ -667,7 +667,7 @@ fn a_heavier_branch_that_does_not_see_the_justified_block() {
         let (s, t3) = (cp(&z, &b[1]), cp(&z, &b3));
         let b4 = add(&mut z, &b3, Some(votes(&r[..3], &s, &t3))).unwrap();              // X: b3 justified here
         let y = grow_by(&mut z, &b3, 2, &acct(2).address);                                // Y: heavier, without the votes
-        assert!(z.work[&y[1]] > z.work[&b4]);
+        assert!(z.work_at(&y[1]) > z.work_at(&b4));
         let mut own: Vec<Vec<Link>> = m.iter().map(|_| vec![vote(r[0], &s, &t3).link]).collect();   // members 0..2 voted (2 -> 3)
         own[3].clear();
         for _ in 0..6 { honest_round(&mut z, &m, &mut own); }
@@ -751,7 +751,7 @@ fn late_scores_leave_the_first_epoch_set_empty_and_the_reason_is_named() {
     assert!(z.v2_start_warning().is_some(), "the rules name a start block without members: allowed, with a warning");
     let reason = |z: &Chain, a: &Account| {
         let f = z.finality_v2_tip().unwrap();
-        let r = fin::Rules::at(&z.config, z.height_[&z.tip] + 1);
+        let r = fin::Rules::at(&z.config, z.height_at(&z.tip) + 1);
         let set = f.epoch_set_for(z, &cp(z, &z.tip), &r);
         (set.len(), no_count_reason(set.contains(&a.address), fin::candidates(z.state(), &z.config).contains(&a.address), set.len(), r.min_members))
     };
@@ -767,7 +767,7 @@ fn late_scores_leave_the_first_epoch_set_empty_and_the_reason_is_named() {
         let l = fin::honest_vote("0", &own, &cp(&z, &tip), &j).unwrap();
         own.push(l.clone());
         // the records a miner takes (a candidate's activity counts once per epoch)
-        let r = fin::Rules::at(&z.config, z.height_[&tip] + 1);
+        let r = fin::Rules::at(&z.config, z.height_at(&tip) + 1);
         let signed: Vec<Vote> = m.iter().map(|a| vote(a, &l.source, &l.target)).collect();
         let (taken, _) = fin_of(&z, &tip).select(&z, &signed, &[], &r, &fin::candidates(z.state(), &z.config), &|_| false);
         let recs: Vec<Value> = taken.iter().map(vote_record).collect();
@@ -775,7 +775,7 @@ fn late_scores_leave_the_first_epoch_set_empty_and_the_reason_is_named() {
         let f = z.finality_v2_tip().unwrap().branch.highest_final().height;
         let (n, why) = reason(&z, &m[0]);
         if n < 3 { assert!(f == 2 && why.unwrap().contains("finality cannot advance"), "finals stay at the start block"); }
-        else if f > 2 && back.is_none() { back = Some(z.height_[&z.tip]); }
+        else if f > 2 && back.is_none() { back = Some(z.height_at(&z.tip)); }
     }
     // sets of 1, 2 and 3 from the snapshots 8, 16 and 24: the first that counts is epoch 4's, from height 32 on
     assert!(back.map_or(false, |h| (32..40).contains(&h)), "finality starts with the first set of three: {:?}", back);

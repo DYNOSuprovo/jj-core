@@ -18,7 +18,7 @@ fn para(a: &Account, to: &str, amount: Value, fee: Value, seq: i64) -> Value {
 }
 /// Builds a block on `parent` holding exactly `txs` (in this order, valid or not) with the correct payout list, and finds its proof of work.
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = Map::new();
@@ -305,13 +305,13 @@ fn block_with_one_invalid_tx_is_rejected_whole() {
     let (a, b, m) = (acct(1), acct(2), acct(3));
     let mut z = chain(json!({ "feeHeight": 1 }));
     mine(&mut z, &a.address, vec![]);
-    let (tip, height) = (z.tip.clone(), z.height_[&z.tip]);
+    let (tip, height) = (z.tip.clone(), z.height_at(&z.tip));
     let good = transfer_tx_(&a, &b.address, UNIT, MIN_FEE, 0, None);
     let mut forged = transfer_tx_(&a, &b.address, UNIT, MIN_FEE, 1, None);
     forged["miktar"] = json!(4 * UNIT); // changed after signing
     for txs in [vec![good.clone(), forged.clone()], vec![forged.clone(), good.clone()]] {
         assert_eq!(z.add_block(&block_on(&z, &tip, &m.address, txs), i64::MAX), Err("tx-sig"));
-        assert_eq!((z.tip.clone(), z.height_[&z.tip]), (tip.clone(), height), "tip unchanged");
+        assert_eq!((z.tip.clone(), z.height_at(&z.tip)), (tip.clone(), height), "tip unchanged");
         assert_eq!((bal(&z, &a), bal(&z, &b)), (5 * UNIT, 0), "the valid tx of the rejected block left no trace");
         assert_eq!(z.blocks.len(), 1);
     }

@@ -14,7 +14,7 @@ mod common;
 const NOW: i64 = 1_800_000_000_000;
 fn config() -> Config { Config { difficulty: 0, ..Default::default() } }
 fn block_on(z: &Chain, parent: &str, miner: &str, txs: Vec<Value>) -> Value {
-    let height = z.height_[parent] + 1;
+    let height = z.height_at(parent) + 1;
     let fees: i64 = txs.iter().map(tx_fee).sum();
     let payouts: Map<String, Value> = payouts_sorted(&z.states[parent], &z.config, height, miner, fees).into_iter().map(|(k, v)| (k, json!(v))).collect();
     let mut b = json!({ "yukseklik": height, "onceki": parent, "kazan": miner, "zorluk": z.config.difficulty, "txler": txs, "odeme": Value::Object(payouts), "nonce": 0 });
@@ -50,8 +50,8 @@ fuzz_target!(|data: &[u8]| {
     if data[0] & 1 != 0 && b.is_object() { let h = block_hash(&b); b["hash"] = json!(h); }
     if z.add_block(&b, NOW).is_ok() {
         let h = b["hash"].as_str().expect("accepted block has a text hash").to_string();
-        let prev = z.blocks[&h].prev.clone();
-        assert_eq!(z.height_[&h], z.height_[&prev] + 1);
+        let prev = z.blocks[&h].prev.text();
+        assert_eq!(z.height_at(&h), z.height_at(&prev) + 1);
         assert_eq!(z.block(&h).as_deref(), Some(&b));
         if let Some(d) = z.states.get(&h) { assert!(common::sum_ok(d)); }
         assert!(common::sum_ok(z.state()));
