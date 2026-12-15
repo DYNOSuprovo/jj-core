@@ -40,6 +40,7 @@ copy them yourself:
 | `oy-kaydi.jsonl` | the vote log: which finality votes this identity signed |
 | `finality-halt.json` | a halt after conflicting finals, or your decision about it |
 | `rules.json` | the rules; a chain without them does not start |
+| `join.json` | the checkpoint the node started with and the options kept by `jjnet setup` (not every node has it). Without it the node no longer insists on that block |
 | `zincir.jsonl`, `kilit.json` | the chain and the last finality proof; peers have the chain |
 | `hizmet.jsonl`, `zarflar.jsonl`, `dosya/` | sites, mailboxes, mail, messages, files |
 
@@ -139,7 +140,9 @@ What the node does (tests: `tests/chain_file.rs`, `votelog_rules.rs`, `rules_sou
 | Chain file, damage anywhere else (a broken line, a byte that is not UTF-8) | Refuses to start: `CHAIN FILE DAMAGED`, with byte and line | `jjnet repair-chain --data <dir>` keeps the part before the damage and puts the damaged file aside as `zincir.jsonl.damaged`. Start with a peer: it has the missing blocks. Without any peer, restore a backup if that reaches higher |
 | Chain file, damage that still looks like a line (a changed digit, a missing line) | Starts at the block before it and warns once: `WARNING: CHAIN FILE`, with the first line, the reason and the number of blocks not used. Fetches them from peers; then later starts say nothing | Start with a peer. Without any peer those blocks are lost: restore a backup if that reaches higher. The same warning comes with other rules than before, or a wrong clock |
 | `verified-chain.json` missing, or the chain file was edited, repaired, restored or swapped | Verifies every block in full, the log says why. `--recheck` makes it do so at any time | Nothing; a long chain takes a while |
-| The disk is full, or a file cannot be written | Goes on. Takes a half-written line back, so the file stays whole; if it cannot, it writes nothing behind it. One `WARNING: CANNOT WRITE` in the log, and `/status` `diskWarnings` while it lasts | Make room. Lines not stored are missing from the file: after the next start the blocks come from peers; sites, mailboxes and mail from peers that have them |
+| The disk is full, or a file cannot be written | Goes on. Takes a half-written line back, so the file stays whole; if it cannot, it writes nothing behind it. One `WARNING: CANNOT WRITE` in the log, and `/status` `diskWarnings` while it lasts. **Blocks wait in memory** and are written in order once the disk works again, so the chain file is complete without a peer | Make room **before you stop the node**: blocks that still wait are lost with a stop, and come back from peers only. Sites, mailboxes, mail and messages that arrived meanwhile are missing from the file; after a restart they come back only from peers that have them |
+| `hizmet.jsonl` or `zarflar.jsonl`, last line cut off | Cuts it off with a warning, keeps it as `<file>.torn-<offset>` | Nothing |
+| `hizmet.jsonl` or `zarflar.jsonl`, damage anywhere else | The records are independent: skips the damaged lines, one warning with their number, uses the rest. The damaged file is kept as `<file>.damaged` | Nothing; peers have the site, mail or message again in most cases |
 | `rules.json` missing beside a chain | Refuses to start: `RULES MISSING` | Put the file back, or `--rules-hash <hash>` and a peer |
 | `rules.json` broken | Refuses to start | The same; remove the broken file first if you use `--rules-hash` |
 | Vote log, last line cut off | Cuts it off, keeps it as `oy-kaydi.jsonl.torn-<offset>`, goes on: that vote was never sent | Nothing |
@@ -148,6 +151,12 @@ What the node does (tests: `tests/chain_file.rs`, `votelog_rules.rs`, `rules_sou
 | `kimlik.json` missing | Starts with a new identity, as somebody else | Compare `adres`; restore the file |
 | `finality-halt.json` present | Stays halted until you decide | README.md, "The limit W" |
 
-If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json` and `finality-halt.json`. A node without its chain has forgotten which blocks were final, and
+These files are replaced in one step (a new version is written beside the old one, synced, and renamed), so a crash leaves the old one or the new one: `rules.json`,
+`kilit.json`, `zarflar.jsonl`, `peer-ids.json`, `finality-halt.json`, `vote-log-marker.json`, `join.json`, the chain file when another chain is adopted, and the wallet's
+`name-commits.json`. `kimlik.json`, `noise-key.json`, the prober's key and the keystore are made whole or not at all, and never overwritten. A backup that fails leaves the earlier one of the
+day. A leftover `*.new` is an unfinished version and can be deleted while the node is stopped.
+
+If you move the chain file away, keep `oy-kaydi.jsonl`, `vote-log-marker.json`, `finality-halt.json` and `join.json`. A file `zincir.jsonl.left-<height>` holds a branch that the node gave up for its checkpoint
+([`JOINING.md`](JOINING.md)); the node does not read it, and it is not in the backup. A node without its chain has forgotten which blocks were final, and
 follows what its peers show it. Start it with peers you trust, and with finality v2 compare a recent final block with another operator, or
 pass it as `--finality-checkpoint`.

@@ -17,7 +17,7 @@
 //! It is written after a start and then every MARK_EVERY blocks; what came later is verified in full at the next start. Never in a backup
 //! (`supervisor::BACKUP_FILES`): a restored node checks its file once in full.
 use crate::chain::{Chain, Config, RX_EPOCH, RX_LAG};
-use crate::chain_file::{Content, NewFile};
+use crate::chain_file::{Content, Moved, NewFile};
 use crate::services::Identity;
 use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ pub const FILE: &str = "verified-chain.json";
 /// a new statement after this many stored blocks
 pub const MARK_EVERY: usize = 100;
 /// with more refused lines than this in the chain file no statement is written
-pub const REFUSED_MAX: usize = 1000;
+pub const REFUSED_MAX: usize = 20_000;
 /// raised when the proof-of-work check itself is corrected: statements of older programs stop counting
 const CHECK: i64 = 1;
 
@@ -45,6 +45,8 @@ pub struct Verified {
     /// the first lines of the file, verified by an earlier run; and the bytes the statement on disk speaks of
     known: usize, marked: u64,
     failed: bool,
+    /// the file has lines this run did not verify (`moved`): no statement any more in this run
+    lost: bool,
 }
 impl Verified {
     /// `text`: the chain file as the node is about to load it (after `chain_file::check`). None: nothing to save here, the rules have no RandomX.
@@ -53,7 +55,7 @@ impl Verified {
         config.randomx_height?;
         let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&identity.seed()).expect("any key length");
         m.update(b"jj verified chain");
-        let mut v = Verified { chain: chain.to_path_buf(), mark: chain.with_file_name(FILE), key: m.finalize().into_bytes().into(), rules: pow_rules(root, config), now: Content::default(), refused: vec![], known: 0, marked: 0, failed: false };
+        let mut v = Verified { chain: chain.to_path_buf(), mark: chain.with_file_name(FILE), key: m.finalize().into_bytes().into(), rules: pow_rules(root, config), now: Content::default(), refused: vec![], known: 0, marked: 0, failed: false, lost: false };
         let found = if recheck { Err("--recheck") } else { v.read(text) };
         let said = match &found {
             Ok((c, _)) => format!("chain file: the first {} lines were verified by this node before; their proof of work is not computed again", c.lines),
@@ -87,22 +89,34 @@ impl Verified {
         let known = n < self.known && self.refused.binary_search(&n).is_err();
         let r = if known { z.add_known_block(b, now_) } else { z.add_block(b, now_) };
         match (&r, self.refused.binary_search(&n)) {
-            (Err(_), Err(at)) => { self.refused.insert(at, n); self.marked = 0; }
+            // refused although it was verified: for another reason (the entry checkpoint, an ignored branch); its proof of work stays verified
+            (Err(_), Err(at)) if !known => { self.refused.insert(at, n); self.marked = 0; }
             (Ok(()), Ok(at)) => { self.refused.remove(at); self.marked = 0; }
             _ => {}
         }
         r
     }
-    /// a verified block was stored: `line` is in the file, with a line end behind it
-    pub fn stored(&mut self, line: &str) -> Option<String> {
-        self.now.add(line); self.now.add("\n");
-        if self.now.lines % MARK_EVERY == 0 { self.write() } else { None }
+    /// these lines are in the file now, with their line ends, in this order; each holds a block this node verified
+    pub fn stored(&mut self, lines: &[Vec<u8>]) -> Option<String> {
+        let before = self.now.lines;
+        for l in lines { self.now.add(l); }
+        if self.now.lines / MARK_EVERY > before / MARK_EVERY { self.write() } else { None }
+    }
+    /// Blocks of a branch that was given up were taken out of the file (`chain_file::set_aside`). What is left was verified as before, if the file was the
+    /// one this node knows; if not, nothing is claimed until the next start has verified it.
+    pub fn moved(&mut self, m: &Moved) -> Option<String> {
+        let same = !self.lost && m.before.bytes == self.now.bytes && m.before.hash() == self.now.hash();
+        self.now = m.after.clone();
+        (self.known, self.marked) = (0, 0);
+        if !same { self.lost = true; let _ = std::fs::remove_file(&self.mark); return Some(format!("the chain file was not the one this node wrote; {} is removed and the next start verifies the file in full", FILE)); }
+        self.refused = self.refused.iter().filter(|n| m.lines.binary_search(n).is_err()).map(|n| n - m.lines.partition_point(|x| x < n)).collect();
+        self.write()
     }
     /// the file was replaced by one in which this node verified every block (deep resync)
-    pub fn replaced(&mut self, content: Content) -> Option<String> { self.now = content; self.refused.clear(); (self.known, self.marked) = (0, 0); self.write() }
+    pub fn replaced(&mut self, content: Content) -> Option<String> { self.now = content; self.lost = false; self.refused.clear(); (self.known, self.marked) = (0, 0); self.write() }
     /// Writes the statement for the file as it is now. Returns what to tell the operator, once: without it the next start only takes longer.
     pub fn write(&mut self) -> Option<String> {
-        if self.now.bytes == self.marked { return None; }
+        if self.lost || self.now.bytes == self.marked { return None; }
         let done = if self.refused.len() > REFUSED_MAX { Err("too many lines of the chain file are not usable".to_string()) } else { self.replace().map_err(|e| e.to_string()) };
         match done {
             Ok(()) => { self.marked = self.now.bytes; self.failed = false; None }

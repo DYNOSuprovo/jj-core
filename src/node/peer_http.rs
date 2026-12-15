@@ -105,6 +105,8 @@ pub(super) fn read_rules_plain(peer: &str, duration_ms: u64) -> Option<Value> {
     if path_ != "/rules" { return None; }
     json_of(exchange_plain(&address, &request_text("GET", server, path_, ""), Duration::from_millis(duration_ms)))
 }
+/// The same read for the setup (setup.rs), which checks the rules against a hash, or shows theirs, before a node exists
+pub fn read_rules(peer: &str) -> Option<Value> { read_rules_plain(peer, 3000) }
 /// A peer's /rules for the running check (rules.rs compare), over Noise. A plain answer counts only for a peer that never
 /// completed a handshake (and is not pinned by the operator): otherwise someone on the path could block Noise, fake a plain
 /// answer and get a good peer dropped. None: nothing to compare now.

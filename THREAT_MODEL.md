@@ -162,8 +162,9 @@ also picks them. Operators should check the block and its members before they in
 height 1 is possible, but it has no members at first and its first final is RECOVERY. Use that for tests only.
 
 **Weak subjectivity.** A node that is new, or was away for a long time, cannot tell from the data alone which of two histories was
-the public one. Keys of former members can still sign old heights. There are no signed checkpoints yet. Give such a node `--peers`
-you trust, and compare a recent final block with an operator you know.
+the public one. Keys of former members can still sign old heights. The program can check a signed checkpoint and then never follows
+a chain without that block (see [Joining a network](#joining-a-network)). **There is no checkpoint key and no listed network yet**, so today give such a
+node `--peers` you trust, and compare a recent final block with an operator you know.
 
 **Change of the set.** The set changes once per epoch. By default at most a quarter of it (at least one member) joins, and at most as
 many leave for a low score or inactivity. When more are waiting, the order comes from the hash of the snapshot block and the address;
@@ -288,6 +289,26 @@ the handshake. After the first contact a node remembers the peer's identity and 
 **Rules.** A new node needs the rules file, or its hash (`--rules-hash`), from someone you trust. The older private chain is the exception:
 a node that joins it with `--peers` alone takes the rules unchecked over plain HTTP. Use `--rules-hash` there too.
 
+### Joining a network
+
+| Attacker | What stops it | What does not |
+|---|---|---|
+| Serves other rules | the rules hash, from the program or from a person | a wrong hash given to you by the attacker |
+| Serves another chain with the same rules, with more work or its own finals | a signed checkpoint: not one block of it is taken | nothing, on a network that is not in the list or with `--trust-peers-from-genesis` |
+| Branches off above the checkpoint | work and finality, as for every node. So a recent checkpoint matters | an old checkpoint and only dishonest peers |
+| Offers its own list, key or checkpoint | none of them can be given to the program from outside; a checkpoint needs a checkpoint key | a changed program: check the release signature |
+| Talks you into `--trust-peers-from-genesis` | a valid checkpoint is used in spite of it | you, when there is none |
+| Holds a checkpoint key | nothing: it can name any block, for new nodes. Nodes whose chain already reaches that height stop (`CHECKPOINT CONFLICT`); one that is below it goes over, and says so (`BRANCH LEFT`) | |
+| Holds only a release key | it signs no checkpoint: the roles are separate lists. At first one key is planned for both roles, and then this does not help | a forged release |
+
+**The signer** of a checkpoint says which history is the public one. That is trust in the maintainers, the same as in the program itself. It decides nothing
+for blocks after the checkpoint and nothing for a node that already follows the chain.
+
+**The setup page** listens on 127.0.0.1 while the setup runs. A web page in the same browser cannot use it: requests need a token that is given once for the key
+in the address, the right `Host` (against DNS rebinding) and our own `Origin`. Another program of the same user can read the key from the terminal or the
+command line of the browser; such a program can do worse anyway. The page asks for no secret and cannot touch a folder that is not empty. `join.json`
+is not signed: whoever can write it can also replace the chain file beside it.
+
 **Wallets and browsers: plain HTTP.** Anyone on the path sees which addresses, names, mailboxes and sites you ask about and what you send,
 and can change the answers. Signed content cannot be forged, but it can be held back or replaced with an older version. Balances and name
 lookups are not signed at all. Between a wallet and a node on the same machine none of this leaves the machine. Do not use a wallet with
@@ -378,5 +399,5 @@ still take a small node offline.
 | Padding off by default | on by default, once all wallets can read it |
 | Plain HTTP for wallets and browsers | TLS or another encrypted connection in the wallet |
 | The first contact between nodes is trusted | identities pinned in advance |
-| No signed checkpoints for new nodes | a release key and signed checkpoints |
+| No checkpoint key and no listed network, so no signed checkpoint for new nodes | a checkpoint key, a public network, and a checkpoint with each release |
 | Unsigned builds | a release key |

@@ -3,7 +3,7 @@
 //! serving; only `Node::adopt` runs in the main loop itself.
 //!   when  : a peer claims a final this node cannot verify (final_claims.rs), the ordinary sync from it ended at its floor (so a node that is
 //!           only catching up does not start one), and no halt is in force; or --finality-checkpoint names a block
-//!           that is not stored, also while halted
+//!           that is not stored, also while halted; or the entry checkpoint (pin.rs) is not reached and the ordinary sync ended at its floor
 //!   whom  : only over Noise, from an identity that does not change during the attempt; the operator's --peers first, then peers this node
 //!           chose, then peers that announced themselves (`PeerSet::by_trust`)
 use super::peer_http::peer_json_noise;
@@ -21,7 +21,7 @@ const BLOCKS_PER_READ: usize = 200;
 const BYTES_PER_READ: usize = 4 * 1024 * 1024;
 
 /// what the node wants resynced now
-pub(super) struct Want { pub halted: bool, pub checkpoint: Option<String>, pub claimed: Vec<String>, pub clock: i64, pub config: Config }
+pub(super) struct Want { pub halted: bool, pub checkpoint: Option<String>, /** the checkpoint is the entry checkpoint (pin.rs) */ pub entry: bool, pub claimed: Vec<String>, pub clock: i64, pub config: Config }
 /// an attempt that brought a verified branch, for `Node::adopt`
 pub(super) struct Found { pub verified: Verified, pub goal: Goal, pub file: Option<NewFile>, pub peer: String }
 
@@ -65,8 +65,9 @@ impl Own for NodeOwn {
             Some(out)
         })?
     }
-    fn settled(&mut self) -> Option<Checkpoint> { read(&self.main_, |z| z.settled())? }
-    fn settled_fork(&mut self, hash: &str) -> Option<Checkpoint> { let h = hash.to_string(); read(&self.main_, move |z| z.settled_fork(&h))? }
+    // a fork below the entry checkpoint (pin.rs) would be refused by `Chain::attach`, so it is not looked at either
+    fn settled(&mut self) -> Option<Checkpoint> { read(&self.main_, |z| [z.settled(), z.pinned()].into_iter().flatten().max_by_key(|c| c.height))? }
+    fn settled_fork(&mut self, hash: &str) -> Option<Checkpoint> { let h = hash.to_string(); read(&self.main_, move |z| z.pinned().filter(|p| z.height_.get(&h).map_or(false, |y| *y < p.height)).or_else(|| z.settled_fork(&h)))? }
     fn final_age(&mut self, peer_tip: i64) -> Option<(i64, i64)> { read(&self.main_, move |z| z.own_final_age(peer_tip))? }
 }
 /// a peer over Noise; every answer must come from the same identity
@@ -101,7 +102,7 @@ pub(super) fn start(main_: mpsc::Sender<Event>, set: Arc<Mutex<PeerSet>>, busy: 
                 let mut peer = NoisePeer { url: url.clone(), id: id.clone() };
                 if let Goal::Checkpoint(c) = &goal { if peer.get(&format!("/block/{}", c), 5000).is_none() { wait(&mut skip); continue; } }
                 let mut file = match chain_file.as_ref().map(|f| NewFile::create(f)).transpose() { Ok(f) => f, Err(e) => { let _ = main_.send(Event::ResyncNote(format!("not possible: the new chain file cannot be created: {}", e))); break; } };
-                let _ = main_.send(Event::ResyncNote(format!("started from {} (identity {}){}", url, id, if goal == Goal::Claim { "" } else { ", ordered by --finality-checkpoint" })));
+                let _ = main_.send(Event::ResyncNote(format!("started from {} (identity {}){}", url, id, if goal == Goal::Claim { "" } else if !w.entry { ", ordered by --finality-checkpoint" } else { ", for the entry checkpoint" })));
                 let limits = if goal == Goal::Claim { Limits::default() } else { Limits::operator() };
                 let clock = w.clock;
                 let mut own = NodeOwn { main_: main_.clone(), path: None };
@@ -131,7 +132,9 @@ impl Node {
     pub(super) fn resync_want(&self) -> Want {
         let stored = |h: &String| self.z.blocks.contains_key(h);
         let claimed = self.final_claims.unverified(local_time()).into_iter().filter(|(p, c)| !stored(&c.hash) && self.sync_floor.contains_key(p)).map(|x| x.0).collect();
-        Want { halted: self.halted.is_some(), checkpoint: self.z.checkpoint.clone().filter(|c| self.z.config.finality_v2_height.is_some() && !stored(c)), claimed, clock: self.now_() - local_time(), config: self.z.config.clone() }
+        // the entry checkpoint is not reached, and the ordinary sync found its chain forking too deep below ours: loaded as one the operator named
+        let pin = self.z.pin.as_ref().filter(|_| self.z.awaits_pin() && !self.sync_floor.is_empty()).map(|p| p.hash.clone());
+        Want { halted: self.halted.is_some(), entry: pin.is_some(), checkpoint: pin.or_else(|| self.z.checkpoint.clone().filter(|c| !stored(c))).filter(|_| self.z.config.finality_v2_height.is_some()), claimed, clock: self.now_() - local_time(), config: self.z.config.clone() }
     }
     pub(super) fn resync_note(&mut self, text: &str) { self.write_(&format!("DEEP RESYNC: {}", text)); self.resync_last = Some(json!({ "time": local_time(), "text": text })); }
     /// Takes a verified branch. The existing rules decide what it means: follow it (then the chain file is replaced in one step), ignore it, halt,
@@ -140,8 +143,10 @@ impl Node {
         let Found { verified: v, goal, file, peer } = f;
         if self.halted.is_some() && goal == Goal::Claim { self.resync_note("dropped: this node halted meanwhile"); return Err(()); }
         let (count, tip) = (v.branch.blocks.len(), v.tip.clone());
-        if let Err(e) = self.z.attach(v.branch) { self.resync_note(&format!("the verified chain of {} is refused: {}", peer, e)); return Err(()); }
+        if let Err(e) = self.z.attach(v.branch) { self.resync_note(&format!("the verified chain of {} is refused: {}", peer, if e == "checkpoint" { "it does not contain this node's entry checkpoint (join.json)" } else { e })); return Err(()); }
         let adopted = self.z.tip == tip.hash;
+        // before the chain file is replaced: the blocks of a branch given up for the entry checkpoint are kept
+        if let Some(l) = self.z.take_left() { self.branch_left(l); }
         if adopted {
             let content = file.as_ref().map(|f| f.content.clone());
             match file.map(|x| x.commit()) {

@@ -1,5 +1,5 @@
-//! Files that must be whole after a crash: the chain file (replaced when another chain is adopted, checked at every start), and the stored
-//! CONFLICTING FINALITY halt.
+//! Files that must be whole after a crash: the chain file (replaced when another chain is adopted, checked at every start), the record files, the stored
+//! CONFLICTING FINALITY halt, and through `replace` and `create` every small file whose loss would matter (docs/UPGRADING.md lists them).
 //! A new version is written beside the old one, fsynced, and renamed over it, so the name always leads to one complete version.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,23 +19,19 @@ fn sync_dir(_: &Path) -> io::Result<()> { Ok(()) }
 pub struct Content { sha: Sha256, pub bytes: u64, pub lines: usize }
 impl Content {
     /// whole lines, with their line ends
-    pub fn add(&mut self, text: &str) { self.sha.update(text.as_bytes()); self.bytes += text.len() as u64; self.lines += text.bytes().filter(|c| *c == b'\n').count(); }
+    pub fn add(&mut self, text: impl AsRef<[u8]>) { let t = text.as_ref(); self.sha.update(t); self.bytes += t.len() as u64; self.lines += t.iter().filter(|c| **c == b'\n').count(); }
     pub fn hash(&self) -> String { hex::encode(self.sha.clone().finalize()) }
 }
 
 /// The next version of a file, not in force until `commit`. Dropped without it: removed.
-pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf, /** what was written so far */ pub content: Content }
+pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf, /** what `line` and `bytes` wrote so far */ pub content: Content }
 impl NewFile {
     pub fn create(path: &Path) -> io::Result<NewFile> {
         let next = beside(path);
         Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next, content: Content::default() })
     }
-    pub fn line(&mut self, v: &Value) -> io::Result<()> {
-        let text = format!("{}\n", v);
-        self.out.as_mut().expect("not committed").write_all(text.as_bytes())?;
-        self.content.add(&text);
-        Ok(())
-    }
+    pub fn line(&mut self, v: &Value) -> io::Result<()> { self.bytes(format!("{}\n", v).as_bytes()) }
+    pub fn bytes(&mut self, b: &[u8]) -> io::Result<()> { self.out.as_mut().expect("not committed").write_all(b)?; self.content.add(b); Ok(()) }
     /// everything on disk; the old version is still the one in force
     pub fn finish(&mut self) -> io::Result<()> { let o = self.out.as_mut().expect("not committed"); o.flush()?; o.get_ref().sync_all() }
     /// puts the new version in force in one step
@@ -44,6 +40,22 @@ impl NewFile {
         self.out = None;                                                      // closed before the rename (Windows)
         fs::rename(&self.next, &self.path)?;
         sync_dir(&self.path)
+    }
+}
+/// Replaces a small file in one step: never half a file, and the old one if anything fails.
+pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> { let mut f = NewFile::create(path)?; f.bytes(content)?; f.commit() }
+/// Makes a file that must not exist yet (keys, the keystore), whole or not at all. Never overwrites: `AlreadyExists`.
+pub fn create(path: &Path, content: &[u8]) -> io::Result<()> {
+    let taken = || io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists already", path.display()));
+    if path.exists() { return Err(taken()); }
+    let mut f = NewFile::create(path)?;
+    f.bytes(content)?;
+    f.finish()?;
+    // a second name fails if the first is taken meanwhile; a rename would overwrite, so only where there are no second names
+    match fs::hard_link(&f.next, path) {
+        Ok(()) => sync_dir(path),                                             // dropping `f` removes the other name
+        Err(_) if path.exists() => Err(taken()),
+        Err(_) => f.commit(),
     }
 }
 impl Drop for NewFile { fn drop(&mut self) { if self.out.take().is_some() { let _ = fs::remove_file(&self.next); } } }
@@ -97,6 +109,29 @@ fn free_name(path: &Path, what: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     (1..).map(|i| path.with_file_name(if i == 1 { format!("{}.{}", name, what) } else { format!("{}.{}-{}", name, what, i) })).find(|p| !p.exists()).unwrap()
 }
+/// What `set_aside` did: where the blocks are, which lines of the chain file they were (from 0), and the content of that file before and after
+pub struct Moved { pub file: PathBuf, pub lines: Vec<usize>, pub before: Content, pub after: Content }
+/// Moves the blocks in `out` (hashes) from the chain file into a file beside it, `<chain file>.<what>`, in the order they had. The new file is whole on
+/// disk before the chain file is replaced in one step, so a crash in between leaves them in both and loses none. None: the file has none of them.
+/// A half line at the end (a write that failed and could not be taken back, appends.rs) goes into neither: its block still waits to be written.
+pub fn set_aside(path: &Path, out: &HashSet<String>, what: &str) -> io::Result<Option<Moved>> {
+    if !path.exists() { return Ok(None); }
+    let aside = free_name(path, what);
+    let (mut keep, mut left, mut lines, mut before, mut line) = (NewFile::create(path)?, NewFile::create(&aside)?, Vec::new(), Content::default(), Vec::new());
+    let mut f = BufReader::new(File::open(path)?);
+    while { line.clear(); f.read_until(b'\n', &mut line)? > 0 } {
+        let (n, block) = (before.lines, serde_json::from_slice::<Value>(&line).ok());
+        before.add(&line);
+        if !line.ends_with(b"\n") { if block.is_none() { break; } line.push(b'\n'); }
+        if block.map_or(false, |b| b["hash"].as_str().map_or(false, |h| out.contains(h))) { left.bytes(&line)?; lines.push(n); } else { keep.bytes(&line)?; }
+    }
+    drop(f);                                                                  // closed before the rename (Windows)
+    if lines.is_empty() { return Ok(None); }
+    let after = keep.content.clone();
+    left.commit()?;
+    keep.commit()?;
+    Ok(Some(Moved { file: aside, lines, before, after }))
+}
 /// Before the chain file is read: removes a new version that never came into force, then looks at every line. Damage in the LAST line is what a crash
 /// leaves: it is cut off and its bytes are kept. Damage anywhere else is an error, and nothing is changed.
 pub fn check(path: &Path) -> Result<Checked, Damage> {
@@ -106,23 +141,67 @@ pub fn check(path: &Path) -> Result<Checked, Damage> {
     let (bad, more, ended) = scan(path).map_err(io_error)?;
     match bad {
         Some((line, offset, why)) if more => Err(Damage { path: path.to_path_buf(), line, offset, why }),
-        Some((_, offset, _)) => (|| {
-            let mut f = OpenOptions::new().read(true).write(true).open(path)?;
-            let mut torn = Vec::new();
-            f.seek(SeekFrom::Start(offset))?;
-            f.read_to_end(&mut torn)?;
-            let kept = free_name(path, &format!("torn-{}", offset));
-            let mut k = File::create(&kept)?;
-            k.write_all(&torn)?;
-            k.sync_all()?;
-            f.set_len(offset)?;                                               // only now: the bytes are safe
-            f.sync_all()?;
-            forget_old_ends(path, &kept);
-            Ok(Checked::Cut { offset, bytes: torn.len(), kept })
-        })().map_err(io_error),
-        None if !ended => (|| { let mut f = OpenOptions::new().append(true).open(path)?; f.write_all(b"\n")?; f.sync_all()?; Ok(Checked::Ended) })().map_err(io_error),
+        Some((_, offset, _)) => cut_end(path, offset).map(|(bytes, kept)| Checked::Cut { offset, bytes, kept }).map_err(io_error),
+        None if !ended => end_line(path).map(|_| Checked::Ended).map_err(io_error),
         None => Ok(Checked::Fine),
     }
+}
+/// cuts the file off at `offset`; the bytes behind it are first saved beside it. How many, and where.
+fn cut_end(path: &Path, offset: u64) -> io::Result<(usize, PathBuf)> {
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut torn = Vec::new();
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_to_end(&mut torn)?;
+    let kept = free_name(path, &format!("torn-{}", offset));
+    let mut k = File::create(&kept)?;
+    k.write_all(&torn)?;
+    k.sync_all()?;
+    f.set_len(offset)?;                                                       // only now: the bytes are safe
+    f.sync_all()?;
+    forget_old_ends(path, &kept);
+    Ok((torn.len(), kept))
+}
+fn end_line(path: &Path) -> io::Result<()> { let mut f = OpenOptions::new().append(true).open(path)?; f.write_all(b"\n")?; f.sync_all() }
+/// A file of independent records, one JSON object per line (`hizmet.jsonl`, `zarflar.jsonl`), before it is read. A torn last line is cut off and kept, as
+/// in the chain file. A damaged line elsewhere costs only itself: the whole lines go into a new version, the damaged file is kept under another name, so
+/// this is said once. Returns the whole lines and what to tell the operator. No file: nothing.
+pub fn records(path: &Path) -> (String, Vec<String>) {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let _ = fs::remove_file(beside(path));
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (String::new(), vec![]),
+        Err(e) => return (String::new(), vec![format!("WARNING: cannot read {}: {}. The node goes on without what is in it", name, e)]),
+    };
+    let (mut text, mut say, mut bad, mut offset) = (String::new(), Vec::new(), Vec::<(usize, usize)>::new(), 0);
+    let mut last = 0;                                                         // number of the last line that is not empty
+    for (n, line) in bytes.split_inclusive(|c| *c == b'\n').enumerate() {
+        if line.iter().any(|c| !c.is_ascii_whitespace()) {
+            last = n + 1;
+            match std::str::from_utf8(line).ok().filter(|t| matches!(serde_json::from_str::<Value>(t), Ok(Value::Object(_)))) {
+                Some(t) => { text.push_str(t.trim_end_matches('\n')); text.push('\n'); }
+                None => bad.push((n + 1, offset)),
+            }
+        }
+        offset += line.len();
+    }
+    if bad.last().map_or(false, |(n, _)| *n == last) {
+        let (_, at) = bad.pop().unwrap();
+        say.push(match cut_end(path, at as u64) {
+            Ok((n, kept)) => format!("WARNING: the last line of {} was not whole (a crash while it was written?): {} bytes cut off at byte {}, kept in {}", name, n, at, kept.display()),
+            Err(e) => format!("WARNING: the last line of {} is not whole (byte {}) and could not be cut off: {}. The next record will be lost with it", name, at, e),
+        });
+    } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        if let Err(e) = end_line(path) { say.push(format!("WARNING: the last line of {} has no end, and it could not be added: {}", name, e)); }
+    }
+    if let Some((first, _)) = bad.first() {
+        let aside = free_name(path, "damaged");
+        let done = fs::hard_link(path, &aside).or_else(|_| fs::copy(path, &aside).and_then(|_| File::open(&aside)?.sync_all())).and_then(|_| replace(path, text.as_bytes()));
+        // not under two names while it is still in use: what is appended would go into both
+        if done.is_err() { let _ = fs::remove_file(&aside); }
+        say.push(format!("WARNING: {}: {} damaged lines skipped, the first is line {}; the other records are used. {}", name, bad.len(), first, match done { Ok(()) => format!("The damaged file is kept as {}", aside.display()), Err(e) => format!("They are still in the file, because a new version could not be written: {}", e) }));
+    }
+    (text, say)
 }
 fn forget_old_ends(path: &Path, newest: &Path) {
     let start = format!("{}.torn-", path.file_name().unwrap_or_default().to_string_lossy());
@@ -150,7 +229,7 @@ pub fn recover(path: &Path) -> Result<String, String> {
 }
 
 /// Stored blocks the chain did not take while the file was read. Most are no reason to worry: a block stored twice, a side branch that is now older than
-/// W or ignored, a side branch whose root is gone. What matters is a block ABOVE the tip after the last line: the chain should have gone on
+/// W, ignored or without the entry checkpoint, a side branch whose root is gone. What matters is a block ABOVE the tip after the last line: the chain should have gone on
 /// there. That is damage which `check` cannot see (a changed digit, a missing line), other rules, or a wrong clock. Once the node has fetched the
 /// blocks again they are further down in the file and the tip is above the old lines, so later starts say nothing.
 #[derive(Default)]
@@ -158,7 +237,7 @@ pub struct Refused { aside: HashSet<String>, odd: Vec<(usize, &'static str, i64)
 impl Refused {
     /// Line `line` (from 1) holds block `b`, refused with `why`. `parent`: the height of its parent, if the chain has it; `tip`: the height now.
     pub fn note(&mut self, line: usize, b: &Value, why: &'static str, parent: Option<i64>, tip: i64) {
-        let settled = why == "settled" || why == "ignored-branch" || (why == "unknown-parent" && b["onceki"].as_str().map_or(false, |p| self.aside.contains(p)));
+        let settled = why == "settled" || why == "ignored-branch" || why == "checkpoint" || (why == "unknown-parent" && b["onceki"].as_str().map_or(false, |p| self.aside.contains(p)));
         if settled { if let Some(h) = b["hash"].as_str() { self.aside.insert(h.to_string()); } }
         // the parent says where a block belongs; its own height may be the damaged part
         if !settled && why != "exists" { self.odd.push((line, why, parent.map(|h| h + 1).or(b["yukseklik"].as_i64()).unwrap_or(tip + 1))); }

@@ -1,0 +1,43 @@
+//! Started by double-click, the program gets a console window of its own, which Windows closes with the program, and with it the reason of an
+//! error. Then, and only then, the program waits for a key before it ends. In a terminal somebody opened, in a script, under the supervisor or
+//! with redirected input or output nothing waits. Elsewhere than on Windows this does nothing.
+use std::io::{IsTerminal, Write};
+
+#[cfg(windows)]
+mod sys {
+    #[link(name = "kernel32")] extern "system" { fn GetConsoleProcessList(list: *mut u32, size: u32) -> u32; }
+    extern "C" { fn _getch() -> i32; }
+    /// how many programs use this console (0: no console)
+    pub fn users() -> u32 { let mut l = [0u32; 4]; unsafe { GetConsoleProcessList(l.as_mut_ptr(), 4) } }
+    pub fn key() { unsafe { _getch(); } }
+}
+#[cfg(not(windows))]
+mod sys { pub fn users() -> u32 { 0 } pub fn key() {} }
+
+/// The rule: a person can read and press a key (both ends are the console), and nobody else uses the console
+pub fn waits(input: bool, output: bool, users: u32) -> bool { input && output && users == 1 }
+/// Waits for a key if the window would close with the program
+pub fn wait() {
+    if !waits(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), sys::users()) { return; }
+    print!("\nPress any key to close this window. / Pencereyi kapatmak için bir tuşa bas. ");
+    let _ = std::io::stdout().flush();
+    sys::key();
+}
+/// Ends the program after an error
+pub fn exit(code: i32) -> ! { wait(); std::process::exit(code) }
+/// A panic of the main thread ends the program too (a port that is taken, for example): its message stays readable
+pub fn keep_panics_readable() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| { before(p); if std::thread::current().name() == Some("main") { wait(); } }));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_console_of_our_own_waits() {
+        use super::waits;
+        assert!(waits(true, true, 1));
+        // somebody's terminal: the shell uses the console too; none at all; a pipe, a file or nothing at either end (scripts, the supervisor)
+        for (i, o, n) in [(true, true, 2), (true, true, 0), (false, true, 1), (true, false, 1), (false, false, 1)] { assert!(!waits(i, o, n), "{i} {o} {n}"); }
+    }
+}

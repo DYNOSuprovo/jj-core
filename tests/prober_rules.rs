@@ -459,3 +459,20 @@ fn rules_check_refuses_prober_set_height_below_score_height() {
     assert!(!ok(json!({ "proberSetHeight": 10, "scoreHeight": 11 })), "start value 0.7 between the two heights");
     assert!(!ok(json!({ "proberSetHeight": 10 })), "no scoreHeight: the start value is always 0.7");
 }
+
+/// The rounds in docs/PROBERS.md, "Interval", with three probers that report once per round, and the default interval they are given for
+#[test]
+fn a_node_needs_three_good_rounds_to_count_and_five_failed_ones_to_stop_counting() {
+    let mut p: Vec<P> = (1..=3).map(P::new).collect();
+    let mut z = chain(json!({ "probers": p.iter().map(|p| p.addr()).collect::<Vec<_>>(), "scoreHeight": 1, "proberSetHeight": 1 }));
+    let (node, miner) = (acct(9).address, acct(8).address);
+    let mut rounds_until = |z: &mut Chain, good: bool| { let mut n = 0; while score(z, "mesaj", &node).map_or(false, |s| s >= THRESHOLD) != good { let txs = p.iter_mut().map(|p| p.rep(&node, "mesaj", good)).collect(); mine(z, &miner, txs).unwrap(); n += 1; } n };
+    assert_eq!(rounds_until(&mut z, true), 3, "a new node");
+    let mut full: Vec<P> = (4..=6).map(P::new).collect();
+    let mut z2 = chain(json!({ "probers": full.iter().map(|p| p.addr()).collect::<Vec<_>>(), "scoreHeight": 1, "proberSetHeight": 1 }));
+    let mut round = |good: bool, n: usize| { for _ in 0..n { let txs = full.iter_mut().map(|p| p.rep(&node, "mesaj", good)).collect(); mine(&mut z2, &miner, txs).unwrap(); } score(&z2, "mesaj", &node).unwrap() >= THRESHOLD };
+    assert!(round(true, 100) && round(false, 4) && !round(false, 1), "a node with a full score");
+    assert!(!round(false, 100) && !round(true, 8) && round(true, 1), "a node that was away for long");
+    assert_eq!(jj_core::prober::DEFAULT_INTERVAL, 900.0);
+    for doc in ["docs/PROBERS.md", "README.md"] { let t = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(doc)).unwrap(); assert!(t.contains("75 minutes") && t.contains("25 minutes") && t.contains("300"), "{doc}"); }
+}

@@ -26,6 +26,9 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | `src/services.rs` | Sites, mailboxes, files, work stamps. |
 | `src/bridge.rs` | Reads names on other networks (ENS, Base, Kaia, Unstoppable Domains, Solana Name Service) that their owners bound to JJ. |
 | `src/prober.rs` | Probes nodes for the services they claim to provide and writes the results to the chain. |
+| `src/setup.rs`, `assets/setup` | First run: the setup page on 127.0.0.1 and the same questions in the terminal. |
+| `src/own_console.rs` | Started by double-click on Windows: keeps the window open after an error until a key is pressed. |
+| `src/join.rs`, `src/pin.rs`, `src/sshsig.rs` | The list of known networks (`assets/networks.json`, empty today), signed checkpoints, and the rule that a chain without the checkpoint block is never followed. |
 | `src/supervisor.rs` | Keeps a node and its helper jobs running. |
 | `src/wire.rs` | Every fixed protocol name, with its English meaning. |
 | `src/bin/` | `jjnet` (node and wallet in one program) and small tools. |
@@ -46,6 +49,11 @@ cargo build --release
 This builds `target/release/jjnet` (`jjnet.exe` on Windows). `jjnet --version` prints the version and the commit, as does the
 start log; `/status` shows the version only. Releases and how to check one: [`docs/RELEASING.md`](docs/RELEASING.md). Upgrades, backups, recovery:
 [`docs/UPGRADING.md`](docs/UPGRADING.md).
+
+## Join or try a network
+
+`jjnet setup` asks which network and which folder, in your browser or in the terminal, checks the rules and starts the node. There is no public
+network yet: you can join one that somebody runs, or start a private one. See [`docs/JOINING.md`](docs/JOINING.md).
 
 ## Run a single node
 
@@ -81,7 +89,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   (`finalityV2.ignoredBranches`). In every other case it stops as CONFLICTING FINALITY. The message shows the total work of both
   branches for information; the decision does not use it. Slashing evidence found in the two branches is submitted in all cases.
   A new node has no chain of its own to compare with: if the first peers it meets serve such a branch it may take that one first and stop
-  when it learns the other. Start it with `--peers` you trust, or with `--finality-checkpoint` on the chain you know to be right.
+  when it learns the other. Start it with `--peers` you trust. `--finality-checkpoint` excludes nothing until its block is loaded; a signed checkpoint does (docs/JOINING.md).
 - Restoring a node that signs finality votes. The supervisor's daily backup has the vote log, but votes signed after the backup are not in
   it, and a vote that conflicts with a forgotten one costs half the bond. **With a bond at stake, do not restore the identity:
   start the node with a new one, bond that, and unbond the old one.** If the old identity is used anyway, the node notices and
@@ -114,6 +122,14 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
     before using bonds (PROTOCOL.md, "Bonded membership", has the numbers).
   - `--finality-vote-now` skips the quarantine. Dangerous with a bond: use it once, only if you know that no vote was forgotten
     or accept the loss, and never leave it in a start script.
+- Probers (`jjnet prober`) test every 900 s by default. **On a network without finality v2 start them with `--interval 300`**:
+
+  | | 300 s | 900 s |
+  |---|---|---|
+  | A new node is scored as a member after | 10 minutes | 30 minutes |
+  | A dead node loses its membership and its part of the rewards after | 25 minutes | 75 minutes |
+
+  Before finality v2 a dead member of a small set holds up finality for that time. [`docs/PROBERS.md`](docs/PROBERS.md), "Interval", has the reasons.
 - Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
   `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
   `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
@@ -139,7 +155,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   `zincir.jsonl.torn-<offset>`. Damage anywhere else stops the start, naming the place; `jjnet repair-chain --data <dir>` keeps the part before it and puts the
   damaged file aside. The proof of work of blocks that this node verified before is not computed again at a start (`verified-chain.json`; `--recheck` computes
   all of it). Blocks in the file that the chain does not take, above the height it reaches, get one warning with the first line and the reason. A disk that cannot be
-  written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`. A data directory with a chain but without `rules.json` does not start
+  written does not stop the node: `WARNING: CANNOT WRITE` in the log, `diskWarnings` in `/status`; blocks wait in memory and are written when it works again. A data directory with a chain but without `rules.json` does not start
   either, unless `--rules-hash` and a peer bring the file back. All cases: [`docs/UPGRADING.md`](docs/UPGRADING.md), "Recovery drill".
 - The HTTP API is on `--port`. The site gateway is on `--port + 10`, at `http://<name>.jj.localhost:<port+10>/`.
   Web pages cannot use the API to change anything: a `POST` with an `Origin` or `Referer` header is refused (except `/bind` from the node's

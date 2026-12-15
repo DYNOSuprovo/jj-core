@@ -129,6 +129,7 @@ From `bondHeight` on (needs `finalityV2Height` at or below it) finality members 
 
 | Name | Meaning |
 |---|---|
+| `jj-checkpoint 1\nnetwork {}\nrules {}\nheight {}\nblock {}\ndate {}\n` | signed checkpoint (see "Known networks and the entry checkpoint") |
 | `JJ site imzasi\nsite: {}\n{}` | site manifest signature text |
 | `JJ baglama\nisim: {}\nadres: {}\nzaman: {}` | name-bridge binding text, signed by an external wallet (Ethereum, Solana) |
 | `JJ ag {}` | root hash input of a named network |
@@ -235,12 +236,16 @@ Messages keep their daily tag `jj-mesaj|<kutu>|<day>`.
 | Name | Meaning |
 |---|---|
 | `zincir.jsonl` | chain |
+| `zincir.jsonl.left-<height>` | the blocks, from that height on, of a branch the node gave up because it does not contain the entry checkpoint |
+| `join.json` | the entry checkpoint, the decision to start without one, node options kept by `jjnet setup`, and the branch given up for the checkpoint (`{ checkpoint: { height, hash }, fromGenesis, node: { port, peers, mine }, left }`) |
 | `zincir.jsonl.torn-<offset>` | a half-written last line cut off the chain file after a crash (the newest 5) |
 | `zincir.jsonl.damaged` | a damaged chain file put aside by `jjnet repair-chain` |
 | `kilit.json` | latest finality proof |
 | `oy-kaydi.jsonl` | finality v2 vote log: every vote the node signed, fsynced before it is sent |
 | `vote-log-marker.json` | count and hash of the vote log this node wrote last (`{ address, count, hash, seen, state, why, floor }`); never in a backup |
 | `verified-chain.json` | which first part of the chain file this node has verified (`{ bytes, sha256, refused, mac }`, keyed with its identity); never in a backup |
+| `hizmet.jsonl.torn-<offset>` | a half-written last record cut off after a crash; the same for zarflar.jsonl |
+| `hizmet.jsonl.damaged` | a record file with damaged lines, put aside when its whole lines were taken over; the same for zarflar.jsonl |
 | `finality-halt.json` | a CONFLICTING FINALITY halt, and the operator's decision about it |
 | `oy-kaydi.jsonl.torn-<offset>` | a half-written last line cut off the vote log after a crash |
 | `noise-key.json` | node-to-node transport: the node's Noise static key (`{ secret }`) |
@@ -548,6 +553,45 @@ from before named networks and has neither `network` nor `p2pEncryption` in its 
 takes rules of that shape from a peer over plain HTTP, unchecked, and between two legacy nodes only the network name is
 compared. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
 there too. A node given `--network` never takes this path.
+
+### Known networks and the entry checkpoint
+
+Node behaviour, not a block validity rule (`src/join.rs`, `src/pin.rs`). The rules hash of no network changes.
+
+**The list** (`assets/networks.json`) is part of the program: `name`, `label`, `state`, `rulesHash`, `seeds`, `checkpoint`. No option, environment variable
+or file adds to it. It is empty today. `--join <name>` uses the entry's rules hash as `--rules-hash` and asks its seeds for the rules after the `--peers`.
+A network is recognised by its rules hash, however the node got the rules; its seeds are then added to those of the rules.
+
+**A checkpoint file** is the signed text, six lines ending in `\n`, and directly after it the SSH signature block of `ssh-keygen -Y sign` (SSHSIG
+version 1, `ssh-ed25519`, SHA-512 or SHA-256, namespace `jj-checkpoint`). `block` is a final block of the network, `height` its height, `date` the UTC day of
+the signature. The text has one spelling only. It is accepted from the checkpoint keys built into the program (`CHECKPOINT_KEYS`). Release keys (`RELEASE_KEYS`) are a
+list of their own: a signature of one of them counts only if the key stands in both. Both lists are empty, so no checkpoint is accepted yet.
+
+**First start.** With no chain in the data directory and the rules of a listed network, the node starts only with a valid checkpoint (from the list
+or `--checkpoint-file`, or the one in `join.json`) or with `--trust-peers-from-genesis`. Rules that name a listed network but have another hash are refused.
+A bad `--checkpoint-file` refuses the start in every case. The highest checkpoint counts; two with different blocks at one height refuse the start. One older
+than 30 days counts, with a warning that says to get a newer release or checkpoint. Nodes that have a chain, and networks that are not in the list, start as before.
+
+**The entry checkpoint C** is a rule of admission in front of the fork choice, with or without finality v2:
+
+- While C is not stored, a block at or below its height is taken only if it is C or one of its ancestors. Which blocks these are follows from the
+  hashes: the sync loads a peer's chain from its tip downward and hands nothing on unless C is in it, at the signed height.
+- Once C is stored, no other block at or below its height is taken. So every chain that reaches C's height contains C.
+- The same holds for a whole branch from a deep resync (`Chain::attach`), and for the blocks of the chain file at start.
+- A peer whose chain, asked for by this node, has another block there is dropped until a restart. A block that somebody pushes cannot cause that.
+- The node does not mine before C is stored. `/status` shows `entryCheckpoint`: `{ height, hash, reached }`.
+- A chain file from before C was known is loaded as it is. If its chain reaches C's height without C, the node does not start (`CHECKPOINT CONFLICT`). If it ends
+  below, the node goes on to C; when C arrives, a branch that does not lead to it ends, also one that the old finality rule or finality v2 had made final.
+  With finality v2, a fork too deep for the ordinary sync is loaded by a deep resync, as one ordered by the operator. Without finality v2 such a
+  node has to start again without its chain file.
+
+**A branch that was left.** When C arrives and the node had followed a branch without it, or a start finds such a branch in the chain file that has more work than C's
+chain there, the node logs `BRANCH LEFT`, and `/status` `entryCheckpoint` gets `left`: `{ height, tip, after, blocks, why, file }` (highest block, last common
+block, number of blocks). It stays there over restarts. The blocks move to `zincir.jsonl.left-<after + 1>`, which is on disk before they leave the chain file. Lighter
+side branches stay in the chain file and are passed over.
+
+`--finality-checkpoint` is another thing: it decides between branches above a fork that the node has loaded, and excludes nothing until its block is there. Both
+can be given. The entry checkpoint comes first: a block named by `--finality-checkpoint` that lies on a chain without it is never followed.
 
 ## Peer selection
 

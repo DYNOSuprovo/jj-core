@@ -5,7 +5,8 @@
 //!           Publishes its own probe page and refreshes it now and then, so the work can be measured even when the network has no pages.
 //!   isim  : asks for a name registered on the chain; a node that names the correct owner gets the name share (not measured if the network has no names)
 //!   mail  : leaves an encrypted mail at one node; a few rounds later asks ALL nodes for it (measures both storage and propagation)
-//! Usage: jjnet prober --nodes http://127.0.0.1:7801,http://127.0.0.1:7802 --key <file> [--interval 20] [--mail-wait 4] [--exit-with-parent]
+//! Usage: jjnet prober --nodes http://127.0.0.1:7801,http://127.0.0.1:7802 --key <file> [--interval 900] [--mail-wait 4] [--exit-with-parent]
+//!        --interval: seconds between two rounds. On a network without finality v2 set 300 (docs/PROBERS.md, "Interval")
 //!        jjnet prober --key <file> --address      only prints the prober's address (to be put in rules.json)
 //! The key file has the same format as the JavaScript prober's ({ gizli: PKCS8 hex }); its content is never printed anywhere.
 use crate::client::request;
@@ -17,6 +18,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x25519_dalek::StaticSecret;
+
+/// seconds between two rounds without --interval (docs/PROBERS.md, "Interval": what it means for scores, membership and the size of the chain)
+pub const DEFAULT_INTERVAL: f64 = 900.0;
 
 fn now_() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 fn clock() -> String { let s = now_() / 1000 % 86400; format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
@@ -157,7 +161,7 @@ impl Prober {
 }
 
 pub fn run(o: HashMap<String, String>) {
-    let path_ = match o.get("key") { Some(y) => y.clone(), None => { eprintln!("usage: jjnet prober --nodes <url,url> --key <file> [--interval 20] | --key <file> --address"); std::process::exit(1); } };
+    let path_ = match o.get("key") { Some(y) => y.clone(), None => { eprintln!("usage: jjnet prober --nodes <url,url> --key <file> [--interval 900] | --key <file> --address"); std::process::exit(1); } };
     let identity = match Identity::from_file(Path::new(&path_)) { Ok(k) => k, Err(e) => { eprintln!("ERROR: {}", e); std::process::exit(1); } };
     let k = account_from_seed(identity.seed());
     if o.contains_key("address") { println!("{}", k.address); return; }
@@ -165,7 +169,7 @@ pub fn run(o: HashMap<String, String>) {
     if o.contains_key("exit-with-parent") { std::thread::spawn(|| { let mut t = [0u8; 64]; while matches!(std::io::Read::read(&mut std::io::stdin(), &mut t), Ok(n) if n > 0) {} std::process::exit(0); }); }
     let nodes: Vec<String> = o.get("nodes").map(|d| d.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()).unwrap_or_default();
     let number = |name: &str, v: f64| o.get(name).and_then(|x| x.parse::<f64>().ok()).filter(|x| *x > 0.0).unwrap_or(v);
-    let interval = Duration::from_millis((number("interval", 20.0) * 1000.0) as u64);
+    let interval = Duration::from_millis((number("interval", DEFAULT_INTERVAL) * 1000.0) as u64);
     let (mail_secret, mail_public) = derive_mailbox(&random32(), 0);            // new on every start, only for probe mails
     println!("{} prober started, address {} nodes {}", clock(), &k.address[24..36], nodes.len());
     let mut d = Prober { k, nodes, mail_wait: number("mail-wait", 4.0) as i64, known: HashMap::new(), pages: HashMap::new(), page_order: VecDeque::new(), mail_secret, mail_public, mail_queue: VecDeque::new(), seq: None, kind: 0, last_page: -1_000_000_000 };
