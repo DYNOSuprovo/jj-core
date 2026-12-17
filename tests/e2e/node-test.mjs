@@ -94,6 +94,8 @@ try {
   const t = transferTx(w, x.address, UNIT, 100000, 0), r1 = await post(u(7875) + '/tx', { tx: t });
   const s2 = await until(async () => (await get(u(7874) + '/status'))?.bakiye?.[x.address] === UNIT, 60000);
   check('a tx given to node E shows in the balance on node D', r1?.sonuc === null && s2 >= 0, JSON.stringify(r1));
+  // E needs that block too: as long as the tx waits there, the broken copy is refused as a replacement that pays too little, before its signature is looked at
+  await until(async () => (await get(u(7875) + '/status'))?.bakiye?.[x.address] === UNIT, 60000);
   const r2 = await post(u(7875) + '/tx', { tx: transferTx(w, x.address, UNIT, 100000, 7) }), r3 = await post(u(7875) + '/tx', { tx: { ...t, imza: t.imza + 'zz' } });
   check('node rejected a tx with a wrong sequence number and one with a broken signature', r2?.sonuc === 'seq' && r3?.sonuc === 'sig', `${r2?.sonuc} ${r3?.sonuc}`);
   check('node gives the next sequence number correctly', (await get(u(7875) + '/seq/' + w.address))?.sira === 1);
