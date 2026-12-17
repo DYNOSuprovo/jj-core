@@ -197,6 +197,16 @@ the minimum with a note, and above 0.01 JJ only after the same question.
 **A payment that waits too long.** `raise` gives the first waiting transaction of the account a higher fee (`raise <sequence number>` another one); nothing else in it
 changes. The least is a quarter more and at least the minimum fee more; `--fee <JJ>` pays more. Only one of the two versions can ever enter a block.
 
+**Swapping JJ for another coin**, for trying out: so far against `NIM-test` only, the worthless coins of Nimiq's test network, and only on a JJ network with `swapHeight`. Nobody holds the money in between. Swaps against coins of value are refused until the conditions in
+PROTOCOL.md, "Locked swaps", are met.
+
+1. The buyer: `swap-ask 5 NIM-test 70`. It prints a text for the seller, and the Nimiq address to put the coins at. Free test coins: <https://faucet.pos.nimiq-testnet.com>.
+2. The seller: `swap-lock "<text>"`. It shows the terms, locks the JJ after `yes`, and prints an answer for the buyer.
+3. The buyer, once the lock is in a block: `swap-pay "<answer>"`. It checks everything again on the chain and locks the NIM after `yes`.
+4. Both: `swaps --watch 1` until it says that the swap is complete. If one side stops, the same command brings the other side's coins back.
+
+The files in the folder `takas` next to the keystore belong to open swaps. The seller's holds the secret: do not give it away, and do not delete any of them while a swap is open.
+
 **Balances.** `balance` asks the node about the keystore's own addresses only (`GET /balance/<address>`). A node of an older version does not
 know that question; then the wallet reads the lists in `/status` and `/confirmed`, with the same output.
 
