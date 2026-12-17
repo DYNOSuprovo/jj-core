@@ -4,6 +4,7 @@
 //! How the truth about the chain is found is part of every module: the terms of a lock from its own signed bytes, never from what a node says about it; that it
 //! is there and final only if every named node says so. The one exception is `shown`: a secret proves itself by its hash.
 use crate::deal::{Counterpart, OtherLock};
+use serde_json::Value;
 
 pub type Outcome<T> = Result<T, String>;
 /// A lock that was made and not yet sent. `id`: what the module finds it by again; `until`: after this time (ms) the bytes can enter no block any more.
@@ -46,6 +47,19 @@ pub trait Other {
     fn take(&self, id: &str, hash: &[u8; 32], secret: &[u8; 32]) -> Outcome<()>;
     fn refund(&self, id: &str) -> Outcome<()>;
 }
+/// A node's list of transactions, page after page to its end, or until `each` says that it has seen enough. Anybody can fill an address with junk for next to
+/// nothing, so a list that is cut off is no answer: a claim, and the secret in it, could be buried under it. `page`: from where (null: the newest), to the
+/// entries and where the next page begins (null: that was all).
+pub fn pages(mut page: impl FnMut(&Value) -> Outcome<(Vec<Value>, Value)>, mut each: impl FnMut(&Value) -> bool) -> Outcome<()> {
+    let (begun, mut at) = (std::time::Instant::now(), Value::Null);
+    loop {
+        let (entries, next) = page(&at)?;
+        if entries.iter().any(|x| each(x)) || next.is_null() { return Ok(()); }
+        if next == at || begun.elapsed().as_secs() > 600 { return Err("A node's list of transactions does not end. Use another node.".into()); }
+        at = next;
+    }
+}
+pub fn different<T: PartialEq>(all: impl IntoIterator<Item = T>) -> Vec<T> { let mut l = Vec::new(); for x in all { if !l.contains(&x) { l.push(x); } } l }
 /// Enough different nodes for this coin?
 pub fn enough(nodes: &[String], about: &Counterpart) -> Outcome<()> {
     let mut l: Vec<&String> = nodes.iter().collect();

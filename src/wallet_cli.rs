@@ -3,8 +3,8 @@
 //!           name-register <name> [--deposit <JJ>] · names · name-transfer <name> <to> · mailbox-open · msg-send <recipient> "<message>" · msg-read
 //!           mail-send <recipient> "<subject>" "<text>" · mail-read · site-publish <folder or html> · page-write "<title>" "<text>" · mine
 //!           bond --identity <kimlik.json> · unbond --identity <kimlik.json>   (finality membership of a node, rules `bondHeight`)
-//!           swap-ask <JJ> NIM-test <amount> · swap-lock "<request>" · swap-pay "<answer>" · swaps [--watch 1]   (a swap with another chain; PROTOCOL.md, "Agreeing on a swap")
-//!           [--nimiq <url,url>]: the Nimiq nodes to ask. The files in the folder `takas` belong to open swaps: do not delete them.
+//!           swap-ask <JJ> <NIM-test or XRP-test> <amount> · swap-lock "<request>" · swap-pay "<answer>" · swaps [--watch 1]   (a swap with another chain; PROTOCOL.md, "Agreeing on a swap")
+//!           [--nimiq <url,url>] [--xrp <url,url>]: the nodes of the other chain to ask. The files in the folder `takas` belong to open swaps: do not delete them.
 //!           The seller's secret is in none of them; it is made from the 24 words when it is needed
 //! `--identity <file>`: sign with a node's identity key instead of a keystore account (bond, unbond, send). The bond is taken from and
 //! returns to the identity's own balance: send JJ to its address first, and send what comes back on with `send --identity`.
@@ -344,8 +344,8 @@ impl Jj for NodeAt<'_> {
 }
 /// Only coins of test networks for now: PROTOCOL.md, "Locked swaps", says what has to be true before coins of value may be swapped.
 fn open_coin(coin: &str) -> Outcome<&'static Counterpart> {
-    let c = crate::deal::counterpart(coin).ok_or("this wallet can swap against NIM-test only (coins of Nimiq's test network)")?;
-    if !c.test { return Err(format!("swaps against {} are not open yet: first the JJ network needs final blocks with independent members, and several independent miners, and the wallet needs a Nimiq node of your own or several independent ones that agree. Nothing was done.", c.coin)); }
+    let c = crate::deal::counterpart(coin).ok_or("this wallet can swap against NIM-test and XRP-test only (coins of the test networks of Nimiq and of the XRP Ledger)")?;
+    if !c.test { return Err(format!("swaps against {} are not open yet: first the JJ network needs final blocks with independent members, and several independent miners, and the wallet needs a node of your own on the other chain, or several independent ones that agree. Nothing was done.", c.coin)); }
     Ok(c)
 }
 /// An amount as it is typed, to smallest units; exact, without a double in between. None: not a number, zero, or more places than the coin has
@@ -372,6 +372,10 @@ fn other_chain(pick: &HashMap<String, String>, coin: &str, who: Option<(&[u8; 64
     if let Some(net) = crate::nimiq::net(coin) {
         let key = match who { Some((seed, n)) => crate::nimiq::Nimiq::key(seed, n)?, None => ed25519_dalek::SigningKey::from_bytes(&[0; 32]) };
         return Ok(Box::new(crate::nimiq::Nimiq { key, net, nodes: nodes("nimiq", (net == crate::nimiq::TEST).then_some("https://rpc.testnet.nimiqwatch.com/"))?, ask: &crate::nimiq::ask_node }));
+    }
+    if let Some(net) = crate::xrp::net(coin) {
+        let key = match who { Some((seed, n)) => crate::xrp::Xrp::key(seed, n, net)?, None => ed25519_dalek::SigningKey::from_bytes(&[0; 32]) };
+        return Ok(Box::new(crate::xrp::Xrp { key, net, nodes: nodes("xrp", (net == crate::xrp::TEST).then_some("https://s.altnet.rippletest.net:51234/"))?, ask: &crate::xrp::ask_node }));
     }
     Err(format!("this wallet cannot swap against {}", coin))
 }
@@ -601,7 +605,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         }
         // ---- swaps with another chain (`swap_run`). Each swap has a file in the folder `takas` next to the keystore; the seller's holds the secret.
         "swap-ask" => {
-            let usage = "usage: swap-ask <JJ amount> NIM-test <NIM amount> [--hours 6] [--account 0]";
+            let usage = "usage: swap-ask <JJ amount> <NIM-test or XRP-test> <its amount> [--hours 6] [--account 0]";
             let part = |i: usize, unit: i64| remaining.get(i).and_then(|x| units(x, unit)).ok_or(usage);
             let coin = open_coin(remaining.get(2).map(|x| x.as_str()).unwrap_or(""))?;
             let (amount, other) = (part(1, UNIT)?, part(3, coin.unit)?);

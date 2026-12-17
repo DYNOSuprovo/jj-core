@@ -736,12 +736,29 @@ If somebody learns the secret **before** the other coins are locked all the same
 
 There is no option to go on in spite of a refusal. One exception is built in: against a coin of a test network the JJ lock need not be final, because such coins have no value, and a test network may have no finals.
 
-**The coin is bound to its network.** `NIM` belongs to the network that Nimiq's nodes call `MainAlbatross` (number 24), `NIM-test` to `TestAlbatross` (number 5). The program asks every node which network it runs, and reads the number from the signed bytes of the transaction that made the lock. If one of
+**The coin is bound to its network.** `NIM` belongs to the network that Nimiq's nodes call `MainAlbatross` (number 24), `NIM-test` to `TestAlbatross` (number 5). `XRP` belongs to the network with `network_id` 0, `XRP-test` to the one with 1. The program asks every node which network it runs; on Nimiq it also reads the number from the signed bytes of the transaction that made the lock. If one of
 them does not fit the coin of the deal, the deal is refused. So real coins cannot be called test coins to get around the wait for a final. Every later chain needs the same.
 
 **Nimiq** (`src/nimiq.rs`). The lock is an account of their protocol (HTLC); there is no contract. The program reads its terms from the bytes of the creating transaction, whose hash it computes itself. It has to believe a node only that the transaction is in the chain and final, so for real coins three nodes
 must agree ("Locked swaps", third condition; whether they are independent the program cannot see). Final: the block lies in an earlier batch than the newest one. Whatever several named nodes say counts only if all of them say it, with one exception: a shown secret is taken from any of them, because it proves itself by its hash and a
 node could hide it. **A node answers a transaction with its hash also when the transaction is invalid**, as if it had taken it (seen on their test network). So the program looks for everything in the chain and sends again until it is there. The seller's program also refuses another kind of hash than SHA-256 and more than one round. The claim shows the secret, also if it fails; a claim can carry 32 or 64 bytes, and the buyer's program finds both.
+
+**A list is read to its end.** Anybody can put hundreds of worthless transactions on an address, on Nimiq for nothing, and nodes give out a list in pages. A seller could bury the claim, and the secret in it, while the buyer is away. So the program asks for page after page. It goes back to the lock and no further; a
+list that does not end within ten minutes counts as no answer.
+
+**Once the secret is out, nothing may hold up the claim.** Until then the program needs an answer from every named node. Afterwards it needs none in particular: it signs the claim for every height, amount and sequence number that any node names (only the right one can enter the chain), and sends it to all of them. It does
+so also if the own JJ node is off.
+
+**XRP Ledger** (`src/xrp.rs`). The lock is the built-in escrow with a PREIMAGE-SHA-256 condition and `CancelAfter`; there is no contract. The program reads its terms from the bytes of the creating transaction, whose hash it computes itself; a transaction with a field that it does not know is not read. A validated ledger is final.
+The seller's program refuses a lock with another condition than the one for exactly 32 bytes, without an end, with `FinishAfter`, or with a destination tag. Other than on Nimiq:
+
+- **A transaction does not say for which network it is.** One that was signed for the test network would be valid on the main network if the same key had coins there. So the wallet has another key for each network (path `m/44'/144'/<account>'/<network_id>'`). The path is our own, so the coins at such an address are reached with
+  this program only.
+- An address exists only with a reserve on it (1 XRP on 17.12.2026), and an open lock keeps a further 0.2 XRP back. The program asks for both before anything is locked: the seller's address has to exist before the JJ are locked.
+- A claim costs a fee of about 350 units of 0.000001 XRP, because of the condition; the program offers 5000.
+- Anybody can send the claim once the secret is known. The coins go to the recipient in any case.
+
+**A further chain** is one module that implements `Other` (`src/other.rs`), an entry in `deal::COUNTERPARTS` and a row in the table of "Locked swaps". The steps, the refusals, the texts and the files are the same for all.
 
 ## Web pages and the main port
 

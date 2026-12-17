@@ -104,25 +104,25 @@ fn same_coin(a: &Ask, w: &World) -> Outcome<()> { if a.coin == w.other.about().c
 // ---------------------------------------------------------------- the next step
 pub fn go_on(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said> {
     same_coin(&kept.ask, w)?;
-    w.other.check()?;
     if kept.salt.is_some() { seller(kept, k, w) } else { buyer(kept, k, w, fee) }
 }
 fn seller(kept: &mut Kept, k: &Keys, w: &World) -> Outcome<Said> {
     let d = kept.deal.clone().ok_or("The file of this swap is damaged: the deal is missing.")?;
     let hash = hash32(&d.hash).ok_or("The file of this swap is damaged.")?;
-    let v = view(w, &d.lock, &d.ask.network)?;
-    if v.lock.is_some() && kept.notes.get("seen").is_none() { kept.notes.insert("seen".into(), json!(true)); (w.save)(kept)?; }
-    // the secret has been shown: only the coins count now
+    // The secret has been shown: only the coins count now. No node that is silent, here or there, may hold up the claim, so nothing is asked before this
     if let Some(id) = kept.notes.get("claim").map(|c| c["lock"].as_str().unwrap_or("").to_string()) {
-        return match w.other.place(&id)? {
+        return match w.other.place(&id) {
             // only what is final cannot turn into a refund any more
-            Place::Taken(true) => Ok(Said::Done(format!("The swap is complete. The coins are at {}.", d.receives_at))),
-            Place::Taken(false) => Ok(Said::Wait("The coins have arrived. Waiting until that is final.".into())),
-            Place::Returned(true) => Ok(Said::Done("The coins were gone before they could be taken: the other person got them back, and may know the secret. If the other person does not take your JJ, they return by themselves.".into())),
+            Ok(Place::Taken(true)) => Ok(Said::Done(format!("The swap is complete. The coins are at {}.", d.receives_at))),
+            Ok(Place::Taken(false)) => Ok(Said::Wait("The coins have arrived. Waiting until that is final.".into())),
+            Ok(Place::Returned(true)) => Ok(Said::Done("The coins were gone before they could be taken: the other person got them back, and may know the secret. If the other person does not take your JJ, they return by themselves.".into())),
             // signed anew each time, so that it never runs out: the secret is known anyway, and every second counts
-            Place::Open | Place::Nowhere | Place::Returned(false) => { w.other.take(&id, &hash, &secret_of(kept, k)?)?; Ok(Said::Wait("The coins are being taken. Leave the program on.".into())) }
+            Ok(Place::Open | Place::Nowhere | Place::Returned(false)) | Err(_) => { w.other.take(&id, &hash, &secret_of(kept, k)?)?; Ok(Said::Wait("The coins are being taken. Leave the program on.".into())) }
         };
     }
+    w.other.check()?;
+    let v = view(w, &d.lock, &d.ask.network)?;
+    if v.lock.is_some() && kept.notes.get("seen").is_none() { kept.notes.insert("seen".into(), json!(true)); (w.save)(kept)?; }
     // The JJ are gone although this program never showed the secret: somebody else knows it. Then there is nothing left to protect, only to take
     let leaked = v.lock.is_none() && kept.notes.contains_key("seen") && mined(w, |t| t["tur"] == "takas-al" && t["kilit"] == d.lock.as_str() && t.get("acar").is_some())?;
     if v.lock.is_none() && !leaked {
@@ -195,6 +195,7 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said
     }
     if let Some(s) = note(kept, "secret").map(String::from) { return take_jj(kept, &d, k, w, &s, fee); }
     // 2. where are the coins?
+    w.other.check()?;
     Ok(match w.other.place(id)? {
         // what is final cannot turn into a claim any more: only then is it over
         Place::Returned(true) => Said::Done(format!("The swap did not happen. Your {} are back.", coin)),

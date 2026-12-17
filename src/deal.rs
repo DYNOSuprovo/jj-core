@@ -53,6 +53,8 @@ pub struct Counterpart {
 }
 pub const COUNTERPARTS: &[Counterpart] = &[
     Counterpart { coin: "NIM", test: false, longest_secret: 64, slack_ms: 600_000, unit: 100_000, nodes_needed: 3 },
+    Counterpart { coin: "XRP", test: false, longest_secret: 128, slack_ms: 60_000, unit: 1_000_000, nodes_needed: 3 },
+    Counterpart { coin: "XRP-test", test: true, longest_secret: 128, slack_ms: 60_000, unit: 1_000_000, nodes_needed: 1 },
     Counterpart { coin: "NIM-test", test: true, longest_secret: 64, slack_ms: 600_000, unit: 100_000, nodes_needed: 1 },
 ];
 pub fn counterpart(coin: &str) -> Option<&'static Counterpart> { COUNTERPARTS.iter().find(|c| c.coin == coin) }
