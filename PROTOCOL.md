@@ -160,6 +160,7 @@ The prober does not have to trust this answer: a record for a wrong list is refu
 | `kutu\|{}` | mailbox announcement stamp |
 | `mail2\|{}\|{}` | mail stamp |
 | `zarf2\|{}\|{}` | envelope stamp |
+| `teklif\|{}` | stamp of an offer (sha256 of its JSON) |
 
 For mail and envelopes the two values are the tag and the sha256 of the whole envelope: compact JSON of its fields in the order `gecici`, `iv`, `etiket`, `icerik`, a missing one left out. So a stamp fits one envelope only.
 Test vectors: `tests/vectors/spec/stamps.json`. Older programs stamped `mail|` or `zarf|`, the tag and the sha256 of `icerik` alone; such a stamp is refused (`stamp`). Records that a node has stored before stay readable there, but other nodes do not take them any more.
@@ -759,6 +760,30 @@ The seller's program refuses a lock with another condition than the one for exac
 - Anybody can send the claim once the secret is known. The coins go to the recipient in any case.
 
 **A further chain** is one module that implements `Other` (`src/other.rs`), an entry in `deal::COUNTERPARTS` and a row in the table of "Locked swaps". The steps, the refusals, the texts and the files are the same for all.
+
+## Offers
+
+Node behaviour, no consensus effect. "I sell 5 JJ for 70 NIM-test": nodes pass offers on and keep them in memory (`src/offers.rs`). Nothing of it enters the chain, and an offer binds nobody. Only on a network with `swapHeight`, and only against coins of test networks; a node refuses others (`coin`) until the
+conditions in "Locked swaps" are met.
+
+`POST /offer`, on the main and the public port: `offer`, `signature`, `stamp`. `offer` has exactly these fields, in this order; with any other the answer is `invalid`:
+
+| Field | Meaning |
+|---|---|
+| `network` | the JJ network's name, `""` without one |
+| `maker` | JJ address of whoever makes the offer, 88 hex digits |
+| `slot` | 0 to 9: the place among the maker's offers. A later offer in the same place takes the place of the earlier one |
+| `sells` | true: gives JJ for the coin; false: wants JJ for it |
+| `jj`, `least` | amount and smallest part, in units; `least` at least 1 JJ. Both 0, and `other` too: cancels what is in that place |
+| `coin`, `other` | the other coin, and how much of it for all of the JJ, in its smallest units. A part costs its share, rounded in favour of the maker |
+| `made`, `until` | ms; at most 24 hours apart |
+
+- **Signature**: by `maker` over `jj-teklif|{}` with the sha256 of the JSON. **Stamp**: at least 22 bits over `teklif|{}` with the same sha256 (as in "Work-stamp inputs"), so it covers the whole offer.
+- **Also refused**: `old-version` (a later one is known), `expired`, `time` (made more than 10 minutes in the future), `network`, and `balance`: the offers to sell of one address together may not exceed its balance at the tip. Whether somebody who wants to buy has the other coin, no node can see; wallets say so.
+- **Room**: 2000 offers to sell and 1000 others. When it is full, the one with the least work leaves if the new one has more; otherwise `full`. Who has a place already can always change or cancel.
+- `GET /offers`: `time` and `offers`, the best price first, without cancellations and without offers of JJ that have been spent. `GET /offers-all` (with cancellations) and `GET /offers-trace` (equal if two nodes hold the same) are for nodes: one that was off asks its peers.
+
+A node can leave offers out, or keep showing one that was cancelled; it cannot invent or change one. A wallet checks signature, stamp and end itself. A price on the board is not a market price: anybody can post any offer, also to themselves.
 
 ## Web pages and the main port
 
