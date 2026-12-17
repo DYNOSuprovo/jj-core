@@ -268,7 +268,8 @@ impl Nimiq<'_> {
     }
     /// What every node lists, with the same block and the same result, not older than block `since`. One lying node can so neither invent a transaction nor
     /// undo one. An error if one of them is silent: silence is not the same as an empty list.
-    fn listed(&self, address: &str, since: u64, wanted: impl Fn(&Value) -> bool) -> Outcome<Vec<Value>> {
+    /// `one`: something has to have happened there, so it is an error too if only some of them know of it.
+    fn listed(&self, address: &str, since: u64, one: bool, wanted: impl Fn(&Value) -> bool) -> Outcome<Vec<Value>> {
         let mut lists = Vec::new();
         for u in self.nodes {
             let mut l = Vec::new();
@@ -277,7 +278,10 @@ impl Nimiq<'_> {
         }
         let same = |a: &Value, b: &Value| ["hash", "blockNumber", "executionResult"].iter().all(|k| a[*k] == b[*k]);
         let (first, others) = lists.split_first().ok_or("No Nimiq node is named.")?;
-        Ok(first.iter().filter(|t| others.iter().all(|l| l.iter().any(|x| same(t, x)))).cloned().collect())
+        let all: Vec<Value> = first.iter().filter(|t| others.iter().all(|l| l.iter().any(|x| same(t, x)))).cloned().collect();
+        // some know of one and they do not agree: that is not "there is none"
+        if one && all.is_empty() && lists.iter().any(|l| !l.is_empty()) { return Err(Unsure::Disagree.to_string()); }
+        Ok(all)
     }
     /// For a claim or a refund: every height and every amount that a node names. Only the right ones can enter a block, and no node can keep the coins in the
     /// lock by being silent or by saying something wrong.
@@ -328,7 +332,7 @@ impl Other for Nimiq<'_> {
         let (mut found, mut why) = (Vec::new(), None);
         // two days back: a lock lasts two hours
         let since = u64::from(self.height()?).saturating_sub(172_800);
-        for t in self.listed(from, since, |t| t["flags"] == 1 && t["toType"] == 2 && fits(t))? {
+        for t in self.listed(from, since, false, |t| t["flags"] == 1 && t["toType"] == 2 && fits(t))? {
             let Some(h) = t["hash"].as_str() else { continue };
             match read_lock(self.nodes, self.net, h, self.ask) { Ok((a, l)) if l.hash == hash => found.push((write_address(&a), l)), Ok(_) => {} Err(u) => why = Some(u.to_string()) }
         }
@@ -337,7 +341,7 @@ impl Other for Nimiq<'_> {
     fn place(&self, id: &str) -> Outcome<Place> {
         if self.holds(id)? > 0 { return Ok(Place::Open); }
         let at = read_address(id);
-        let moves = self.listed(id, 0, |t| t["from"].as_str().and_then(read_address) == at && t["executionResult"] == true && t["blockNumber"].is_u64())?;
+        let moves = self.listed(id, 0, true, |t| t["from"].as_str().and_then(read_address) == at && t["executionResult"] == true && t["blockNumber"].is_u64())?;
         let Some(out) = moves.first() else { return Ok(Place::Nowhere) };
         // a claim is variant 0 of the proofs; the two others need the sender's signature
         let claimed = out["proof"].as_str().map_or(false, |p| p.starts_with("00"));

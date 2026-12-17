@@ -132,7 +132,8 @@ impl Ledger {
             "account_info" => match self.balance.get(&a) { None => json!({ "error": "actNotFound" }), Some(b) => json!({ "account_data": { "Balance": b.to_string(), "Sequence": self.sequence[&a], "OwnerCount": self.open.keys().filter(|k| k.0 == a).count() } }) },
             "account_tx" => {
                 let from = p["marker"]["seq"].as_u64().unwrap_or(0) as usize;
-                let l: Vec<Value> = self.all.iter().rev().filter(|t| t.0.contains(&a) && t.1["ledger"].as_u64() >= p["ledger_index_min"].as_u64()).map(|t| t.1.clone()).collect();
+                assert_eq!(p["forward"], true);
+                let l: Vec<Value> = self.all.iter().filter(|t| t.0.contains(&a) && t.1["ledger"].as_u64() >= p["ledger_index_min"].as_u64()).map(|t| t.1.clone()).collect();
                 let mut v = json!({ "transactions": l.iter().skip(from).take(200).collect::<Vec<_>>() });
                 if from + 200 < l.len() { v["marker"] = json!({ "seq": from + 200 }); }
                 v
@@ -284,18 +285,25 @@ fn one_lying_server_changes_nothing() {
     w.with(2, MAIN, |x| x.take(&made.id, &hash(), &SECRET)).unwrap();
     w.pass(5);
     let hide = |u: &str, m: &str, p: Value| if u == "1" && m == "account_tx" { Some(json!({ "transactions": [] })) } else { w.l.borrow_mut().say(m, &p) };
-    assert_eq!(Xrp { key: key(1), net: MAIN, nodes: &w.nodes, ask: &hide }.shown(&made.id, &hash()), Some(SECRET.to_vec()));
+    let buyer = Xrp { key: key(1), net: MAIN, nodes: &w.nodes, ask: &hide };
+    assert_eq!(buyer.shown(&made.id, &hash()), Some(SECRET.to_vec()));
+    assert!(buyer.place(&made.id).unwrap_err().contains("different things"), "not: it never arrived");
 }
-/// The seller takes the coins and sends hundreds of tiny payments to the buyer afterwards, and to itself
+/// Hundreds of tiny payments to both addresses, before the claim and after it. What comes after it is not even read.
 #[test]
 fn a_claim_under_a_heap_of_junk_is_found() {
     let w = World::new(MAIN);
     let id = lock_of(&w, MAIN, w.now.get() + 7_200_000);
     w.pass(5);
-    w.with(2, MAIN, |x| x.take(&id, &hash(), &SECRET)).unwrap();
-    w.pass(5);
     let who = vec![w.with(1, MAIN, |x| x.address()), w.with(2, MAIN, |x| x.address())];
-    for i in 0..900 { let l = w.l.borrow().seq; w.l.borrow_mut().all.push((who.clone(), json!({ "tx": { "TransactionType": "Payment", "hash": i.to_string() }, "meta": { "TransactionResult": "tesSUCCESS" }, "validated": true, "ledger": l }))); }
+    for i in 0..1800 {
+        if i == 900 { w.with(2, MAIN, |x| x.take(&id, &hash(), &SECRET)).unwrap(); w.pass(5); }
+        let l = w.l.borrow().seq; w.l.borrow_mut().all.push((who.clone(), json!({ "tx": { "TransactionType": "Payment", "hash": i.to_string() }, "meta": { "TransactionResult": "tesSUCCESS" }, "validated": true, "ledger": l })));
+    }
+    let asked = Cell::new(0);
+    let count = |_: &str, m: &str, p: Value| { if m == "account_tx" { asked.set(asked.get() + 1); } w.l.borrow_mut().say(m, &p) };
+    assert_eq!(Xrp { key: key(1), net: MAIN, nodes: &w.nodes, ask: &count }.shown(&id, &hash()), Some(SECRET.to_vec()));
+    assert_eq!(asked.get(), 5, "the 900 before it, and no page more");
     assert_eq!((w.with(1, MAIN, |x| x.place(&id)), w.with(1, MAIN, |x| x.shown(&id, &hash()))), (Ok(Place::Taken(true)), Some(SECRET.to_vec())));
     let endless = |_: &str, m: &str, p: Value| if m == "account_tx" { Some(json!({ "transactions": [], "marker": 1 })) } else { w.l.borrow_mut().say(m, &p) };
     assert!(Xrp { key: key(1), net: MAIN, nodes: &w.nodes, ask: &endless }.place(&id).unwrap_err().contains("does not end"));
