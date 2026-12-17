@@ -36,3 +36,5 @@ pub mod appends;
 pub mod bond;
 pub mod swap;
 pub mod deal;
+pub mod nimiq;
+pub mod swap_run;

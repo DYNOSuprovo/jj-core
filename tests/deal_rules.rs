@@ -121,11 +121,11 @@ fn finality_is_left_out_for_test_coins_only() {
 #[test]
 fn what_a_wallet_keeps_comes_back() {
     let d = deal("NIM");
-    for k in [Kept { ask: d.ask.clone(), deal: None, secret: None, notes: Map::new() }, Kept { ask: d.ask.clone(), deal: Some(d.clone()), secret: Some(sha("s")), notes: json!({ "paid": "x" }).as_object().unwrap().clone() }] {
+    for k in [Kept { ask: d.ask.clone(), deal: None, salt: None, notes: Map::new() }, Kept { ask: d.ask.clone(), deal: Some(d.clone()), salt: Some(sha("s")), notes: json!({ "paid": "x" }).as_object().unwrap().clone() }] {
         assert_eq!(Kept::read(&serde_json::from_str(&k.json().to_string()).unwrap()), Some(k));
     }
-    let k = Kept { ask: d.ask.clone(), deal: Some(d), secret: Some(sha("s")), notes: Map::new() }.json();
-    for (f, v) in [("version", json!(2)), ("ask", json!(null)), ("secret", json!("ab")), ("secret", json!(5)), ("notes", json!(null)), ("deal", json!({}))] { let mut x = k.clone(); x[f] = v; assert_eq!(Kept::read(&x), None, "{}", f); }
+    let k = Kept { ask: d.ask.clone(), deal: Some(d), salt: Some(sha("s")), notes: Map::new() }.json();
+    for (f, v) in [("version", json!(2)), ("ask", json!(null)), ("salt", json!("ab")), ("salt", json!(5)), ("notes", json!(null)), ("deal", json!({}))] { let mut x = k.clone(); x[f] = v; assert_eq!(Kept::read(&x), None, "{}", f); }
 }
 
 #[test]

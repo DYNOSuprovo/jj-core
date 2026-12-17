@@ -136,7 +136,7 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
     }
 }
 /// sends JSON to an http:// or https:// URL (empty body = read only: GET), returns the response body
-fn send_json(url: &str, body: &str, duration_ms: u64) -> Option<Vec<u8>> {
+pub(crate) fn send_json(url: &str, body: &str, duration_ms: u64) -> Option<Vec<u8>> {
     let (safe, remaining) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) { (Some(k), _) => (true, k), (_, Some(k)) => (false, k), _ => return None };
     let (server, path_) = match remaining.find('/') { Some(i) => (&remaining[..i], &remaining[i..]), None => (remaining, "/") };
     let name = server.split(':').next()?;

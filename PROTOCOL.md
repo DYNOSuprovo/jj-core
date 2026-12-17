@@ -718,7 +718,30 @@ from now and 20 hours after the buyer's own lock would, with the clock slack of 
 
 **The seller's program shows the secret only if** the other lock is on the agreed chain, opens completely with one SHA-256 of the secret, has this hash, is for the seller's address, holds at least the agreed amount, is final, and leaves 30 minutes and the clock slack of that chain.
 
+**What if one computer is off?** Both programs have to be on at their turn, and nothing is lost by being off before it:
+
+| Who is off | What happens |
+|---|---|
+| The seller, for the whole two hours in which the other coins are locked; or the program runs, but nobody gives it the password | Nothing has been shown, so nothing can be taken. The buyer gets the other coins back after two hours, the seller the JJ after a day |
+| The seller, right after showing the secret | The claim is on its way and needs nobody. Only if it fails or is lost, **and** the program does not come back before the two hours are over, the buyer can take the JJ and get the other coins back as well. So leave it on until it says that the swap is complete |
+| The buyer, after paying | There are at least 20 hours to come back and take the JJ. After that the JJ return to the seller, who has the other coins too |
+| The buyer, after the two hours, if the seller did nothing | The coins wait in the lock until the buyer's program takes them back |
+
+**The seller's secret** is in no file. It is exactly 32 bytes: the first half of HMAC-SHA512 over `<JJ network's name>|<id of the request>|<random number of the offer>`. The key is the first half of HMAC-SHA512 over the label `jj takas sirri`, which nothing else uses, with the wallet's seed as key. The random number has 32 bytes and comes from the
+system's generator for every offer anew. Only the random number is kept, so whoever reads the disk needs the keystore's password or the 24 words as well.
+A running program keeps the key in memory. After a restart it asks for the password once; before that it says which swaps wait and until when. Without the password nothing is lost by itself: the other coins go back to the buyer after two hours, the JJ return after a day. There is no option to keep the secret
+open on the disk for a program without a user: it could not sign the claim without the password either, so such a program has to be given the password by whatever starts it.
+
+If somebody learns the secret **before** the other coins are locked all the same, the buyer can take the JJ for nothing, and no program can prevent that. If it is learned **after** that, the seller still gets the coins as long as the program runs: it sees that the JJ are gone and takes the coins at once.
+
 There is no option to go on in spite of a refusal. One exception is built in: against a coin of a test network the JJ lock need not be final, because such coins have no value, and a test network may have no finals.
+
+**The coin is bound to its network.** `NIM` belongs to the network that Nimiq's nodes call `MainAlbatross` (number 24), `NIM-test` to `TestAlbatross` (number 5). The program asks every node which network it runs, and reads the number from the signed bytes of the transaction that made the lock. If one of
+them does not fit the coin of the deal, the deal is refused. So real coins cannot be called test coins to get around the wait for a final. Every later chain needs the same.
+
+**Nimiq** (`src/nimiq.rs`). The lock is an account of their protocol (HTLC); there is no contract. The program reads its terms from the bytes of the creating transaction, whose hash it computes itself. It has to believe a node only that the transaction is in the chain and final, so for real coins three nodes
+must agree ("Locked swaps", third condition; whether they are independent the program cannot see). Final: the block lies in an earlier batch than the newest one. Whatever several named nodes say counts only if all of them say it, with one exception: a shown secret is taken from any of them, because it proves itself by its hash and a
+node could hide it. **A node answers a transaction with its hash also when the transaction is invalid**, as if it had taken it (seen on their test network). So the program looks for everything in the chain and sends again until it is there. The seller's program also refuses another kind of hash than SHA-256 and more than one round. The claim shows the secret, also if it fails; a claim can carry 32 or 64 bytes, and the buyer's program finds both.
 
 ## Web pages and the main port
 
@@ -907,7 +930,14 @@ Bonded membership (rules key `bondHeight`): specification, section 11.
 
 ### Locked swaps
 
-Rules key `swapHeight`: specification, 5.6. **The conditions at the top of that section come first: finality v2 in force with independent members, and several independent miners, before coins of value are locked.**
+Rules key `swapHeight`: specification, 5.6. **Before coins of value are locked, three things have to be true:**
+
+1. Finality v2 is in force with independent members (specification, 5.6).
+2. Several independent miners make blocks (the same).
+3. **The seller's program does not have to believe somebody else's node of the other chain.** A lying node can show a lock that does not exist. The program would claim it and so show the secret, and the buyer would take the JJ for nothing. So it needs either the user's own node or a light client that checks the
+   proofs of that chain; or at least three nodes of independent operators that all show the lock, all show it final, and whose bytes the program checks itself. Agreement, never the sum of what they say. The programs of today use one public node, which is enough for test coins only.
+
+The wallet refuses coins of value until then, whatever is typed (`tests/swap_gate.rs`).
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|

@@ -65,7 +65,7 @@ pub fn seed(mnemonic: &str, extra_password: &str) -> [u8; 64] {
 }
 
 // ---------------------------------------------------------------- key derivation (SLIP-0010, ed25519: hardened steps only)
-fn hmac512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
+pub(crate) fn hmac512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
     let mut m = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("hmac");
     for p in parts { m.update(p); }
     m.finalize().into_bytes().into()
@@ -82,6 +82,9 @@ pub fn derive_(seed: &[u8], path_: &str) -> Result<[u8; 32], &'static str> {
     }
     Ok(i[..32].try_into().unwrap())
 }
+/// The key that the secrets of swaps are made with (`swap_run::secret`): a branch of its own, so that a secret, which everybody sees in the end, says nothing
+/// about any other key.
+pub fn swap_secrets_key(seed: &[u8; 64]) -> [u8; 32] { hmac512(seed, &[b"jj takas sirri"])[..32].try_into().unwrap() }
 /// An account: signing key and its 88-character on-chain address
 pub struct Account { key: SigningKey, pub address: String, pub no: u32 }
 impl Account {

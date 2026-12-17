@@ -1,0 +1,233 @@
+//! Nimiq as the other chain of a swap: addresses, the bytes of the transactions that create, take and refund a lock ("HTLC account"), and what its nodes
+//! say about one. Written from the source of Nimiq's node (core-rs-albatross at 7adda3d; the file names are at each part). The lock is part of their
+//! protocol, so there is no contract.
+//!
+//! The lock's terms are never taken from a node's word: the creating transaction is fetched, its hash is computed here, and the terms are read from its
+//! bytes. What a node has to be believed is that this transaction is in the chain and final. So real coins need three nodes that say the same.
+//!
+//! The coin of a deal is bound to the network that the nodes name (`Net`): "NIM" to the main network, "NIM-test" to the test network. Every transaction
+//! carries the network's number in its signed bytes as well.
+use crate::deal::OtherLock;
+use crate::randomx::blake2b256;
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+
+/// networks.rs
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Net { pub coin: &'static str, pub id: u8, pub name: &'static str, pub nodes_needed: usize }
+pub const MAIN: Net = Net { coin: "NIM", id: 24, name: "MainAlbatross", nodes_needed: 3 };
+pub const TEST: Net = Net { coin: "NIM-test", id: 5, name: "TestAlbatross", nodes_needed: 1 };
+pub fn net(coin: &str) -> Option<Net> { [MAIN, TEST].into_iter().find(|n| n.coin == coin) }
+
+// ---------------------------------------------------------------- addresses (keys/src/address.rs)
+pub type Address = [u8; 20];
+const LETTERS: &[u8; 32] = b"0123456789ABCDEFGHJKLMNPQRSTUVXY";
+/// IBAN check: the text with its first four characters at the end, letters as two digits, mod 97
+fn iban(t: &str) -> Option<u32> {
+    let (head, tail) = t.split_at_checked(4)?;
+    let mut r = 0u32;
+    for c in tail.bytes().chain(head.bytes()) {
+        r = match c { b'0'..=b'9' => r * 10 + u32::from(c - b'0'), b'A'..=b'Z' => r * 100 + u32::from(c - b'A') + 10, _ => return None } % 97;
+    }
+    Some(r)
+}
+/// "NQ07 0000 ..." without the spaces
+pub fn write_address(a: &Address) -> String {
+    let (mut t, mut acc, mut bits) = (String::new(), 0u32, 0);
+    for b in a { acc = acc << 8 | u32::from(*b); bits += 8; while bits >= 5 { bits -= 5; t.push(LETTERS[(acc >> bits & 31) as usize] as char); } }
+    format!("NQ{:02}{}", 98 - iban(&format!("NQ00{}", t)).unwrap_or(0), t)
+}
+/// With or without spaces, capitals only as Nimiq writes them. None: not an address, or a typing error (the check digits do not fit)
+pub fn read_address(text: &str) -> Option<Address> {
+    let t: String = text.chars().filter(|c| *c != ' ').collect();
+    if t.len() != 36 || !t.is_ascii() || !t.starts_with("NQ") || iban(&t)? != 1 { return None; }
+    let (mut a, mut acc, mut bits, mut n) = ([0u8; 20], 0u32, 0, 0);
+    for c in t.bytes().skip(4) {
+        acc = acc << 5 | LETTERS.iter().position(|l| *l == c)? as u32;
+        bits += 5;
+        if bits >= 8 { bits -= 8; a[n] = (acc >> bits) as u8; n += 1; }
+    }
+    (write_address(&a) == t).then_some(a)
+}
+pub fn address_of(public_key: &[u8; 32]) -> Address { blake2b256(public_key)[..20].try_into().unwrap() }
+
+// ---------------------------------------------------------------- transactions (primitives/transaction/src/lib.rs)
+const BASIC: u8 = 0;
+const HTLC: u8 = 2;
+const CREATES: u8 = 1;
+/// hash kinds in account/htlc_contract.rs
+const SHA256: u8 = 3;
+/// `sender_data` is not used for any of ours
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tx { pub sender: Address, pub sender_type: u8, pub recipient: Address, pub recipient_type: u8, pub data: Vec<u8>, pub value: u64, pub fee: u64, pub start: u32, pub network: u8, pub flags: u8, pub proof: Vec<u8> }
+fn length(n: usize, o: &mut Vec<u8>) { let mut n = n; while n > 127 { o.push(n as u8 | 128); n >>= 7; } o.push(n as u8); }
+impl Tx {
+    /// what is signed and hashed (`serialize_content`)
+    pub fn content(&self) -> Vec<u8> {
+        let mut o = (self.data.len() as u16).to_be_bytes().to_vec();
+        o.extend_from_slice(&self.data);
+        o.extend_from_slice(&self.sender);
+        o.push(self.sender_type);
+        o.extend_from_slice(&self.recipient);
+        o.push(self.recipient_type);
+        o.extend_from_slice(&self.value.to_be_bytes());
+        o.extend_from_slice(&self.fee.to_be_bytes());
+        o.extend_from_slice(&self.start.to_be_bytes());
+        o.extend_from_slice(&[self.network, self.flags, 0]);          // the last one: length of the sender data
+        o
+    }
+    pub fn hash(&self) -> String { hex::encode(blake2b256(&self.content())) }
+    /// the address of the account that this transaction creates
+    pub fn creates(&self) -> Address { blake2b256(&Tx { recipient: [0; 20], ..self.clone() }.content())[..20].try_into().unwrap() }
+    /// the whole transaction, as a node takes it (the extended form)
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut o = vec![1];
+        o.extend_from_slice(&self.sender);
+        o.extend_from_slice(&[self.sender_type, 0]);
+        o.extend_from_slice(&self.recipient);
+        o.push(self.recipient_type);
+        length(self.data.len(), &mut o);
+        o.extend_from_slice(&self.data);
+        o.extend_from_slice(&self.value.to_be_bytes());
+        o.extend_from_slice(&self.fee.to_be_bytes());
+        o.extend_from_slice(&self.start.to_be_bytes());
+        o.extend_from_slice(&[self.network, self.flags]);
+        length(self.proof.len(), &mut o);
+        o.extend_from_slice(&self.proof);
+        o
+    }
+    /// signature_proof.rs: kind ed25519 without flags, public key, empty Merkle path, signature
+    pub fn signature(&self, key: &SigningKey) -> Vec<u8> {
+        let mut o = vec![0];
+        o.extend_from_slice(key.verifying_key().as_bytes());
+        o.push(0);
+        o.extend_from_slice(&key.sign(&self.content()).to_bytes());
+        o
+    }
+}
+
+// ---------------------------------------------------------------- locks (primitives/transaction/src/account/htlc_contract.rs)
+/// The terms in the creating transaction
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Terms { pub sender: Address, pub recipient: Address, pub hash_kind: u8, pub hash: Vec<u8>, pub rounds: u8, pub timeout: u64 }
+impl Terms {
+    fn bytes(&self) -> Vec<u8> { [&self.sender[..], &self.recipient, &[self.hash_kind], &self.hash, &[self.rounds], &self.timeout.to_be_bytes()].concat() }
+    /// 82 bytes; 114 for SHA-512
+    pub fn read(d: &[u8]) -> Option<Terms> {
+        let kind = *d.get(40)?;
+        let n = match kind { 1 | SHA256 => 32, 4 => 64, _ => return None };
+        if d.len() != 50 + n { return None; }
+        Some(Terms { sender: d[..20].try_into().ok()?, recipient: d[20..40].try_into().ok()?, hash_kind: kind, hash: d[41..41 + n].to_vec(), rounds: d[41 + n], timeout: u64::from_be_bytes(d[42 + n..].try_into().ok()?) })
+    }
+}
+/// Locks `value` for `recipient` until `timeout` (ms). `hash`: SHA-256 of the secret. The coins go back to the same address.
+pub fn create(key: &SigningKey, recipient: Address, value: u64, hash: [u8; 32], timeout: u64, start: u32, net: Net) -> Tx {
+    let sender = address_of(key.verifying_key().as_bytes());
+    let data = Terms { sender, recipient, hash_kind: SHA256, hash: hash.to_vec(), rounds: 1, timeout }.bytes();
+    let mut t = Tx { sender, sender_type: BASIC, recipient: [0; 20], recipient_type: HTLC, data, value, fee: 0, start, network: net.id, flags: CREATES, proof: Vec::new() };
+    t.recipient = t.creates();
+    t.proof = t.signature(key);
+    t
+}
+fn out(lock: Address, to: Address, value: u64, start: u32, net: Net) -> Tx { Tx { sender: lock, sender_type: HTLC, recipient: to, recipient_type: BASIC, data: Vec::new(), value, fee: 0, start, network: net.id, flags: 0, proof: Vec::new() } }
+/// Takes everything in the lock to the recipient's own address. From the moment this is sent everybody can read the secret.
+pub fn take(key: &SigningKey, lock: Address, value: u64, hash: [u8; 32], secret: [u8; 32], start: u32, net: Net) -> Tx {
+    let mut t = out(lock, address_of(key.verifying_key().as_bytes()), value, start, net);
+    t.proof = [&[0, 1, SHA256][..], &hash, &[32], &secret, &t.signature(key)].concat();
+    t
+}
+/// Back to the sender, once the time of the lock is over
+pub fn refund(key: &SigningKey, lock: Address, value: u64, start: u32, net: Net) -> Tx {
+    let mut t = out(lock, address_of(key.verifying_key().as_bytes()), value, start, net);
+    t.proof = [&[2][..], &t.signature(key)].concat();
+    t
+}
+/// The secret in a transaction that took a lock: what SHA-256 turns into `hash`. Several rounds are followed, and a secret of 64 bytes is found too.
+pub fn secret_in(proof: &[u8], hash: &[u8; 32]) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    if *proof.first()? != 0 || proof.get(2) != Some(&SHA256) || proof.get(3..35)? != hash { return None; }
+    let n = *proof.get(35)? as usize;
+    if n != 32 && n != 64 { return None; }
+    let mut s = proof.get(36..36 + n)?.to_vec();
+    for _ in 0..*proof.get(1)? {
+        let next = Sha256::digest(&s).to_vec();
+        if next == hash { return Some(s); }
+        s = next;
+    }
+    None
+}
+
+// ---------------------------------------------------------------- what the nodes say (JSON-RPC)
+/// Asks one node: method and parameters -> `result.data`. None: no answer, or an error.
+pub type AskNode<'a> = &'a dyn Fn(&str, &str, Value) -> Option<Value>;
+pub fn ask_node(url: &str, method: &str, params: Value) -> Option<Value> {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    let v: Value = serde_json::from_slice(&crate::bridge::send_json(url, &body, 15_000)?).ok()?;
+    v["result"].get("data").cloned()
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unsure {
+    /// a node did not answer, or not in the expected form
+    NoAnswer(String),
+    /// fewer nodes than this network needs
+    TooFewNodes(usize),
+    /// a node runs another network than the coin of the deal belongs to
+    WrongNetwork(String),
+    /// no such transaction in the chain
+    NotThere,
+    /// the transaction is there, but is no lock, or its bytes do not fit its hash
+    NoLock(&'static str),
+    /// the coins have been taken or refunded
+    Gone,
+    Disagree,
+}
+/// the transaction as a node writes it, read back into bytes; None if it is not what its hash says
+fn tx_of(v: &Value, hash: &str) -> Option<Tx> {
+    let n = |k: &str| v[k].as_u64();
+    let t = Tx { sender: read_address(v["from"].as_str()?)?, sender_type: n("fromType")? as u8, recipient: read_address(v["to"].as_str()?)?, recipient_type: n("toType")? as u8, data: hex::decode(v["recipientData"].as_str()?).ok()?,
+        value: n("value")?, fee: n("fee")?, start: u32::try_from(n("validityStartHeight")?).ok()?, network: n("networkId")? as u8, flags: n("flags")? as u8, proof: hex::decode(v["proof"].as_str()?).ok()? };
+    (v["senderData"].as_str().unwrap_or("").is_empty() && t.hash() == hash).then_some(t)
+}
+/// Does every node run the network of this coin, and are they enough?
+pub fn right_network(nodes: &[String], net: Net, ask: AskNode) -> Result<(), Unsure> {
+    let mut different: Vec<&String> = nodes.iter().collect();
+    different.sort();
+    different.dedup();
+    if different.len() < net.nodes_needed { return Err(Unsure::TooFewNodes(net.nodes_needed)); }
+    for u in nodes {
+        match ask(u, "getNetworkId", json!([])).as_ref().and_then(|v| v.as_str()) {
+            Some(n) if n == net.name => {}
+            Some(n) => return Err(Unsure::WrongNetwork(format!("{} runs {}, not {}", u, n, net.name))),
+            None => return Err(Unsure::NoAnswer(u.clone())),
+        }
+    }
+    Ok(())
+}
+/// The lock that the transaction `hash` created, if every node shows it open and untouched.
+/// Final: the block that holds it lies in an earlier batch than the newest block; a macro block closed that batch, and what it closed cannot be undone.
+pub fn read_lock(nodes: &[String], net: Net, hash: &str, ask: AskNode) -> Result<(Address, OtherLock), Unsure> {
+    right_network(nodes, net, ask)?;
+    let mut found: Option<(Address, OtherLock)> = None;
+    for u in nodes {
+        let q = |m: &str, p: Value| ask(u, m, p).ok_or_else(|| Unsure::NoAnswer(u.clone()));
+        let v = ask(u, "getTransactionByHash", json!([hash])).ok_or(Unsure::NotThere)?;
+        let t = tx_of(&v, hash).ok_or(Unsure::NoLock("the transaction does not fit its hash"))?;
+        if t.network != net.id { return Err(Unsure::WrongNetwork(format!("the transaction belongs to network {}", t.network))); }
+        if t.flags != CREATES || t.recipient_type != HTLC || t.recipient != t.creates() { return Err(Unsure::NoLock("the transaction creates no lock")); }
+        let terms = Terms::read(&t.data).ok_or(Unsure::NoLock("the terms cannot be read"))?;
+        let block = v["blockNumber"].as_u64().ok_or(Unsure::NotThere)?;
+        let batch = |v: Value| v["batch"].as_u64().ok_or_else(|| Unsure::NoAnswer(u.clone()));
+        let is_final = batch(q("getBlockByNumber", json!([block, false]))?)? < batch(q("getLatestBlock", json!([false]))?)?;
+        let a = q("getAccountByAddress", json!([write_address(&t.recipient)]))?;
+        if a["type"] != "htlc" || a["balance"].as_u64() != Some(t.value) { return Err(Unsure::Gone); }
+        let one = (t.recipient, OtherLock {
+            coin: net.coin.into(), to: write_address(&terms.recipient), amount: i64::try_from(t.value).map_err(|_| Unsure::NoLock("the amount is too large"))?, hash: hex::encode(&terms.hash),
+            plain_sha256: terms.hash_kind == SHA256 && terms.rounds == 1, end: i64::try_from(terms.timeout).unwrap_or(i64::MAX), is_final,
+        });
+        match &mut found {
+            None => found = Some(one),
+            Some(f) => { f.1.is_final &= one.1.is_final; if (f.0, OtherLock { is_final, ..f.1.clone() }) != (one.0, OtherLock { is_final, ..one.1 }) { return Err(Unsure::Disagree); } }
+        }
+    }
+    found.ok_or(Unsure::TooFewNodes(1))
+}
