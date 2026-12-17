@@ -3,7 +3,7 @@
 //! protocol, so there is no contract.
 //!
 //! The lock's terms are never taken from a node's word: the creating transaction is fetched, its hash is computed here, and the terms are read from its
-//! bytes. What a node has to be believed is that this transaction is in the chain and final. So real coins need two nodes that say the same.
+//! bytes. What a node has to be believed is that this transaction is in the chain and final. So real coins need three nodes that say the same.
 //!
 //! The coin of a deal is bound to the network that the nodes name (`Net`): "NIM" to the main network, "NIM-test" to the test network. Every transaction
 //! carries the network's number in its signed bytes as well.
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 /// networks.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Net { pub coin: &'static str, pub id: u8, pub name: &'static str, pub nodes_needed: usize }
-pub const MAIN: Net = Net { coin: "NIM", id: 24, name: "MainAlbatross", nodes_needed: 2 };
+pub const MAIN: Net = Net { coin: "NIM", id: 24, name: "MainAlbatross", nodes_needed: 3 };
 pub const TEST: Net = Net { coin: "NIM-test", id: 5, name: "TestAlbatross", nodes_needed: 1 };
 pub fn net(coin: &str) -> Option<Net> { [MAIN, TEST].into_iter().find(|n| n.coin == coin) }
 

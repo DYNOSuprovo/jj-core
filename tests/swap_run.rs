@@ -104,19 +104,21 @@ impl Jj for Node {
 // ---------------------------------------------------------------- the two people
 struct Person { keys: Keys, disk: RefCell<Option<Value>>, crash: Cell<bool> }
 impl Person { fn new(n: u8) -> Person { Person { keys: Keys { jj: account_from_seed([n; 32]), nim: SigningKey::from_bytes(&[n + 100; 32]), secrets: [n + 50; 32] }, disk: RefCell::new(None), crash: Cell::new(false) } } }
-struct Both { jj: Node, nim: RefCell<Nim>, seller: Person, buyer: Person, coin: &'static str, nodes: Vec<String> }
+/// what the node "b" says instead of the truth: method, parameters, the true answer
+type Lie = Box<dyn Fn(&str, &Value, Option<Value>) -> Option<Value>>;
+struct Both { lie: RefCell<Option<Lie>>, jj: Node, nim: RefCell<Nim>, seller: Person, buyer: Person, coin: &'static str, nodes: Vec<String> }
 const JJ: i64 = 4 * UNIT;
 const PRICE: i64 = 70 * NIM as i64;
 impl Both {
     fn new(coin: &'static str) -> Both {
-        let b = Both { jj: Node::new(), nim: RefCell::new(Nim { height: 10, name: if coin == "NIM" { "MainAlbatross" } else { "TestAlbatross" }, ..Default::default() }), seller: Person::new(1), buyer: Person::new(2), coin, nodes: vec!["a".into(), "b".into()] };
+        let b = Both { lie: RefCell::new(None), jj: Node::new(), nim: RefCell::new(Nim { height: 10, name: if coin == "NIM" { "MainAlbatross" } else { "TestAlbatross" }, ..Default::default() }), seller: Person::new(1), buyer: Person::new(2), coin, nodes: vec!["a".into(), "b".into(), "c".into()] };
         for _ in 0..4 { b.jj.now.set(b.jj.now.get() + MINUTE); b.jj.block(&b.seller.keys.jj.address); }
         b.nim.borrow_mut().balance.insert(b.buyer.keys.nim_address(), 100 * NIM);
         b
     }
     /// what this person's program does; what it knows comes from the disk and goes there
     fn with<T>(&self, p: &Person, f: impl FnOnce(&World) -> T) -> T {
-        let ask = |_: &str, m: &str, v: Value| self.nim.borrow_mut().say(m, &v);
+        let ask = |u: &str, m: &str, v: Value| { let t = self.nim.borrow_mut().say(m, &v); match &*self.lie.borrow() { Some(l) if u == "b" => l(m, &v, t), _ => t } };
         let save = |k: &Kept| { *p.disk.borrow_mut() = Some(k.json()); if p.crash.replace(false) { Err("crash".to_string()) } else { Ok(()) } };
         f(&World { jj: &self.jj, nodes: &self.nodes, ask: &ask, now: self.jj.now.get(), save: &save })
     }
@@ -178,6 +180,24 @@ fn both_are_paid() {
         b.minute();
         assert_eq!(b.money(), after);
     }
+}
+/// The same two people swap once more: the lock of the first swap, empty by now, has nothing to do with the second one
+#[test]
+fn an_older_lock_of_the_same_buyer_does_not_confuse() {
+    let b = Both::new("NIM");
+    let d = b.locked();
+    b.pay(d).unwrap();
+    b.run(true, true, 30);
+    b.nim.borrow_mut().balance.insert(b.seller.keys.nim_address(), 0);
+    let before = b.money();
+    let d = b.locked();
+    for _ in 0..3 { let Ok(Said::Wait(t)) = b.go(&b.seller) else { panic!() }; assert!(t.contains("has not locked anything yet"), "{}", t); b.minute(); }
+    b.nim.borrow_mut().balance.insert(b.buyer.keys.nim_address(), 100 * NIM);
+    let before = (before.0, before.1, before.2, 100 * NIM);
+    b.pay(d).unwrap();
+    b.run(true, true, 30);
+    assert_eq!(b.money().2, PRICE as u64);
+    assert!(b.money().1 - before.1 >= JJ - 3 * MIN_FEE);
 }
 #[test]
 fn the_buyer_never_pays() {
@@ -450,6 +470,98 @@ fn the_buyer_does_not_pay_for_a_wrong_lock() {
     assert!(e.contains("ends after too few blocks"), "{}", e);
     assert_eq!((b.money().3, b.nim.borrow().waiting.len()), (before.3, 0), "nothing was paid");
 }
+// ---------------------------------------------------------------- one node lies
+/// The node "b" shows a lock for the seller that does not exist, final and with all coins, and that fits the deal to the last byte
+fn invented_lock(b: &Both, d: &Deal) {
+    let net = if b.coin == "NIM" { nimiq::MAIN } else { nimiq::TEST };
+    let t = nimiq::create(&b.buyer.keys.nim, read_address(&d.receives_at).unwrap(), PRICE as u64, hex::decode(&d.hash).unwrap().try_into().unwrap(), (b.jj.now.get() + 2 * HOUR) as u64, b.nim.borrow().height as u32, net);
+    let mut v = Nim::read(&t.bytes()).unwrap();
+    v["blockNumber"] = json!(1);
+    v["executionResult"] = json!(true);
+    let (lock, payer) = (write_address(&t.recipient), d.ask.pays_from.clone());
+    *b.lie.borrow_mut() = Some(Box::new(move |m, p, truth| match m {
+        "getTransactionsByAddress" if p[0] == payer.as_str() => Some(json!([v])),
+        "getTransactionByHash" if p[0] == v["hash"] => Some(v.clone()),
+        "getAccountByAddress" if p[0] == lock.as_str() => Some(json!({ "type": "htlc", "balance": PRICE })),
+        _ => truth,
+    }));
+}
+#[test]
+fn a_lock_that_only_one_node_shows_is_not_believed() {
+    for coin in ["NIM", "NIM-test"] {
+        let b = Both::new(coin);
+        let before = b.money();
+        let d = b.locked();
+        invented_lock(&b, &d);
+        for _ in 0..20 { b.minute(); assert!(matches!(b.go(&b.seller), Ok(Said::Wait(_)))); }
+        assert!(!b.nim.borrow().waiting.iter().chain(&b.nim.borrow().all).any(|t| t.to_string().contains(&b.secret())), "the secret was shown");
+        assert!(b.run(true, false, 26 * 60).0.unwrap().contains("Your JJ are back"));
+        assert!(!b.swapped(before));
+    }
+}
+/// Why real coins stay closed as long as the program believes one node (PROTOCOL.md, "Locked swaps", third condition): alone, the same liar gets the secret
+#[test]
+fn one_lying_node_alone_gets_the_secret() {
+    let mut b = Both::new("NIM-test");
+    let d = b.locked();
+    invented_lock(&b, &d);
+    b.nodes = vec!["b".into()];
+    b.go(&b.seller).unwrap();
+    assert!(b.nim.borrow().waiting.iter().any(|t| t.to_string().contains(&b.secret())));
+}
+/// The liar hides the claim from the buyer. One honest node is enough to find the secret.
+#[test]
+fn a_hidden_claim_is_found_by_the_other_node() {
+    let b = Both::new("NIM");
+    let before = b.money();
+    let d = b.locked();
+    b.pay(d).unwrap();
+    for _ in 0..3 { b.minute(); }
+    *b.lie.borrow_mut() = Some(Box::new(|m, _, truth| if m == "getTransactionsByAddress" { Some(json!([])) } else { truth }));
+    for _ in 0..3 { let _ = b.go(&b.buyer); b.minute(); }
+    *b.lie.borrow_mut() = None;
+    assert!(b.run(true, false, 10).0.unwrap().starts_with("The swap is complete"));
+    *b.lie.borrow_mut() = Some(Box::new(|m, _, truth| if m == "getTransactionsByAddress" { Some(json!([])) } else { truth }));
+    assert!(b.run(false, true, 10).1.unwrap().starts_with("The swap is complete"));
+    assert!(b.swapped(before));
+}
+/// The liar says that all is over: that the coins have arrived, or that the lock is empty. Nobody stops looking because of it.
+#[test]
+fn nobody_stops_because_one_node_says_that_it_is_over() {
+    let b = Both::new("NIM");
+    let before = b.money();
+    let d = b.locked();
+    b.pay(d.clone()).unwrap();
+    for _ in 0..3 { b.minute(); }
+    // the seller has shown the secret, the claim is lost, and the liar says that it went through
+    b.nim.borrow_mut().lose = true;
+    assert!(matches!(b.go(&b.seller), Ok(Said::Did(_))));
+    let (lock, to) = (b.file(&b.buyer).notes["pay"]["lock"].as_str().unwrap().to_string(), d.receives_at.clone());
+    *b.lie.borrow_mut() = Some(Box::new(move |m, p, truth| match m {
+        "getTransactionsByAddress" if p[0] == to.as_str() => Some(json!([{ "hash": "ab", "from": lock, "to": to, "blockNumber": 1, "executionResult": true, "proof": "", "flags": 0 }])),
+        "getAccountByAddress" => Some(json!({ "type": "basic", "balance": 0 })),
+        _ => truth,
+    }));
+    for _ in 0..3 { b.minute(); for p in [&b.seller, &b.buyer] { assert!(!matches!(b.go(p), Ok(Said::Done(_)))); } }
+    b.nim.borrow_mut().lose = false;
+    b.run(true, true, 30);
+    assert!(b.swapped(before));
+}
+/// A silent node is not an empty one: after the end nobody is told that nothing ever arrived
+#[test]
+fn silence_is_not_an_empty_list() {
+    let b = Both::new("NIM");
+    let before = b.money();
+    let d = b.locked();
+    b.pay(d).unwrap();
+    for _ in 0..3 * 60 { b.minute(); }
+    *b.lie.borrow_mut() = Some(Box::new(|m, _, truth| if m == "getNetworkId" { truth } else { None }));
+    for p in [&b.seller, &b.buyer] { assert!(b.go(p).unwrap_err().contains("does not answer")); }
+    *b.lie.borrow_mut() = None;
+    assert!(b.run(false, true, 10).1.unwrap().contains("Your NIM are back"));
+    for _ in 0..25 * 60 { b.minute(); }
+    assert!(!b.swapped(before));
+}
 #[test]
 fn test_coins_and_real_ones_are_kept_apart() {
     // the deal says test coins, the nodes are on the main network: nobody does anything
@@ -461,11 +573,10 @@ fn test_coins_and_real_ones_are_kept_apart() {
     b.pay(d).unwrap();
     b.nim.borrow_mut().name = "MainAlbatross";
     for p in [&b.seller, &b.buyer] { assert!(b.go(p).unwrap_err().contains("Wrong Nimiq network")); }
-    // real coins need two nodes
+    // real coins need three different nodes
     let mut b = Both::new("NIM");
     let d = b.locked();
-    b.nodes = vec!["a".into()];
-    assert!(b.pay(d).unwrap_err().contains("2 different"));
+    for few in [&["a"][..], &["a", "b"], &["a", "b", "a"]] { b.nodes = few.iter().map(|x| x.to_string()).collect(); assert!(b.pay(d.clone()).unwrap_err().contains("3 different")); }
 }
 /// A step of a swap never stands behind an older transaction of the same address that waits with a low fee
 #[test]

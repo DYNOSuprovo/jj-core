@@ -128,31 +128,43 @@ pub fn go_on(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<
     nimiq::right_network(w.nodes, net, w.ask).map_err(|u| unsure(&u))?;
     if kept.salt.is_some() { seller(kept, k, w, net) } else { buyer(kept, k, w, net, fee) }
 }
-/// what every node lists for an address, without doubles
-fn listed(w: &World, address: &str) -> Vec<Value> {
-    let mut all: Vec<Value> = Vec::new();
-    for u in w.nodes {
-        for t in (w.ask)(u, "getTransactionsByAddress", json!([address, 100, null])).and_then(|l| l.as_array().cloned()).unwrap_or_default() { if !all.iter().any(|x| x["hash"] == t["hash"]) { all.push(t); } }
-    }
-    all
+/// One node's list of transactions for an address
+fn list_of(w: &World, node: &String, address: &str) -> Option<Vec<Value>> { (w.ask)(node, "getTransactionsByAddress", json!([address, 100, null])).and_then(|l| l.as_array().cloned()) }
+/// What EVERY named node lists for an address, with the same block and the same result. One lying node can so neither invent a transaction nor undo one.
+/// An error if one of them is silent: silence is not the same as an empty list.
+fn agreed(w: &World, address: &str) -> Outcome<Vec<Value>> {
+    let mut lists = Vec::new();
+    for u in w.nodes { lists.push(list_of(w, u, address).ok_or_else(|| unsure(&Unsure::NoAnswer(u.clone())))?); }
+    let same = |a: &Value, b: &Value| ["hash", "blockNumber", "executionResult"].iter().all(|k| a[*k] == b[*k]);
+    let (first, others) = lists.split_first().ok_or("No Nimiq node is named.")?;
+    Ok(first.iter().filter(|t| others.iter().all(|l| l.iter().any(|x| same(t, x)))).cloned().collect())
+}
+/// The shown secret, if ANY node lists a claim with it. Here one honest node is enough, and has to be: the secret proves itself by its hash, so nobody can
+/// invent one, but a node could hide the claim and so cost the buyer the JJ.
+fn shown_secret(w: &World, lock: &str, hash: &[u8; 32]) -> Option<Vec<u8>> {
+    w.nodes.iter().filter_map(|u| list_of(w, u, lock)).flatten().filter_map(|t| t["proof"].as_str().and_then(|x| hex::decode(x).ok())).find_map(|x| nimiq::secret_in(&x, hash))
 }
 /// The locks that the buyer has made. Nimiq's nodes list a lock for the one who paid and for the lock itself, not for its recipient; the payer is in the
 /// request. Whether one of them is the agreed lock is checked by its own bytes.
-fn locks_by(w: &World, payer: &str) -> Vec<Value> { listed(w, payer).into_iter().filter(|t| t["flags"] == 1 && t["toType"] == 2).collect() }
+/// `hash`: of this swap; the same buyer may have made other locks before.
+fn locks_by(w: &World, payer: &str, hash: &str) -> Outcome<Vec<Value>> {
+    let fits = |t: &Value| t["recipientData"].as_str().and_then(|x| hex::decode(x).ok()).and_then(|x| nimiq::Terms::read(&x)).map_or(false, |x| hex::encode(x.hash) == hash);
+    Ok(agreed(w, payer)?.into_iter().filter(|t| t["flags"] == 1 && t["toType"] == 2 && fits(t)).collect())
+}
 fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
     let d = kept.deal.clone().ok_or("The file of this swap is damaged: the deal is missing.")?;
     let v = view(w, &d.lock, &d.ask.network)?;
     if v.lock.is_some() && kept.notes.get("seen").is_none() { kept.notes.insert("seen".into(), json!(true)); (w.save)(kept)?; }
     // the secret has been shown: only the coins count now
     if let Some(c) = kept.notes.get("claim").cloned() {
-        let mine = listed(w, &d.receives_at);
+        let mine = agreed(w, &d.receives_at)?;
         if mine.iter().any(|t| t["from"].as_str().and_then(nimiq::read_address) == c["lock"].as_str().and_then(nimiq::read_address) && t["executionResult"] == true && t["blockNumber"].is_u64()) {
             // only what is final cannot turn into a refund any more
             let lock = c["lock"].as_str().and_then(nimiq::read_address).ok_or("The file of this swap is damaged.")?;
             return Ok(if final_move(w, &mine, &lock) { Said::Done(format!("The swap is complete. The coins are at {}.", d.receives_at)) } else { Said::Wait("The coins have arrived. Waiting until that is final.".into()) });
         }
         let gone = |t: &&Value| t["from"].as_str().and_then(nimiq::read_address) == c["lock"].as_str().and_then(nimiq::read_address) && t["executionResult"] == true;
-        if listed(w, c["lock"].as_str().unwrap_or("")).iter().any(|t| gone(&t)) {
+        if agreed(w, c["lock"].as_str().unwrap_or(""))?.iter().any(|t| gone(&t)) {
             return Ok(Said::Done("The coins were gone before they could be taken: the other person got them back, and may know the secret. If the other person does not take your JJ, they return by themselves.".into()));
         }
         // signed anew each time, so that it never runs out: the secret is known anyway, and every second counts
@@ -168,7 +180,7 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
         return match send(w, &tx) { Ok(()) => Ok(Said::Wait("Your JJ are being locked. Wait for the next block.".into())), Err(e) => Err(e) };
     }
     let mut why = String::new();
-    for t in locks_by(w, &d.ask.pays_from) {
+    for t in locks_by(w, &d.ask.pays_from, &d.hash)? {
         let Some(h) = t["hash"].as_str() else { continue };
         let (lock, other) = match nimiq::read_lock(w.nodes, net, h, w.ask) { Ok(x) => x, Err(u) => { why = unsure(&u); continue; } };
         if other.hash != d.hash { continue; }
@@ -212,7 +224,7 @@ pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {
     // silence is not the same as "nothing is there"
     if let Err(u) = nimiq::right_network(w.nodes, net, w.ask) { return Some(format!("it cannot be seen now whether {} are locked for you ({}) Give the password soon: once they are locked, they have to be taken within two hours.", kept.ask.coin, unsure(&u))); }
     let slack = counterpart(&kept.ask.coin).map_or(0, |c| c.slack_ms);
-    let found = locks_by(w, &d.ask.pays_from).iter().filter_map(|t| nimiq::read_lock(w.nodes, net, t["hash"].as_str()?, w.ask).ok()).find(|l| l.1.hash == d.hash);
+    let found = locks_by(w, &d.ask.pays_from, &d.hash).unwrap_or_default().iter().filter_map(|t| nimiq::read_lock(w.nodes, net, t["hash"].as_str()?, w.ask).ok()).find(|l| l.1.hash == d.hash);
     Some(match found {
         Some((_, l)) => {
             let last = l.end - slack - SHOW_MS;
@@ -228,10 +240,9 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, net: Net, fee: Option<i64>) -> Ou
     let (Some(d), Some(p)) = (kept.deal.clone(), kept.notes.get("pay").cloned()) else { return Ok(Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into())) };
     let (Some(lock), Some(end), Some(bytes), Some(hash)) = (p["lock"].as_str().and_then(nimiq::read_address), p["end"].as_i64(), p["bytes"].as_str().and_then(|b| hex::decode(b).ok()), hash32(&d.hash)) else { return Err("The file of this swap is damaged.".into()) };
     let at = nimiq::write_address(&lock);
-    let moves = listed(w, &at);
     // 1. has the secret been shown? A failed claim shows it too
     if note(kept, "secret").is_none() {
-        if let Some(s) = moves.iter().filter_map(|t| t["proof"].as_str().and_then(|x| hex::decode(x).ok())).find_map(|x| nimiq::secret_in(&x, &hash)) { kept.notes.insert("secret".into(), json!(hex::encode(s))); (w.save)(kept)?; }
+        if let Some(s) = shown_secret(w, &at, &hash) { kept.notes.insert("secret".into(), json!(hex::encode(s))); (w.save)(kept)?; }
     }
     if let Some(s) = note(kept, "secret").map(String::from) {
         let v = view(w, &d.lock, &d.ask.network)?;
@@ -252,8 +263,13 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, net: Net, fee: Option<i64>) -> Ou
         return Ok(Said::Did("The seller has taken the coins. Your JJ are being taken now. Leave the program on until they are there.".into()));
     }
     // 2. is the lock there?
-    let account = (w.ask)(&w.nodes[0], "getAccountByAddress", json!([at])).ok_or("The Nimiq node does not answer.")?;
-    let holds = if account["type"] == "htlc" { account["balance"].as_u64().unwrap_or(0) } else { 0 };
+    let moves = agreed(w, &at)?;
+    let mut holds = 0;
+    for u in w.nodes {
+        let a = (w.ask)(u, "getAccountByAddress", json!([at])).ok_or_else(|| unsure(&Unsure::NoAnswer(u.clone())))?;
+        // one node that shows coins is enough to go on looking after them
+        if a["type"] == "htlc" { holds = holds.max(a["balance"].as_u64().unwrap_or(0)); }
+    }
     let came_back = moves.iter().any(|t| t["from"].as_str().and_then(nimiq::read_address) == Some(lock) && t["executionResult"] == true);
     if holds == 0 {
         // what is final cannot turn into a claim any more: only then is it over

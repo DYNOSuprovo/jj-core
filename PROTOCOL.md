@@ -739,8 +739,9 @@ There is no option to go on in spite of a refusal. One exception is built in: ag
 **The coin is bound to its network.** `NIM` belongs to the network that Nimiq's nodes call `MainAlbatross` (number 24), `NIM-test` to `TestAlbatross` (number 5). The program asks every node which network it runs, and reads the number from the signed bytes of the transaction that made the lock. If one of
 them does not fit the coin of the deal, the deal is refused. So real coins cannot be called test coins to get around the wait for a final. Every later chain needs the same.
 
-**Nimiq** (`src/nimiq.rs`). The lock is an account of their protocol (HTLC); there is no contract. The program reads its terms from the bytes of the creating transaction, whose hash it computes itself. It has to believe a node only that the transaction is in the chain and final, so for real coins two nodes
-must agree. Final: the block lies in an earlier batch than the newest one. The seller's program also refuses another kind of hash than SHA-256 and more than one round. The claim shows the secret, also if it fails; a claim can carry 32 or 64 bytes, and the buyer's program finds both.
+**Nimiq** (`src/nimiq.rs`). The lock is an account of their protocol (HTLC); there is no contract. The program reads its terms from the bytes of the creating transaction, whose hash it computes itself. It has to believe a node only that the transaction is in the chain and final, so for real coins three nodes
+must agree ("Locked swaps", third condition; whether they are independent the program cannot see). Final: the block lies in an earlier batch than the newest one. Whatever several named nodes say counts only if all of them say it, with one exception: a shown secret is taken from any of them, because it proves itself by its hash and a
+node could hide it. **A node answers a transaction with its hash also when the transaction is invalid**, as if it had taken it (seen on their test network). So the program looks for everything in the chain and sends again until it is there. The seller's program also refuses another kind of hash than SHA-256 and more than one round. The claim shows the secret, also if it fails; a claim can carry 32 or 64 bytes, and the buyer's program finds both.
 
 ## Web pages and the main port
 
@@ -929,7 +930,14 @@ Bonded membership (rules key `bondHeight`): specification, section 11.
 
 ### Locked swaps
 
-Rules key `swapHeight`: specification, 5.6. **The conditions at the top of that section come first: finality v2 in force with independent members, and several independent miners, before coins of value are locked.**
+Rules key `swapHeight`: specification, 5.6. **Before coins of value are locked, three things have to be true:**
+
+1. Finality v2 is in force with independent members (specification, 5.6).
+2. Several independent miners make blocks (the same).
+3. **The seller's program does not have to believe somebody else's node of the other chain.** A lying node can show a lock that does not exist. The program would claim it and so show the secret, and the buyer would take the JJ for nothing. So it needs either the user's own node or a light client that checks the
+   proofs of that chain; or at least three nodes of independent operators that all show the lock, all show it final, and whose bytes the program checks itself. Agreement, never the sum of what they say. The programs of today use one public node, which is enough for test coins only.
+
+The wallet refuses coins of value until then, whatever is typed (`tests/swap_gate.rs`).
 
 | Name | Default | Unit | Range | Active from | Why this default |
 |---|---|---|---|---|---|

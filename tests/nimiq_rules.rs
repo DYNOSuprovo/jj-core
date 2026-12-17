@@ -178,32 +178,36 @@ fn another_kind_of_hash_and_several_rounds_are_seen() {
 #[test]
 fn the_coin_is_bound_to_the_network_that_the_node_names() {
     let main = create(&sender(), addr(&recipient()), 1000, hash(), 1_900_000_000_000, 77, MAIN);
-    let two = || [Fake { network: "MainAlbatross", ..Fake::new(&main) }, Fake { network: "MainAlbatross", ..Fake::new(&main) }];
-    assert_eq!(read(&two(), MAIN, &main.hash()).unwrap().1.coin, "NIM");
+    let one = || Fake { network: "MainAlbatross", ..Fake::new(&main) };
+    let all = || [one(), one(), one()];
+    assert_eq!(read(&all(), MAIN, &main.hash()).unwrap().1.coin, "NIM");
     let wrong = |r: Result<(Address, jj_core::deal::OtherLock), Unsure>| matches!(r, Err(Unsure::WrongNetwork(_)));
-    assert!(wrong(read(&two(), TEST, &main.hash())), "real coins under the name of test coins");
-    let [a, _] = two();
-    assert!(wrong(read(&[a, Fake::new(&main)], MAIN, &main.hash())), "one of the two nodes runs the test network");
+    assert!(wrong(read(&all(), TEST, &main.hash())), "real coins under the name of test coins");
+    assert!(wrong(read(&[one(), one(), Fake::new(&main)], MAIN, &main.hash())), "one of the three nodes runs the test network");
     let t = lock();
-    assert!(wrong(read(&[Fake::new(&t), Fake::new(&t)], MAIN, &t.hash())));
+    assert!(wrong(read(&[Fake::new(&t), Fake::new(&t), Fake::new(&t)], MAIN, &t.hash())));
     for name in ["DevAlbatross", "UnitAlbatross", "Main", "testalbatross", ""] { assert!(wrong(read(&[Fake { network: name, ..Fake::new(&t) }], TEST, &t.hash())), "{}", name); }
     // a node that lies about its network does not help: the number is in the bytes of the transaction
     assert!(wrong(read(&[Fake::new(&main)], TEST, &main.hash())));
-    assert!(wrong(read(&[Fake { network: "MainAlbatross", ..Fake::new(&t) }, Fake { network: "MainAlbatross", ..Fake::new(&t) }], MAIN, &t.hash())));
+    assert!(wrong(read(&[0; 3].map(|_| Fake { network: "MainAlbatross", ..Fake::new(&t) }), MAIN, &t.hash())));
     // every coin on the list of the deals that is Nimiq's has exactly one network
     for c in jj_core::deal::COUNTERPARTS.iter().filter(|c| c.coin.starts_with("NIM")) { assert_eq!(net(c.coin).unwrap().nodes_needed > 1, !c.test, "{}", c.coin); }
     assert!(net("nim").is_none() && net("NIM-TEST").is_none());
 }
 #[test]
-fn real_coins_need_two_nodes_that_agree() {
+fn real_coins_need_three_nodes_that_agree() {
     let t = create(&sender(), addr(&recipient()), 1000, hash(), 1_900_000_000_000, 77, MAIN);
     let f = |newest: u64| Fake { network: "MainAlbatross", newest, ..Fake::new(&t) };
-    assert_eq!(read(&[f(200)], MAIN, &t.hash()), Err(Unsure::TooFewNodes(2)));
-    assert_eq!(read_lock(&["0".into(), "0".into()], MAIN, &t.hash(), &|_, m, p| f(200).say(m, &p)), Err(Unsure::TooFewNodes(2)), "one node named twice");
-    assert!(!read(&[f(200), f(150)], MAIN, &t.hash()).unwrap().1.is_final, "final only if both say so");
-    assert!(!read(&[f(150), f(200)], MAIN, &t.hash()).unwrap().1.is_final);
-    assert_eq!(read(&[f(200), Fake { tx: json!(null), ..f(200) }], MAIN, &t.hash()), Err(Unsure::NotThere));
-    assert_eq!(read(&[f(200), Fake { account: json!({ "type": "basic", "balance": 0 }), ..f(200) }], MAIN, &t.hash()), Err(Unsure::Gone));
+    for few in [&[f(200)][..], &[f(200), f(200)]] { assert_eq!(read(few, MAIN, &t.hash()), Err(Unsure::TooFewNodes(3))); }
+    assert_eq!(read_lock(&["0".into(), "1".into(), "0".into()], MAIN, &t.hash(), &|_, m, p| f(200).say(m, &p)), Err(Unsure::TooFewNodes(3)), "one node named twice");
+    assert!(read(&[f(200), f(200), f(200)], MAIN, &t.hash()).unwrap().1.is_final);
+    for odd in 0..3 {
+        // two say the one thing, the third the other
+        let with = |x: Fake| { let mut l = vec![f(200), f(200)]; l.insert(odd, x); read(&l, MAIN, &t.hash()) };
+        assert!(!with(f(150)).unwrap().1.is_final, "final only if all say so");
+        assert_eq!(with(Fake { tx: json!(null), ..f(200) }), Err(Unsure::NotThere));
+        assert_eq!(with(Fake { account: json!({ "type": "basic", "balance": 0 }), ..f(200) }), Err(Unsure::Gone));
+    }
 }
 
 // ---------------------------------------------------------------- on their test network

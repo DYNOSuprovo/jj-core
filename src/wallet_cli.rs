@@ -345,7 +345,7 @@ impl Jj for NodeAt<'_> {
 /// Only coins of test networks for now: PROTOCOL.md, "Locked swaps", says what has to be true before coins of value may be swapped.
 fn open_coin(coin: &str) -> Outcome<&'static Counterpart> {
     let c = crate::deal::counterpart(coin).ok_or("this wallet can swap against NIM-test only (coins of Nimiq's test network)")?;
-    if !c.test { return Err(format!("swaps against {} are not open yet: first the JJ network needs final blocks with independent members, and several independent miners. Nothing was done.", c.coin)); }
+    if !c.test { return Err(format!("swaps against {} are not open yet: first the JJ network needs final blocks with independent members, and several independent miners, and the wallet needs a Nimiq node of your own or several independent ones that agree. Nothing was done.", c.coin)); }
     Ok(c)
 }
 /// An amount as it is typed, to smallest units; exact, without a double in between. None: not a number, zero, or more places than the coin has
