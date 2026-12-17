@@ -632,7 +632,7 @@ impl Node {
             let (u, g) = (format!("{}{}", peer, path_), body.to_string());
             if path_ != "/block" { std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); }); continue; }
             let (main_, peer, self_addr, name) = (self.main_.clone(), peer.clone(), self.self_addr.clone(), self.name.clone());
-            let depth = self.z.config.state_depth.unwrap_or(300).max(1) as usize;
+            let depth = handover::depth(&self.z.config);
             std::thread::spawn(move || {
                 let answer = peer_http("POST", &u, Some(&g), 2000).and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok());
                 if answer.map_or(false, |a| a["sonuc"] == "unknown-parent") { handover::start(main_, peer, self_addr, depth, &name); }
@@ -2451,6 +2451,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let pick = |peers: &Peers, r: &mut Rng| -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } };
     {
         let (main1, peers1, busy1, root1, set1) = (main_.clone(), common_peers.clone(), d.busy.clone(), d.z.root.clone(), peer_set.clone());
+        let (self_addr1, name1, depth1) = (self_addr.clone(), d.name.clone(), handover::depth(&d.z.config));
         let v2_set = d.z.config.finality_v2_height.is_some();
         if v2_set { resync_run::start(main_.clone(), peer_set.clone(), d.busy.clone(), chain_file.clone(), d.store.clone()); }
         // a node of another network cannot be a peer: every peer in the list (including those given with --peers) is polled now and then; if the network name in its rules
@@ -2489,6 +2490,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         std::thread::spawn(move || {
             let mut r = Rng::new_();
+            let mut behind = handover::Behind::default();
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
                 let peer = match pick(&peers1, &mut r) { Some(e) => e, None => continue };
@@ -2498,6 +2500,13 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 if v2_set && !busy1.load(Ordering::SeqCst) {
                     let id = crate::p2p::context().and_then(|c| c.pins.lock().unwrap().pinned_id(&peer).map(String::from));
                     let _ = main1.send(Event::FinalClaim { peer: peer.clone(), id, claim: answer.as_ref().and_then(crate::final_claims::parse) });
+                }
+                // the other direction: the peer lacks blocks of ours, and may not be able to fetch them
+                let ours = make_request(&main1, "GET", "/tip", Vec::new()).and_then(|r| serde_json::from_slice::<Value>(&r.body).ok()).and_then(|t| t["tepe"].as_str().map(String::from));
+                let known = !busy1.load(Ordering::SeqCst) && ours.map_or(false, |o| o != tip && o != root1) && (tip == root1 || ask(&main1, Query::BlockKnown(tip.clone())));
+                if behind.seen(&peer, &tip, known, Instant::now()) {
+                    let (m, p, a, n) = (main1.clone(), peer.clone(), self_addr1.clone(), name1.clone());
+                    std::thread::spawn(move || handover::start(m, p, a, depth1, &n));
                 }
                 if tip == root1 { continue; }
                 if busy1.load(Ordering::SeqCst) || ask(&main1, Query::BlockKnown(tip.clone())) { continue; }

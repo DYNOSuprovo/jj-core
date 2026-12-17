@@ -1,6 +1,7 @@
 //! A peer answers a pushed block with "unknown-parent": it has missed one before it. It then asks this node for the gap (`sync_chain`), which works only if
 //! it can reach this node. A miner at home behind a router cannot be reached. So this node hands over the missing blocks itself; otherwise the peer would
-//! take no block from it any more, and it would go on alone. PROTOCOL.md, "Handing over missing blocks".
+//! take no block from it any more, and it would go on alone. The same if the answer is lost, or if no further block comes: so this node also compares the
+//! peers' tips with its own chain (`Behind`). PROTOCOL.md, "Handing over missing blocks".
 use super::*;
 
 /// How long the peer gets to fetch the blocks itself
@@ -70,9 +71,26 @@ impl Way for Peer {
     }
     fn pause(&self, time: Duration) { std::thread::sleep(time); }
 }
+/// Further down no node follows another block by block
+pub(super) fn depth(config: &Config) -> usize { config.state_depth.unwrap_or(300).max(1) as usize }
+/// Peers whose newest block stays the same for this long although this node has more are behind
+const STANDS_STILL: Duration = Duration::from_secs(30);
+/// What the round that asks the peers for their tips has seen: the tip of each peer, and since when it stands there
+#[derive(Default)]
+pub(super) struct Behind(HashMap<String, (String, Instant)>);
+impl Behind {
+    /// `known`: the tip is a block that this node has, and not its newest. Whether the peer really lacks something is then checked by `hand_over`.
+    pub(super) fn seen(&mut self, peer: &str, tip: &str, known: bool, now: Instant) -> bool {
+        if !known { self.0.remove(peer); return false; }
+        if self.0.len() > 1000 { self.0.clear(); }
+        let x = self.0.entry(peer.into()).or_insert_with(|| (tip.into(), now));
+        if x.0 != tip { *x = (tip.into(), now); }
+        now.duration_since(x.1) >= STANDS_STILL
+    }
+}
 /// When each peer was last served; far in the future while it is being served
 static SERVED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-/// Called by the thread that pushed a block and got "unknown-parent". Takes as long as it takes.
+/// For a peer that answered a block with "unknown-parent", or that is `Behind`. In a thread of its own: it takes as long as it takes.
 pub(super) fn start(main_: mpsc::Sender<Event>, peer: String, self_addr: String, depth: usize, name: &str) {
     {
         let mut l = SERVED.lock().unwrap();
@@ -91,6 +109,15 @@ pub(super) fn start(main_: mpsc::Sender<Event>, peer: String, self_addr: String,
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    #[test]
+    fn a_peer_is_behind_when_its_tip_stands_still() {
+        let (mut b, t) = (Behind::default(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        assert!(!b.seen("p", "a", true, at(0)) && !b.seen("p", "a", true, at(29)) && b.seen("p", "a", true, at(30)));
+        assert!(!b.seen("p", "b", true, at(31)), "it goes on: from the beginning");
+        assert!(!b.seen("p", "b", false, at(62)), "its tip is ours, or one we do not have");
+        assert!(!b.seen("p", "b", true, at(63)) && !b.seen("q", "b", true, at(93)) && b.seen("p", "b", true, at(93)), "each peer for itself");
+    }
     /// two chains of numbers: own blocks 1..=tip; the peer has those up to `has`, or a branch of its own
     struct Two { tip: Cell<usize>, has: RefCell<HashSet<String>>, asked: Cell<usize>, grows: Cell<usize>, busy: Cell<usize>, silent: bool, refuses: Option<&'static str>, order: RefCell<Vec<String>> }
     fn h(n: usize) -> String { format!("{:064x}", n) }
