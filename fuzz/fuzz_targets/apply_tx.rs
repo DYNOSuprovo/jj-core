@@ -22,10 +22,12 @@ fn setup() -> &'static Setup {
         let mut base = State::empty();
         base.height = 10;
         for x in &a { base.balance.insert(x.address.clone(), 1000 * UNIT); }
-        base.supply = 4000 * UNIT;
+        base.supply = 4001 * UNIT;
+        // a lock that the secret 07 07 ... opens
+        base.swaps.lock("ab".repeat(32), jj_core::swap::Lock { from: a[0].address.clone(), to: a[2].address.clone(), amount: UNIT, hash: "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0".into(), height: 1000, time: 0 });
         base.names.insert("beta", Name { owner: a[1].address.clone(), expiry: 1_000_000, reg: -1, prev_end: -1 });
         let plain = Config { difficulty: 1, probers: vec![a[3].address.clone()], transfer_height: Some(1), ..Default::default() };
-        let strict = Config { fee_height: Some(1), ..plain.clone() };
+        let strict = Config { fee_height: Some(1), swap_height: Some(1), ..plain.clone() };
         let compact = Config { score_height: Some(1), prober_set_height: Some(1), prober_record_height: Some(1), ..strict.clone() };
         // the prober has two nodes in its list
         let list = a[..2].iter().map(|x| probes::Seen { node: x.address.as_str().into(), height: 9, record: 1 }).collect();
@@ -37,6 +39,8 @@ fn setup() -> &'static Setup {
             transfer_tx(&a[1], "beta", &a[2].address, MIN_FEE, 0, None),
             a[3].signed(vec![("tur", json!("deneme")), ("gon", json!(a[3].address)), ("dugum", json!(a[1].address)), ("is", json!("mesaj")), ("basari", json!(true)), ("sira", json!(0))]),
             record,
+            a[1].signed(vec![("tur", json!("takas-kilit")), ("gon", json!(a[1].address)), ("al", json!(a[2].address)), ("miktar", json!(3 * UNIT)), ("ozet", json!("cd".repeat(32))), ("son", json!(500)), ("vakit", json!(1000)), ("ucret", json!(MIN_FEE)), ("sira", json!(0))]),
+            a[2].signed(vec![("tur", json!("takas-al")), ("gon", json!(a[2].address)), ("kilit", json!("ab".repeat(32))), ("acar", json!("07".repeat(32))), ("ucret", json!(MIN_FEE)), ("sira", json!(0))]),
         ];
         Setup { base, configs: [plain, strict, compact], txs, prober: account_from_seed([4; 32]) }
     }))))

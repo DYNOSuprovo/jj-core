@@ -158,7 +158,7 @@ fn mutate_json_text(v: &Value, r: &mut Rng) -> Option<Value> {
     serde_json::from_slice(&b).ok()
 }
 fn sum_ok(d: &State) -> Result<(), String> {
-    let total: i64 = d.balance.values().sum();
+    let total: i64 = d.balance.values().sum::<i64>() + d.swaps.total();
     if total != d.supply { return Err(format!("supply {} != sum of balances {}", d.supply, total)); }
     if let Some((a, b)) = d.balance.iter().find(|(_, b)| **b < 0) { return Err(format!("negative balance {} for {}", b, a)); }
     Ok(())
@@ -167,7 +167,7 @@ fn sum_ok(d: &State) -> Result<(), String> {
 /// After a single apply_tx (outside a block) the fee has left the sender's balance but is paid to the miner only by the
 /// block, so supply exceeds the balances by exactly the fee collected: either 0 (no fee charged) or the tx's fee.
 fn sum_ok_with_fee(d: &State, t: &Value) -> Result<(), String> {
-    let total: i64 = d.balance.values().sum();
+    let total: i64 = d.balance.values().sum::<i64>() + d.swaps.total();
     let held = d.supply - total;
     if held != 0 && held != tx_fee(t) { return Err(format!("supply {} - sum of balances {} = {}, expected 0 or the fee {}", d.supply, total, held, tx_fee(t))); }
     if let Some((a, b)) = d.balance.iter().find(|(_, b)| **b < 0) { return Err(format!("negative balance {} for {}", b, a)); }
@@ -356,6 +356,14 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
     let mut cases: Vec<(&Config, Value)> = Vec::new();
     for t in txs(None) { cases.push((&plain, t.clone())); cases.push((&strict, t)); }
     for t in txs(Some("fuzznet")) { cases.push((&named, t)); }
+    // a lock, and a claim of one that is there (the secret is 07 07 ...)
+    base.swaps.lock("ab".repeat(32), jj_core::swap::Lock { from: a[0].address.clone(), to: a[2].address.clone(), amount: UNIT, hash: "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0".into(), height: 1000, time: 0 });
+    base.supply += UNIT;
+    let swaps = Config { swap_height: Some(1), ..strict.clone() };
+    for t in [
+            a[1].signed(vec![("tur", json!("takas-kilit")), ("gon", json!(a[1].address)), ("al", json!(a[2].address)), ("miktar", json!(3 * UNIT)), ("ozet", json!("cd".repeat(32))), ("son", json!(500)), ("vakit", json!(1000)), ("ucret", json!(MIN_FEE)), ("sira", json!(0))]),
+            a[2].signed(vec![("tur", json!("takas-al")), ("gon", json!(a[2].address)), ("kilit", json!("ab".repeat(32))), ("acar", json!("07".repeat(32))), ("ucret", json!(MIN_FEE)), ("sira", json!(0))]),
+    ] { cases.push((&swaps, t)); }
     cases.push((&plain, a[2].signed(vec![("tur", json!("bag")), ("gon", json!(a[2].address)), ("odul", json!(a[0].address)), ("sira", json!(0))])));
     for (cfg, t) in &cases {
         let mut d = base.clone();

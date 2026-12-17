@@ -33,6 +33,16 @@ fn tx(a: &Account, kind: &str, rest: Vec<(&str, Value)>) -> Value { let mut f = 
 fn pay(a: &Account, to: &str, amount: i64, fee: i64, seq: i64) -> Value { tx(a, "para", vec![("al", json!(to)), ("miktar", json!(amount)), ("ucret", json!(fee)), ("sira", json!(seq))]) }
 fn probe(a: &Account, node: &str, work: &str, good: bool, seq: i64) -> Value { tx(a, "deneme", vec![("dugum", json!(node)), ("is", json!(work)), ("basari", json!(good)), ("sira", json!(seq))]) }
 fn bond(a: &Account, kind: &str, seq: i64) -> Value { tx(a, kind, vec![("sira", json!(seq)), ("ucret", json!(MIN_FEE))]) }
+fn lock(a: &Account, to: &str, amount: i64, secret: &[u8], end: i64, time: i64, seq: i64) -> Value {
+    tx(a, "takas-kilit", vec![("al", json!(to)), ("miktar", json!(amount)), ("ozet", json!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(secret)))), ("son", json!(end)), ("vakit", json!(time)), ("ucret", json!(MIN_FEE)), ("sira", json!(seq))])
+}
+/// without a secret: gives the coins back
+fn take(a: &Account, lock: &Value, secret: Option<&[u8]>, fee: i64, seq: i64) -> Value {
+    let mut f = vec![("kilit", json!(sha(&signed_text(lock))))];
+    if let Some(s) = secret { f.push(("acar", json!(hex::encode(s)))); }
+    f.extend([("ucret", json!(fee)), ("sira", json!(seq))]);
+    tx(a, "takas-al", f)
+}
 fn give_name(a: &Account, name: &str, to: &str, seq: i64) -> Value { tx(a, "devir", vec![("isim", json!(name)), ("al", json!(to)), ("ucret", json!(MIN_FEE)), ("sira", json!(seq))]) }
 /// a reward binding with the smallest stamp that has 20 zero bits
 fn bind(a: &Account, to: &str, seq: i64) -> Value {
@@ -77,6 +87,9 @@ fn transactions() -> Value {
         ("bag", bind(&a, &b, 5)),
         ("uye-ol", bond(&a, "uye-ol", 6)),
         ("uye-cik", bond(&a, "uye-cik", 7)),
+        ("takas-kilit", lock(&a, &b, 250_000_000, &[7; 32], 1500, 1_700_000_600_000, 8)),
+        ("takas-al", take(&key("bob"), &lock(&a, &b, 250_000_000, &[7; 32], 1500, 1_700_000_600_000, 8), Some(&[7; 32]), MIN_FEE, 0)),
+        ("takas-al that gives back, on the named network `vectors`", named(&key("bob"), &take(&key("bob"), &lock(&a, &b, 250_000_000, &[7; 32], 1500, 1_700_000_600_000, 8), None, MIN_FEE, 0), "vectors")),
         ("deneme", probe(&p, &a.address, "mesaj", true, 0)),
         ("denemeler", record(&p, &[node(1), node(2)], "0092", &[], 1)),
         ("denemeler with new nodes on the named network `vectors`", { let mut n = [(node(3), 0x92u8), (node(4), 0x40)]; n.sort(); named(&p, &record(&p, &[], "", &n, 0), "vectors") }),
@@ -191,6 +204,72 @@ fn tx_checks() -> Value {
     case("the same below feeHeight, where there is no limit", &off, 1, &[], &long(room + 1, "\u{e9}"), Some("name-format"));
     case("a bond below bondHeight", &on, 1, &[], &bond(&a, "uye-ol", 0), Some("kind"));
     json!({ "about": "Every case starts from an empty state in which alice and bob have 1000 JJ each; the transactions of `before` are applied first, all at `height`. `result`: null, or the name of the first check that fails.", "cases": cases })
+}
+
+fn swap_checks() -> Value {
+    const H: i64 = 5;
+    const TIME: i64 = 1_700_000_000_000;
+    let (a, b, c) = (key("alice"), key("bob"), key("carol"));
+    let on = json!({ "timedHeight": 1, "initialWork": 2, "feeHeight": 1, "strictBlockHeight": 1, "swapHeight": H });
+    let mut cases: Vec<Value> = Vec::new();
+    let mut case = |what: &str, rules: &Value, height: i64, time: i64, before: &[&Value], t: &Value, want: Option<&str>| {
+        let cfg = config(rules, 1);
+        let mut d = chain::State::empty();
+        (d.height, d.time, d.supply) = (height, time, 2000 * UNIT);
+        for who in ["alice", "bob"] { d.balance.insert(addr(who), 1000 * UNIT); }
+        for s in before { assert_eq!(apply_tx(&mut d, s, &cfg), None, "{}: {}", what, s); }
+        let r = apply_tx(&mut d, t, &cfg);
+        assert_eq!(r, want, "{}", what);
+        let left = |who: &str| d.balance.get(addr(who).as_str()).copied().unwrap_or(0);
+        cases.push(json!({ "what": what, "rules": rules, "height": height, "parentTime": time, "before": before, "tx": t, "result": r, "after": { "alice": left("alice"), "bob": left("bob"), "carol": left("carol"), "locked": d.swaps.total() } }));
+    };
+    let secret = [7u8; 32];
+    let l = lock(&a, &c.address, 2 * UNIT, &secret, H + 60, TIME + 600_000, 0);
+    let other = |k: &str, v: Value| changed(&a, &l, k, Some(v));
+    case("a lock", &on, H, TIME, &[], &l, None);
+    case("a lock below swapHeight", &on, H - 1, TIME, &[], &l, Some("kind"));
+    case("a lock for oneself", &on, H, TIME, &[], &other("al", json!(a.address)), Some("recipient"));
+    case("a recipient that is not an address", &on, H, TIME, &[], &other("al", json!("carol")), Some("recipient"));
+    case("one unit below swapMin", &on, H, TIME, &[], &other("miktar", json!(UNIT - 1)), Some("amount"));
+    case("swapMin", &on, H, TIME, &[], &other("miktar", json!(UNIT)), None);
+    case("a hash in capital digits", &on, H, TIME, &[], &other("ozet", json!("AB".repeat(32))), Some("format"));
+    case("a hash of 62 characters", &on, H, TIME, &[], &other("ozet", json!("ab".repeat(31))), Some("format"));
+    case("a fee below minFee", &on, H, TIME, &[], &other("ucret", json!(MIN_FEE - 1)), Some("fee"));
+    case("an end one block too near", &on, H, TIME, &[], &other("son", json!(H + 59)), Some("swap-end"));
+    case("the farthest end", &on, H, TIME, &[], &other("son", json!(H + 10_080)), None);
+    case("an end one block too far", &on, H, TIME, &[], &other("son", json!(H + 10_081)), Some("swap-end"));
+    case("the latest end time", &on, H, TIME, &[], &other("vakit", json!(TIME + 604_800_000)), None);
+    case("an end time one millisecond too late", &on, H, TIME, &[], &other("vakit", json!(TIME + 604_800_001)), Some("swap-end"));
+    case("an end time that is over: only the height counts", &on, H, TIME, &[], &other("vakit", json!(0)), None);
+    case("a negative end time", &on, H, TIME, &[], &other("vakit", json!(-1)), Some("swap-end"));
+    case("a lock without an end time", &on, H, TIME, &[], &changed(&a, &l, "vakit", None), Some("swap-end"));
+    case("a parent without a time counts as 0", &on, H, 0, &[], &l, Some("swap-end"));
+    case("all of the balance", &on, H, TIME, &[], &other("miktar", json!(1000 * UNIT - MIN_FEE)), None);
+    case("one unit more than the balance", &on, H, TIME, &[], &other("miktar", json!(1000 * UNIT - MIN_FEE + 1)), Some("balance"));
+    case("several faults: the recipient is checked before the amount", &on, H, TIME, &[], &changed(&a, &other("al", json!(a.address)), "miktar", Some(json!(0))), Some("recipient"));
+    case("the hash is checked before the fee", &on, H, TIME, &[], &changed(&a, &other("ozet", json!("")), "ucret", Some(json!(0))), Some("format"));
+    case("the fee is checked before the end", &on, H, TIME, &[], &changed(&a, &other("son", json!(0)), "ucret", Some(json!(0))), Some("fee"));
+    let t = take(&c, &l, Some(&secret), 3 * MIN_FEE, 0);
+    let claim = |k: &str, v: Value| changed(&c, &t, k, Some(v));
+    case("a claim by a recipient without any coins: the fee comes out of the lock", &on, H, TIME, &[&l], &t, None);
+    case("a claim of a lock that is not there", &on, H, TIME, &[], &t, Some("no-swap"));
+    case("a second claim", &on, H, TIME, &[&l, &t], &take(&c, &l, Some(&secret), MIN_FEE, 1), Some("no-swap"));
+    case("an id in capital digits", &on, H, TIME, &[&l], &claim("kilit", json!(sha(&signed_text(&l)).to_uppercase())), Some("format"));
+    case("another secret", &on, H, TIME, &[&l], &claim("acar", json!("08".repeat(32))), Some("swap-secret"));
+    case("a secret in capital digits", &on, H, TIME, &[&lock(&a, &c.address, UNIT, &[0xab; 32], H + 60, 0, 0)], &changed(&c, &take(&c, &lock(&a, &c.address, UNIT, &[0xab; 32], H + 60, 0, 0), None, MIN_FEE, 0), "acar", Some(json!("AB".repeat(32)))), Some("format"));
+    let long = lock(&a, &c.address, UNIT, &[7; 33], H + 60, 0, 0);
+    case("a hash of 33 bytes can never be opened", &on, H, TIME, &[&long], &take(&c, &long, Some(&[7; 33]), MIN_FEE, 0), Some("format"));
+    let text = lock(&a, &c.address, UNIT, "07".repeat(32).as_bytes(), H + 60, 0, 0);
+    case("the hash is over the bytes, not over the hexadecimal text", &on, H, TIME, &[&text], &take(&c, &text, Some(&secret), MIN_FEE, 0), Some("swap-secret"));
+    case("the sender cannot take the coins, with the secret", &on, H, TIME, &[&l], &take(&a, &l, Some(&secret), MIN_FEE, 1), Some("swap-recipient"));
+    case("nor can a stranger", &on, H, TIME, &[&l], &take(&b, &l, Some(&secret), MIN_FEE, 0), Some("swap-recipient"));
+    case("a fee of the whole amount", &on, H, TIME, &[&l], &claim("ucret", json!(2 * UNIT)), None);
+    case("a fee above the amount", &on, H, TIME, &[&l], &claim("ucret", json!(2 * UNIT + 1)), Some("fee"));
+    case("the fee is checked before the secret", &on, H, TIME, &[&l], &changed(&c, &claim("acar", json!("08".repeat(32))), "ucret", Some(json!(0))), Some("fee"));
+    case("given back without the secret", &on, H, TIME, &[&l], &take(&c, &l, None, MIN_FEE, 0), None);
+    case("given back with more than minFee", &on, H, TIME, &[&l], &take(&c, &l, None, MIN_FEE + 1, 0), Some("fee"));
+    case("acar null is not the same as absent", &on, H, TIME, &[&l], &claim("acar", json!(null)), Some("format"));
+    json!({ "about": "Locks and claims one by one. Every case starts from a state in which alice and bob have 1000 JJ each and the parent has the time `parentTime`; the transactions of `before` are applied first, all at `height`. `result`: null, or the name of the first check that fails. `after`: balances and locked coins then.", "cases": cases })
 }
 
 // ---------------------------------------------------------------- texts, numbers, signatures
@@ -498,6 +577,7 @@ fn dump(z: &Chain, hash: &str) -> Value {
     put("scoresOfProbers", d.prober_score.iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.to_string(), json!(m.iter().map(|(a, c)| (a.to_string(), numbers(c.iter().map(|(q, p)| (q, *p))))).collect::<Map<_, _>>()))).collect());
     put("lists", d.probe_lists.iter().map(|(p, l)| (p.to_string(), json!({ "firstRecord": l.first, "records": l.records, "nodeHeightRecord": l.nodes.iter().map(|x| json!([&*x.node, x.height, x.record])).collect::<Vec<_>>() }))).collect());
     put("bonds", d.bonds.0.iter().map(|(a, b)| (a.to_string(), json!({ "amount": b.amount, "since": b.since, "returnsAt": b.until }))).collect());
+    put("swaps", d.swaps.iter().map(|(i, l)| (i.to_string(), json!({ "from": l.from, "to": l.to, "amount": l.amount, "hash": l.hash, "height": l.height, "time": l.time, "due": d.swaps.is_due(i) }))).collect());
     if let Some(f) = &d.finality {
         o.insert("finality".into(), json!({ "justified": f.branch.justified().iter().map(|c| c.height).collect::<Vec<_>>(), "final": f.branch.marks().iter().map(|(h, m)| json!([h, if m.recovery { "RECOVERY" } else { "normal" }, m.decided_at])).collect::<Vec<_>>(),
             "excluded": f.branch.excluded(), "setOfEpochs0And1": f.sets.init.0, "setsOfLaterEpochs": f.sets.sets.iter().map(|(e, m)| (e.to_string(), json!(m.0))).collect::<Map<_, _>>(), "bondsRequiredFrom": f.sets.bonded_from }));
@@ -567,6 +647,70 @@ fn chain_names() -> Value {
     n.noted("other-miner", vec![net(&c, register(&c, "shared", 4, Some(SALT_2)))], None, "a renewal through a commitment, by the owner: the least deposit is not asked for");
     n.block("other-miner", vec![net(&m, pay(&m, &a.address, 1, MIN_FEE, 5))], None);
     n.file("Names with commitments on a named network with the strict block form, block limits and a parameter change.")
+}
+fn chain_swaps() -> Value {
+    const M: i64 = 60_000;
+    let (m, a, b, c) = (key("miner"), key("alice"), key("bob"), key("carol"));
+    let mut n = Net::new(json!({ "timedHeight": 1, "blockTime": 60_000, "window": 20, "initialWork": 2, "feeHeight": 1, "strictBlockHeight": 1, "swapHeight": 4,
+        "params": [{ "height": 0, "values": { "swapMin": 1_000_000, "swapMinBlocks": 1, "swapMaxBlocks": 40, "swapMaxTime": 100 * M, "swapReturnsPerBlock": 2 } }, { "height": 21, "values": { "swapMin": UNIT, "swapReturnsPerBlock": 1 } }] }), 1);
+    n.block("miner", vec![], None);
+    n.block("miner", vec![], None);
+    n.refused("tx-kind", "a lock below swapHeight", vec![lock(&m, &a.address, UNIT, &[1; 32], 9, 0, 0)], None, |_| {});
+    n.block("miner", vec![pay(&m, &a.address, 2 * UNIT, MIN_FEE, 0)], None);
+    let t = n.time;
+    let l1 = lock(&m, &b.address, UNIT, &[1; 32], 8, t, 1);
+    let l2 = lock(&a, &c.address, UNIT, &[2; 32], 6, t + 5 * M, 0);
+    n.noted("miner", vec![l1.clone(), l2.clone()], None, "swapHeight: two locks. The end time of the first one is over at once, the end height of the second one comes first");
+    n.refused("tx-swap-secret", "the secret of the other lock", vec![take(&b, &l1, Some(&[2; 32]), MIN_FEE, 0)], None, |_| {});
+    n.noted("other-miner", vec![take(&b, &l1, Some(&[1; 32]), 2 * MIN_FEE, 0), pay(&b, &a.address, UNIT / 2, MIN_FEE, 1)], None, "bob had nothing, takes the coins and spends them in the same block; the fee of the claim goes to the miner");
+    n.refused("tx-no-swap", "taken already", vec![take(&b, &l1, Some(&[1; 32]), MIN_FEE, 2)], None, |_| {});
+    n.noted("miner", vec![], None, "height 6: the second lock is due, its time is not over");
+    n.noted("miner", vec![], None, "");
+    n.time -= 59_999;
+    n.noted("miner", vec![], None, "a block one millisecond after the one before: blocks alone end nothing");
+    n.time = t + 5 * M - 1;
+    n.noted("miner", vec![], None, "one millisecond before the end time");
+    let before_the_end = n.tip();
+    n.time = t + 5 * M;
+    let last = n.make(&before_the_end, "miner", vec![take(&c, &l2, Some(&[2; 32]), MIN_FEE, 0)], None, |_| {});
+    assert_eq!(n.give(&last, None, "the block that ends the lock: the claim in it still counts"), "ok");
+    let without = n.make(&before_the_end, "other-miner", vec![], None, |_| {});
+    assert_eq!(n.give(&without, None, "the same height without the claim: the coins return to alice"), "ok");
+    n.time += M;
+    let after = n.make(without["hash"].as_str().unwrap(), "other-miner", vec![], None, |_| {});
+    assert_eq!(n.give(&after, None, "this branch has more work: the claim is undone"), "ok");
+    assert_eq!(n.tip(), after["hash"].as_str().unwrap());
+    n.time += M;
+    n.refused("tx-no-swap", "and it is too late for it here", vec![take(&c, &l2, Some(&[2; 32]), MIN_FEE, 0)], None, |_| {});
+    let l3 = lock(&a, &c.address, UNIT, &[3; 32], n.z.height_at(&n.tip()) + 9, 0, 1);
+    n.block("miner", vec![l3.clone()], None);
+    n.refused("tx-fee", "giving back costs exactly minFee", vec![take(&c, &l3, None, 2 * MIN_FEE, 0)], None, |_| {});
+    n.noted("miner", vec![take(&c, &l3, None, MIN_FEE, 0)], None, "carol gives the coins back to alice");
+    n.noted("miner", vec![lock(&a, &c.address, UNIT, &[4; 32], n.z.height_at(&n.tip()) + 3, 0, 2)], None, "a lock whose end time is over from the start");
+    n.block("miner", vec![], None);
+    assert_eq!(n.z.state().swaps.total(), UNIT);
+    n.noted("miner", vec![], None, "its end height: it becomes due and returns in the same block");
+    assert_eq!(n.z.state().swaps.total(), 0);
+    // many that end together: two in a block, and from height 21 on one
+    let (now, h) = (n.time, n.z.height_at(&n.tip()) + 1);
+    let many: Vec<Value> = (0..9).map(|i| lock(&m, &b.address, 1_000_000 + i, &[i as u8; 32], h + 2 + i % 2, now + (4 + i % 3) * M, 2 + i)).collect();
+    n.noted("other-miner", many.clone(), None, "nine locks with two end heights and three end times");
+    let mut blocks = 0;
+    while n.z.state().swaps.total() > 0 {
+        blocks += 1;
+        let note = match blocks { 2 => "the first end height: two become due", 3 => "two more become due, in the order of end height and id", 6 => "the first end time was reached two blocks ago; what is due returns in the order of end time and id", _ => "" };
+        let mut txs = vec![];
+        if blocks == 4 {
+            assert_eq!(n.z.height_at(&n.tip()), 20);
+            n.refused("tx-amount", "swapMin is 1 JJ from this height on", vec![lock(&m, &a.address, UNIT - 1, &[1; 32], 40, 0, 11)], None, |_| {});
+            let open = many.iter().filter(|l| n.z.state().swaps.get(&sha(&signed_text(l))).is_some()).last().unwrap();
+            let i = open["miktar"].as_i64().unwrap() - 1_000_000;
+            txs.push(take(&b, open, Some(&[i as u8; 32]), MIN_FEE, 2));
+        }
+        n.noted("other-miner", txs, None, if blocks == 4 { "one lock is taken while others wait to become due" } else { note });
+    }
+    assert!(n.z.height_at(&n.tip()) > 21, "the limit of one has to be used");
+    n.file("Locked swaps: claims, the two ends, a branch that undoes a claim, coins given back, and returns that wait behind the limit.")
 }
 fn chain_probers() -> Value {
     let (p, q, r) = (key("prober-1"), key("prober-2"), key("prober-3"));
@@ -1030,6 +1174,7 @@ fn rules_files() -> Value {
     let p = |values: Value| json!([{ "height": 0, "values": values }]);
     let keys = |l: &[&str]| l.iter().map(|n| addr(n)).collect::<Vec<_>>();
     let v2 = |extra: Value| merged(json!({ "strictBlockHeight": 2000, "finalityV2Height": 2000, "finalityV2Start": { "height": 1999, "hash": hash } }), extra);
+    let swaps = |v: Value| merged(json!({ "timedHeight": 5, "feeHeight": 5, "strictBlockHeight": 5, "swapHeight": 5 }), v);
     let records = |extra: Value| merged(json!({ "scoreHeight": 1, "proberSetHeight": 5, "proberRecordHeight": 9 }), extra);
     let list: Vec<(&str, Value, bool)> = vec![
         ("nothing", json!({}), true), ("an unknown key", json!({ "somethingElse": [1] }), true), ("null counts as absent", json!({ "feeHeight": null, "probers": null }), true), ("height 0 is never", json!({ "feeHeight": 0 }), true),
@@ -1057,6 +1202,9 @@ fn rules_files() -> Value {
         ("finalitySpanEpochs 1", v2(json!({ "params": p(json!({ "finalitySpanEpochs": 1 })) })), false), ("finalityInactivityBlocks below an epoch", v2(json!({ "params": p(json!({ "finalityInactivityBlocks": 719 })) })), false),
         ("bonds", v2(json!({ "bondHeight": 2000 })), true), ("bonds before finality v2", v2(json!({ "bondHeight": 1999 })), false), ("bonds without finality v2", json!({ "bondHeight": 5 }), false),
         ("bonds that return before 4 epochs are over", v2(json!({ "bondHeight": 2000, "params": p(json!({ "bondUnbondBlocks": 2879 })) })), false), ("bondGraceEpochs above bondGraceMax", v2(json!({ "bondHeight": 2000, "params": p(json!({ "bondGraceEpochs": 9, "bondGraceMax": 8 })) })), false),
+        ("locked swaps", swaps(json!({})), true), ("locked swaps without times", swaps(json!({ "timedHeight": 6 })), false), ("locked swaps before feeHeight", swaps(json!({ "feeHeight": 6 })), false), ("locked swaps without the strict form", swaps(json!({ "strictBlockHeight": null })), false),
+        ("swapMinBlocks above swapMaxBlocks", swaps(json!({ "params": p(json!({ "swapMinBlocks": 11, "swapMaxBlocks": 10 })) })), false), ("the same at one height only, before swapHeight", swaps(json!({ "params": [{ "height": 0, "values": { "swapMinBlocks": 11, "swapMaxBlocks": 10 } }, { "height": 5, "values": { "swapMinBlocks": 10 } }] })), true),
+        ("swapMin below minFee", swaps(json!({ "params": p(json!({ "swapMin": 99_999 })) })), false), ("swapMin below a higher minFee", swaps(json!({ "minFee": 100_000_001 })), false), ("the same numbers without swapHeight", json!({ "minFee": 100_000_001 }), true),
         ("one score per prober before scores start at 0.5", json!({ "scoreHeight": 6, "proberSetHeight": 5 }), false), ("at the same height", json!({ "scoreHeight": 5, "proberSetHeight": 5 }), true),
         ("records", records(json!({})), true), ("records before one score per prober", records(json!({ "proberSetHeight": 10 })), false), ("records of all probers in a quarter of a block", records(json!({ "blockLimitHeight": 1, "probers": keys(&["prober-1", "prober-2"]), "params": p(json!({ "blockMaxBytes": 50_000 })) })), false),
         ("the same without a block limit", records(json!({ "probers": keys(&["prober-1", "prober-2"]), "params": p(json!({ "blockMaxBytes": 50_000 })) })), true),
@@ -1069,9 +1217,9 @@ fn rules_files() -> Value {
 }
 fn parameters() -> Value { json!({ "about": "Each row of `params`: name, default, smallest and largest value.", "params": PARAMS.iter().map(|(n, d, lo, hi)| json!([n, d, lo, hi])).collect::<Vec<_>>() }) }
 fn all() -> Vec<(&'static str, Value)> {
-    vec![("keys", keys()), ("json", json_text()), ("signatures", signatures()), ("stamps", stamps()), ("transactions", transactions()), ("tx-checks", tx_checks()), ("names", names()), ("block-hash", block_hashes()), ("randomx", randomx()), ("difficulty", difficulty()),
+    vec![("keys", keys()), ("json", json_text()), ("signatures", signatures()), ("stamps", stamps()), ("transactions", transactions()), ("tx-checks", tx_checks()), ("swap-checks", swap_checks()), ("names", names()), ("block-hash", block_hashes()), ("randomx", randomx()), ("difficulty", difficulty()),
         ("scores", score_updates()), ("payouts", payouts()), ("prober-records", prober_records()), ("finality", finality()), ("bonds", bonds()), ("parameters", parameters()), ("rules", rules_files()),
-        ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-mixed-1", mixed(10, 170).0), ("chain-mixed-2", mixed(22, 170).0), ("chain-records", chain_records()), ("chain-halt", chain_halt()), ("chain-ignored", chain_ignored()), ("chain-late", chain_late()), ("chain-surround", chain_surround()), ("chain-numbers", chain_numbers()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
+        ("chain-basic", chain_basic()), ("chain-names", chain_names()), ("chain-swaps", chain_swaps()), ("chain-probers", chain_probers()), ("chain-finality", chain_finality()), ("chain-mixed-1", mixed(10, 170).0), ("chain-mixed-2", mixed(22, 170).0), ("chain-records", chain_records()), ("chain-halt", chain_halt()), ("chain-ignored", chain_ignored()), ("chain-late", chain_late()), ("chain-surround", chain_surround()), ("chain-numbers", chain_numbers()), ("chain-randomx-v1", chain_randomx(1)), ("chain-randomx-v2", chain_randomx(2))]
 }
 fn dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/spec") }
 /// one line per entry of a list, so that a diff shows what changed
@@ -1108,7 +1256,7 @@ fn the_files_are_what_the_code_does() {
 /// The chains from their files alone, as another implementation reads them
 #[test]
 fn the_chain_files_replay() {
-    for name in ["chain-basic", "chain-names", "chain-probers", "chain-finality", "chain-mixed-1", "chain-mixed-2", "chain-records", "chain-halt", "chain-ignored", "chain-late", "chain-surround", "chain-numbers", "chain-randomx-v1", "chain-randomx-v2"] {
+    for name in ["chain-basic", "chain-names", "chain-swaps", "chain-probers", "chain-finality", "chain-mixed-1", "chain-mixed-2", "chain-records", "chain-halt", "chain-ignored", "chain-late", "chain-surround", "chain-numbers", "chain-randomx-v1", "chain-randomx-v2"] {
         let f: Value = serde_json::from_str(&read(name)).unwrap();
         let mut z = Chain::new_(config(&f["rules"], f["difficulty"].as_i64().unwrap()));
         assert_eq!(z.root, f["root"]);
