@@ -1,12 +1,15 @@
 //! Locked coins for swaps with another chain (rules key `swapHeight`; docs/SPECIFICATION.md, 5.6). `takas-kilit` locks coins for a recipient
-//! under a SHA-256 hash; `takas-al` gives them to the recipient for the 32 bytes behind the hash, or, without them, back to the sender. What nobody
+//! under a SHA-256 hash; `takas-al` gives them to the recipient for the secret behind the hash, or, without them, back to the sender. What nobody
 //! took returns to the sender by itself. This module holds the locks of one chain state; `chain` applies the transactions and the end of a block.
 //!
 //! A lock is over when a height AND a time are reached. Height alone could come early against the clock of the other chain (blocks can come fast
 //! until the difficulty follows). Time alone could pass while no block was made, and the recipient would have had no block to take the coins in.
 //!
-//! Only the recipient can take the coins, with the fee out of them. If anybody could, the sender, who knows the 32 bytes, could let a claim with
+//! Only the recipient can take the coins, with the fee out of them. If anybody could, the sender, who knows the secret, could let a claim with
 //! a low fee wait in the queues and so keep out the recipient's own.
+//!
+//! The secret can have any length up to `SECRET_MAX`. Its maker shows it on the other chain first; the recipient needs it here afterwards. A secret that
+//! the other chain takes and this one refuses would cost the recipient everything, and a hash does not show the length of what is behind it.
 use crate::chain::Config;
 use crate::pmap::PMap;
 
@@ -17,7 +20,7 @@ pub struct Lock {
     /// who can take them
     pub to: String,
     pub amount: i64,
-    /// SHA-256 of the 32 bytes that open the lock, hex
+    /// SHA-256 of the secret that opens the lock, hex
     pub hash: String,
     /// the lock is over at the end of the first block with a height of at least `height` and a time of at least `time`
     pub height: i64,
@@ -74,8 +77,13 @@ impl SwapRules {
         Some(SwapRules { min: p("swapMin"), min_blocks: p("swapMinBlocks"), max_blocks: p("swapMaxBlocks"), max_time: p("swapMaxTime"), returns: p("swapReturnsPerBlock") as usize })
     }
 }
-/// Do these 32 bytes (hex) open a lock with this hash?
+/// The longest secret, in bytes: what the XRP Ledger allows at most; Nimiq and Stellar allow 64. A claim with it has at most 700 code units, whatever
+/// the network's name and the amounts (tests/swap_rules.rs).
+pub const SECRET_MAX: usize = 128;
+/// Is this the one way to write a secret: lower-case hex of 0 to `SECRET_MAX` bytes?
+pub fn is_secret(s: &str) -> bool { s.len() % 2 == 0 && s.len() <= 2 * SECRET_MAX && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
+/// Does this secret (`is_secret`) open a lock with this hash?
 pub fn opens(secret: &str, hash: &str) -> bool {
     use sha2::{Digest, Sha256};
-    hex::decode(secret).map_or(false, |b| b.len() == 32 && hex::encode(Sha256::digest(&b)) == hash)
+    hex::decode(secret).map_or(false, |b| hex::encode(Sha256::digest(&b)) == hash)
 }

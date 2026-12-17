@@ -258,7 +258,14 @@ fn swap_checks() -> Value {
     case("another secret", &on, H, TIME, &[&l], &claim("acar", json!("08".repeat(32))), Some("swap-secret"));
     case("a secret in capital digits", &on, H, TIME, &[&lock(&a, &c.address, UNIT, &[0xab; 32], H + 60, 0, 0)], &changed(&c, &take(&c, &lock(&a, &c.address, UNIT, &[0xab; 32], H + 60, 0, 0), None, MIN_FEE, 0), "acar", Some(json!("AB".repeat(32)))), Some("format"));
     let long = lock(&a, &c.address, UNIT, &[7; 33], H + 60, 0, 0);
-    case("a hash of 33 bytes can never be opened", &on, H, TIME, &[&long], &take(&c, &long, Some(&[7; 33]), MIN_FEE, 0), Some("format"));
+    case("a secret of 33 bytes", &on, H, TIME, &[&long], &take(&c, &long, Some(&[7; 33]), MIN_FEE, 0), None);
+    for (n, what, want) in [(64usize, "a secret of 64 bytes, as Nimiq takes it", None), (0, "an empty secret, where the hash is the one of nothing", None), (128, "the longest secret", None), (129, "a secret of 129 bytes", Some("format"))] {
+        let x = lock(&a, &c.address, UNIT, &vec![9; n], H + 60, 0, 0);
+        case(what, &on, H, TIME, &[&x], &take(&c, &x, Some(&vec![9; n]), MIN_FEE, 0), want);
+    }
+    case("an empty secret for another hash", &on, H, TIME, &[&l], &claim("acar", json!("")), Some("swap-secret"));
+    case("a secret with an odd number of digits", &on, H, TIME, &[&l], &claim("acar", json!("07".repeat(31) + "0")), Some("format"));
+    case("a secret that is not hexadecimal", &on, H, TIME, &[&l], &claim("acar", json!("zz")), Some("format"));
     let text = lock(&a, &c.address, UNIT, "07".repeat(32).as_bytes(), H + 60, 0, 0);
     case("the hash is over the bytes, not over the hexadecimal text", &on, H, TIME, &[&text], &take(&c, &text, Some(&secret), MIN_FEE, 0), Some("swap-secret"));
     case("the sender cannot take the coins, with the secret", &on, H, TIME, &[&l], &take(&a, &l, Some(&secret), MIN_FEE, 1), Some("swap-recipient"));

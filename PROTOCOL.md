@@ -901,12 +901,23 @@ Rules key `swapHeight`: specification, 5.6. **The conditions at the top of that 
 | No blocks for hours, then one: the recipient had no block to take the coins in | it also needs the end height | rule |
 | The sender knows the secret and sends a claim with a low fee, to keep the recipient's own claim out of the queues | only the recipient can claim | rule |
 | A reorganization brings another lock in the place of the first | the id covers every term; a claim for the first one is then `no-swap` | rule |
-| The other chain accepts a secret that this one refuses | the secret has exactly 32 bytes; a swap program must use a contract with the same limit | rule and program |
+| The other chain accepts a secret that this one refuses: its maker takes the coins there, and the recipient can never take the ones here | a secret may have up to 128 bytes here; only chains on the list below | rule and program |
 | Fees rise near the end | the recipient can raise the fee of a waiting claim, also without other coins | node |
 | An older transaction of the recipient waits, and the claim waits behind it | an address of its own for each swap | program |
 | The sender locks, the other side never does | the coins return by themselves; the recipient can give them back at once | rule |
 | The secret is shown before the other side is locked and final, or too late | refuse | program |
 | One side waits to see where the price goes | short times; it cannot be removed | program |
+
+**Chains that a swap program may use.** This chain is where the secret is used last, so it must accept whatever the other chain accepts (specification, 5.6). Each entry says why that holds. A chain or a contract that is not here is refused, and an entry needs the limit read in
+the other chain's own code. Being on the list says nothing about the rest: ends, finality and traps of each chain are the program's own checks.
+
+| Chain | Lock | Secrets it accepts | Why it fits |
+|---|---|---|---|
+| Nimiq | HTLC account | 32 or 64 bytes, not visible | below 128. The program also needs one hash round and SHA-256: the account can ask for others |
+| XRP Ledger | Escrow with a PREIMAGE-SHA-256 condition | up to 128 bytes | the condition holds the length ("cost") next to the hash, and a secret of another length does not match it. The one who locks there writes the condition, so the program writes 32 |
+| Stellar | `hash(x)` signer | up to 64 bytes, not visible | below 128 |
+| Tron | a contract that takes `bytes32`, such as Boltz's | exactly 32 bytes | fixed by its type |
+| *not allowed* | any contract that takes `bytes` without a limit, such as Garden's `HTLC.sol` | any | a secret of 129 bytes would open it there and nothing here |
 
 Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.
 

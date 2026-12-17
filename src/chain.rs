@@ -950,7 +950,7 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
         }
         Some("takas-al") if swaps.is_some() => {
             let id = match text(t.get("kilit")) { Some(k) if k.len() == 64 && lower_hex(k) => k, _ => return Some("format") };
-            let secret = match t.get("acar") { None => None, Some(v) => match v.as_str() { Some(s) if s.len() == 64 && lower_hex(s) => Some(s), _ => return Some("format") } };
+            let secret = match t.get("acar") { None => None, Some(v) => match v.as_str() { Some(s) if swap::is_secret(s) => Some(s), _ => return Some("format") } };
             let lock = match d.swaps.get(id) { Some(l) => l, None => return Some("no-swap") };
             if lock.to != from_ { return Some("swap-recipient"); }
             let fee = match full(t.get("ucret")) { Some(u) if u >= at_least && u <= lock.amount => u, _ => return Some("fee") };

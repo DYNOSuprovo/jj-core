@@ -407,12 +407,17 @@ Sender - (`miktar` + `ucret`). The lock is open.
 
 **`takas-al`**, in this order:
 
-1. `kilit` is 64 lower-case hexadecimal characters (`format`). `acar` is absent or a text of 64 such characters (`format`).
+1. `kilit` is 64 lower-case hexadecimal characters (`format`). `acar` is absent, or a text of 0 to 256 such characters, an even number (`format`): a secret of 0 to 128 bytes.
 2. There is an open lock with the id `kilit` (`no-swap`), and `gon` is its recipient (`swap-recipient`).
 3. minFee <= `ucret` <= the amount of the lock (`fee`).
-4. With `acar`: the SHA-256 of the **32 bytes** that it spells is the hash of the lock (`swap-secret`). Without: `ucret` is exactly minFee (`fee`).
+4. With `acar`: the SHA-256 of the **bytes** that it spells is the hash of the lock (`swap-secret`). Without: `ucret` is exactly minFee (`fee`).
 
 The lock is gone. Its amount - `ucret` goes to the recipient with `acar`, and back to the sender of the lock without it. The balance of `gon` is not needed, so an address that never had coins can do this.
+
+**Why the secret may have any length up to 128 bytes.** In a swap this chain is always the one where the secret is used last: the coins here are locked first, for longer, by the one who makes the secret; they show it on the other chain,
+and only then the recipient needs it here. So there is one principle: **this chain must accept every secret that the other chain accepts**, unless the other chain fixes the length, or shows it, before the recipient locks anything there.
+A hash does not show it. With a limit of 32 bytes here and 64 there, the maker of a 64-byte secret would take the coins there, and nobody could ever take the ones here. A program must refuse to swap with a chain that does not fit this principle; PROTOCOL.md,
+"Locked swaps", has the list.
 
 **End**, after the bonds (step 8 of section 6), with h and `zaman` of the block. A lock is first *early*, then *due*:
 

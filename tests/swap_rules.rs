@@ -118,7 +118,8 @@ fn what_a_claim_must_look_like() {
     assert_eq!(n.check(&good), None);
     let cases = [
         ("kilit", json!("00".repeat(32)), "no-swap"), ("kilit", json!(id(&l).to_uppercase()), "format"), ("kilit", json!(null), "format"),
-        ("acar", json!("ac".repeat(32)), "swap-secret"), ("acar", json!("ab".repeat(31)), "format"), ("acar", json!("ab".repeat(33)), "format"), ("acar", json!(s.to_uppercase()), "format"),
+        ("acar", json!("ac".repeat(32)), "swap-secret"), ("acar", json!("ab".repeat(31)), "swap-secret"), ("acar", json!("ab".repeat(33)), "swap-secret"), ("acar", json!(""), "swap-secret"), ("acar", json!(s.to_uppercase()), "format"),
+        ("acar", json!(s[1..]), "format"), ("acar", json!(format!("{}0", s)), "format"), ("acar", json!("ab".repeat(129)), "format"), ("acar", json!(format!("0x{}", &s[2..])), "format"), ("acar", json!(7), "format"),
         ("acar", json!(null), "format"), ("acar", json!(hash_of(&secret)), "swap-secret"),
         ("ucret", json!(MIN_FEE - 1), "fee"), ("ucret", json!(UNIT + 1), "fee"), ("al", json!(c.address), "format"),
     ];
@@ -128,23 +129,41 @@ fn what_a_claim_must_look_like() {
     for x in [&a, &c] { for s in [Some(s.as_str()), None] { assert_eq!(n.check(&take_tx(x, &id(&l), s, MIN_FEE, n.seq(x))), Some("swap-recipient")); } }
 }
 
-/// The two chains must agree on what a secret is. With a contract that takes secrets of any length, the one who made the hash could take the coins
-/// there with a secret that no claim here can carry.
+/// The maker of the secret shows it on the other chain first, and the recipient needs it here afterwards. Nimiq's lock takes secrets of 32 and of 64
+/// bytes, and the hash does not show which. With a limit of 32 bytes here the maker of a 64-byte secret would take the coins there, and after the end
+/// also get back the ones here. So every length that another chain takes has to open a lock.
 #[test]
-fn a_hash_of_anything_but_32_bytes_can_never_be_opened() {
+fn a_secret_of_any_length_that_another_chain_takes_opens_the_lock() {
     let (a, b) = (acct(1), acct(2));
-    let mut n = Net::funded(rules(json!({})), &[&a, &a]);
-    for (i, len) in [0usize, 31, 33, 64].into_iter().enumerate() {
-        let secret = vec![5u8; len];
+    let mut n = Net::funded(rules(json!({})), &[&a, &a, &a, &a]);
+    for (i, len) in [64usize, 0, 1, 31, 32, 33, 127, 128].into_iter().enumerate() {
+        let (secret, had) = (vec![5u8; len], n.balance(&b));
         let l = lock_tx(&a, &b.address, UNIT, &hash_of(&secret), n.height() + 10, 0, i as i64);
         n.mine(&a, vec![l.clone()]);
-        assert_eq!(n.check(&take_tx(&b, &id(&l), Some(&hex::encode(&secret)), MIN_FEE, 0)), Some("format"), "{} bytes", len);
+        if len > 0 { assert_eq!(n.check(&take_tx(&b, &id(&l), Some(""), MIN_FEE, i as i64)), Some("swap-secret"), "an empty secret opens only the hash of nothing"); }
+        n.mine(&a, vec![take_tx(&b, &id(&l), Some(&hex::encode(&secret)), MIN_FEE, i as i64)]);
+        assert_eq!(n.balance(&b) - had, UNIT - MIN_FEE, "{} bytes", len);
     }
+    // one byte more than the longest: no claim can carry it. A chain that would take it must not be used (PROTOCOL.md, "Locked swaps")
+    let l = lock_tx(&a, &b.address, UNIT, &hash_of(&[5u8; 129]), n.height() + 10, 0, 8);
+    n.mine(&a, vec![l.clone()]);
+    assert_eq!(n.check(&take_tx(&b, &id(&l), Some(&"05".repeat(129)), MIN_FEE, 8)), Some("format"));
     // the hash is over the bytes, not over their text
     let text = "ab".repeat(32);
-    let l = lock_tx(&a, &b.address, UNIT, &sha(&text), n.height() + 10, 0, 4);
+    let l = lock_tx(&a, &b.address, UNIT, &sha(&text), n.height() + 10, 0, 9);
     n.mine(&a, vec![l.clone()]);
-    assert_eq!(n.check(&take_tx(&b, &id(&l), Some(&text), MIN_FEE, 0)), Some("swap-secret"));
+    assert_eq!(n.check(&take_tx(&b, &id(&l), Some(&text), MIN_FEE, 8)), Some("swap-secret"));
+    assert_eq!(n.check(&take_tx(&b, &id(&l), Some(&hex::encode(&text)), MIN_FEE, 8)), None);
+}
+/// The longest claim there can be has to fit into a transaction, or the limit of the secret would be a lie on some network.
+#[test]
+fn the_longest_claim_fits_into_a_transaction() {
+    let most = (1i64 << 53) - 1;
+    let b = acct(2);
+    let t = b.signed(vec![("tur", json!("takas-al")), ("gon", json!(b.address)), ("kilit", json!("ab".repeat(32))), ("acar", json!("ab".repeat(jj_core::swap::SECRET_MAX))), ("ucret", json!(most)), ("sira", json!(most)), ("ag", json!("n".repeat(32)))]);
+    let units = t.to_string().encode_utf16().count();
+    assert!(units <= jj_core::chain::TX_SIZE, "{}", units);
+    println!("longest claim: {} of {}", units, jj_core::chain::TX_SIZE);
 }
 
 #[test]
