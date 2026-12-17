@@ -191,7 +191,7 @@ fn the_coin_is_bound_to_the_network_that_the_node_names() {
     assert!(wrong(read(&[Fake::new(&main)], TEST, &main.hash())));
     assert!(wrong(read(&[0; 3].map(|_| Fake { network: "MainAlbatross", ..Fake::new(&t) }), MAIN, &t.hash())));
     // every coin on the list of the deals that is Nimiq's has exactly one network
-    for c in jj_core::deal::COUNTERPARTS.iter().filter(|c| c.coin.starts_with("NIM")) { assert_eq!(net(c.coin).unwrap().nodes_needed > 1, !c.test, "{}", c.coin); }
+    for c in jj_core::deal::COUNTERPARTS.iter().filter(|c| c.coin.starts_with("NIM")) { assert_eq!(net(c.coin).unwrap().about().nodes_needed > 1, !c.test, "{}", c.coin); }
     assert!(net("nim").is_none() && net("NIM-TEST").is_none());
 }
 #[test]

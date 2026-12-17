@@ -361,11 +361,19 @@ fn amount_text(n: i64, unit: i64) -> String {
     let t = format!("{}.{:0>2$}", n / unit, n % unit, unit.ilog10() as usize);
     t.trim_end_matches('0').trim_end_matches('.').replace('.', ",")
 }
-fn nimiq_nodes(pick: &HashMap<String, String>, coin: &str) -> Outcome<Vec<String>> {
-    let l: Vec<String> = pick.get("nimiq").map(|x| x.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect()).unwrap_or_default();
-    if !l.is_empty() { return Ok(l); }
-    if coin == crate::nimiq::TEST.coin { return Ok(vec!["https://rpc.testnet.nimiqwatch.com/".into()]); }
-    Err("name the Nimiq nodes: --nimiq <url,url>".into())
+/// The other chain of this coin. `who`: the wallet's seed and the account; without them only for looking (`swap_run::waits_for`), with a key of nobody.
+fn other_chain(pick: &HashMap<String, String>, coin: &str, who: Option<(&[u8; 64], u32)>) -> Outcome<Box<dyn crate::other::Other>> {
+    // the program ends soon after: what the chain borrows lives as long as the program
+    let nodes = |option: &str, test: Option<&str>| -> Outcome<&'static [String]> {
+        let l: Vec<String> = pick.get(option).map(|x| x.split(',').map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect()).unwrap_or_default();
+        let l = if !l.is_empty() { l } else { vec![test.ok_or_else(|| format!("name the nodes: --{} <url,url,url>", option))?.to_string()] };
+        Ok(Box::leak(l.into_boxed_slice()))
+    };
+    if let Some(net) = crate::nimiq::net(coin) {
+        let key = match who { Some((seed, n)) => crate::nimiq::Nimiq::key(seed, n)?, None => ed25519_dalek::SigningKey::from_bytes(&[0; 32]) };
+        return Ok(Box::new(crate::nimiq::Nimiq { key, net, nodes: nodes("nimiq", (net == crate::nimiq::TEST).then_some("https://rpc.testnet.nimiqwatch.com/"))?, ask: &crate::nimiq::ask_node }));
+    }
+    Err(format!("this wallet cannot swap against {}", coin))
 }
 fn chosen_fee(pick: &HashMap<String, String>) -> Outcome<Option<i64>> { match pick.get("fee") { None => Ok(None), Some(x) => units(x, UNIT).map(Some).ok_or_else(|| "--fee must be a JJ amount (example: 0.005). Nothing was sent.".into()) } }
 fn swaps_folder(keystore: &Path) -> PathBuf { keystore.parent().unwrap_or(Path::new(".")).join("takas") }
@@ -599,8 +607,9 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let (amount, other) = (part(1, UNIT)?, part(3, coin.unit)?);
             let hours = pick.get("hours").and_then(|x| x.parse::<i64>().ok()).filter(|h| (1..=72).contains(h)).unwrap_or(6);
             let (t, h) = unlock(&mut input)?;
-            let keys = swap_run::Keys::from_seed(&t, h)?;
-            let kept = swap_run::ask(&keys, network_name(&node_)?.as_deref().unwrap_or(""), amount, coin.coin, other, now_() + hours * 3_600_000);
+            let keys = swap_run::Keys::from_seed(&t, h);
+            let chain = other_chain(&pick, coin.coin, Some((&t, no)))?;
+            let kept = swap_run::ask(&keys, &*chain, network_name(&node_)?.as_deref().unwrap_or(""), amount, other, now_() + hours * 3_600_000);
             keep_swap(&keystore_path, &kept)?;
             println!("You want {} JJ and will pay {} {}. Your {} address for this: {}", jj(amount), amount_text(other, coin.unit), coin.coin, coin.coin, kept.ask.pays_from);
             println!("Put the {} there before you pay. Send this text to the seller (valid until {}):\n\n{}", coin.coin, date_text(kept.ask.until), kept.ask.text(&keys.jj));
@@ -611,10 +620,10 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             println!("You give:  {} JJ, to {}\nYou get:   {} {}", jj(a.jj), write_address(&a.buyer).unwrap_or_default(), amount_text(a.other, coin.unit), a.coin);
             println!("Your JJ are locked first, for about {} hours. If the other person does nothing, they return by themselves. Leave the program on (command: swaps --watch 1).", crate::deal::JJ_LOCK_MS / 3_600_000);
             let (t, h) = unlock(&mut input)?;
-            let keys = swap_run::Keys::from_seed(&t, h)?;
+            let keys = swap_run::Keys::from_seed(&t, h);
             if !input.ask("Type yes to lock the JJ: ", false).trim().eq_ignore_ascii_case("yes") { return Err("nothing was locked.".into()); }
-            let nodes = nimiq_nodes(&pick, &a.coin)?;
-            let kept = swap_run::lock(&a, &keys, &World { jj: &NodeAt(&node_), nodes: &nodes, ask: &crate::nimiq::ask_node, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, chosen_fee(&pick)?)?;
+            let chain = other_chain(&pick, &a.coin, Some((&t, no)))?;
+            let kept = swap_run::lock(&a, &keys, &World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, chosen_fee(&pick)?)?;
             println!("The JJ are being locked. They come back by themselves if the swap does not happen. Send this answer to the buyer:\n\n{}", kept.deal.as_ref().unwrap().text(&keys.jj));
         }
         "swap-pay" => {
@@ -624,10 +633,10 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             println!("You give:  {} {}, to {}\nYou get:   {} JJ", amount_text(d.ask.other, coin.unit), d.ask.coin, d.receives_at, jj(d.ask.jj));
             println!("Your {} are locked for about {} hours. If the seller does nothing, this program takes them back. After the seller has taken them, this program has to be on once within the next {} hours to take your JJ.", d.ask.coin, crate::deal::OTHER_LOCK_MS / 3_600_000, crate::deal::GAP_MS / 3_600_000);
             let (t, h) = unlock(&mut input)?;
-            let keys = swap_run::Keys::from_seed(&t, h)?;
+            let keys = swap_run::Keys::from_seed(&t, h);
             if !input.ask(&format!("Type yes to lock the {}: ", d.ask.coin), false).trim().eq_ignore_ascii_case("yes") { return Err("nothing was paid.".into()); }
-            let nodes = nimiq_nodes(&pick, &d.ask.coin)?;
-            swap_run::pay(&mut kept, d, &keys, &World { jj: &NodeAt(&node_), nodes: &nodes, ask: &crate::nimiq::ask_node, now: now_(), save: &|k| keep_swap(&keystore_path, k) })?;
+            let chain = other_chain(&pick, &d.ask.coin, Some((&t, no)))?;
+            swap_run::pay(&mut kept, d, &keys, &World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) })?;
             println!("The coins are being locked. Now leave this running until the swap is complete: swaps --watch 1");
         }
         "swaps" => {
@@ -636,12 +645,12 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let mut locked = false;
             for k in read_swaps(&keystore_path)? {
                 let unit = open_coin(&k.ask.coin)?.unit;
-                let nodes = nimiq_nodes(&pick, &k.ask.coin)?;
-                let w = World { jj: &NodeAt(&node_), nodes: &nodes, ask: &crate::nimiq::ask_node, now: now_(), save: &|_| Ok(()) };
+                let chain = other_chain(&pick, &k.ask.coin, None)?;
+                let w = World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|_| Ok(()) };
                 if let Some(text) = swap_run::waits_for(&k, &w) { if !locked { println!("Open swaps that wait for your password:"); } locked = true; println!("  {} JJ against {} {}: {}", jj(k.ask.jj), amount_text(k.ask.other, unit), k.ask.coin, text); }
             }
             let (t, h) = unlock(&mut input)?;
-            let keys = swap_run::Keys::from_seed(&t, h)?;
+            let keys = swap_run::Keys::from_seed(&t, h);
             let mut last: HashMap<String, String> = HashMap::new();
             loop {
                 let mut open = 0;
@@ -650,8 +659,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                     let me = if k.salt.is_some() { k.deal.as_ref().map_or(false, |d| d.seller == keys.jj.address) } else { k.ask.buyer == keys.jj.address };
                     if !me || k.notes.contains_key("over") { continue; }
                     let name = format!("{} JJ against {} {}", jj(k.ask.jj), amount_text(k.ask.other, open_coin(&k.ask.coin)?.unit), k.ask.coin);
-                    let nodes = nimiq_nodes(&pick, &k.ask.coin)?;
-                    let r = swap_run::go_on(&mut k, &keys, &World { jj: &NodeAt(&node_), nodes: &nodes, ask: &crate::nimiq::ask_node, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, chosen_fee(&pick)?);
+                    let chain = other_chain(&pick, &k.ask.coin, Some((&t, no)))?;
+                    let r = swap_run::go_on(&mut k, &keys, &World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, chosen_fee(&pick)?);
                     let text = match r { Ok(Said::Done(t)) => { end_swap(&keystore_path, &mut k, &t)?; t } Ok(Said::Did(t)) | Ok(Said::Wait(t)) => { open += 1; t } Err(t) => { open += 1; t } };
                     if last.insert(format!("{}{}", k.ask.id(), k.salt.is_some()), text.clone()).as_ref() != Some(&text) { println!("{}  {}: {}", date_text(now_()), name, text); }
                 }
