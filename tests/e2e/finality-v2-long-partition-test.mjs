@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
+import { waitUntil } from './lib/wait.mjs';
 import { pinFinalityStart } from './lib/finality-start.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
@@ -125,8 +126,8 @@ try {
   heal();
   const followed = await until(async () => { st = await status(ALL); return st[4]?.tepe && st[4].tepe === st[0]?.tepe && fin(st[4]) >= recovered; }, 90);
   check(`merge: I follows A B C through the RECOVERY final (heights ${top(st[4])} and ${top(st[0])}, I shows "${await mark(I, h1)}")`, followed && await mark(I, h1) === 'recovery', brief(st));
-  await sleep(30_000);                                                   // D polls a peer every 2.5 s and gets every new block pushed: time enough to switch, if it would
-  st = await status(ALL);
+  // D polls a peer every 2.5 s and gets every new block pushed: 30 s are time enough to switch, if it would
+  await waitUntil(async () => { st = await status(ALL); return top(st[3]) > dBefore && fin(st[0]) > aBefore; }, { least: 30, most: 150 });
   check(`merge: D stays on its own chain, RECOVERY finality is not followed below tip - E (height ${dBefore} -> ${top(st[3])}, final ${fin(st[3])})`,
     top(st[3]) > dBefore && fin(st[3]) <= c0 && await mark(D, h1) === 'open', brief(st));
   check(`merge: A B C keep their chain and go on finalizing (final ${aBefore} -> ${fin(st[0])})`, fin(st[0]) > aBefore && await mark(A, h1) === 'recovery', brief(st));

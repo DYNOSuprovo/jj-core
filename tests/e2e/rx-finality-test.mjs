@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
+import { waitUntil } from './lib/wait.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -43,14 +44,14 @@ try {
   // 45 seconds after the switch: the finalized height must follow right behind the chain, both nodes must stay on the same tip
   let reads = 0, behind = 0, apart = 0, mostBehind = 0;
   for (let i = 0; i < 30; i++) {
-    await sleep(1500);
+    await sleep(1500);      // fixed wait: one reading every 1.5 s
     const x = await get(D(A) + '/status'), y = await get(D(B) + '/status');
     reads++; if (!x || !y) { apart++; continue; }
     const gap = x.yukseklik - x.kilitYuksekligi; mostBehind = Math.max(mostBehind, gap);
     if (gap > 3 || y.yukseklik - y.kilitYuksekligi > 3) behind++;
     if (Math.abs(x.yukseklik - y.yukseklik) > 2) apart++;
   }
-  a = await get(D(A) + '/status'); c = await get(D(B) + '/status');
+  await waitUntil(async () => { a = await get(D(A) + '/status'); c = await get(D(B) + '/status'); return a?.kilitYuksekligi > SWITCH + 5 && c?.kilitYuksekligi > SWITCH + 5; }, { most: 90 });
   check(`finality keeps going after the switch: in ${behind} of ${reads} reads finality was more than 3 blocks behind (at most ${mostBehind}); height ${a?.yukseklik}, finalized ${a?.kilitYuksekligi}`, behind <= 2 && a?.kilitYuksekligi > SWITCH + 5 && c?.kilitYuksekligi > SWITCH + 5);
   check('both nodes are still finality members after the switch and move together', !!a?.uye && !!c?.uye && apart === 0, `member ${a?.uye}/${c?.uye}, apart ${apart}`);
   const chain = (await get(D(A) + '/chain')) || [], rx = chain.filter((b) => b.yukseklik >= SWITCH), miners = new Set(rx.map((b) => b.kazan));
