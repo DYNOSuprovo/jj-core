@@ -4,6 +4,7 @@
 //!           mail-send <recipient> "<subject>" "<text>" · mail-read · site-publish <folder or html> · page-write "<title>" "<text>" · mine
 //!           bond --identity <kimlik.json> · unbond --identity <kimlik.json>   (finality membership of a node, rules `bondHeight`)
 //!           swap-ask <JJ> <NIM-test or XRP-test> <amount> · swap-lock "<request>" · swap-pay "<answer>" · swaps [--watch 1]   (a swap with another chain; PROTOCOL.md, "Agreeing on a swap")
+//!           offers [<coin>] · offer-post sell|buy <JJ> <coin> <amount> [--least <JJ>] [--hours 24] [--slot 0] · offer-cancel [--slot 0]   (the offer board; PROTOCOL.md, "Offers")
 //!           [--nimiq <url,url>] [--xrp <url,url>]: the nodes of the other chain to ask. The files in the folder `takas` belong to open swaps: do not delete them.
 //!           The seller's secret is in none of them; it is made from the 24 words when it is needed
 //! `--identity <file>`: sign with a node's identity key instead of a keystore account (bond, unbond, send). The bond is taken from and
@@ -15,6 +16,7 @@
 //! SECRET RULE: the password and the words are never written on the command line; the password is asked (hidden in the terminal) or piped in.
 use crate::client::{get_json, request, send_to};
 use crate::hidden_input::HiddenInput;
+use crate::offers::{Offer, Posted};
 use crate::deal::{Ask, Counterpart, Deal, Kept};
 use crate::swap_run::{self, Jj, Said, World};
 use crate::wallet::*;
@@ -617,6 +619,57 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             keep_swap(&keystore_path, &kept)?;
             println!("You want {} JJ and will pay {} {}. Your {} address for this: {}", jj(amount), amount_text(other, coin.unit), coin.coin, coin.coin, kept.ask.pays_from);
             println!("Put the {} there before you pay. Send this text to the seller (valid until {}):\n\n{}", coin.coin, date_text(kept.ask.until), kept.ask.text(&keys.jj));
+        }
+        // ---- the offer board (`offers`)
+        "offers" => {
+            let v = get_json(&format!("{}/offers", node_)).ok_or_else(&unreachable_)?;
+            if v["hata"] == "swaps" { return Err("this JJ network has no swaps yet, so there are no offers.".into()); }
+            let (network, want) = (network_name(&node_)?.unwrap_or_default(), remaining.get(1).map(|x| x.as_str()));
+            // a node is not believed: signature, work and end are checked here again
+            let mut l: Vec<Offer> = v["offers"].as_array().ok_or("the node's answer cannot be read")?.iter().filter_map(|x| Posted::read(x).ok()).map(|p| p.offer).filter(|o| !o.cancels() && o.network == network && o.until > now_() && want.map_or(true, |c| c == o.coin)).collect();
+            l.sort_by(crate::offers::best_first);
+            if l.is_empty() { println!("There are no offers{} at the moment.", want.map(|c| format!(" against {}", c)).unwrap_or_default()); return Ok(()); }
+            for sells in [true, false] {
+                let part: Vec<&Offer> = l.iter().filter(|o| o.sells == sells).collect();
+                if part.is_empty() { continue; }
+                println!("{}", if sells { "JJ FOR SALE (you pay the other coin)" } else { "JJ WANTED (you get the other coin; nobody has checked whether the buyer has it)" });
+                for o in part {
+                    let coin = crate::deal::counterpart(&o.coin).ok_or("unknown coin")?;
+                    let parts = if o.least == o.jj { "only as a whole".into() } else { format!("{} JJ or more", jj(o.least)) };
+                    println!("  {} JJ for {} {} ({} for 1 JJ), {}, until {}\n    {}", jj(o.jj), amount_text(o.other, coin.unit), o.coin, amount_text((i128::from(o.other) * i128::from(UNIT) / i128::from(o.jj)) as i64, coin.unit), parts, date_text(o.until), write_address(&o.maker).unwrap_or_default());
+                }
+            }
+            println!("An offer binds nobody. Your money is protected only by the swap itself (swap-ask, swap-lock, swap-pay): never send coins ahead.");
+        }
+        "offer-post" | "offer-cancel" => {
+            let usage = "usage: offer-post sell|buy <JJ amount> <NIM-test or XRP-test> <its amount for all of it> [--least <JJ>] [--hours 24] [--slot 0]";
+            let slot = match pick.get("slot") { None => 0, Some(x) => x.parse::<i64>().ok().filter(|n| (0..crate::offers::SLOTS).contains(n)).ok_or("--slot must be a number from 0 to 9")? };
+            let made = now_();
+            let mut o = Offer { network: network_name(&node_)?.unwrap_or_default(), maker: String::new(), slot, sells: false, jj: 0, least: 0, coin: "NIM-test".into(), other: 0, made, until: made + crate::offers::LIFE_MS };
+            if command == "offer-post" {
+                o.sells = match remaining.get(1).map(|x| x.as_str()) { Some("sell") => true, Some("buy") => false, _ => return Err(usage.into()) };
+                let part = |i: usize, unit: i64| remaining.get(i).and_then(|x| units(x, unit)).ok_or(usage);
+                let coin = open_coin(remaining.get(3).map(|x| x.as_str()).unwrap_or(""))?;
+                (o.jj, o.coin, o.other) = (part(2, UNIT)?, coin.coin.into(), part(4, coin.unit)?);
+                o.least = match pick.get("least") { None => o.jj, Some(x) => units(x, UNIT).ok_or(usage)? };
+                if o.least < crate::offers::LEAST || o.for_part(o.least).is_none() { return Err(format!("the smallest part has to be at least {} JJ and not more than the whole offer. Nothing was posted.", jj(crate::offers::LEAST))); }
+                let hours = match pick.get("hours") { None => 24, Some(x) => x.parse::<i64>().ok().filter(|h| (1..=24).contains(h)).ok_or("--hours must be a number from 1 to 24")? };
+                o.until = made + hours * 3_600_000;
+            }
+            let (_, h) = unlock(&mut input)?;
+            o.maker = h.address.clone();
+            let p = o.post(&h, crate::offers::OFFER_BITS);
+            let v = send_to(&format!("{}/offer", node_), &p.json()).ok_or_else(&unreachable_)?;
+            if v["tamam"] != true {
+                return Err(match v["hata"].as_str().unwrap_or("") {
+                    "balance" => "there are not enough JJ at this address for all that you offer. Nothing was posted.".into(),
+                    "full" => "the board is full. Try again later.".into(),
+                    "swaps" => "this JJ network has no swaps yet, so there are no offers.".into(),
+                    n => format!("the node did not take the offer: {}", n),
+                });
+            }
+            if command == "offer-cancel" { println!("The offer in place {} is cancelled. A node that has not heard of it yet may show it a little longer.", slot); }
+            else { println!("Posted until {}, in place {}. It binds nobody and locks nothing. To change it, post again; to take it back: offer-cancel --slot {}", date_text(p.offer.until), slot, slot); }
         }
         "swap-lock" => {
             let a = Ask::from_text(&remaining[1..].concat()).ok_or("that is not a complete request of a buyer (it begins with jj-takas-istek). Nothing was done.")?;
