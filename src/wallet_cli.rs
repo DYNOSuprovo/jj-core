@@ -228,8 +228,10 @@ fn mnemonic_from_file(text: &str) -> Option<String> {
     // 2) unnumbered: 24 consecutive words in written order
     let candidate: Vec<&str> = text.split(|c: char| !c.is_ascii_lowercase()).filter(|w| l.contains(w)).collect();
     for p in candidate.windows(24) { let k = p.join(" "); if valid(&k) { return Some(k); } }
-    // 3) unnumbered but in four columns (read row by row: 1, 7, 13, 19, 2, 8, ...)
-    for p in candidate.windows(24) { let k = (0..24).map(|n| p[(n % 6) * 4 + n / 6]).collect::<Vec<_>>().join(" "); if valid(&k) { return Some(k); } }
+    // 3) unnumbered but in four columns (read row by row: 1, 7, 13, 19, 2, 8, ...): six lines with four words each, one after the other. Any other file with a
+    // wrong word in it must not be tried in a second order: that would fit by chance once in 256 times, and make another wallet
+    let rows: Vec<Vec<&str>> = text.lines().map(|z| z.split(|c: char| !c.is_ascii_lowercase()).filter(|w| l.contains(w)).collect::<Vec<_>>()).filter(|r| !r.is_empty()).collect();
+    for p in rows.windows(6).filter(|p| p.iter().all(|r| r.len() == 4)) { let k = (0..24).map(|n| p[n % 6][n / 6]).collect::<Vec<_>>().join(" "); if valid(&k) { return Some(k); } }
     None
 }
 /// files in a folder (path, content); names starting with a dot and node_modules are skipped
@@ -825,6 +827,28 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 24 words, and the same words row by row as a sheet with four columns has them; taken as they stand in rows they are no valid words
+    fn sheet() -> (String, Vec<String>) {
+        loop {
+            let words = new_mnemonic();
+            let w: Vec<&str> = words.split(' ').collect();
+            let rows: Vec<String> = (0..6).map(|r| (0..4).map(|c| w[c * 6 + r]).collect::<Vec<_>>().join("   ")).collect();
+            if to_bytes_(&rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")).is_err() { return (words, rows); }
+        }
+    }
+    #[test]
+    fn words_are_read_in_column_order_only_from_a_sheet_with_columns() {
+        for _ in 0..20 {
+            let (words, rows) = sheet();
+            assert_eq!(mnemonic_from_file(&rows.join("\n")), Some(words.clone()));
+            assert_eq!(mnemonic_from_file(&format!("my words:\n\n{}\n", rows.join("\n\n"))), Some(words.clone()), "a title and empty lines");
+            // the same words in one line, or in other lines: somebody wrote them down like this, and they are wrong. Not another wallet by chance
+            let line = rows.join(" ");
+            let w: Vec<&str> = line.split_whitespace().collect();
+            for other in [line.clone(), w.join("\n"), w.chunks(6).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n"), w.chunks(8).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n")] { assert_eq!(mnemonic_from_file(&other), None, "{}", other.lines().count()); }
+            assert_eq!(mnemonic_from_file(&words), Some(words));
+        }
+    }
     /// settle_fee with a user who gives this answer: the result and the question that was put
     fn at_terminal(minimum: i64, chosen: Option<i64>, answer: &str) -> (Outcome<i64>, Option<String>) {
         let mut question = None;
