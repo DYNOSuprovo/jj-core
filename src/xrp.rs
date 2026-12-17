@@ -172,23 +172,28 @@ impl Xrp<'_> {
         let d = &v["account_data"];
         match (d["Balance"].as_str().and_then(|b| b.parse().ok()), d["Sequence"].as_u64().and_then(|n| u32::try_from(n).ok()), d["OwnerCount"].as_u64()) { (Some(b), Some(s), Some(o)) => Ok(Some((b, s, o))), _ => Err("The answer of the XRP Ledger cannot be read.".into()) }
     }
-    /// One server's transactions of an address in validated ledgers since `since`, the newest first: the transaction, its result, its ledger
+    /// One server's transactions of an address in validated ledgers since `since`, the OLDEST first: the transaction, its result, its ledger.
+    /// A lock has no address of its own here, so its claim stands among everything else that the sender and the recipient do. Read forwards from the lock,
+    /// nothing that is sent after the claim can bury it.
     fn list(&self, node: &str, address: &str, since: u32, mut each: impl FnMut(&Value) -> bool) -> Outcome<()> {
         other::pages(|at| {
-            let mut p = json!({ "account": address, "ledger_index_min": since, "ledger_index_max": -1, "limit": 200 });
+            let mut p = json!({ "account": address, "ledger_index_min": since, "ledger_index_max": -1, "limit": 200, "forward": true });
             if !at.is_null() { p["marker"] = at.clone(); }
             let v = self.one(node, "account_tx", p)?;
             if v["error"] == "actNotFound" { return Ok((Vec::new(), Value::Null)); }
             Ok((v["transactions"].as_array().ok_or_else(|| format!("{} does not answer.", node))?.clone(), v["marker"].clone()))
         }, |t| t["validated"] == true && each(t))
     }
-    /// What every server lists, with the same result
-    fn listed(&self, address: &str, since: u32, wanted: impl Fn(&Value) -> bool) -> Outcome<Vec<Value>> {
+    /// What every server lists, with the same result. `one`: there can be only one such transaction, so each list is read up to it
+    fn listed(&self, address: &str, since: u32, one: bool, wanted: impl Fn(&Value) -> bool) -> Outcome<Vec<Value>> {
         let mut lists = Vec::new();
-        for u in self.nodes { let mut l = Vec::new(); self.list(u, address, since, |t| { if wanted(t) { l.push(t.clone()); } false })?; lists.push(l); }
+        for u in self.nodes { let mut l = Vec::new(); self.list(u, address, since, |t| { let w = wanted(t); if w { l.push(t.clone()); } w && one })?; lists.push(l); }
         let same = |a: &Value, b: &Value| a["tx"]["hash"] == b["tx"]["hash"] && a["meta"]["TransactionResult"] == b["meta"]["TransactionResult"];
         let (first, others) = lists.split_first().ok_or("No server of the XRP Ledger is named.")?;
-        Ok(first.iter().filter(|t| others.iter().all(|l| l.iter().any(|x| same(t, x)))).cloned().collect())
+        let all: Vec<Value> = first.iter().filter(|t| others.iter().all(|l| l.iter().any(|x| same(t, x)))).cloned().collect();
+        // some know of one and they do not agree: that is not "there is none"
+        if one && all.is_empty() && lists.iter().any(|l| !l.is_empty()) { return Err("The servers of the XRP Ledger say different things. Waiting until they agree.".into()); }
+        Ok(all)
     }
     /// Is the escrow in the last validated ledger? `Some(true)`: every server shows it; `Some(false)`: none does; None: they differ
     fn open(&self, id: &Id) -> Outcome<Option<bool>> {
@@ -256,7 +261,7 @@ impl Other for Xrp<'_> {
         let (mut found, mut why) = (Vec::new(), None);
         // two days back: a lock lasts two hours
         let since = self.newest()?.saturating_sub(60_000);
-        for v in self.listed(from, since, |v| v["tx"]["TransactionType"] == "EscrowCreate")? {
+        for v in self.listed(from, since, false, |v| v["tx"]["TransactionType"] == "EscrowCreate")? {
             // the terms are read from bytes that have the hash of the transaction, not from what the server writes next to it
             let Some(t) = Tx::read(&v["tx"]).filter(|t| t.kind == CREATE && Some(t.hash().as_str()) == v["tx"]["hash"].as_str() && write_address(&t.account) == from) else { continue };
             let (Some(c), Some(to), Some(amount), Some(sequence)) = (&t.condition, t.to, t.amount, t.sequence) else { continue };
@@ -276,7 +281,7 @@ impl Other for Xrp<'_> {
         let i = id_of(id)?;
         match self.open(&i)? { Some(true) => return Ok(Place::Open), None => return Err("The servers of the XRP Ledger say different things. Waiting until they agree.".into()), Some(false) => {} }
         let of = |v: &Value, kind: &str| v["tx"]["TransactionType"] == kind && v["meta"]["TransactionResult"] == "tesSUCCESS" && v["tx"]["Owner"] == i.owner.as_str() && v["tx"]["OfferSequence"].as_u64() == Some(u64::from(i.sequence));
-        let moves = self.listed(&i.owner, i.since, |v| of(v, "EscrowFinish") || of(v, "EscrowCancel"))?;
+        let moves = self.listed(&i.owner, i.since, true, |v| of(v, "EscrowFinish") || of(v, "EscrowCancel"))?;
         Ok(if moves.iter().any(|v| of(v, "EscrowFinish")) { Place::Taken(true) } else if moves.iter().any(|v| of(v, "EscrowCancel")) { Place::Returned(true) } else { Place::Nowhere })
     }
     /// A claim that failed is listed for the one who sent it, so both addresses are looked at

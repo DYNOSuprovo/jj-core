@@ -743,8 +743,12 @@ them does not fit the coin of the deal, the deal is refused. So real coins canno
 must agree ("Locked swaps", third condition; whether they are independent the program cannot see). Final: the block lies in an earlier batch than the newest one. Whatever several named nodes say counts only if all of them say it, with one exception: a shown secret is taken from any of them, because it proves itself by its hash and a
 node could hide it. **A node answers a transaction with its hash also when the transaction is invalid**, as if it had taken it (seen on their test network). So the program looks for everything in the chain and sends again until it is there. The seller's program also refuses another kind of hash than SHA-256 and more than one round. The claim shows the secret, also if it fails; a claim can carry 32 or 64 bytes, and the buyer's program finds both.
 
-**A list is read to its end.** Anybody can put hundreds of worthless transactions on an address, on Nimiq for nothing, and nodes give out a list in pages. A seller could bury the claim, and the secret in it, while the buyer is away. So the program asks for page after page. It goes back to the lock and no further; a
-list that does not end within ten minutes counts as no answer.
+**A list is read to its end.** Anybody can put hundreds of worthless transactions on an address, on Nimiq for nothing, and nodes give out a list in pages. A seller could bury the claim, and the secret in it, while the buyer is away. So the program asks for page after page, not for a fixed number of them:
+
+- **Nimiq: the list of the lock's own address**, to its end. It holds the lock, the claim or the refund, and what others send there in vain.
+- **XRP Ledger: a lock has no address.** The claim stands in the list of the sender, a failed one in that of the recipient. The program reads both from the ledger of the lock on, the oldest first, and stops at the claim. So junk helps only before the claim, within the two hours of the lock, and each transaction costs a fee.
+
+What reading costs: one request for 500 transactions (Nimiq) or 200 (XRP), from every named node. The limit is a time, ten minutes for one list. A list that has not ended by then counts as no answer, never as an empty one: the program says so and tries again, and any other named node can still show the secret.
 
 **Once the secret is out, nothing may hold up the claim.** Until then the program needs an answer from every named node. Afterwards it needs none in particular: it signs the claim for every height, amount and sequence number that any node names (only the right one can enter the chain), and sends it to all of them. It does
 so also if the own JJ node is off.
