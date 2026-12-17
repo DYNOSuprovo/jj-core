@@ -946,7 +946,7 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
             let time = match full(t.get("vakit")) { Some(z) if (0..=d.time.saturating_add(rules.max_time)).contains(&z) => z, _ => return Some("swap-end") };
             if *d.balance.get(&from_).unwrap_or(&0) < amount + fee { return Some("balance"); }
             *d.balance.entry(from_.clone()).or_insert(0) -= amount + fee;
-            d.swaps.lock(sha(&body(t)), Lock { from: from_.clone(), to, amount, hash, height, time });
+            d.swaps.lock(sha(&body(t)), Lock { from: from_.clone(), to, amount, hash, height, time, returns: None });
         }
         Some("takas-al") if swaps.is_some() => {
             let id = match text(t.get("kilit")) { Some(k) if k.len() == 64 && lower_hex(k) => k, _ => return Some("format") };

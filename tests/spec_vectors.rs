@@ -584,7 +584,7 @@ fn dump(z: &Chain, hash: &str) -> Value {
     put("scoresOfProbers", d.prober_score.iter().filter(|(_, m)| !m.is_empty()).map(|(w, m)| (w.to_string(), json!(m.iter().map(|(a, c)| (a.to_string(), numbers(c.iter().map(|(q, p)| (q, *p))))).collect::<Map<_, _>>()))).collect());
     put("lists", d.probe_lists.iter().map(|(p, l)| (p.to_string(), json!({ "firstRecord": l.first, "records": l.records, "nodeHeightRecord": l.nodes.iter().map(|x| json!([&*x.node, x.height, x.record])).collect::<Vec<_>>() }))).collect());
     put("bonds", d.bonds.0.iter().map(|(a, b)| (a.to_string(), json!({ "amount": b.amount, "since": b.since, "returnsAt": b.until }))).collect());
-    put("swaps", d.swaps.iter().map(|(i, l)| (i.to_string(), json!({ "from": l.from, "to": l.to, "amount": l.amount, "hash": l.hash, "height": l.height, "time": l.time, "due": d.swaps.is_due(i) }))).collect());
+    put("swaps", d.swaps.iter().map(|(i, l)| (i.to_string(), json!({ "from": l.from, "to": l.to, "amount": l.amount, "hash": l.hash, "height": l.height, "time": l.time, "returns": l.returns }))).collect());
     if let Some(f) = &d.finality {
         o.insert("finality".into(), json!({ "justified": f.branch.justified().iter().map(|c| c.height).collect::<Vec<_>>(), "final": f.branch.marks().iter().map(|(h, m)| json!([h, if m.recovery { "RECOVERY" } else { "normal" }, m.decided_at])).collect::<Vec<_>>(),
             "excluded": f.branch.excluded(), "setOfEpochs0And1": f.sets.init.0, "setsOfLaterEpochs": f.sets.sets.iter().map(|(e, m)| (e.to_string(), json!(m.0))).collect::<Map<_, _>>(), "bondsRequiredFrom": f.sets.bonded_from }));
