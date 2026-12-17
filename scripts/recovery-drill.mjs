@@ -131,6 +131,8 @@ async function run(program) {
     const recovers = async (d, low) => {
       const p = start(B, d, [...net, ...peer]), h = await readyHeight(p);
       must(`starts at height ${h} (was ${full}) and catches up from its peer`, h !== null && h >= low && await caughtUp(), p.log.slice(-300));
+      // a block that is newer than the copy; how long the peer needs for one is chance
+      for (let i = 0; i < 60 && ((await height(B)) ?? 0) <= full; i++) await sleep(1000);
       await sleep(2000); const reached = await height(B); await stop(B);
       const again = await readyHeight(start(B, d, net)); await stop(B);
       must(`started again without a peer it keeps what it had (${again}, had ${reached})`, reached > full && again >= reached);
