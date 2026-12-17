@@ -12,8 +12,15 @@ use sha2::{Digest, Sha256};
 /// The own JJ node
 pub trait Jj { fn get(&self, path: &str) -> Option<Value>; fn send(&self, tx: &Value) -> Option<Value>; }
 pub struct World<'a> { pub jj: &'a dyn Jj, pub nodes: &'a [String], pub ask: AskNode<'a>, pub now: i64, pub save: &'a dyn Fn(&Kept) -> Result<(), String> }
-pub struct Keys { pub jj: Account, pub nim: SigningKey }
-impl Keys { pub fn nim_address(&self) -> String { nimiq::write_address(&nimiq::address_of(self.nim.verifying_key().as_bytes())) } }
+/// `secrets`: what the secrets of the own offers are made from (`from_seed`)
+pub struct Keys { pub jj: Account, pub nim: SigningKey, pub secrets: [u8; 32] }
+impl Keys {
+    /// The Nimiq key comes from the same 24 words, at the place that Nimiq's keyguard uses for its first address (`DEFAULT_DERIVATION_PATH`,
+    /// m/44'/242'/0'/0'). tests/nimiq_rules.rs checks the derivation with their test words; that their wallet opens ours has not been tried.
+    pub fn from_seed(seed: &[u8; 64], jj: Account) -> Result<Keys, &'static str> {
+        let nim = SigningKey::from_bytes(&crate::wallet::derive_(seed, &format!("m/44'/242'/0'/{}'", jj.no))?);
+        Ok(Keys { jj, nim, secrets: crate::wallet::swap_secrets_key(seed) })
+    } pub fn nim_address(&self) -> String { nimiq::write_address(&nimiq::address_of(self.nim.verifying_key().as_bytes())) } }
 /// What to tell the user. `Done`: nothing is open any more.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said { Wait(String), Did(String), Done(String) }
@@ -32,6 +39,9 @@ fn unsure(u: &Unsure) -> String {
         Unsure::Disagree => "The Nimiq nodes say different things.".into(),
     }
 }
+/// The secret of one offer: HMAC-SHA512 of its request and its random number, first 32 bytes. Nobody can tell it from a random one without the key, and no
+/// two offers have the same.
+pub fn secret(k: &Keys, ask: &Ask, salt: &str) -> [u8; 32] { crate::wallet::hmac512(&k.secrets, &[ask.id().as_bytes(), b"|", salt.as_bytes()])[..32].try_into().unwrap() }
 fn id_of(tx: &Value) -> String { let mut b = tx.as_object().cloned().unwrap_or_default(); b.shift_remove("imza"); sha(&Value::Object(b).to_string()) }
 fn note<'a>(k: &'a Kept, n: &str) -> Option<&'a str> { k.notes.get(n).and_then(|v| v.as_str()) }
 
@@ -69,9 +79,9 @@ fn send(w: &World, tx: &Value) -> Outcome<()> {
 // ---------------------------------------------------------------- before the swap
 /// The buyer's request, to be sent to the seller
 pub fn ask(k: &Keys, network: &str, jj: i64, coin: &str, other: i64, until: i64) -> Kept {
-    Kept { ask: Ask { network: network.into(), buyer: k.jj.address.clone(), jj, coin: coin.into(), other, pays_from: k.nim_address(), until, nonce: hex::encode(crate::services::random32()) }, deal: None, secret: None, notes: Map::new() }
+    Kept { ask: Ask { network: network.into(), buyer: k.jj.address.clone(), jj, coin: coin.into(), other, pays_from: k.nim_address(), until, nonce: hex::encode(crate::services::random32()) }, deal: None, salt: None, notes: Map::new() }
 }
-/// The seller locks the JJ for this request. The secret and the transaction are in the file before anything is sent.
+/// The seller locks the JJ for this request. The random number of the secret and the transaction are in the file before anything is sent.
 pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
     let r = rules(w, fee)?;
     a.may_lock(&r.network, &k.jj.address, w.now).map_err(refused)?;
@@ -79,12 +89,12 @@ pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
     let tip = view(w, &"0".repeat(64), &r.network)?;
     if r.on == 0 || tip.tip + 1 < r.on { return Err("This JJ network has no swaps (yet).".into()); }
     if w.now - tip.tip_time > TIP_AGE_MS { return Err("Your JJ node has not seen a new block for more than an hour. Wait until it has caught up.".into()); }
-    let secret = crate::services::random32();
-    let hash = hex::encode(Sha256::digest(secret));
+    let salt = hex::encode(crate::services::random32());
+    let hash = hex::encode(Sha256::digest(secret(k, a, &salt)));
     let tx = k.jj.signed(with_network(vec![("tur", json!("takas-kilit")), ("gon", json!(k.jj.address)), ("al", json!(a.buyer)), ("miktar", json!(a.jj)), ("ozet", json!(hash)), ("son", json!(tip.tip + 1 + JJ_LOCK_BLOCKS)),
         ("vakit", json!(w.now.max(tip.tip_time) + JJ_LOCK_MS)), ("ucret", json!(r.fee)), ("sira", json!(free_sequence(w, &k.jj.address)?))], &r.network));
     let deal = Deal { ask: a.clone(), seller: k.jj.address.clone(), receives_at: k.nim_address(), lock: id_of(&tx), hash };
-    let kept = Kept { ask: a.clone(), deal: Some(deal), secret: Some(hex::encode(secret)), notes: json!({ "lockTx": tx }).as_object().unwrap().clone() };
+    let kept = Kept { ask: a.clone(), deal: Some(deal), salt: Some(salt), notes: json!({ "lockTx": tx }).as_object().unwrap().clone() };
     (w.save)(&kept)?;
     send(w, &tx)?;
     Ok(kept)
@@ -116,7 +126,7 @@ pub fn go_on(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<
     if w.nodes.is_empty() { return Err("No Nimiq node is named.".into()); }
     let net = nimiq::net(&kept.ask.coin).ok_or("This program can swap against NIM only.")?;
     nimiq::right_network(w.nodes, net, w.ask).map_err(|u| unsure(&u))?;
-    if kept.secret.is_some() { seller(kept, k, w, net) } else { buyer(kept, k, w, net, fee) }
+    if kept.salt.is_some() { seller(kept, k, w, net) } else { buyer(kept, k, w, net, fee) }
 }
 /// what every node lists for an address, without doubles
 fn listed(w: &World, address: &str) -> Vec<Value> {
@@ -144,7 +154,7 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
         }
         // signed anew each time, so that it never runs out: the secret is known anyway, and every second counts
         let (Some(lock), Some(value), Some(hash)) = (c["lock"].as_str().and_then(nimiq::read_address), c["value"].as_u64(), hash32(&d.hash)) else { return Err("The file of this swap is damaged.".into()) };
-        give(w, &nimiq::take(&k.nim, lock, value, hash, secret_of(kept)?, height(w)?, net).bytes());
+        give(w, &nimiq::take(&k.nim, lock, value, hash, secret_of(kept, k)?, height(w)?, net).bytes());
         return Ok(Said::Wait("The coins are being taken. Leave the program on.".into()));
     }
     // The JJ are gone although this program never showed the secret: somebody else knows it. Then there is nothing left to protect, only to take
@@ -162,7 +172,7 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
         if other.hash != d.hash { continue; }
         if let Err(n) = d.may_show(&other, w.now) { if !leaked || other.to != d.receives_at || !other.plain_sha256 { why = n.1; continue; } }
         // from here on the secret counts as shown, whatever happens to the transaction
-        let tx = nimiq::take(&k.nim, lock, other.amount as u64, hash32(&d.hash).ok_or("The file of this swap is damaged.")?, secret_of(kept)?, height(w)?, net);
+        let tx = nimiq::take(&k.nim, lock, other.amount as u64, hash32(&d.hash).ok_or("The file of this swap is damaged.")?, secret_of(kept, k)?, height(w)?, net);
         kept.notes.insert("claim".into(), json!({ "lock": nimiq::write_address(&lock), "value": other.amount }));
         (w.save)(kept)?;
         give(w, &tx.bytes());
@@ -176,7 +186,41 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
     Ok(Said::Wait(if why.is_empty() { "Your JJ are locked. The other person has not locked anything yet. If nothing comes, your JJ return by themselves.".into() } else { why }))
 }
 fn hash32(h: &str) -> Option<[u8; 32]> { hex::decode(h).ok()?.try_into().ok() }
-fn secret_of(kept: &Kept) -> Outcome<[u8; 32]> { kept.secret.as_deref().and_then(hash32).ok_or_else(|| "The file of this swap is damaged: the secret is missing.".into()) }
+/// Never shows a secret that does not open the lock: with the words of another wallet, or a damaged file, it would be another one
+fn secret_of(kept: &Kept, k: &Keys) -> Outcome<[u8; 32]> {
+    let s = kept.salt.as_deref().map(|x| secret(k, &kept.ask, x)).ok_or("The file of this swap is damaged: the number of the secret is missing.")?;
+    if kept.deal.as_ref().map(|d| d.hash.as_str()) != Some(hex::encode(Sha256::digest(s)).as_str()) { return Err("This wallet did not make the secret of this swap (other words), or the file is damaged.".into()); }
+    Ok(s)
+}
+/// What an open swap waits for while the wallet is locked, and until when; needs no key. None: nothing is open in this file.
+pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {
+    if kept.notes.contains_key("over") { return None; }
+    if kept.salt.is_none() {
+        let end = kept.notes.get("pay")?["end"].as_i64()?;
+        let until = kept.deal.as_ref()?;
+        let jj_end = view(w, &until.lock, &until.ask.network).ok().and_then(|v| v.lock).map(|l| l.time);
+        return Some(match jj_end {
+            Some(t) => format!("your {} are locked. If the seller takes them, the JJ have to be taken before {}; if not, your {} can be taken back from {} on.", kept.ask.coin, time_text(t - JJ_SLACK_MS), kept.ask.coin, time_text(end)),
+            None => format!("your {} can be taken back from {} on, if the seller has not taken them.", kept.ask.coin, time_text(end)),
+        });
+    }
+    let d = kept.deal.as_ref()?;
+    let net = nimiq::net(&kept.ask.coin)?;
+    if kept.notes.contains_key("claim") { return Some(format!("the {} are being taken, and the secret has been shown. Give the password now.", kept.ask.coin)); }
+    // silence is not the same as "nothing is there"
+    if let Err(u) = nimiq::right_network(w.nodes, net, w.ask) { return Some(format!("it cannot be seen now whether {} are locked for you ({}) Give the password soon: once they are locked, they have to be taken within two hours.", kept.ask.coin, unsure(&u))); }
+    let slack = counterpart(&kept.ask.coin).map_or(0, |c| c.slack_ms);
+    let found = listed(w, &d.receives_at).iter().filter(|t| t["flags"] == 1 && t["toType"] == 2).filter_map(|t| nimiq::read_lock(w.nodes, net, t["hash"].as_str()?, w.ask).ok()).find(|l| l.1.hash == d.hash);
+    Some(match found {
+        Some((_, l)) => {
+            let last = l.end - slack - SHOW_MS;
+            if w.now < last { format!("{} are locked for you. They have to be taken before {}. After that they go back to the buyer, and your JJ return by themselves: nothing is lost, but the swap does not happen.", kept.ask.coin, time_text(last)) }
+            else { format!("it is too late to take the {} safely. They go back to the buyer, and your JJ return by themselves.", kept.ask.coin) }
+        }
+        None => format!("your JJ are locked, and no {} are locked for you yet. If that stays so, your JJ return by themselves.", kept.ask.coin),
+    })
+}
+fn time_text(ms: i64) -> String { crate::wallet_cli::date_text(ms) }
 
 fn buyer(kept: &mut Kept, k: &Keys, w: &World, net: Net, fee: Option<i64>) -> Outcome<Said> {
     let (Some(d), Some(p)) = (kept.deal.clone(), kept.notes.get("pay").cloned()) else { return Ok(Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into())) };

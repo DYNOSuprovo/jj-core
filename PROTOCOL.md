@@ -722,13 +722,16 @@ from now and 20 hours after the buyer's own lock would, with the clock slack of 
 
 | Who is off | What happens |
 |---|---|
-| The seller, for the whole two hours in which the other coins are locked | Nothing has been shown, so nothing can be taken. The buyer gets the other coins back after two hours, the seller the JJ after a day |
+| The seller, for the whole two hours in which the other coins are locked; or the program runs, but nobody gives it the password | Nothing has been shown, so nothing can be taken. The buyer gets the other coins back after two hours, the seller the JJ after a day |
 | The seller, right after showing the secret | The claim is on its way and needs nobody. Only if it fails or is lost, **and** the program does not come back before the two hours are over, the buyer can take the JJ and get the other coins back as well. So leave it on until it says that the swap is complete |
 | The buyer, after paying | There are at least 20 hours to come back and take the JJ. After that the JJ return to the seller, who has the other coins too |
 | The buyer, after the two hours, if the seller did nothing | The coins wait in the lock until the buyer's program takes them back |
 
-**The seller's secret** stands in a file of the seller's program, readable by its user alone, until the swap has ended. It is not encrypted, because the program has to act without a password. If somebody reads it **before** the other coins are locked, the buyer can take the JJ for nothing, and no program can prevent
-that. If it is read **after** that, the seller still gets the coins as long as the program runs: it sees that the JJ are gone and takes the coins at once.
+**The seller's secret** is in no file. It is HMAC-SHA512 over `<id of the request>|<random number of the offer>`, first 32 bytes, with a key made from the wallet's seed with the label `jj takas sirri`. Only the random number is kept, so whoever reads the disk needs the keystore's password or the 24 words as well.
+A running program keeps the key in memory. After a restart it asks for the password once; before that it says which swaps wait and until when. Without the password nothing is lost by itself: the other coins go back to the buyer after two hours, the JJ return after a day. There is no option to keep the secret
+open on the disk for a program without a user: it could not sign the claim without the password either, so such a program has to be given the password by whatever starts it.
+
+If somebody learns the secret **before** the other coins are locked all the same, the buyer can take the JJ for nothing, and no program can prevent that. If it is learned **after** that, the seller still gets the coins as long as the program runs: it sees that the JJ are gone and takes the coins at once.
 
 There is no option to go on in spite of a refusal. One exception is built in: against a coin of a test network the JJ lock need not be final, because such coins have no value, and a test network may have no finals.
 

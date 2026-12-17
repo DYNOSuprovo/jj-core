@@ -198,15 +198,16 @@ fn signed(kind: &str, v: &Value, by: &str, sig: &str) -> bool { sig_valid(by, si
 
 // ---------------------------------------------------------------- what a wallet keeps about a swap
 /// The file of one swap. It is written BEFORE the step it describes, so that a crash never loses a secret or forgets a lock.
-/// `secret` is only in the seller's file. Whoever reads it before the other coin is taken can take the JJ together with the buyer.
+/// `salt` is only in the seller's file. The secret itself is in no file: it is made from the wallet's 24 words and this number (`swap_run::secret`), so
+/// whoever reads the disk without the keystore's password has nothing.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Kept { pub ask: Ask, pub deal: Option<Deal>, pub secret: Option<String>, pub notes: Map<String, Value> }
+pub struct Kept { pub ask: Ask, pub deal: Option<Deal>, pub salt: Option<String>, pub notes: Map<String, Value> }
 impl Kept {
-    pub fn json(&self) -> Value { json!({ "version": 1, "ask": self.ask.json(), "deal": self.deal.as_ref().map(|d| d.json()), "secret": self.secret, "notes": self.notes }) }
+    pub fn json(&self) -> Value { json!({ "version": 1, "ask": self.ask.json(), "deal": self.deal.as_ref().map(|d| d.json()), "salt": self.salt, "notes": self.notes }) }
     pub fn read(v: &Value) -> Option<Kept> {
         if v["version"] != 1 { return None; }
         let deal = if v["deal"].is_null() { None } else { Some(Deal::read(&v["deal"])?) };
-        let secret = match &v["secret"] { Value::Null => None, x => Some(x.as_str().filter(|s| hex64(s))?.to_string()) };
-        Some(Kept { ask: Ask::read(&v["ask"])?, deal, secret, notes: v["notes"].as_object()?.clone() })
+        let salt = match &v["salt"] { Value::Null => None, x => Some(x.as_str().filter(|s| hex64(s))?.to_string()) };
+        Some(Kept { ask: Ask::read(&v["ask"])?, deal, salt, notes: v["notes"].as_object()?.clone() })
     }
 }

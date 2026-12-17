@@ -67,9 +67,9 @@ fn nothing_opens_swaps_against_coins_of_value() {
     let paid = json!({ "pay": { "hash": sha("x"), "bytes": "00", "lock": "NQ7700000000000000000000000000000001", "end": 1 } }).as_object().unwrap().clone();
     let claim = json!({ "seen": true, "open": true, "coin": "NIM-test", "claim": { "lock": "NQ7700000000000000000000000000000001", "value": 1 } }).as_object().unwrap().clone();
     let files = [
-        Kept { ask: from_me.clone(), deal: None, secret: None, notes: Map::new() },
-        Kept { ask: from_me.clone(), deal: Some(deal(&from_me, &them)), secret: None, notes: paid },
-        Kept { ask: from_them.clone(), deal: Some(deal(&from_them, &s.me)), secret: Some(sha("s")), notes: claim },
+        Kept { ask: from_me.clone(), deal: None, salt: None, notes: Map::new() },
+        Kept { ask: from_me.clone(), deal: Some(deal(&from_me, &them)), salt: None, notes: paid },
+        Kept { ask: from_them.clone(), deal: Some(deal(&from_them, &s.me)), salt: Some(sha("s")), notes: claim },
     ];
     for k in &files {
         let p = s.dir.join("takas").join("any-name.json");
@@ -84,6 +84,23 @@ fn nothing_opens_swaps_against_coins_of_value() {
     assert!(COUNTERPARTS.iter().any(|c| !c.test), "the list has a real coin, so this test tries one");
 }
 
+/// After a restart the program names the open swaps before it asks for the password, so that whoever does not have it at hand knows what is at stake
+#[test]
+fn open_swaps_are_named_before_the_password() {
+    let s = setup("named");
+    let them = account_from_seed([7; 32]);
+    let a = ask(&them, "NIM-test");
+    std::fs::write(s.dir.join("takas").join("x-seller.json"), Kept { ask: a.clone(), deal: Some(deal(&a, &s.me)), salt: Some(sha("s")), notes: Map::new() }.json().to_string()).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+    // nobody listens at port 1
+    c.args(["swaps", "--node", "http://127.0.0.1:1", "--nimiq", "http://127.0.0.1:1"]).env("JJ_DATA", &s.dir).env_remove("JJ_INPUT").stdin(Stdio::null());
+    let o = c.output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout);
+    let (named, asked) = (t.find("Open swaps that wait for your password"), t.find("Keystore password"));
+    assert!(!o.status.success() && named.is_some() && named < asked, "{}", t);
+    assert!(t.contains("5,00 JJ against 1 NIM-test") && t.contains("cannot be seen now"), "{}", t);
+    assert!(s.dir.join("takas").join("x-seller.json").exists());
+}
 #[test]
 fn a_file_that_cannot_be_read_stops_the_program() {
     let s = setup("broken");

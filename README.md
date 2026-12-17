@@ -205,8 +205,8 @@ PROTOCOL.md, "Locked swaps", are met.
 3. The buyer, once the lock is in a block: `swap-pay "<answer>"`. It checks everything again on the chain and locks the NIM after `yes`.
 4. Both: `swaps --watch 1` until it says that the swap is complete. If one side stops, the same command brings the other side's coins back.
 
-The files in the folder `takas` next to the keystore belong to open swaps. Do not delete one while its swap is open. The seller's (`...-seller.json`) holds the secret: **never copy or share it**. Whoever has the secret before the coins are locked for the seller can take the JJ for nothing. The
-file is readable by you alone and is removed when the swap has ended.
+The files in the folder `takas` next to the keystore belong to open swaps. Do not delete one while its swap is open. The seller's secret is in none of them: the program makes it from the wallet's 24 words when it is needed, so after
+a restart `swaps` asks for the password. Before that it says which swaps wait for it, and until when.
 
 **Balances.** `balance` asks the node about the keystore's own addresses only (`GET /balance/<address>`). A node of an older version does not
 know that question; then the wallet reads the lists in `/status` and `/confirmed`, with the same output.

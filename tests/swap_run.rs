@@ -102,7 +102,7 @@ impl Jj for Node {
 }
 // ---------------------------------------------------------------- the two people
 struct Person { keys: Keys, disk: RefCell<Option<Value>>, crash: Cell<bool> }
-impl Person { fn new(n: u8) -> Person { Person { keys: Keys { jj: account_from_seed([n; 32]), nim: SigningKey::from_bytes(&[n + 100; 32]) }, disk: RefCell::new(None), crash: Cell::new(false) } } }
+impl Person { fn new(n: u8) -> Person { Person { keys: Keys { jj: account_from_seed([n; 32]), nim: SigningKey::from_bytes(&[n + 100; 32]), secrets: [n + 50; 32] }, disk: RefCell::new(None), crash: Cell::new(false) } } }
 struct Both { jj: Node, nim: RefCell<Nim>, seller: Person, buyer: Person, coin: &'static str, nodes: Vec<String> }
 const JJ: i64 = 4 * UNIT;
 const PRICE: i64 = 70 * NIM as i64;
@@ -120,6 +120,7 @@ impl Both {
         f(&World { jj: &self.jj, nodes: &self.nodes, ask: &ask, now: self.jj.now.get(), save: &save })
     }
     fn file(&self, p: &Person) -> Kept { Kept::read(p.disk.borrow().as_ref().unwrap()).unwrap() }
+    fn secret(&self) -> String { let k = self.file(&self.seller); hex::encode(secret(&self.seller.keys, &k.ask, k.salt.as_ref().unwrap())) }
     fn go(&self, p: &Person) -> Result<Said, String> { let mut k = self.file(p); self.with(p, |w| go_on(&mut k, &p.keys, w, None)) }
     /// a minute passes on both chains
     fn minute(&self) { for _ in 0..6 { self.jj.now.set(self.jj.now.get() + 10_000); self.nim.borrow_mut().height += 9; self.nim.borrow_mut().block(self.jj.now.get()); } self.jj.block(&account_from_seed([9; 32]).address); }
@@ -258,7 +259,7 @@ fn a_failed_claim_shows_the_secret() {
 }
 /// Somebody read the seller's file and gave the secret to the buyer, who takes the JJ at once
 fn leak(b: &Both, d: &Deal) {
-    let secret = b.file(&b.seller).secret.unwrap();
+    let secret = b.secret();
     let t = b.buyer.keys.jj.signed(vec![("tur", json!("takas-al")), ("gon", json!(d.ask.buyer)), ("kilit", json!(d.lock)), ("acar", json!(secret)), ("ucret", json!(MIN_FEE)), ("sira", json!(0)), ("ag", json!("jj-x"))]);
     assert_eq!(b.jj.send(&t).unwrap()["sonuc"], json!(null));
     b.minute();
@@ -276,6 +277,62 @@ fn a_secret_that_leaks_after_the_coins_are_locked_costs_the_seller_nothing() {
         leak(&b, &d);
         assert!(b.run(true, false, 10).0.unwrap().starts_with("The swap is complete"), "{}", wait);
         assert!(b.swapped(before));
+    }
+}
+/// What is on the seller's disk is worth nothing without the key from the wallet's words: the secret is not in it, and another wallet makes another one.
+#[test]
+fn the_disk_of_the_seller_does_not_hold_the_secret() {
+    let b = Both::new("NIM");
+    let d = b.locked();
+    b.go(&b.seller).unwrap();
+    let (secret_, disk) = (b.secret(), b.seller.disk.borrow().as_ref().unwrap().to_string());
+    assert!(!disk.contains(&secret_));
+    let k = b.file(&b.seller);
+    let hash = |x: &[u8]| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(x));
+    assert_eq!(hash(&hex::decode(&secret_).unwrap()), d.hash);
+    // nothing that can be read there opens the lock: no text, no number, nor its bytes
+    let words: Vec<String> = disk.split(|c: char| !c.is_ascii_alphanumeric()).map(String::from).collect();
+    for w in &words { assert!(hash(w.as_bytes()) != d.hash && hex::decode(w).map_or(true, |x| hash(&x) != d.hash)); }
+    // the thief has the file and his own wallet: no secret is shown, also when the NIM are there
+    b.pay(d).unwrap();
+    for _ in 0..3 { b.minute(); }
+    let thief = Keys { jj: account_from_seed([1; 32]), nim: SigningKey::from_bytes(&[101; 32]), secrets: [77; 32] };
+    let mut x = k.clone();
+    assert!(b.with(&b.seller, |w| go_on(&mut x, &thief, w, None)).unwrap_err().contains("did not make the secret"));
+    // two offers never have the same secret, also for the same request
+    assert_ne!(secret(&b.seller.keys, &k.ask, "1"), secret(&b.seller.keys, &k.ask, "2"));
+}
+/// The seller's computer starts again while the NIM are locked. Without the password the program says until when it is needed; with it, it goes on.
+#[test]
+fn after_a_restart_the_password_is_needed_in_time() {
+    for given in [true, false] {
+        let b = Both::new("NIM");
+        let before = b.money();
+        let d = b.locked();
+        let says = |p: &Person| b.with(p, |w| waits_for(&b.file(p), w)).unwrap();
+        assert!(says(&b.seller).contains("no NIM are locked for you yet"));
+        b.pay(d).unwrap();
+        for _ in 0..3 { b.minute(); }
+        b.nim.borrow_mut().off = true;
+        assert!(says(&b.seller).contains("cannot be seen now"), "a node that is silent does not mean that nothing is there");
+        b.nim.borrow_mut().off = false;
+        let t = says(&b.seller);
+        assert!(t.contains("have to be taken before") && t.contains("nothing is lost"), "{}", t);
+        assert!(says(&b.buyer).contains("the JJ have to be taken before"));
+        if given {
+            for _ in 0..70 { b.minute(); }
+            b.run(true, true, 30);
+            assert!(b.swapped(before));
+        } else {
+            // the last moment that was named is the last one in which the program would act: 30 minutes and the slack before the end
+            for _ in 0..75 { b.minute(); }
+            assert!(says(&b.seller).contains("have to be taken before"));
+            for _ in 0..10 { b.minute(); }
+            assert!(says(&b.seller).contains("too late"));
+            assert!(b.run(false, true, 120).1.unwrap().contains("Your NIM are back"));
+            for _ in 0..25 * 60 { b.minute(); }
+            assert!(!b.swapped(before), "both have their own again, without the seller's program");
+        }
     }
 }
 /// Before that no program can help. It must say so plainly, and not that the JJ "are back".
@@ -337,7 +394,7 @@ fn the_seller_does_not_show_the_secret_for_a_wrong_lock() {
         cheat(&b, &d, f);
         for _ in 0..20 { b.minute(); assert!(matches!(b.go(&b.seller), Ok(Said::Wait(_))), "{}", what); }
         assert!(!b.file(&b.seller).notes.contains_key("claim"), "{}", what);
-        let secret = b.file(&b.seller).secret.unwrap();
+        let secret = b.secret();
         assert!(!b.nim.borrow().all.iter().chain(&b.nim.borrow().waiting).any(|t| t.to_string().contains(&secret)), "{}: the secret was shown", what);
         b.run(true, false, 26 * 60);
         assert!(b.money().0 >= before.0 - 3 * MIN_FEE, "{}: the JJ are back", what);
