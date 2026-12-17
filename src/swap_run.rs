@@ -51,12 +51,12 @@ fn free_sequence(w: &World, a: &str) -> Outcome<i64> {
     w.jj.get(&format!("/seq/{}", a)).and_then(|s| full(s.get("sira"))).ok_or_else(|| OFF.into())
 }
 fn with_network(mut f: Vec<(&'static str, Value)>, network: &str) -> Vec<(&'static str, Value)> { if !network.is_empty() { f.push(("ag", json!(network))); } f }
-/// Is the transaction with this signature in one of the last 2000 blocks?
-fn mined(w: &World, sig: &str) -> Outcome<bool> {
+/// Is there a transaction like this in one of the last 2000 blocks?
+fn mined(w: &World, like: impl Fn(&Value) -> bool) -> Outcome<bool> {
     let mut h = w.jj.get("/tip").and_then(|t| t["tepe"].as_str().map(String::from)).ok_or(OFF)?;
     for _ in 0..2000 {
         let Some(b) = w.jj.get(&format!("/block/{}", h)) else { return Ok(false) };
-        if b["txler"].as_array().map_or(false, |l| l.iter().any(|t| t["imza"] == sig)) { return Ok(true); }
+        if b["txler"].as_array().map_or(false, |l| l.iter().any(&like)) { return Ok(true); }
         match b["onceki"].as_str() { Some(p) => h = p.into(), None => return Ok(false) }
     }
     Ok(false)
@@ -134,7 +134,9 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
     if let Some(c) = kept.notes.get("claim").cloned() {
         let mine = listed(w, &d.receives_at);
         if mine.iter().any(|t| t["from"].as_str().and_then(nimiq::read_address) == c["lock"].as_str().and_then(nimiq::read_address) && t["executionResult"] == true && t["blockNumber"].is_u64()) {
-            return Ok(Said::Done(format!("The swap is complete. The coins are at {}.", d.receives_at)));
+            // only what is final cannot turn into a refund any more
+            let lock = c["lock"].as_str().and_then(nimiq::read_address).ok_or("The file of this swap is damaged.")?;
+            return Ok(if final_move(w, &mine, &lock) { Said::Done(format!("The swap is complete. The coins are at {}.", d.receives_at)) } else { Said::Wait("The coins have arrived. Waiting until that is final.".into()) });
         }
         let gone = |t: &&Value| t["from"].as_str().and_then(nimiq::read_address) == c["lock"].as_str().and_then(nimiq::read_address) && t["executionResult"] == true;
         if listed(w, c["lock"].as_str().unwrap_or("")).iter().any(|t| gone(&t)) {
@@ -145,7 +147,9 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
         give(w, &nimiq::take(&k.nim, lock, value, hash, secret_of(kept)?, height(w)?, net).bytes());
         return Ok(Said::Wait("The coins are being taken. Leave the program on.".into()));
     }
-    if v.lock.is_none() {
+    // The JJ are gone although this program never showed the secret: somebody else knows it. Then there is nothing left to protect, only to take
+    let leaked = v.lock.is_none() && kept.notes.contains_key("seen") && mined(w, |t| t["tur"] == "takas-al" && t["kilit"] == d.lock.as_str() && t.get("acar").is_some())?;
+    if v.lock.is_none() && !leaked {
         if kept.notes.contains_key("seen") { return Ok(Said::Done("The swap did not happen. Your JJ are back.".into())); }
         let tx = kept.notes.get("lockTx").cloned().ok_or("The file of this swap is damaged: the lock is missing.")?;
         return match send(w, &tx) { Ok(()) => Ok(Said::Wait("Your JJ are being locked. Wait for the next block.".into())), Err(e) => Err(e) };
@@ -156,13 +160,18 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
         let Some(h) = t["hash"].as_str() else { continue };
         let (lock, other) = match nimiq::read_lock(w.nodes, net, h, w.ask) { Ok(x) => x, Err(u) => { why = unsure(&u); continue; } };
         if other.hash != d.hash { continue; }
-        if let Err(n) = d.may_show(&other, w.now) { why = n.1; continue; }
+        if let Err(n) = d.may_show(&other, w.now) { if !leaked || other.to != d.receives_at || !other.plain_sha256 { why = n.1; continue; } }
         // from here on the secret counts as shown, whatever happens to the transaction
         let tx = nimiq::take(&k.nim, lock, other.amount as u64, hash32(&d.hash).ok_or("The file of this swap is damaged.")?, secret_of(kept)?, height(w)?, net);
         kept.notes.insert("claim".into(), json!({ "lock": nimiq::write_address(&lock), "value": other.amount }));
         (w.save)(kept)?;
         give(w, &tx.bytes());
         return Ok(Said::Did("The other person's coins are locked for you, and everything is as agreed. They are being taken now.".into()));
+    }
+    if leaked {
+        let t = "Your JJ were taken with the secret, but this program never showed it: somebody has read the file of this swap.";
+        let over = kept.notes.get("lockTx").and_then(|t| full(t.get("vakit"))).map_or(true, |end| w.now > end);
+        return Ok(if over { Said::Done(format!("{} No coins were locked for you, so the JJ are lost.", t)) } else { Said::Wait(format!("{} If the other person has locked coins for you, they are being taken. Leave the program on.", t)) });
     }
     Ok(Said::Wait(if why.is_empty() { "Your JJ are locked. The other person has not locked anything yet. If nothing comes, your JJ return by themselves.".into() } else { why }))
 }
@@ -181,7 +190,7 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, net: Net, fee: Option<i64>) -> Ou
     if let Some(s) = note(kept, "secret").map(String::from) {
         let v = view(w, &d.lock, &d.ask.network)?;
         let Some(l) = v.lock else {
-            if let Some(t) = kept.notes.get("take") { if !mined(w, t["imza"].as_str().unwrap_or(""))? { return Ok(Said::Done("The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.".into())); } }
+            if let Some(t) = kept.notes.get("take") { if !mined(w, |x| x["imza"] == t["imza"])? { return Ok(Said::Done("The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.".into())); } }
             if kept.notes.contains_key("take") { return Ok(Said::Done(format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default()))); }
             return Ok(Said::Done("The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.".into()));
         };

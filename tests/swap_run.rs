@@ -256,6 +256,42 @@ fn a_failed_claim_shows_the_secret() {
     b.run(true, true, 30);
     assert!(b.swapped(before));
 }
+/// Somebody read the seller's file and gave the secret to the buyer, who takes the JJ at once
+fn leak(b: &Both, d: &Deal) {
+    let secret = b.file(&b.seller).secret.unwrap();
+    let t = b.buyer.keys.jj.signed(vec![("tur", json!("takas-al")), ("gon", json!(d.ask.buyer)), ("kilit", json!(d.lock)), ("acar", json!(secret)), ("ucret", json!(MIN_FEE)), ("sira", json!(0)), ("ag", json!("jj-x"))]);
+    assert_eq!(b.jj.send(&t).unwrap()["sonuc"], json!(null));
+    b.minute();
+}
+#[test]
+fn a_secret_that_leaks_after_the_coins_are_locked_costs_the_seller_nothing() {
+    // at once, and also so late that the program would not show the secret any more
+    for wait in [1, 100] {
+        let b = Both::new("NIM");
+        let before = b.money();
+        let d = b.locked();
+        b.go(&b.seller).unwrap();
+        b.pay(d.clone()).unwrap();
+        for _ in 0..wait { b.minute(); }
+        leak(&b, &d);
+        assert!(b.run(true, false, 10).0.unwrap().starts_with("The swap is complete"), "{}", wait);
+        assert!(b.swapped(before));
+    }
+}
+/// Before that no program can help. It must say so plainly, and not that the JJ "are back".
+#[test]
+fn a_secret_that_leaks_before_the_coins_are_locked_costs_the_jj() {
+    let b = Both::new("NIM");
+    let before = b.money();
+    let d = b.locked();
+    b.go(&b.seller).unwrap();
+    leak(&b, &d);
+    let Ok(Said::Wait(t)) = b.go(&b.seller) else { panic!() };
+    assert!(t.contains("never showed it"), "{}", t);
+    // if the buyer pays in spite of it, the coins are taken
+    assert!(b.run(true, false, 26 * 60).0.unwrap().contains("the JJ are lost"));
+    assert!(b.money().0 <= before.0 - JJ);
+}
 #[test]
 fn transactions_that_get_lost_are_sent_again() {
     let b = Both::new("NIM");

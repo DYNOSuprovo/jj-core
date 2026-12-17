@@ -718,6 +718,18 @@ from now and 20 hours after the buyer's own lock would, with the clock slack of 
 
 **The seller's program shows the secret only if** the other lock is on the agreed chain, opens completely with one SHA-256 of the secret, has this hash, is for the seller's address, holds at least the agreed amount, is final, and leaves 30 minutes and the clock slack of that chain.
 
+**What if one computer is off?** Both programs have to be on at their turn, and nothing is lost by being off before it:
+
+| Who is off | What happens |
+|---|---|
+| The seller, for the whole two hours in which the other coins are locked | Nothing has been shown, so nothing can be taken. The buyer gets the other coins back after two hours, the seller the JJ after a day |
+| The seller, right after showing the secret | The claim is on its way and needs nobody. Only if it fails or is lost, **and** the program does not come back before the two hours are over, the buyer can take the JJ and get the other coins back as well. So leave it on until it says that the swap is complete |
+| The buyer, after paying | There are at least 20 hours to come back and take the JJ. After that the JJ return to the seller, who has the other coins too |
+| The buyer, after the two hours, if the seller did nothing | The coins wait in the lock until the buyer's program takes them back |
+
+**The seller's secret** stands in a file of the seller's program, readable by its user alone, until the swap has ended. It is not encrypted, because the program has to act without a password. If somebody reads it **before** the other coins are locked, the buyer can take the JJ for nothing, and no program can prevent
+that. If it is read **after** that, the seller still gets the coins as long as the program runs: it sees that the JJ are gone and takes the coins at once.
+
 There is no option to go on in spite of a refusal. One exception is built in: against a coin of a test network the JJ lock need not be final, because such coins have no value, and a test network may have no finals.
 
 **The coin is bound to its network.** `NIM` belongs to the network that Nimiq's nodes call `MainAlbatross` (number 24), `NIM-test` to `TestAlbatross` (number 5). The program asks every node which network it runs, and reads the number from the signed bytes of the transaction that made the lock. If one of

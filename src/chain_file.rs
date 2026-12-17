@@ -26,9 +26,13 @@ impl Content {
 /// The next version of a file, not in force until `commit`. Dropped without it: removed.
 pub struct NewFile { out: Option<BufWriter<File>>, path: PathBuf, next: PathBuf, /** what `line` and `bytes` wrote so far */ pub content: Content }
 impl NewFile {
-    pub fn create(path: &Path) -> io::Result<NewFile> {
+    pub fn create(path: &Path) -> io::Result<NewFile> { NewFile::begin(path, false) }
+    /// `private`: only the user who runs the program can read the file (keys, secrets). On Unix by its mode, from the first byte on; on Windows a file in the
+    /// user's own folder is readable by that user and administrators only, and that is what it inherits.
+    fn begin(path: &Path, private: bool) -> io::Result<NewFile> {
         let next = beside(path);
-        Ok(NewFile { out: Some(BufWriter::new(File::create(&next)?)), path: path.to_path_buf(), next, content: Content::default() })
+        let out = if private { private_file(&next)? } else { File::create(&next)? };
+        Ok(NewFile { out: Some(BufWriter::new(out)), path: path.to_path_buf(), next, content: Content::default() })
     }
     pub fn line(&mut self, v: &Value) -> io::Result<()> { self.bytes(format!("{}\n", v).as_bytes()) }
     pub fn bytes(&mut self, b: &[u8]) -> io::Result<()> { self.out.as_mut().expect("not committed").write_all(b)?; self.content.add(b); Ok(()) }
@@ -46,12 +50,25 @@ impl NewFile {
     }
 }
 /// Replaces a small file in one step: never half a file, and the old one if anything fails.
+#[cfg(unix)]
+fn private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // a file left over from before may be open to others, and `mode` counts only for a new one
+    let _ = fs::remove_file(path);
+    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+#[cfg(not(unix))]
+fn private_file(path: &Path) -> io::Result<File> { File::create(path) }
+/// `replace` for a file that holds a secret
+pub fn replace_private(path: &Path, content: &[u8]) -> io::Result<()> { let mut f = NewFile::begin(path, true)?; f.bytes(content)?; f.commit() }
+/// Removes such a file, and what a crash may have left of a version that was being written
+pub fn remove_private(path: &Path) -> io::Result<()> { let _ = fs::remove_file(beside(path)); fs::remove_file(path) }
 pub fn replace(path: &Path, content: &[u8]) -> io::Result<()> { let mut f = NewFile::create(path)?; f.bytes(content)?; f.commit() }
 /// Makes a file that must not exist yet (keys, the keystore), whole or not at all. Never overwrites: `AlreadyExists`.
 pub fn create(path: &Path, content: &[u8]) -> io::Result<()> {
     let taken = || io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists already", path.display()));
     if path.exists() { return Err(taken()); }
-    let mut f = NewFile::create(path)?;
+    let mut f = NewFile::begin(path, true)?;
     f.bytes(content)?;
     f.finish()?;
     // a second name fails if the first is taken meanwhile; a rename would overwrite, so only where there are no second names

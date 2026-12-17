@@ -49,6 +49,16 @@ fn addresses_have_their_check_digits() {
     }
 }
 
+/// The first test key of Nimiq's keyguard (nimiq/keyguard at c522920, tests/DummyData.spec.js and tests/lib/Key.spec.js, "can derive addresses (BIP39)"):
+/// its 24 words lead to these addresses there. The wallet uses the same derivation at their default path (src/lib/Constants.js).
+#[test]
+fn the_24_words_lead_to_the_addresses_of_their_keyguard() {
+    let words = "exotic discover sport hamster index puppy trip blood illness gadget mass hour tray catch color genre draft merit strong aim yellow system plug year";
+    let seed = jj_core::wallet::seed(words, "");
+    for (path, address) in [("m", "NQ46 2RM7 QE4T 82KR 61Q9 9B7E R38G LBVM N6KY"), ("m/0'", "NQ70 APBA 9GCC FL44 D82R UJCD DS4B Y824 3LYJ")] {
+        assert_eq!(write_address(&addr(&SigningKey::from_bytes(&jj_core::wallet::derive_(&seed, path).unwrap()))), address.replace(' ', ""), "{}", path);
+    }
+}
 /// offsets as in their test: the kind of hash at 40, the number of rounds at 73
 #[test]
 fn a_lock_has_the_terms_at_the_places_their_node_reads() {

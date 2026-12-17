@@ -4,7 +4,8 @@
 //!           mail-send <recipient> "<subject>" "<text>" · mail-read · site-publish <folder or html> · page-write "<title>" "<text>" · mine
 //!           bond --identity <kimlik.json> · unbond --identity <kimlik.json>   (finality membership of a node, rules `bondHeight`)
 //!           swap-ask <JJ> NIM-test <amount> · swap-lock "<request>" · swap-pay "<answer>" · swaps [--watch 1]   (a swap with another chain; PROTOCOL.md, "Agreeing on a swap")
-//!           [--nimiq <url,url>]: the Nimiq nodes to ask
+//!           [--nimiq <url,url>]: the Nimiq nodes to ask. The files in the folder `takas` belong to open swaps; a seller's (`...-seller.json`) holds the secret:
+//!           never copy or share it
 //! `--identity <file>`: sign with a node's identity key instead of a keystore account (bond, unbond, send). The bond is taken from and
 //! returns to the identity's own balance: send JJ to its address first, and send what comes back on with `send --identity`.
 //! Options: --keystore <file> (default %USERPROFILE%\JJ\cuzdan.json, or under JJ_DATA) · --node <address> · --port <port> · --account <no>
@@ -358,8 +359,8 @@ fn amount_text(n: i64, unit: i64) -> String {
     let t = format!("{}.{:0>2$}", n / unit, n % unit, unit.ilog10() as usize);
     t.trim_end_matches('0').trim_end_matches('.').replace('.', ",")
 }
-/// The Nimiq key comes from the same 24 words, at the place where Nimiq's own wallet looks first (m/44'/242'/0'/<account>'), so the coins can be reached
-/// there too.
+/// The Nimiq key comes from the same 24 words, at the place that Nimiq's keyguard uses for its first address (`DEFAULT_DERIVATION_PATH`,
+/// m/44'/242'/0'/0'). tests/nimiq_rules.rs checks the derivation with their test words; that their wallet opens ours has not been tried.
 fn swap_keys(seed: &[u8; 64], h: Account) -> Outcome<swap_run::Keys> {
     let nim = derive_(seed, &format!("m/44'/242'/0'/{}'", h.no))?;
     Ok(swap_run::Keys { jj: h, nim: ed25519_dalek::SigningKey::from_bytes(&nim) })
@@ -372,13 +373,19 @@ fn nimiq_nodes(pick: &HashMap<String, String>, coin: &str) -> Outcome<Vec<String
 }
 fn chosen_fee(pick: &HashMap<String, String>) -> Outcome<Option<i64>> { match pick.get("fee") { None => Ok(None), Some(x) => units(x, UNIT).map(Some).ok_or_else(|| "--fee must be a JJ amount (example: 0.005). Nothing was sent.".into()) } }
 fn swaps_folder(keystore: &Path) -> PathBuf { keystore.parent().unwrap_or(Path::new(".")).join("takas") }
+/// Two accounts of one wallet can swap with each other: each side has its own file
+fn swap_file(keystore: &Path, k: &Kept) -> PathBuf { swaps_folder(keystore).join(format!("{}{}.json", k.ask.id(), if k.secret.is_some() { "-seller" } else { "" })) }
 /// On the disk before the step that it describes
 fn keep_swap(keystore: &Path, k: &Kept) -> Outcome<()> {
-    let d = swaps_folder(keystore);
+    let (d, p) = (swaps_folder(keystore), swap_file(keystore, k));
     std::fs::create_dir_all(&d).map_err(|e| format!("cannot write {}: {}", d.display(), e))?;
-    // two accounts of one wallet can swap with each other: each side has its own file
-    let p = d.join(format!("{}{}.json", k.ask.id(), if k.secret.is_some() { "-seller" } else { "" }));
-    crate::chain_file::replace(&p, serde_json::to_string_pretty(&k.json()).unwrap().as_bytes()).map_err(|e| format!("cannot write {}: {}. Nothing was sent.", p.display(), e))
+    crate::chain_file::replace_private(&p, serde_json::to_string_pretty(&k.json()).unwrap().as_bytes()).map_err(|e| format!("cannot write {}: {}. Nothing was sent.", p.display(), e))
+}
+/// A swap that has ended either way. The seller's file goes, and the secret with it; the buyer's stays as a record.
+fn end_swap(keystore: &Path, k: &mut Kept, text: &str) -> Outcome<()> {
+    if k.secret.is_some() { let p = swap_file(keystore, k); return crate::chain_file::remove_private(&p).map_err(|e| format!("cannot remove {}: {}. Remove it yourself: it holds a secret that is not needed any more.", p.display(), e)); }
+    k.notes.insert("over".into(), json!(text));
+    keep_swap(keystore, k)
 }
 /// Every swap of this wallet, the oldest first. A file that cannot be read is an error: a swap may be open in it.
 fn read_swaps(keystore: &Path) -> Outcome<Vec<Kept>> {
@@ -612,6 +619,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             if !input.ask("Type yes to lock the JJ: ", false).trim().eq_ignore_ascii_case("yes") { return Err("nothing was locked.".into()); }
             let nodes = nimiq_nodes(&pick, &a.coin)?;
             let kept = swap_run::lock(&a, &keys, &World { jj: &NodeAt(&node_), nodes: &nodes, ask: &crate::nimiq::ask_node, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, chosen_fee(&pick)?)?;
+            println!("The secret of this swap is in {}. Never copy or share that file: whoever has the secret before the {} are locked for you can take your JJ for nothing. It is removed when the swap has ended.", swap_file(&keystore_path, &kept).display(), a.coin);
             println!("The JJ are being locked. They come back by themselves if the swap does not happen. Send this answer to the buyer:\n\n{}", kept.deal.as_ref().unwrap().text(&keys.jj));
         }
         "swap-pay" => {
@@ -641,7 +649,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                     let name = format!("{} JJ against {} {}", jj(k.ask.jj), amount_text(k.ask.other, open_coin(&k.ask.coin)?.unit), k.ask.coin);
                     let nodes = nimiq_nodes(&pick, &k.ask.coin)?;
                     let r = swap_run::go_on(&mut k, &keys, &World { jj: &NodeAt(&node_), nodes: &nodes, ask: &crate::nimiq::ask_node, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, chosen_fee(&pick)?);
-                    let text = match r { Ok(Said::Done(t)) => { k.notes.insert("over".into(), json!(t)); keep_swap(&keystore_path, &k)?; t } Ok(Said::Did(t)) | Ok(Said::Wait(t)) => { open += 1; t } Err(t) => { open += 1; t } };
+                    let text = match r { Ok(Said::Done(t)) => { end_swap(&keystore_path, &mut k, &t)?; t } Ok(Said::Did(t)) | Ok(Said::Wait(t)) => { open += 1; t } Err(t) => { open += 1; t } };
                     if last.insert(format!("{}{}", k.ask.id(), k.secret.is_some()), text.clone()).as_ref() != Some(&text) { println!("{}  {}: {}", date_text(now_()), name, text); }
                 }
                 if open == 0 { println!("No swap is open."); }
