@@ -1,0 +1,154 @@
+//! A peer answers a pushed block with "unknown-parent": it has missed one before it. It then asks this node for the gap (`sync_chain`), which works only if
+//! it can reach this node. A miner at home behind a router cannot be reached. So this node hands over the missing blocks itself; otherwise the peer would
+//! take no block from it any more, and it would go on alone. PROTOCOL.md, "Handing over missing blocks".
+use super::*;
+
+/// How long the peer gets to fetch the blocks itself
+const ITS_OWN_TIME: Duration = Duration::from_secs(5);
+/// Not more often than this to the same peer: a peer can answer whatever it likes
+const PAUSE: Duration = Duration::from_secs(60);
+/// More blocks may be found while the old ones are on their way
+const ROUNDS: usize = 5;
+
+/// The way to a peer, and to the own chain. A trait, so that the tests need no network.
+pub(super) trait Way {
+    /// hash of the newest own block
+    fn own_tip(&self) -> Option<String>;
+    fn own(&self, hash: &str) -> Option<Value>;
+    /// does the peer have this block? None: no answer
+    fn knows(&self, hash: &str) -> Option<bool>;
+    /// the peer's answer to the block; None: no answer
+    fn push(&self, block: &Value) -> Option<Option<String>>;
+    fn pause(&self, time: Duration);
+}
+/// How many blocks were taken. At most `depth` blocks back: further down no node follows another block by block (`stateDepth`).
+pub(super) fn hand_over(w: &dyn Way, depth: usize) -> usize {
+    let mut given = 0;
+    for _ in 0..ROUNDS {
+        // the own blocks from the newest back
+        let Some(mut at) = w.own_tip() else { return given };
+        if w.knows(&at) != Some(false) { return given; }
+        let mut missing = Vec::new();
+        let mut back = Vec::new();
+        while back.len() < depth { let Some(b) = w.own(&at) else { break }; at = b["onceki"].as_str().unwrap_or("").to_string(); back.push(b); if !lower_hex(&at, 64) { break; } }
+        // whoever has a block has all before it: the newest one that the peer has is found by halving. `lo`: it does not have; `hi`: it has, or the end
+        let (mut lo, mut hi) = (0, back.len());
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            match w.knows(back[mid]["hash"].as_str().unwrap_or("")) { Some(true) => hi = mid, Some(false) => lo = mid, None => return given }
+        }
+        // nothing in common within the depth: it is on another branch or too far behind. Its first block follows on no block, so it is always known
+        if hi == back.len() && lower_hex(&at, 64) && w.knows(&at) != Some(true) { return given; }
+        missing.extend(back.drain(..hi));
+        for b in missing.iter().rev() {
+            let mut waits = 0;
+            loop {
+                match w.push(b) {
+                    Some(None) => { given += 1; break }
+                    // it checks only so many proofs of work at a time for somebody it does not know yet
+                    Some(Some(n)) if n == "busy" && waits < 30 => { waits += 1; w.pause(Duration::from_secs(1)); }
+                    Some(Some(n)) if n == "exists" => break,
+                    _ => return given,
+                }
+            }
+        }
+    }
+    given
+}
+
+struct Peer { main_: mpsc::Sender<Event>, peer: String, self_addr: String }
+impl Peer { fn local(&self, path_: &str) -> Option<Value> { make_request(&self.main_, "GET", path_, Vec::new()).filter(|r| r.code_ == 200).and_then(|r| serde_json::from_slice(&r.body).ok()) } }
+impl Way for Peer {
+    fn own_tip(&self) -> Option<String> { self.local("/tip")?["tepe"].as_str().map(String::from) }
+    fn own(&self, hash: &str) -> Option<Value> { self.local(&format!("/block/{}", hash)) }
+    fn knows(&self, hash: &str) -> Option<bool> { let (code_, _) = peer_http("GET", &format!("{}/block/{}", self.peer, hash), None, 5000)?; match code_ { 200 => Some(true), 404 => Some(false), _ => None } }
+    fn push(&self, block: &Value) -> Option<Option<String>> {
+        let (code_, body) = peer_http("POST", &format!("{}/block", self.peer), Some(&json!({ "blok": block, "kimden": self.self_addr }).to_string()), 10_000)?;
+        if code_ != 200 { return None; }
+        let v: Value = serde_json::from_slice(&body).ok()?;
+        Some(v.get("sonuc")?.as_str().map(String::from))
+    }
+    fn pause(&self, time: Duration) { std::thread::sleep(time); }
+}
+/// When each peer was last served; far in the future while it is being served
+static SERVED: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+/// Called by the thread that pushed a block and got "unknown-parent". Takes as long as it takes.
+pub(super) fn start(main_: mpsc::Sender<Event>, peer: String, self_addr: String, depth: usize, name: &str) {
+    {
+        let mut l = SERVED.lock().unwrap();
+        let now_ = Instant::now();
+        l.retain(|_, t| *t > now_);
+        if l.contains_key(&peer) { return; }
+        l.insert(peer.clone(), now_ + Duration::from_secs(86_400));
+    }
+    std::thread::sleep(ITS_OWN_TIME);
+    let n = hand_over(&Peer { main_, peer: peer.clone(), self_addr }, depth);
+    if n > 0 { println!("{} {} handed over {} missing blocks to {}", clock_text(), name, n, peer); }
+    SERVED.lock().unwrap().insert(peer, Instant::now() + PAUSE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    /// two chains of numbers: own blocks 1..=tip; the peer has those up to `has`, or a branch of its own
+    struct Two { tip: Cell<usize>, has: RefCell<HashSet<String>>, asked: Cell<usize>, grows: Cell<usize>, busy: Cell<usize>, silent: bool, refuses: Option<&'static str>, order: RefCell<Vec<String>> }
+    fn h(n: usize) -> String { format!("{:064x}", n) }
+    impl Way for Two {
+        fn own_tip(&self) -> Option<String> { Some(h(self.tip.get())) }
+        fn own(&self, x: &str) -> Option<Value> { let n = usize::from_str_radix(x, 16).ok()?; (1..=self.tip.get()).contains(&n).then(|| json!({ "hash": h(n), "onceki": if n == 1 { "0".into() } else { h(n - 1) } })) }
+        fn knows(&self, x: &str) -> Option<bool> { self.asked.set(self.asked.get() + 1); (!self.silent).then(|| self.has.borrow().contains(x)) }
+        fn push(&self, b: &Value) -> Option<Option<String>> {
+            if self.busy.get() > 0 { self.busy.set(self.busy.get() - 1); return Some(Some("busy".into())); }
+            if let Some(n) = self.refuses { return Some(Some(n.into())); }
+            let (x, prev) = (b["hash"].as_str().unwrap().to_string(), b["onceki"].as_str().unwrap());
+            if prev != "0" && !self.has.borrow().contains(prev) { return Some(Some("unknown-parent".into())); }
+            self.has.borrow_mut().insert(x.clone());
+            self.order.borrow_mut().push(x);
+            if self.grows.get() > 0 { self.grows.set(self.grows.get() - 1); self.tip.set(self.tip.get() + 1); }
+            Some(None)
+        }
+        fn pause(&self, _: Duration) {}
+    }
+    fn two(tip: usize, has: usize) -> Two { Two { tip: Cell::new(tip), has: RefCell::new((1..=has).map(h).collect()), asked: Cell::new(0), grows: Cell::new(0), busy: Cell::new(0), silent: false, refuses: None, order: Default::default() } }
+
+    #[test]
+    fn the_gap_is_filled_in_order() {
+        for (tip, has) in [(10, 9), (10, 8), (10, 1), (10, 0), (1, 0), (300, 1), (5000, 4701), (5000, 4999)] {
+            let t = two(tip, has);
+            assert_eq!(hand_over(&t, 300), tip - has, "{} {}", tip, has);
+            assert_eq!(*t.order.borrow(), (has + 1..=tip).map(h).collect::<Vec<_>>());
+            assert!(t.asked.get() <= 13, "{} questions for {} blocks", t.asked.get(), tip - has);
+        }
+    }
+    #[test]
+    fn nothing_to_do_or_nothing_in_common() {
+        assert_eq!(hand_over(&two(10, 10), 300), 0);
+        // further back than the depth, or another branch: not a single block is sent
+        for t in [two(1000, 600), two(1000, 0)] { assert_eq!(hand_over(&t, 300), 0); assert!(t.order.borrow().is_empty()); }
+    }
+    #[test]
+    fn blocks_that_are_found_meanwhile_follow() {
+        let t = two(10, 5);
+        t.grows.set(3);
+        assert_eq!((hand_over(&t, 300), t.tip.get(), t.has.borrow().len()), (8, 13, 13));
+    }
+    /// What a peer answers cannot keep this node busy for ever
+    #[test]
+    fn a_peer_that_is_busy_silent_or_lies() {
+        let t = two(10, 5);
+        t.busy.set(20);
+        assert_eq!(hand_over(&t, 300), 5);
+        t.tip.set(12);
+        t.busy.set(1000);
+        assert_eq!(hand_over(&t, 300), 0);
+        assert_eq!(1000 - t.busy.get(), 31);
+        assert_eq!(hand_over(&Two { silent: true, ..two(10, 5) }, 300), 0);
+        assert_eq!(hand_over(&Two { refuses: Some("bad-pow"), ..two(10, 5) }, 300), 0);
+        // takes every block and says each time that it has none
+        struct Liar(Two);
+        impl Way for Liar { fn own_tip(&self) -> Option<String> { self.0.own_tip() } fn own(&self, x: &str) -> Option<Value> { self.0.own(x) } fn knows(&self, _: &str) -> Option<bool> { Some(false) } fn push(&self, b: &Value) -> Option<Option<String>> { self.0.order.borrow_mut().push(b["hash"].to_string()); Some(None) } fn pause(&self, _: Duration) {} }
+        let l = Liar(two(200, 0));
+        assert_eq!(hand_over(&l, 300), 200 * ROUNDS);
+    }
+}

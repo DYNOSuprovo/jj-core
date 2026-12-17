@@ -274,6 +274,7 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
 }
 // node-to-node requests: node/peer_http.rs is the only way out (the plain socket code is private to it)
 mod balance;
+mod handover;
 mod locks;
 mod offers;
 mod peer_http;
@@ -629,7 +630,13 @@ impl Node {
         for peer in self.peers.lock().unwrap().iter() {
             if Some(peer.as_str()) == except { continue; }
             let (u, g) = (format!("{}{}", peer, path_), body.to_string());
-            std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); });
+            if path_ != "/block" { std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); }); continue; }
+            let (main_, peer, self_addr, name) = (self.main_.clone(), peer.clone(), self.self_addr.clone(), self.name.clone());
+            let depth = self.z.config.state_depth.unwrap_or(300).max(1) as usize;
+            std::thread::spawn(move || {
+                let answer = peer_http("POST", &u, Some(&g), 2000).and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok());
+                if answer.map_or(false, |a| a["sonuc"] == "unknown-parent") { handover::start(main_, peer, self_addr, depth, &name); }
+            });
         }
     }
     fn height(&self) -> i64 { self.z.height_at(&self.z.tip) }

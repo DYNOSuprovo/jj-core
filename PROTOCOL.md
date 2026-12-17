@@ -676,6 +676,16 @@ Node behaviour only; no consensus effect.
   block, and after the next cleaning only the identity. On a chain without block times expired mail stays in the file.
   Expired messages leave `zarflar.jsonl` at a start under the same two conditions, and no identity is kept.
 
+## Handing over missing blocks
+
+Node behaviour; no consensus effect. A node that gets a block without knowing the one before it answers `unknown-parent` and fetches the gap from the sender. It cannot do that if the sender cannot be reached from outside, such as a miner at home behind a router. So the sender hands the gap over itself (`src/node/handover.rs`):
+
+1. It waits 5 seconds and asks whether the peer has its newest block by now (`GET /block/<hash>`). If so, that was all.
+2. It looks for the newest of its own blocks that the peer has, at most `stateDepth` (300) back. If there is none, it does nothing.
+3. It sends the blocks after that one, the oldest first, with `POST /block`. To `busy` it waits a second, 30 times at most; any other refusal ends it.
+
+It does this at most once a minute for each peer. The peer needs nothing new for it, so it also works with older versions on the other side.
+
 ## Balance of one address
 
 Network: the HTTP API.
