@@ -357,7 +357,7 @@ fn apply_tx_never_applies_a_mutated_tx_and_keeps_supply() {
     for t in txs(None) { cases.push((&plain, t.clone())); cases.push((&strict, t)); }
     for t in txs(Some("fuzznet")) { cases.push((&named, t)); }
     // a lock, and a claim of one that is there (the secret is 07 07 ...)
-    base.swaps.lock("ab".repeat(32), jj_core::swap::Lock { from: a[0].address.clone(), to: a[2].address.clone(), amount: UNIT, hash: "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0".into(), height: 1000, time: 0 });
+    base.swaps.lock("ab".repeat(32), jj_core::swap::Lock { from: a[0].address.clone(), to: a[2].address.clone(), amount: UNIT, hash: "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0".into(), height: 1000, time: 0, returns: None });
     base.supply += UNIT;
     let swaps = Config { swap_height: Some(1), ..strict.clone() };
     for t in [

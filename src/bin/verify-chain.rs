@@ -69,7 +69,7 @@ fn main() {
     });
     let mut output = output;
     if z.config.bond_height.is_some() { output["bonds"] = d.bonds.0.iter().map(|(a, b)| (a, json!({ "amount": b.amount, "since": b.since, "until": b.until }))).collect::<BTreeMap<_, _>>().into_iter().collect(); }
-    if z.config.swap_height.is_some() { output["swaps"] = d.swaps.iter().map(|(id, l)| (id.to_string(), json!({ "from": l.from, "to": l.to, "amount": l.amount, "hash": l.hash, "height": l.height, "time": l.time }))).collect(); }
+    if z.config.swap_height.is_some() { output["swaps"] = d.swaps.iter().map(|(id, l)| (id.to_string(), json!({ "from": l.from, "to": l.to, "amount": l.amount, "hash": l.hash, "height": l.height, "time": l.time, "returns": l.returns }))).collect(); }
     if rehearsal.is_some() { output["finalityV2"] = kilit2.unwrap_or(Value::Null); }
     std::fs::write(&a[3], serde_json::to_string(&output).unwrap()).expect("could not write output");
     println!("rust: {} blocks accepted, rejected {:?}, height {}, {} ms", accept, ret, z.height_at(&z.tip), ms);

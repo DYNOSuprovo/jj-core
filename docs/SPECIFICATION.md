@@ -421,10 +421,11 @@ A hash does not show it. With a limit of 32 bytes here and 64 there, the maker o
 
 **End**, after the bonds (step 8 of section 6), with h and `zaman` of the block. A lock is first *early*, then *due*:
 
-1. Of the early locks with end height <= h, the first `swapReturnsPerBlock` become due, in the order of end height, then id.
-2. Of the due locks with end time <= `zaman`, the first `swapReturnsPerBlock` go, in the order of end time, then id: the amount returns to the sender, without a fee.
+1. Of the early locks with end height <= h, the first `swapReturnsPerBlock` become due, in the order of end height, then id. Each gets its **return time**: the later of its end time and `zaman` of this block.
+2. Of the due locks with return time <= `zaman`, the first `swapReturnsPerBlock` go, in the order of return time, then id: the amount returns to the sender, without a fee.
 
 So a lock can still be taken in the block that ends it, and until it has gone it is open, also while it waits behind the limit. Ids are compared as text.
+The return time keeps the order fair. By end time alone, new locks with an end time of 0 would go in front of all that wait, and a steady stream of them could hold the others up for ever.
 
 **Vectors:** `swap-checks.json`, `chain-swaps.json`.
 

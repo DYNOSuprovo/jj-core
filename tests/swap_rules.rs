@@ -304,6 +304,49 @@ fn one_block_returns_a_limited_number_and_the_rest_follow_in_order() {
     assert_eq!(n.balance(&b), pays - MIN_FEE);
 }
 
+/// A lock that is over and waits behind the limit has only the ones in front of it to wait for. Nobody can get in front of it later, whatever end time
+/// a new lock names: an end time that is over long ago, such as 0, must not count as "waited longest".
+#[test]
+fn nobody_can_get_in_front_of_a_return_that_waits() {
+    let (a, b, x, m) = (acct(1), acct(2), acct(3), acct(9));
+    let mut n = Net::funded(rules(json!({ "swapMin": MIN_FEE, "swapMinBlocks": 1, "swapReturnsPerBlock": 2 })), &[&a, &a, &x, &x, &x]);
+    // ten locks whose end height is reached soon and whose end time comes for all at once
+    let (h, t) = (n.height(), n.time);
+    let end = t + 20 * MINUTE;
+    let waiting: Vec<Value> = (0..10).map(|i| lock_tx(&a, &b.address, MIN_FEE, &"ab".repeat(32), h + 2, end, i)).collect();
+    n.mine(&m, waiting.clone());
+    while n.height() < h + 8 { n.mine(&m, vec![]); }
+    let left = |n: &Net| waiting.iter().filter(|l| n.z.state().swaps.get(&id(l)).is_some()).count();
+    assert_eq!(left(&n), 10);
+    // from here on somebody makes as many new locks in every block as a block returns, with an end time that is over
+    let mut counts = Vec::new();
+    for k in 0..6 {
+        let next = n.height() + 1;
+        let new = |i: i64| lock_tx(&x, &b.address, MIN_FEE, &"cd".repeat(32), next + 1, 0, 2 * k + i);
+        let time = if k == 0 { end - 1 } else { end + k };
+        n.mine_at(&m, vec![new(0), new(1)], time).unwrap();
+        counts.push(left(&n));
+    }
+    assert_eq!(counts, vec![10, 8, 6, 4, 2, 0], "two in every block, as if nobody else were there");
+}
+/// More locks than one block returns, all over together: the rest follows block by block, in an order that every node computes, and none is lost
+#[test]
+fn a_backlog_of_more_than_a_thousand_drains() {
+    let (a, b, m) = (acct(1), acct(2), acct(9));
+    let mut n = Net::funded(rules(json!({ "swapMin": MIN_FEE })), &[&a, &a]);
+    let (h, t, before) = (n.height(), n.time, n.balance(&a));
+    for part in 0..3 { n.mine(&m, (0..900).map(|i| lock_tx(&a, &b.address, MIN_FEE, &"ab".repeat(32), h + 5, t + 30 * MINUTE, part * 900 + i)).collect()); }
+    while n.height() < h + 8 { n.mine(&m, vec![]); }
+    assert_eq!(n.z.state().swaps.iter().count(), 2700, "the end height is reached for all, the time is not");
+    let ids: Vec<String> = n.z.state().swaps.iter().map(|x| x.0.to_string()).collect();
+    let mut counts = Vec::new();
+    n.time = t + 30 * MINUTE;
+    for _ in 0..3 { n.mine(&m, vec![]); counts.push(n.z.state().swaps.iter().count()); }
+    assert_eq!(counts, vec![1700, 700, 0]);
+    assert_eq!(ids.len(), 2700);
+    assert_eq!(n.balance(&a), before - 2700 * MIN_FEE, "every one came back, only the fees are gone");
+}
+
 #[test]
 fn below_the_height_nothing_changes_and_the_rules_have_to_fit() {
     let (a, b) = (acct(1), acct(2));
@@ -354,7 +397,7 @@ fn a_waiting_claim_can_be_raised_and_not_be_kept_out() {
 struct Rand(u64);
 impl Rand { fn next(&mut self, n: u64) -> u64 { self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (self.0 >> 33) % n } }
 #[derive(Clone, Debug, PartialEq)]
-struct Open { id: String, from: String, to: String, amount: i64, end: i64, time: i64, due: bool }
+struct Open { id: String, from: String, to: String, amount: i64, end: i64, time: i64, returns: Option<i64> }
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Model { balance: BTreeMap<String, i64>, open: Vec<Open> }
 impl Model {
@@ -368,7 +411,7 @@ impl Model {
                 "para" => { self.add(&s(t, "gon"), -n(t, "miktar") - n(t, "ucret")); self.add(&s(t, "al"), n(t, "miktar")); }
                 "takas-kilit" => {
                     self.add(&s(t, "gon"), -n(t, "miktar") - n(t, "ucret"));
-                    self.open.push(Open { id: id(t), from: s(t, "gon"), to: s(t, "al"), amount: n(t, "miktar"), end: n(t, "son"), time: n(t, "vakit"), due: false });
+                    self.open.push(Open { id: id(t), from: s(t, "gon"), to: s(t, "al"), amount: n(t, "miktar"), end: n(t, "son"), time: n(t, "vakit"), returns: None });
                 }
                 _ => {
                     let i = self.open.iter().position(|o| o.id == s(t, "kilit")).unwrap();
@@ -380,9 +423,9 @@ impl Model {
         for (a, m) in b["odeme"].as_object().unwrap() { self.add(a, m.as_i64().unwrap()); }
         let (h, z) = (n(b, "yukseklik"), n(b, "zaman"));
         self.open.sort_by_key(|o| (o.end, o.id.clone()));
-        self.open.iter_mut().filter(|o| !o.due && o.end <= h).take(limit).for_each(|o| o.due = true);
-        self.open.sort_by_key(|o| (o.time, o.id.clone()));
-        let over: Vec<Open> = self.open.iter().filter(|o| o.due && o.time <= z).take(limit).cloned().collect();
+        self.open.iter_mut().filter(|o| o.returns.is_none() && o.end <= h).take(limit).for_each(|o| o.returns = Some(if o.time > z { o.time } else { z }));
+        self.open.sort_by_key(|o| (o.returns, o.id.clone()));
+        let over: Vec<Open> = self.open.iter().filter(|o| o.returns.map_or(false, |t| t <= z)).take(limit).cloned().collect();
         for o in &over { self.open.retain(|x| x.id != o.id); self.add(&o.from, o.amount); }
         over.len()
     }
@@ -444,8 +487,8 @@ fn random_histories_with_branches_agree_with_a_plain_model() {
             let balances: BTreeMap<String, i64> = st.balance.iter().filter(|(_, x)| **x != 0).map(|(a, x)| (a.to_string(), *x)).collect();
             m.balance.retain(|_, x| *x != 0);
             assert_eq!(m.balance, balances, "seed {} step {}", seed, step);
-            let mut open: Vec<Open> = st.swaps.iter().map(|(i, l)| Open { id: i.into(), from: l.from.clone(), to: l.to.clone(), amount: l.amount, end: l.height, time: l.time, due: st.swaps.is_due(i) }).collect();
-            open.sort_by_key(|o| (o.time, o.id.clone()));
+            let mut open: Vec<Open> = st.swaps.iter().map(|(i, l)| Open { id: i.into(), from: l.from.clone(), to: l.to.clone(), amount: l.amount, end: l.height, time: l.time, returns: l.returns }).collect();
+            open.sort_by_key(|o| (o.returns, o.id.clone()));
             assert_eq!(m.open, open, "seed {} step {}", seed, step);
             last = hash.clone();
             models.insert(hash, m);

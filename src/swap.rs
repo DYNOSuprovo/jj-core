@@ -25,6 +25,9 @@ pub struct Lock {
     /// the lock is over at the end of the first block with a height of at least `height` and a time of at least `time`
     pub height: i64,
     pub time: i64,
+    /// From which time on it returns: None until its end height is reached, then the later of its end time and the time of the block that reached the
+    /// height. Returns go in this order, so a lock that is over waits only for those in front of it: no end time can name a place further ahead.
+    pub returns: Option<i64>,
 }
 /// Every open lock of a chain state, by id (SHA-256 of the signed text of its `takas-kilit`), with the order in which they end.
 /// The order is kept, not searched: a block must not have to look at every lock.
@@ -33,33 +36,34 @@ pub struct Swaps {
     open: PMap<str, Lock>,
     /// (end height, id) of the locks whose height has not been reached
     early: PMap<(i64, String), ()>,
-    /// (end time, id) of the locks whose height has been reached
+    /// (return time, id) of the locks whose height has been reached
     due: PMap<(i64, String), ()>,
 }
 impl Swaps {
     pub fn get(&self, id: &str) -> Option<&Lock> { self.open.get(id) }
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Lock)> { self.open.iter() }
-    /// is the height of this lock reached, so that only its time is missing?
-    pub fn is_due(&self, id: &str) -> bool { self.open.get(id).map_or(false, |l| self.due.contains_key(&(l.time, id.to_string()))) }
     /// the part of the supply held in locks
     pub fn total(&self) -> i64 { self.open.values().map(|l| l.amount).sum() }
-    /// The id is new: it covers the sender and the sequence number.
+    /// `l` with `returns` None. The id is new: it covers the sender and the sequence number.
     pub fn lock(&mut self, id: String, l: Lock) {
         self.early.insert((l.height, id.clone()), ());
         self.open.insert(id, l);
     }
     pub fn take(&mut self, id: &str) -> Option<Lock> {
         let l = self.open.remove(id)?;
-        if self.early.remove(&(l.height, id.to_string())).is_none() { self.due.remove(&(l.time, id.to_string())); }
+        match l.returns { None => self.early.remove(&(l.height, id.to_string())), Some(t) => self.due.remove(&(t, id.to_string())) };
         Some(l)
     }
-    /// End of the block at `height` with the time `time`: the locks whose height is reached become due, then the due ones whose time is reached leave;
+    /// End of the block at `height` with the time `time`: the locks whose height is reached become due, then the due ones whose return time is reached leave;
     /// returns them. At most `limit` of each in one block, the others follow in the next ones.
     pub fn release(&mut self, height: i64, time: i64, limit: usize) -> Vec<Lock> {
         let reached: Vec<(i64, String)> = self.early.keys().take_while(|k| k.0 <= height).take(limit).cloned().collect();
         for k in reached {
             self.early.remove(&k);
-            self.due.insert((self.open[k.1.as_str()].time, k.1), ());
+            let l = self.open.get_mut(&k.1).unwrap();
+            let t = l.time.max(time);
+            l.returns = Some(t);
+            self.due.insert((t, k.1), ());
         }
         let over: Vec<(i64, String)> = self.due.keys().take_while(|k| k.0 <= time).take(limit).cloned().collect();
         over.into_iter().filter_map(|k| self.take(&k.1)).collect()
