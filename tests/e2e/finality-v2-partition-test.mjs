@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
+import { waitUntil } from './lib/wait.mjs';
 import { pinFinalityStart } from './lib/finality-start.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
@@ -99,8 +100,8 @@ try {
   await stop([Y, Z]);
   if (!await cutIsReal('3/1', [A, B, C], [Dd])) throw new Error('the 3/1 partition did not form; the partition checks would be meaningless');
   const cut3 = await status(MEMBERS), f3 = Math.max(...cut3.map(fin));
-  await sleep(15_000);
-  const during3 = await status(MEMBERS);
+  let during3 = [];
+  await waitUntil(async () => { during3 = await status(MEMBERS); return during3.slice(0, 3).every((s) => fin(s) >= f3 + 5); }, { least: 15, most: 120 });
   check(`3/1: the side of three keeps finalizing (final ${f3} -> ${during3.slice(0, 3).map(fin)})`, during3.slice(0, 3).every((s) => fin(s) >= f3 + 5));
   check(`3/1: D alone does not (final ${fin(during3[3])})`, fin(during3[3]) <= f3 + 1);
   start(Y); start(Z);

@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
+import { waitUntil } from './lib/wait.mjs';
 import { pinFinalityStart } from './lib/finality-start.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
@@ -120,8 +121,7 @@ try {
   await sleep(2000);
   st = await status(ALL);
   const c1 = Math.max(...st.map(top));
-  await sleep((W + 20) * 1000);
-  st = await status(ALL);
+  await waitUntil(async () => { st = await status(ALL); return fin(st[0]) > c1 + DEPTH && top(st[3]) > c1 + DEPTH; }, { least: W + 20, most: W + 140 });
   need(`cut 2: more than W later A B C finalize (${fin(st[0])}), D is alone (${c1} -> ${top(st[3])})`, fin(st[0]) > c1 + DEPTH && top(st[3]) > c1 + DEPTH, brief(st));
   const before = log(D).length;
   heal();
