@@ -727,7 +727,8 @@ from now and 20 hours after the buyer's own lock would, with the clock slack of 
 | The buyer, after paying | There are at least 20 hours to come back and take the JJ. After that the JJ return to the seller, who has the other coins too |
 | The buyer, after the two hours, if the seller did nothing | The coins wait in the lock until the buyer's program takes them back |
 
-**The seller's secret** is in no file. It is HMAC-SHA512 over `<id of the request>|<random number of the offer>`, first 32 bytes, with a key made from the wallet's seed with the label `jj takas sirri`. Only the random number is kept, so whoever reads the disk needs the keystore's password or the 24 words as well.
+**The seller's secret** is in no file. It is exactly 32 bytes: the first half of HMAC-SHA512 over `<JJ network's name>|<id of the request>|<random number of the offer>`. The key is the first half of HMAC-SHA512 over the label `jj takas sirri`, which nothing else uses, with the wallet's seed as key. The random number has 32 bytes and comes from the
+system's generator for every offer anew. Only the random number is kept, so whoever reads the disk needs the keystore's password or the 24 words as well.
 A running program keeps the key in memory. After a restart it asks for the password once; before that it says which swaps wait and until when. Without the password nothing is lost by itself: the other coins go back to the buyer after two hours, the JJ return after a day. There is no option to keep the secret
 open on the disk for a program without a user: it could not sign the claim without the password either, so such a program has to be given the password by whatever starts it.
 

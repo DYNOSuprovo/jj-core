@@ -39,9 +39,9 @@ fn unsure(u: &Unsure) -> String {
         Unsure::Disagree => "The Nimiq nodes say different things.".into(),
     }
 }
-/// The secret of one offer: HMAC-SHA512 of its request and its random number, first 32 bytes. Nobody can tell it from a random one without the key, and no
+/// The secret of one offer: HMAC-SHA512 of the JJ network's name, the request's id and the offer's random number; the first 32 of its 64 bytes. Nobody can tell it from a random one without the key, and no
 /// two offers have the same.
-pub fn secret(k: &Keys, ask: &Ask, salt: &str) -> [u8; 32] { crate::wallet::hmac512(&k.secrets, &[ask.id().as_bytes(), b"|", salt.as_bytes()])[..32].try_into().unwrap() }
+pub fn secret(k: &Keys, ask: &Ask, salt: &str) -> [u8; 32] { crate::wallet::hmac512(&k.secrets, &[ask.network.as_bytes(), b"|", ask.id().as_bytes(), b"|", salt.as_bytes()])[..32].try_into().unwrap() }
 fn id_of(tx: &Value) -> String { let mut b = tx.as_object().cloned().unwrap_or_default(); b.shift_remove("imza"); sha(&Value::Object(b).to_string()) }
 fn note<'a>(k: &'a Kept, n: &str) -> Option<&'a str> { k.notes.get(n).and_then(|v| v.as_str()) }
 

@@ -299,8 +299,38 @@ fn the_disk_of_the_seller_does_not_hold_the_secret() {
     let thief = Keys { jj: account_from_seed([1; 32]), nim: SigningKey::from_bytes(&[101; 32]), secrets: [77; 32] };
     let mut x = k.clone();
     assert!(b.with(&b.seller, |w| go_on(&mut x, &thief, w, None)).unwrap_err().contains("did not make the secret"));
-    // two offers never have the same secret, also for the same request
-    assert_ne!(secret(&b.seller.keys, &k.ask, "1"), secret(&b.seller.keys, &k.ask, "2"));
+}
+/// PROTOCOL.md, "Agreeing on a swap": how the secret is made, computed here once more from the text of the document
+#[test]
+fn how_the_secret_is_made() {
+    use hmac::{Hmac, Mac};
+    let mac = |key: &[u8], text: &[u8]| { let mut m = Hmac::<sha2::Sha512>::new_from_slice(key).unwrap(); m.update(text); m.finalize().into_bytes().to_vec() };
+    let seed = [42u8; 64];
+    let k = Keys::from_seed(&seed, account_from_seed([1; 32])).unwrap();
+    let b = Both::new("NIM");
+    let (a, salt) = (b.asked(), "ab".repeat(32));
+    let s: [u8; 32] = secret(&k, &a, &salt);
+    assert_eq!(s.to_vec(), mac(&mac(&seed, b"jj takas sirri")[..32], format!("jj-x|{}|{}", a.id(), salt).as_bytes())[..32]);
+    // another network, request, number or wallet: another secret
+    let other_net = Ask { network: "jj-y".into(), ..a.clone() };
+    assert_ne!(a.id(), other_net.id(), "the id covers the network as well");
+    let other_key = Keys::from_seed(&[43; 64], account_from_seed([1; 32])).unwrap();
+    for x in [secret(&k, &other_net, &salt), secret(&k, &Ask { nonce: jj_core::chain::sha("x"), ..a.clone() }, &salt), secret(&k, &a, &"ac".repeat(32)), secret(&other_key, &a, &salt)] { assert_ne!(x, s); }
+    // the label is used for swaps only
+    let labels: Vec<&str> = jj_core::wire::SIGNED_TEXTS.iter().map(|l| l.0).filter(|l| l.starts_with("jj takas sirri")).collect();
+    assert_eq!(labels, ["jj takas sirri"]);
+    let uses: usize = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten().filter(|e| e.path().is_file() && e.file_name() != "wire.rs").map(|e| std::fs::read_to_string(e.path()).unwrap().matches("b\"jj takas sirri\"").count()).sum();
+    assert_eq!(uses, 1);
+    // the same request locked twice: another number each time, of 32 bytes, and what goes over the wire opens the lock
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..20 {
+        let b = Both::new("NIM");
+        let d = b.locked();
+        let k = b.file(&b.seller);
+        assert_eq!(k.salt.as_ref().unwrap().len(), 64);
+        assert!(seen.insert(k.salt.unwrap()) && seen.insert(b.secret()));
+        assert_eq!(hex::encode(<sha2::Sha256 as sha2::Digest>::digest(hex::decode(b.secret()).unwrap())), d.hash);
+    }
 }
 /// The seller's computer starts again while the NIM are locked. Without the password the program says until when it is needed; with it, it goes on.
 #[test]
