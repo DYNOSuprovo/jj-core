@@ -10,7 +10,7 @@
 use serde_json::{Map, Value};
 use std::path::Path;
 
-/// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, isim-niyet, devir, bag, deneme, denemeler, uye-ol, uye-cik) and
+/// Record kinds: transaction kinds (`tur` field, inside signed transaction bodies: para, isim, isim-niyet, devir, bag, deneme, denemeler, uye-ol, uye-cik, takas-kilit, takas-al) and
 /// service record kinds (`t` field in hizmet.jsonl: site, kutu, bag, bag-sil, mail, and mail-gone: the identities of expired mail).
 pub const TX_KINDS: &[(&str, &str)] = &[
     ("para", "transfer"),
@@ -19,6 +19,8 @@ pub const TX_KINDS: &[(&str, &str)] = &[
     ("devir", "name transfer"),
     ("uye-ol", "become a finality member: lock the bond (from bondHeight on)"),
     ("uye-cik", "leave the finality members: start unbonding (from bondHeight on)"),
+    ("takas-kilit", "lock coins for a swap: for a recipient, under a hash, until a height and a time (from swapHeight on)"),
+    ("takas-al", "take the coins of a lock with the secret, or give them back without it (from swapHeight on)"),
     ("bag", "bind a node identity to a reward address"),
     ("bag-sil", "remove a bind"),
     ("kutu", "mailbox announcement"),

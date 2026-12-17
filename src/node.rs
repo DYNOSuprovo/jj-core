@@ -588,7 +588,7 @@ struct Node {
     bind_signed_tombs: BTreeMap<String, (i64, Value)>, bind_pending_tombs: BTreeMap<String, Value>,
     gateway_requests: Vec<GatewayRequest>, gateway_key: String, gateway_wait: i64,
     /// miner endpoint: issued jobs (no -> candidate block, for which tip, job sent to the miner) and the last job of each reward address
-    mining_jobs: HashMap<u64, (Value, String, Value)>, mining_last: HashMap<String, (u64, usize, Instant)>, mining_counter: u64,
+    mining_jobs: HashMap<u64, (Value, String, Value)>, mining_last: HashMap<String, (u64, (usize, usize), Instant)>, mining_counter: u64,
     main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>,
     /// slot for syncs started by a block pushed from outside (internal syncing does not wait for it) and the RandomX budget (window start, count)
     busy_public: Arc<AtomicBool>, rx_window: (Instant, u32),
@@ -1144,7 +1144,7 @@ impl Node {
         let height = self.height() + 1;
         if !self.z.rx_on(height) || self.halted.is_some() || !self.clock.may_produce() || self.z.awaits_pin() { return None; }
         if let Some((no, queue, t)) = self.mining_last.get(reward) {
-            if let Some((_, tip, work)) = self.mining_jobs.get(no) { if *tip == self.z.tip && *queue == self.z.pending.len() && t.elapsed() < Duration::from_secs(20) { return Some(work.clone()); } }
+            if let Some((_, tip, work)) = self.mining_jobs.get(no) { if *tip == self.z.tip && *queue == self.z.queue_mark() && t.elapsed() < Duration::from_secs(20) { return Some(work.clone()); } }
         }
         let (b, work) = self.z.candidate(reward, 200, self.now_());
         let key = self.z.rx_key(&self.z.tip, height)?;
@@ -1156,7 +1156,7 @@ impl Node {
         self.mining_jobs.insert(no, (b, self.z.tip.clone(), json.clone()));
         self.mining_jobs.retain(|n, _| *n + 256 > no);
         if self.mining_last.len() > 2000 { self.mining_last.clear(); }
-        self.mining_last.insert(reward.to_string(), (no, self.z.pending.len(), Instant::now()));
+        self.mining_last.insert(reward.to_string(), (no, self.z.queue_mark(), Instant::now()));
         Some(json)
     }
     fn mining_result(&mut self, no: u64, nonce: u32) -> Result<(), String> {
@@ -2696,7 +2696,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     }
     ready.store(true, Ordering::SeqCst);
     // main loop: events, timed jobs and mining
-    let mut candidate: Option<(Value, Option<i64>, String, usize, u64)> = None;      // (block, work, for which tip, with how many pending, next nonce)
+    let mut candidate: Option<(Value, Option<i64>, String, ((usize, usize), usize), u64)> = None;      // (block, work, for which tip, for which queue, next nonce)
     let (mut last_tick, mut random, startup) = (Instant::now(), Rng::new_(), Instant::now());
     let (mut last_bind, mut last_cleanup, mut last_mail) = (Instant::now(), Instant::now(), Instant::now());
     let cleanup_interval = Duration::from_secs(if number("cleanup-interval", 0) != 0 { number("cleanup-interval", 0) as u64 } else { 300 });
@@ -2794,7 +2794,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         last_tick = Instant::now();
         if d.z.rx_on(d.height() + 1) { candidate = None; continue; }          // at RandomX height the main loop does not mine: built-in miner threads and external miners do
         let now_ = d.now_();
-        let queued = d.z.pending.len() + d.z.pending_votes.len() + d.z.pending_evidence.len();       // a new vote renews the candidate too
+        let queued = (d.z.queue_mark(), d.z.pending_votes.len() + d.z.pending_evidence.len());       // a new vote renews the candidate too
         if candidate.as_ref().map(|(_, _, tip, queue, _)| *tip != d.z.tip || *queue != queued).unwrap_or(true) {
             let (b, work) = d.z.candidate(&d.reward, 200, now_);
             candidate = Some((b, work, d.z.tip.clone(), queued, random.next_() % 1_000_000_000));

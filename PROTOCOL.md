@@ -29,7 +29,7 @@ agree on to talk to each other, without effect on which blocks are valid).
 
 ## Record kinds
 
-Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `denemeler`, `uye-ol`, `uye-cik`) and service record kinds
+Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `denemeler`, `uye-ol`, `uye-cik`, `takas-kilit`, `takas-al`) and service record kinds
 (`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`, `mail-gone`).
 
 | Name | Meaning |
@@ -40,6 +40,8 @@ Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niye
 | `devir` | name transfer |
 | `uye-ol` | become a finality member: lock the bond (from bondHeight on) |
 | `uye-cik` | leave the finality members: start unbonding (from bondHeight on) |
+| `takas-kilit` | lock coins for a swap: for a recipient, under a hash, until a height and a time (from swapHeight on) |
+| `takas-al` | take the coins of a lock with the secret, or give them back without it (from swapHeight on) |
 | `bag` | bind a node identity to a reward address |
 | `bag-sil` | remove a bind |
 | `kutu` | mailbox announcement |
@@ -879,4 +881,65 @@ Bonded membership (rules key `bondHeight`): specification, section 11.
 | `bondGraceEpochs` | 2 | epochs | 0 to 1000 | `bondHeight` | Time to bond before the bond is required. |
 | `bondGraceMax` | 8 | epochs | 0 to 1000 | `bondHeight` | A hard end: with too few bonds finality stops instead of resting on scores for ever. |
 
+### Locked swaps
+
+Rules key `swapHeight`: specification, 5.6. **The conditions at the top of that section come first: finality v2 in force with independent members, and several independent miners, before coins of value are locked.**
+
+| Name | Default | Unit | Range | Active from | Why this default |
+|---|---|---|---|---|---|
+| `swapMin` | 100000000 | units (1 JJ) | 1 to 100000000000000 (at least `minFee` with the key) | `swapHeight` | Addresses are free, so a limit per sender would limit nobody. The least amount does: there can be no more open locks than JJ. |
+| `swapMinBlocks` | 60 | blocks | 1 to 1000000 | `swapHeight` | About an hour: less leaves no time to see the lock become final and to act on the other chain. |
+| `swapMaxBlocks` | 10080 | blocks | 1 to 1000000 | `swapHeight` | About a week: a typing error cannot lock coins for years. |
+| `swapMaxTime` | 604800000 | ms | 60000 to 31536000000 | `swapHeight` | The same week by the clock. |
+| `swapReturnsPerBlock` | 1000 | locks | 1 to 100000 | `swapHeight` | As many as a block can hold transactions, so returns keep up with new locks, and locks that all end together cannot make a block slow. |
+
+**Why it is built this way**
+
+| What could go wrong | Answer | Where |
+|---|---|---|
+| Blocks come faster than one a minute: the lock ends early by the other chain's clock | it also needs the end time, and a block's time is at most `futureLimit` ahead | rule |
+| No blocks for hours, then one: the recipient had no block to take the coins in | it also needs the end height | rule |
+| The sender knows the secret and sends a claim with a low fee, to keep the recipient's own claim out of the queues | only the recipient can claim | rule |
+| A reorganization brings another lock in the place of the first | the id covers every term; a claim for the first one is then `no-swap` | rule |
+| The other chain accepts a secret that this one refuses: its maker takes the coins there, and the recipient can never take the ones here | a secret may have up to 128 bytes here; only chains on the list below | rule and program |
+| Fees rise near the end | the recipient can raise the fee of a waiting claim, also without other coins | node |
+| An older transaction of the recipient waits, and the claim waits behind it | an address of its own for each swap | program |
+| The sender locks, the other side never does | the coins return by themselves; the recipient can give them back at once | rule |
+| The secret is shown before the other side is locked and final, or too late | refuse | program |
+| One side waits to see where the price goes | short times; it cannot be removed | program |
+
+**Chains that a swap program may use.** This chain is where the secret is used last, so it must accept whatever the other chain accepts (specification, 5.6). Each entry says why that holds. A chain or a contract that is not here is refused, and an entry needs the limit read in
+the other chain's own code. Being on the list says nothing about the rest: ends, finality and traps of each chain are the program's own checks.
+
+| Chain | Lock | Secrets it accepts | Why it fits |
+|---|---|---|---|
+| Nimiq | HTLC account | 32 or 64 bytes, not visible | below 128. The program also needs one hash round and SHA-256: the account can ask for others |
+| XRP Ledger | Escrow with a PREIMAGE-SHA-256 condition | up to 128 bytes | the condition holds the length ("cost") next to the hash, and a secret of another length does not match it. The one who locks there writes the condition, so the program writes 32 |
+| Stellar | `hash(x)` signer | up to 64 bytes, not visible | below 128 |
+| Tron | a contract that takes `bytes32`, such as Boltz's | exactly 32 bytes | fixed by its type |
+| *not allowed* | any contract that takes `bytes` without a limit, such as Garden's `HTLC.sol` | any | a secret of 129 bytes would open it there and nothing here |
+
 Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.
+
+### Raising the fee of a waiting transaction
+
+Node behaviour, not a block validity rule; each node decides for its own queue. From `feeHeight` on, a transaction sent with `POST /tx` takes the place of a waiting one with the same sender and the same `sira` if
+
+1. both pay a fee, and they are the same in everything but `ucret` and the signature (`replace-terms`),
+2. it pays at least a quarter more (rounded up), and at least `minFee` more (`replace-fee`),
+3. the sender's balance on the chain covers everything the sender has waiting, with the new fee (`replace-balance`),
+4. it is valid in form and signature (`format`, `sig`).
+
+It keeps the place of the old one among the sender's transactions, and nobody's transaction leaves the queue because of it. The limits per sender and for the whole queue do not apply, because nothing is added. The old transaction stays valid:
+a miner that has not heard of the new one can still put it into a block, and then the new one can never enter. So exactly one of the two is ever paid.
+
+The wallet command is `raise [sequence number] [--fee <JJ>]`.
+
+What Bitcoin's replacement rules taught (Bitcoin Core, `doc/policy/mempool-replacements.md`), and what follows here:
+
+| Known trouble | Here |
+|---|---|
+| A replacement can send the money elsewhere, so a payment seen waiting is worth little | Only the fee can change. A waiting payment is still not a confirmed one: a miner can take any valid transaction |
+| Tiny raises make every node pass on the same transaction again and again | Rule 2. The quarter bounds the number: from 0.001 JJ, 1 JJ is reached after at most 30 raises |
+| Transactions that spend a replaced one are thrown out, after they were passed on for nothing; or they block the replacement ("pinning") | Rule 1 and 3: none of them can become invalid, so none is thrown out and none can block anything |
+| A replacement makes the node check many others again | Rule 3 needs sums only; the signature is the only one checked |

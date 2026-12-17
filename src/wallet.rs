@@ -95,6 +95,11 @@ impl Account {
         t.insert("imza".into(), sig.into());
         Value::Object(t)
     }
+    /// the same transaction with another fee, signed again
+    pub fn with_fee(&self, t: &Value, fee: i64) -> Value {
+        let fields = t.as_object().map(|o| o.iter().filter(|(k, _)| *k != "imza").map(|(k, v)| (k.as_str(), if k == "ucret" { json!(fee) } else { v.clone() })).collect());
+        self.signed(fields.unwrap_or_default())
+    }
 }
 /// account straight from a key seed, not from 24 words (the prober's hot key)
 pub fn account_from_seed(seed: [u8; 32]) -> Account {

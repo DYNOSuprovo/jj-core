@@ -24,6 +24,11 @@
 ["bondGraceMax",8,0,1000],
 ["proberNodesMax",5000,1,20000],
 ["proberNodeIdle",10080,1,1000000],
-["proberNodeIdleRounds",50,2,100000]
+["proberNodeIdleRounds",50,2,100000],
+["swapMin",100000000,1,100000000000000],
+["swapMinBlocks",60,1,1000000],
+["swapMaxBlocks",10080,1,1000000],
+["swapMaxTime",604800000,60000,31536000000],
+["swapReturnsPerBlock",1000,1,100000]
 ]
 }

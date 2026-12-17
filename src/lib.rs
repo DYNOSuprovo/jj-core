@@ -34,3 +34,4 @@ pub mod chain_file;
 pub mod verified;
 pub mod appends;
 pub mod bond;
+pub mod swap;
