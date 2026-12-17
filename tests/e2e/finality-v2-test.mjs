@@ -38,7 +38,7 @@ try {
   for (const port of PORTS) start(port, rewards.get(port));
   await until(async () => (await Promise.all(PORTS.map((p) => get(D(p) + '/status')))).every((s) => s), 20);
   const pr = spawn(JJNET, ['prober', '--nodes', PORTS.map(D).join(','), '--key', proberKey, '--interval', '2'], { stdio: 'ignore' }); processes.set('prober', pr);
-  const stop = async (ports) => { for (const p of ports) { processes.get(p)?.kill(); processes.delete(p); } await sleep(1000); };
+  const stop = async (ports) => { for (const p of ports) { processes.get(p)?.kill(); processes.delete(p); } await sleep(1000); };      // fixed wait: the programs end
   const pin = await pinFinalityStart({ ports: PORTS, members: PORTS, get, url: D, dataDir: (p) => join(temp, 'd' + p), stop, start: (p) => start(p, rewards.get(p)) });
   if (!pin) throw new Error('the start block could not be set');
   H = pin.H;
