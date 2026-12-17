@@ -116,7 +116,7 @@ fn public_allowed(method: &str, full_path: &str) -> bool {
     let path_ = full_path.split('?').next().unwrap_or("");
     match method {
         "GET" => matches!(path_, "/metrics" | "/metrics.json" | "/tip" | "/rules" | "/time" | "/confirmed" | "/status" | "/binds" | "/bind-tombs" | "/peers" | "/pending" | "/finality-votes" | "/votes-of" | "/sites" | "/name-list" | "/mailboxes" | "/mailboxes-stamped" | "/mail-summary" | "/mail-ids" | "/mail-fetch")
-            || ["/block/", "/blocks/", "/bind/", "/name/", "/names/", "/seq/", "/probe-list/", "/balance/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
+            || ["/block/", "/blocks/", "/bind/", "/name/", "/names/", "/seq/", "/probe-list/", "/balance/", "/swap/", "/swaps/", "/mail/", "/envelope/", "/file/", "/site/", "/site-proof/", "/mailbox-of/", "/binds-by-address/"].iter().any(|o| path_.starts_with(o)),
         "POST" => matches!(path_, "/peer" | "/block" | "/finality" | "/vote" | "/evidence" | "/tx" | "/file" | "/site" | "/mailbox-of" | "/mail" | "/envelope"),
         _ => false,
     }
@@ -274,6 +274,7 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
 }
 // node-to-node requests: node/peer_http.rs is the only way out (the plain socket code is private to it)
 mod balance;
+mod locks;
 mod peer_http;
 pub use peer_http::read_rules;
 mod resync_run;
@@ -1822,6 +1823,8 @@ impl Node {
                 }
                 if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a && self.bind_state_of(b) != BindState::Suspended).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
                 if let Some(a) = path_.strip_prefix("/balance/") { return self.balance_of(a); }
+                if let Some(x) = path_.strip_prefix("/swap/") { return self.lock_of(x); }
+                if let Some(a) = path_.strip_prefix("/swaps/") { return self.locks_of(a); }
                 if let Some(a) = part("/probe-list/", 88) { return j(200, self.z.probe_view(a).json()); }
                 if let Some(a) = part("/seq/", 88) { return j(200, json!({ "sira": self.seq(a) })); }
                 if let Some(own_hash) = part("/file/", 64) { return match self.read_file(own_hash) { Some(inner) => Reply { code_: 200, kind: "application/octet-stream".into(), body: inner, extra: vec![("access-control-allow-origin", "*".into())] }, None => none() }; }

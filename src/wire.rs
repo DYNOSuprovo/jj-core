@@ -55,6 +55,8 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("jj-mail-day|{}|{}", "daily mail tag input of an epoch mailbox (mailbox key, UNIX day)"),
     ("jj-mesaj|{}|{}", "message tag input"),
     ("JJ noise static\n{}\n{}", "node-to-node transport: the node identity signs (network root, Noise static public key hex)"),
+    ("jj-takas-istek|{}", "request for a swap, signed by the buyer of the JJ (sha256 of its JSON)"),
+    ("jj-takas-soz|{}", "answer to it after the JJ are locked, signed by the seller (sha256 of its JSON)"),
     ("jj-noise/1|{}", "node-to-node transport: Noise prologue (network root); also the HTTP Upgrade token jj-noise/1"),
 ];
 

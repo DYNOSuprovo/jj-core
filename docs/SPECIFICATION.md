@@ -426,6 +426,7 @@ A hash does not show it. With a limit of 32 bytes here and 64 there, the maker o
 
 So a lock can still be taken in the block that ends it, and until it has gone it is open, also while it waits behind the limit. Ids are compared as text.
 The return time keeps the order fair. By end time alone, new locks with an end time of 0 would go in front of all that wait, and a steady stream of them could hold the others up for ever.
+`zaman` is always greater than the parent's (4.2), so a lock that becomes due in a later block has a later return time than every lock that was over before; a miner cannot change that with low times. Only locks that become due in the same block in which others are over can stand level with them, and then the id decides: at most the places of one block.
 
 **Vectors:** `swap-checks.json`, `chain-swaps.json`.
 
@@ -600,7 +601,7 @@ A rules file is refused, at any height and not only at the present one, unless:
   and entries) > `stateDepth`; neither `finalityEpochBlocks` nor `finalitySpanEpochs` changes in an entry at or above H compared with height H - 1; `finalitySpanEpochs` >= 2 and
   `finalityInactivityBlocks` >= `finalityEpochBlocks` at height 0 and at every entry. Without H there is no `finalityV2Start`;
 - with `bondHeight`: H <= `bondHeight`; at `bondHeight` and at every later entry `bondUnbondBlocks` >= 4 * `finalityEpochBlocks` and `bondGraceEpochs` <= `bondGraceMax`;
-- with `swapHeight`: `timedHeight`, `feeHeight` and `strictBlockHeight` <= `swapHeight`; at `swapHeight` and at every later entry `swapMinBlocks` <= `swapMaxBlocks` and `swapMin` >= minFee;
+- with `swapHeight`: `timedHeight`, `feeHeight` and `strictBlockHeight` <= `swapHeight`; `network` has at most 32 UTF-16 code units, so that a claim with the longest secret fits into a transaction; at `swapHeight` and at every later entry `swapMinBlocks` <= `swapMaxBlocks` and `swapMin` >= minFee;
 - with `proberSetHeight`: `scoreHeight` <= `proberSetHeight`;
 - with `proberRecordHeight`: `proberSetHeight` <= `proberRecordHeight`; and, at that height and at every later change of `params`, of `proberSchedule` or by `blockLimitHeight`, if `blockLimitHeight` is in force there: number of different probers
   * (2 * `proberNodesMax` + 2000) <= floor(`blockMaxBytes` / 4).
