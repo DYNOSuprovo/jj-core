@@ -17,7 +17,8 @@ PUBLIC_PORT=7821
 PEERS=
 # More addresses to try when there are too few peers. They are NOT in the rules file: changing a key there would split the network
 SEEDS=
-# Mining: threads (0: none) and at most this many hashes per second in total. One thread keeps one processor busy
+# Mining: threads (0: none) and at most this many hashes per second in total. One thread keeps one processor busy.
+# Many providers forbid mining: then 0 (docs/TESTNET.md, "A rented server does not mine")
 MINING_THREADS=1
 MINING_RATE=3000
 

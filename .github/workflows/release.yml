@@ -47,6 +47,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-24.04, system: linux }
+          - { os: ubuntu-24.04-arm, system: linux-arm64 }
           - { os: windows-2022, system: windows }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -98,7 +99,7 @@ jobs:
         run: |
           set -euo pipefail
           cd files
-          [ "$(ls jjnet-"$VERSION"-* | wc -l)" = 2 ] || { echo "::error::expected two binaries"; ls -l; exit 1; }
+          [ "$(ls jjnet-"$VERSION"-* | wc -l)" = 3 ] || { echo "::error::expected three binaries"; ls -l; exit 1; }
           LC_ALL=C sha256sum -- jjnet-* BUILD-INFO-* > SHA256SUMS
           cat SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "UNSIGNED DRAFT, not a release. Do not publish without SHA256SUMS.sig: docs/RELEASING.md, steps 3 to 7." "" "Commit: $GITHUB_SHA" "" "Changes:" "" "Rules hash of the network this release is for:" > ../notes.md

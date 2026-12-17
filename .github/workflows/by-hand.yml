@@ -26,6 +26,8 @@ jobs:
           # two host systems with the tools of one Ubuntu: both install them fresh, so both have the same versions
           - { name: linux-a, os: ubuntu-24.04, container: "ubuntu:24.04" }
           - { name: linux-b, os: ubuntu-22.04, container: "ubuntu:24.04" }
+          - { name: linux-arm64-a, os: ubuntu-24.04-arm, container: "ubuntu:24.04" }
+          - { name: linux-arm64-b, os: ubuntu-22.04-arm, container: "ubuntu:24.04" }
           - { name: windows-a, os: windows-2022, container: "" }
           - { name: windows-b, os: windows-2025, container: "" }
     runs-on: ${{ matrix.os }}
@@ -92,7 +94,7 @@ jobs:
           set -euo pipefail
           cd info
           red=0
-          for s in linux windows; do
+          for s in linux linux-arm64 windows; do
             h() { sed -n 's/^sha256: //p' "$s-$1.txt"; }
             { echo "### $s"; echo; echo "| Machine | SHA-256 |"; echo "|---|---|"; echo "| a | $(h a) |"; echo "| b | $(h b) |"; echo; } >> "$GITHUB_STEP_SUMMARY"
             if [ "$(h a)" = "$(h b)" ]; then r="Identical."

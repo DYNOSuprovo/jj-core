@@ -37,18 +37,7 @@ fn main() {
     let c = ["argon2_ref.c", "argon2_ssse3.c", "argon2_core.c", "reciprocal.c", "virtual_memory.c", "blake2/blake2b.c"];
     let cpp = ["aes_hash.cpp", "bytecode_machine.cpp", "cpu.cpp", "dataset.cpp", "soft_aes.cpp", "vm_interpreted.cpp", "allocator.cpp", "assembly_generator_x86.cpp", "instruction.cpp", "randomx.cpp", "superscalar.cpp", "vm_compiled.cpp", "vm_interpreted_light.cpp", "blake2_generator.cpp", "instructions_portable.cpp", "virtual_machine.cpp", "vm_compiled_light.cpp", if arm { "jit_compiler_a64.cpp" } else { "jit_compiler_x86.cpp" }];
 
-    let mut b = cc::Build::new();
-    common(&mut b);
-    if !msvc && !arm { b.flag("-maes").flag("-mssse3"); }
-    for f in c { b.file(root.join(f)); }
-    b.compile("randomx_c");
-
-    let mut b = cc::Build::new();
-    common(&mut b);
-    b.file(root.join("argon2_avx2.c"));
-    if msvc { b.flag("/arch:AVX2"); } else if !arm { b.flag("-mavx2"); }
-    b.compile("randomx_avx2");
-
+    // Linked in this order: each part before the ones it calls. GNU ld, which Rust uses on ARM, looks at every library once; lld and MSVC do not care.
     let mut b = cc::Build::new();
     common(&mut b);
     b.cpp(true);
@@ -61,6 +50,18 @@ fn main() {
     b.include(root.join("asm"));
     b.file(root.join(if arm { "jit_compiler_a64_static.S" } else if msvc { "jit_compiler_x86_static.asm" } else { "jit_compiler_x86_static.S" }));
     b.compile("randomx_asm");
+
+    let mut b = cc::Build::new();
+    common(&mut b);
+    b.file(root.join("argon2_avx2.c"));
+    if msvc { b.flag("/arch:AVX2"); } else if !arm { b.flag("-mavx2"); }
+    b.compile("randomx_avx2");
+
+    let mut b = cc::Build::new();
+    common(&mut b);
+    if !msvc && !arm { b.flag("-maes").flag("-mssse3"); }
+    for f in c { b.file(root.join(f)); }
+    b.compile("randomx_c");
 
     if msvc { println!("cargo:rustc-link-lib=advapi32"); }
     println!("cargo:rerun-if-changed=build.rs");
