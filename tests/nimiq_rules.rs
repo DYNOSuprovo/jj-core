@@ -207,11 +207,14 @@ fn real_coins_need_two_nodes_that_agree() {
 }
 
 // ---------------------------------------------------------------- on their test network
+/// CI runs the ignored tests too, and must not talk to anybody's server: these run only with JJ_NIMIQ_NET=1
+fn asked_for_the_network() -> bool { let y = std::env::var("JJ_NIMIQ_NET").as_deref() == Ok("1"); if !y { println!("not run: JJ_NIMIQ_NET=1 is needed"); } y }
 /// Creates locks with throwaway keys on Nimiq's test network and takes one, and gets one back. Coins there have no value.
-/// Run: JJ_NIMIQ_TEST_BUYER=<any text> cargo test --release --test nimiq_rules on_their -- --ignored --nocapture
+/// Run: JJ_NIMIQ_NET=1 JJ_NIMIQ_TEST_BUYER=<any text> cargo test --release --test nimiq_rules on_their -- --ignored --nocapture
 #[test]
 #[ignore]
 fn on_their_test_network() {
+    if !asked_for_the_network() { return; }
     const NODE: &str = "https://rpc.testnet.nimiqwatch.com/";
     let nodes = vec![NODE.to_string()];
     let ask = |m: &str, p: Value| ask_node(NODE, m, p);
@@ -263,6 +266,7 @@ fn on_their_test_network() {
 #[test]
 #[ignore]
 fn their_node_understands_our_bytes() {
+    if !asked_for_the_network() { return; }
     const NODE: &str = "https://rpc.testnet.nimiqwatch.com/";
     let l = lock();
     for (what, t) in [("lock", l.clone()), ("claim", take(&recipient(), l.recipient, 1000, hash(), SECRET, 80, TEST)), ("refund", refund(&sender(), l.recipient, 1000, 90, TEST))] {
