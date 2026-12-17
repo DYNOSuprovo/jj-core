@@ -19,6 +19,7 @@ could change all of them. The announcement says this in the same words. "When ou
 | `server/setup.sh` | user, directories, services, firewall |
 | `server/update.sh`, `restore.sh`, `drill.sh` | update with a way back, restore a backup, cut a node off for a drill |
 | `server/backup.sh`, `server/units/` | the daily backup and the systemd units |
+| `docker/` | a node and a prober in containers, for a machine that also does other work |
 | `watch.py` | table and alarms from `/status`; also the health check on the server |
 
 The scripts that change a machine print every command, can be run again, and have `--dry-run`, which needs no root. The node, the prober, the
