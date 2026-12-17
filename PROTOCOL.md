@@ -720,6 +720,12 @@ from now and 20 hours after the buyer's own lock would, with the clock slack of 
 
 There is no option to go on in spite of a refusal. One exception is built in: against a coin of a test network the JJ lock need not be final, because such coins have no value, and a test network may have no finals.
 
+**The coin is bound to its network.** `NIM` belongs to the network that Nimiq's nodes call `MainAlbatross` (number 24), `NIM-test` to `TestAlbatross` (number 5). The program asks every node which network it runs, and reads the number from the signed bytes of the transaction that made the lock. If one of
+them does not fit the coin of the deal, the deal is refused. So real coins cannot be called test coins to get around the wait for a final. Every later chain needs the same.
+
+**Nimiq** (`src/nimiq.rs`). The lock is an account of their protocol (HTLC); there is no contract. The program reads its terms from the bytes of the creating transaction, whose hash it computes itself. It has to believe a node only that the transaction is in the chain and final, so for real coins two nodes
+must agree. Final: the block lies in an earlier batch than the newest one. The seller's program also refuses another kind of hash than SHA-256 and more than one round. The claim shows the secret, also if it fails; a claim can carry 32 or 64 bytes, and the buyer's program finds both.
+
 ## Web pages and the main port
 
 Node.

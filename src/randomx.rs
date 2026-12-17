@@ -23,6 +23,7 @@ extern "C" {
     fn randomx_calculate_hash(m: *mut Machine, input: *const c_void, height: usize, output: *mut c_void);
     #[allow(dead_code)]
     fn randomx_dataset_item_count() -> c_ulong;
+    fn randomx_blake2b(output: *mut c_void, output_length: usize, input: *const c_void, length: usize, key: *const c_void, key_length: usize) -> c_int;
     fn randomx_calculate_commitment(input: *const c_void, height: usize, hash_: *const c_void, output: *mut c_void);
 }
 
@@ -31,6 +32,13 @@ pub fn recommended_flags() -> c_int {
     unsafe { randomx_get_flags() }
 }
 
+/// BLAKE2b with 32 bytes of output, without a key: the hash function that RandomX brings along (used for Nimiq, `nimiq` module)
+pub fn blake2b256(input: &[u8]) -> [u8; 32] {
+    let mut output = [0u8; 32];
+    let r = unsafe { randomx_blake2b(output.as_mut_ptr() as *mut c_void, 32, input.as_ptr() as *const c_void, input.len(), std::ptr::null(), 0) };
+    assert_eq!(r, 0, "blake2b");
+    output
+}
 /// Commitment: blake2b(input || hash). In RandomX v2 this is the proof-of-work value (xmrig `Tweak_V2_COMMITMENT`).
 pub fn commitment(input: &[u8], hash_: &[u8; 32]) -> [u8; 32] {
     let mut output = [0u8; 32];
