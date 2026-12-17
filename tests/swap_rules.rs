@@ -329,6 +329,34 @@ fn nobody_can_get_in_front_of_a_return_that_waits() {
     }
     assert_eq!(counts, vec![10, 8, 6, 4, 2, 0], "two in every block, as if nobody else were there");
 }
+/// The time of a block is always later than its parent's (specification, 4.2). So a lock that becomes due later has a later return time than every lock
+/// that was over before, however low the miner of its block sets the time. The lowest time there is, one millisecond after the parent, is used here.
+#[test]
+fn a_miner_with_the_lowest_times_gets_no_earlier_place() {
+    let (a, b, x) = (acct(1), acct(2), acct(3));
+    let mut n = Net::funded(rules(json!({ "swapMin": MIN_FEE, "swapMinBlocks": 1, "swapReturnsPerBlock": 1 })), &[&a, &x, &x]);
+    let (h, t) = (n.height(), n.time);
+    let waiting: Vec<Value> = (0..4).map(|i| lock_tx(&a, &b.address, MIN_FEE, &"ab".repeat(32), h + 2, t + 10, i)).collect();
+    n.mine_at(&x, waiting.clone(), t + 1).unwrap();
+    for i in 2..9 { n.mine_at(&x, vec![], t + i).unwrap(); }
+    // x makes every block from here on, with its own locks in them
+    let mut order = Vec::new();
+    let (mut own, mut time) = (Vec::new(), t + 8);
+    for k in 0..12 {
+        time += 1;
+        let l = lock_tx(&x, &b.address, MIN_FEE, &"cd".repeat(32), n.height() + 2, 0, k);
+        own.push(id(&l));
+        let before: Vec<String> = n.z.state().swaps.iter().map(|x| x.0.to_string()).collect();
+        n.mine_at(&x, vec![l], time).unwrap();
+        order.extend(before.into_iter().filter(|i| n.z.state().swaps.get(i).is_none()).map(|i| own.contains(&i)));
+    }
+    // one lock of x becomes due in the very block in which the others are over; it has the same return time, and the id decides. None after it gets in between
+    let last = order.iter().rposition(|own| !own).unwrap();
+    assert_eq!(order.iter().filter(|own| !**own).count(), 4, "{:?}", order);
+    assert!(order[..last].iter().filter(|own| **own).count() <= 1 && order.len() > last + 2, "{:?}", order);
+    let tip = n.z.tip.clone();
+    for low in [time, time - 1] { let bad = n.make(&tip, &x.address, vec![], low); assert_eq!(n.give(&bad), Err("time-behind"), "not later than the parent"); }
+}
 /// More locks than one block returns, all over together: the rest follows block by block, in an order that every node computes, and none is lost
 #[test]
 fn a_backlog_of_more_than_a_thousand_drains() {
@@ -363,6 +391,7 @@ fn below_the_height_nothing_changes_and_the_rules_have_to_fit() {
     assert!(wrong("params", json!([{ "height": 0, "values": { "swapMinBlocks": 5, "swapMaxBlocks": 4 } }])));
     assert!(wrong("params", json!([{ "height": 9, "values": { "swapMin": MIN_FEE - 1 } }])));
     assert!(!wrong("params", json!([{ "height": 0, "values": { "swapMin": MIN_FEE } }])));
+    assert!(wrong("network", json!("n".repeat(33))) && !wrong("network", json!("n".repeat(32))));
 }
 
 /// The sender knows the secret. While the recipient's claim waits with a low fee, nobody can take its place, and the recipient can raise it without other coins.

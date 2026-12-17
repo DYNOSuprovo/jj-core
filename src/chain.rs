@@ -473,6 +473,8 @@ impl Config {
             for (key, from) in [("timedHeight", self.timed_height), ("feeHeight", self.fee_height), ("strictBlockHeight", self.strict_block_height)] {
                 if !from.map_or(false, |x| x <= s) { return Err(format!("swapHeight {} needs {} at or below it", s, key)); }
             }
+            // the longest claim has to fit into a transaction (`swap::SECRET_MAX`)
+            if self.network.as_ref().map_or(false, |n| n.encode_utf16().count() > 32) { return Err("swapHeight needs a network name of at most 32 characters".into()); }
             for h in std::iter::once(s).chain(self.params.iter().map(|(h, _)| *h).filter(|h| *h > s)) {
                 if self.param("swapMinBlocks", h) > self.param("swapMaxBlocks", h) { return Err(format!("params: swapMinBlocks must not be above swapMaxBlocks (height {})", h)); }
                 if self.param("swapMin", h) < self.min_fee.unwrap_or(MIN_FEE) { return Err(format!("params: swapMin must be at least minFee (height {})", h)); }

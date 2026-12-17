@@ -696,6 +696,30 @@ gets 400 `{ "hata": "address" }`. The answer is below 400 bytes whatever the num
 of both on the public port.** Programs that read the balance of known addresses should use `/balance/<address>` now; older nodes answer 404
 (403 on their public port).
 
+## Locks of swaps
+
+Network: the HTTP API, on the main and the public port. Everything in the answers is in the blocks already.
+
+`GET /swap/<id>` (64 lower-case hex digits; anything else gets 400 `{ "hata": "id" }`): `height` and `time` of the node's tip; `lock`, null if no lock with this id is open there, otherwise `id`, `from`, `to`, `amount`, `hash`, `height`, `time` (its end) and `returns`
+(specification, 5.6); `final`: whether the lock was open in the last final state, the one of `/confirmed`; `finalHeight`, its height. A waiting transaction is no lock.
+
+`GET /swaps/<address>` (88 hex digits): `height`, `time` and `locks`, the open locks from or for this address, at most 200.
+
+## Agreeing on a swap
+
+Two people who do not trust each other give each other two texts. They can go through any channel: both are signed, and neither holds a secret. `src/deal.rs` has the texts and all checks.
+
+1. The buyer of the JJ: `jj-takas-istek.<JSON in base64url>.<signature>`, with the network, the amounts, the coin, the buyer's two addresses and until when the offer holds. The signature (by the buyer's JJ address) covers `jj-takas-istek|{}` with the sha256 of the JSON.
+2. The seller locks the JJ for 24 hours and at least 720 blocks, and answers `jj-takas-soz.<JSON>.<signature>`: the request, the seller's two addresses, the id of the lock and its hash. The text signed is `jj-takas-soz|{}` with the sha256 of the JSON.
+3. The buyer locks the other coin for 2 hours. 4. The seller takes it, which shows the secret. 5. The buyer takes the JJ.
+
+**The buyer's program pays only if** the answer holds the buyer's own request unchanged; its own node is on that network and has a block of the last hour; the lock is there, from this seller, for this buyer, with exactly this amount and hash; it is final; and it ends at least 600 blocks
+from now and 20 hours after the buyer's own lock would, with the clock slack of both chains taken off.
+
+**The seller's program shows the secret only if** the other lock is on the agreed chain, opens completely with one SHA-256 of the secret, has this hash, is for the seller's address, holds at least the agreed amount, is final, and leaves 30 minutes and the clock slack of that chain.
+
+There is no option to go on in spite of a refusal. One exception is built in: against a coin of a test network the JJ lock need not be final, because such coins have no value, and a test network may have no finals.
+
 ## Web pages and the main port
 
 Node.
