@@ -102,6 +102,51 @@ fn recipient() -> String { jj_core::services::write_address(&account(&[7u8; 64],
 fn paying(to: &str) -> Vec<Vec<&str>> {
     vec![vec!["send", to, "1"], vec!["name-transfer", "mine", to], vec!["name-register", "alice"], vec!["bond"], vec!["unbond"]]
 }
+/// a node on which these transactions wait; made from the first account's keys
+fn setup_waiting(min_fee: i64, waiting: impl Fn(&jj_core::wallet::Account) -> Vec<Value>) -> Setup {
+    let s = setup(min_fee);
+    let words = jj_core::wallet::new_mnemonic();
+    std::fs::write(s.dir.join("keystore.json"), write_keystore(&words, PASSWORD, 1).unwrap().to_string()).unwrap();
+    let list = json!(waiting(&account(&seed(&words, ""), 0)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let node = format!("http://{}", listener.local_addr().unwrap());
+    let (rules, seen, asked) = (json!({ "feeHeight": 1, "minFee": min_fee }), s.txs.clone(), s.paths.clone());
+    let balances: Balances = Box::new(move |p| (p == "/pending").then(|| (200, list.clone())));
+    std::thread::spawn(move || for x in listener.incoming().flatten() { answer(x, &rules, "", &seen, &asked, &balances); });
+    // `Setup` deletes the directory when it goes, so the new address goes into the same value
+    let mut s = s;
+    s.node = node;
+    s
+}
+#[test]
+fn raise_changes_the_fee_and_nothing_else() {
+    let pay = |h: &jj_core::wallet::Account, fee: i64, seq: i64| jj_core::wallet::transfer_tx_(h, &account(&[7u8; 64], 0).address, 5 * UNIT, fee, seq, Some("jj-x"));
+    let s = setup_waiting(MIN_FEE, |h| vec![pay(&account(&[9u8; 64], 0), 1, 0), pay(h, 8 * MIN_FEE, 4), pay(h, MIN_FEE, 3)]);
+    let o = s.run(&["raise"]);
+    assert!(o.ok, "{}", o.stderr);
+    let o = s.run(&["raise", "4", "--fee", "0.5"]);
+    assert!(o.ok && o.stdout.contains("now pays 0,50 JJ"), "{} {}", o.stdout, o.stderr);
+    assert!(!s.run(&["raise", "5"]).ok, "nothing waits with this number");
+    let sent = s.txs.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!((sent[0]["sira"].as_i64(), sent[0]["ucret"].as_i64()), (Some(3), Some(2 * MIN_FEE)), "without a number: the first one that waits, the least fee that is enough");
+    assert_eq!((sent[1]["sira"].as_i64(), sent[1]["ucret"].as_i64()), (Some(4), Some(UNIT / 2)));
+    for t in &sent {
+        assert!(jj_core::chain::signed_by_sender(t));
+        assert_eq!((&t["miktar"], &t["al"], &t["ag"]), (&json!(5 * UNIT), &json!(account(&[7u8; 64], 0).address), &json!("jj-x")));
+    }
+}
+#[test]
+fn raise_signs_nothing_that_the_account_did_not_sign_before() {
+    let s = setup_waiting(MIN_FEE, |h| {
+        let mut t = jj_core::wallet::transfer_tx_(h, &account(&[7u8; 64], 0).address, UNIT, MIN_FEE, 0, None);
+        t["miktar"] = json!(900 * UNIT);       // what a lying node would show
+        vec![t]
+    });
+    let o = s.run(&["raise"]);
+    assert!(!o.ok && o.stderr.contains("Nothing was sent"), "{}", o.stderr);
+    assert_eq!(s.fees(), Vec::<i64>::new());
+}
 const PAY_JOB: &str = r#"{"is":"ode","kime":"RECIPIENT","miktar":1,"ucret":900000000,"fee":900000000}"#;
 
 #[test]

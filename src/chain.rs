@@ -593,6 +593,8 @@ pub fn sig_valid(address: &str, sig: &str, message: &[u8]) -> bool {
 fn sig_ok(t: &Map<String, Value>, address: Option<&str>) -> bool {
     match (address, text(t.get("imza"))) { (Some(a), Some(i)) => sig_valid(a, i, body(t).as_bytes()), _ => false }
 }
+/// Is this transaction signed by the address it names as its sender?
+pub fn signed_by_sender(t: &Value) -> bool { t.as_object().map_or(false, |o| sig_ok(o, text(t.get("gon")))) }
 pub fn fee_on(d: &State, config: &Config) -> bool {
     config.fee_height.map(|b| d.height >= b).unwrap_or(false)
 }
@@ -651,6 +653,22 @@ pub fn fee_order(pending: &[Value]) -> Vec<&Value> {
 pub fn tx_fee(t: &Value) -> i64 {
     // `isim-niyet` exists only under the commit-reveal rule, `uye-ol` and `uye-cik` only from bondHeight on; before it such a tx is invalid and never reaches a block or the queue
     match text(t.get("tur")) { Some("para") | Some("devir") | Some("isim-niyet") | Some("uye-ol") | Some("uye-cik") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
+}
+
+/// The least fee with which a waiting tx that pays `fee` can be replaced (node policy, see `Chain::replace_tx`): a quarter more, and at
+/// least the minimum fee more. The quarter bounds how often one tx can be replaced, whatever the sender owns: see `tests/replace_tx.rs`.
+pub fn replacement_fee(fee: i64, min_fee: i64) -> i64 { fee.saturating_add((fee / 4 + i64::from(fee % 4 != 0)).max(min_fee).max(1)) }
+/// The most a tx takes from its sender's balance (what it brings back, such as a deposit, is left out)
+fn most_spent(t: &Value, config: &Config, height: i64) -> i64 {
+    let n = |k: &str| full(t.get(k)).unwrap_or(0).max(0);
+    let other = match text(t.get("tur")) {
+        Some("para") => n("miktar"),
+        Some("isim-niyet") => n("depozito"),
+        Some("isim") => text(t.get("isim")).map_or(0, name_price),
+        Some("uye-ol") => config.param("bondAmount", height),
+        _ => 0,
+    };
+    other.saturating_add(tx_fee(t).max(0))
 }
 
 /// Applies a tx to the state. None if ok, otherwise the error name.
@@ -1128,6 +1146,8 @@ pub struct Chain {
     pub state_order: VecDeque<(i64, String)>,
     /// txs waiting to enter a block
     pub pending: Vec<Value>,
+    /// how many waiting txs were replaced by one with a higher fee since the start
+    pub replaced: usize,
     /// queue state: (for which tip, with how many pending txs, the state with those txs applied)
     queue: Option<(String, usize, State)>,
     /// built RandomX machines (at most two keys: the current and the previous one); 256 MB each
@@ -1202,7 +1222,7 @@ pub fn root_hash(network: Option<&str>) -> String {
 impl Chain {
     pub fn new_(config: Config) -> Chain {
         let root = root_hash(config.network.as_deref());
-        let mut z = Chain { config, root: root.clone(), blocks: Headers::new(&root), contents: Box::<Memory>::default(), states: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, left: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None, rx_checks: Default::default() };
+        let mut z = Chain { config, root: root.clone(), blocks: Headers::new(&root), contents: Box::<Memory>::default(), states: HashMap::new(), tip: root.clone(), finality_votes: HashSet::new(), finalized_height: 0, finality_tip: None, state_order: VecDeque::new(), pending: Vec::new(), replaced: 0, queue: None, rx: RefCell::new(Vec::new()), allow_deep_reorg: false, checkpoint: None, pin: None, left: None, old_tip_rule: false, pending_votes: Vec::new(), pending_evidence: Vec::new(), ignored: VecDeque::new(), ignored_blocks: HashSet::new(), ignored_new: Vec::new(), settled_seen: VecDeque::new(), clock: None, rx_checks: Default::default() };
         let mut d = State::empty();
         // a new network with finality v2 from block 1: its root is the start checkpoint
         if z.config.v2_start(&root).map_or(false, |s| s.0 == 0) { d.finality = Some(Arc::new(fin::ChainFinality::start(&root, fin::Checkpoint::new(0, &root), fin::candidates(&d, &z.config)))); }
@@ -1770,6 +1790,39 @@ impl Chain {
         if r.is_none() { self.pending.push(t.clone()); *height += 1; }
         r
     }
+    /// Raises the fee of a waiting tx (node policy). `t` takes the place of the waiting tx with the same sender and sequence number when it
+    /// says the same in everything but `ucret` (and so the signature) and pays at least `replacement_fee`.
+    /// None: there is no such waiting tx, or it is the same one, or one of the two pays no fee; `t` then goes the usual way.
+    ///
+    /// Only the fee can change, so nobody who sees a waiting payment can have it redirected or lowered, and no tx that waits behind it
+    /// can become invalid through the new terms. The raise itself could make one invalid, by leaving its sender too little. So the
+    /// sender's balance on the chain has to cover everything it has waiting; nobody's tx ever leaves the queue because of a replacement.
+    /// This also keeps it cheap: the rest of the queue does not have to be checked again. Nothing is touched before the signature is checked.
+    fn replace_tx(&mut self, t: &Value) -> Option<Result<(), &'static str>> {
+        let same_place = |x: &Value| x.get("gon") == t.get("gon") && x.get("sira") == t.get("sira") && x.get("imza") != t.get("imza");
+        if tx_fee(t) <= 0 || !self.pending.iter().any(same_place) { return None; }
+        self.check_queue();
+        let i = self.pending.iter().position(same_place)?;
+        let (old, fee) = (tx_fee(&self.pending[i]), tx_fee(t));
+        if old <= 0 { return None; }
+        let terms = |x: &Value| x.as_object().map(|o| o.iter().filter(|(k, _)| *k != "ucret" && *k != "imza").map(|(k, v)| (k.clone(), v.clone())).collect::<BTreeMap<_, _>>());
+        if terms(t) != terms(&self.pending[i]) { return Some(Err("replace-terms")); }
+        if !plain_numbers(t) || t.to_string().encode_utf16().count() > TX_SIZE { return Some(Err("format")); }
+        if fee < replacement_fee(old, self.config.min_fee.unwrap_or(MIN_FEE)) { return Some(Err("replace-fee")); }
+        let from_ = js_key(t.get("gon"));
+        let next = self.height_at(&self.tip) + 1;
+        let waiting = self.pending.iter().enumerate().filter(|(_, x)| x.get("gon") == t.get("gon"))
+            .fold(0i64, |sum, (j, x)| sum.saturating_add(most_spent(if j == i { t } else { x }, &self.config, next)));
+        if self.state().balance.get(&from_).copied().unwrap_or(0) < waiting { return Some(Err("replace-balance")); }
+        if !signed_by_sender(t) { return Some(Err("sig")); }
+        self.pending[i] = t.clone();
+        self.replaced += 1;
+        // the queue state differs from a fresh run over the queue only by the raise
+        if let Some((_, _, d)) = &mut self.queue { *d.balance.entry(from_).or_insert(0) -= fee - old; }
+        Some(Ok(()))
+    }
+    /// Changes whenever a block built from the queue could change: a tx came or left, or one was replaced.
+    pub fn queue_mark(&self) -> (usize, usize) { (self.pending.len(), self.replaced) }
     /// Brings the queue to the tip: txs that cannot enter the next block leave. Prober records of several blocks that a reorg took back
     /// stay, although the next block takes only the first one of each prober: the others follow in the blocks after it.
     fn check_queue(&mut self) {
@@ -1825,11 +1878,14 @@ impl Chain {
     /// - "free-full": FREE_TOTAL free records are queued and none of them can leave (each is followed by a later tx of its sender)
     /// - "queue-full": the queue is full and the tx cannot take anyone's place (a free record never pushes out a queued tx;
     ///   a paying tx first replaces the oldest free record, and only if there is none must it pay more than the cheapest paying tx)
+    /// - "replace-terms", "replace-fee", "replace-balance": a tx of this sender with this sequence number waits already and `t` cannot take
+    ///   its place (`replace_tx`). A replacement adds nothing to the queue, so the limits above do not apply to it.
     /// - any `apply_tx` error (validity is checked before anyone is pushed out)
     /// Probes (`deneme`) are neither counted nor evicted. A compact record (`denemeler`) is a whole round of a prober: it is taken even when
     /// the queue is full. That cannot fill a queue, because only the probers of the rules can send one and one per prober can wait.
     pub fn admit_tx(&mut self, t: &Value, limit: usize, per_sender: usize) -> Option<&'static str> {
         if probes::is_record(t) { return self.add_tx(t); }
+        if let Some(r) = self.replace_tx(t) { return r.err(); }
         let from_ = t.get("gon");
         if self.pending.iter().filter(|x| x.get("gon") == from_).count() >= per_sender { return Some("queue-per-sender"); }
         let free = free_record(t);

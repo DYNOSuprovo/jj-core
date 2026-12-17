@@ -880,3 +880,26 @@ Bonded membership (rules key `bondHeight`): specification, section 11.
 | `bondGraceMax` | 8 | epochs | 0 to 1000 | `bondHeight` | A hard end: with too few bonds finality stops instead of resting on scores for ever. |
 
 Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.
+
+### Raising the fee of a waiting transaction
+
+Node behaviour, not a block validity rule; each node decides for its own queue. From `feeHeight` on, a transaction sent with `POST /tx` takes the place of a waiting one with the same sender and the same `sira` if
+
+1. both pay a fee, and they are the same in everything but `ucret` and the signature (`replace-terms`),
+2. it pays at least a quarter more (rounded up), and at least `minFee` more (`replace-fee`),
+3. the sender's balance on the chain covers everything the sender has waiting, with the new fee (`replace-balance`),
+4. it is valid in form and signature (`format`, `sig`).
+
+It keeps the place of the old one among the sender's transactions, and nobody's transaction leaves the queue because of it. The limits per sender and for the whole queue do not apply, because nothing is added. The old transaction stays valid:
+a miner that has not heard of the new one can still put it into a block, and then the new one can never enter. So exactly one of the two is ever paid.
+
+The wallet command is `raise [sequence number] [--fee <JJ>]`.
+
+What Bitcoin's replacement rules taught (Bitcoin Core, `doc/policy/mempool-replacements.md`), and what follows here:
+
+| Known trouble | Here |
+|---|---|
+| A replacement can send the money elsewhere, so a payment seen waiting is worth little | Only the fee can change. A waiting payment is still not a confirmed one: a miner can take any valid transaction |
+| Tiny raises make every node pass on the same transaction again and again | Rule 2. The quarter bounds the number: from 0.001 JJ, 1 JJ is reached after at most 30 raises |
+| Transactions that spend a replaced one are thrown out, after they were passed on for nothing; or they block the replacement ("pinning") | Rule 1 and 3: none of them can become invalid, so none is thrown out and none can block anything |
+| A replacement makes the node check many others again | Rule 3 needs sums only; the signature is the only one checked |

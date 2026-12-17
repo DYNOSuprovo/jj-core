@@ -6,7 +6,7 @@
 //! `--identity <file>`: sign with a node's identity key instead of a keystore account (bond, unbond, send). The bond is taken from and
 //! returns to the identity's own balance: send JJ to its address first, and send what comes back on with `send --identity`.
 //! Options: --keystore <file> (default %USERPROFILE%\JJ\cuzdan.json, or under JJ_DATA) · --node <address> · --port <port> · --account <no>
-//!          --fee <JJ>: the fee of a command that pays one (send, name-register with a commitment, name-transfer, bond, unbond, a gateway payment).
+//!          --fee <JJ>: the fee of a command that pays one (send, raise, name-register with a commitment, name-transfer, bond, unbond, a gateway payment).
 //!          The node names the minimum. Above 0.01 JJ (FEE_CAP) the wallet asks first; without a terminal it refuses unless --fee covers it.
 //! Recipient: jj1... address, .jj name (alice or alice.jj) or another network's name bound to JJ (example.eth).
 //! SECRET RULE: the password and the words are never written on the command line; the password is asked (hidden in the terminal) or piped in.
@@ -14,7 +14,7 @@ use crate::client::{get_json, request, send_to};
 use crate::hidden_input::HiddenInput;
 use crate::wallet::*;
 use crate::services::{is_address, read_address, write_address, base64_encode, mail_stamp_text, message_stamp_text, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
-use crate::chain::{name_price, min_name_deposit, sha, Config, UNIT, MIN_FEE};
+use crate::chain::{name_price, min_name_deposit, replacement_fee, sha, signed_by_sender, tx_fee, Config, UNIT, MIN_FEE};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
@@ -502,6 +502,28 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             if !r["sonuc"].is_null() { return Err(format!("node rejected the transaction: {}", if r["sonuc"] == "balance" { format!("insufficient balance (amount + {} JJ fee needed)", jj(fee)) } else { r["sonuc"].to_string() })); }
             println!("sent: {} JJ -> {}{}  (processed in the next block)", jj(amount), short(&recipient), if fee != 0 { format!("  (fee {} JJ)", jj(fee)) } else { String::new() });
         }
+        "raise" => {
+            let wanted = match remaining.get(1) { None => None, Some(x) => Some(x.parse::<i64>().map_err(|_| "usage: raise [sequence number] [--fee <JJ>] [--account 0]")?) };
+            let h = if pick.contains_key("identity") { node_identity()? } else { unlock(&mut input)?.1 };
+            let list = get_json(&format!("{}/pending", node_)).ok_or_else(unreachable_)?;
+            // the node only shows what waits. It is signed again only if this account signed it before: a node that lies about the recipient or the amount gets nothing
+            let own = |t: &&Value| t["gon"] == h.address.as_str() && tx_fee(t) > 0 && wanted.map_or(true, |s| t["sira"] == s) && signed_by_sender(t);
+            let Some(old) = list.as_array().and_then(|l| l.iter().filter(own).min_by_key(|t| t["sira"].as_i64())) else {
+                return Err("no waiting transaction of this account with a fee was found. It may be in a block already (see: balance). Nothing was sent.".into());
+            };
+            let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
+            let fee = network_fee(&mut input, &pick, replacement_fee(tx_fee(old), rules_fee(&rules_r)))?;
+            let r = send_to(&format!("{}/tx", node_), &json!({ "tx": h.with_fee(old, fee) })).ok_or_else(unreachable_)?;
+            if !r["sonuc"].is_null() {
+                return Err(match r["sonuc"].as_str().unwrap_or("") {
+                    "replace-balance" => format!("the balance does not cover the new fee ({} JJ) together with everything else this account has waiting. The old transaction still waits.", jj(fee)),
+                    "replace-fee" => "the fee of this transaction was raised in the meantime; try again. The old transaction still waits.".into(),
+                    "seq" => "the transaction has just entered a block; nothing had to be raised.".into(),
+                    other => format!("node rejected the new fee: {}. The old transaction still waits.", other),
+                });
+            }
+            println!("raised: transaction {} now pays {} JJ instead of {} JJ; everything else in it is unchanged", old["sira"], jj(fee), jj(tx_fee(old)));
+        }
         "name-register" => {
             let raw_ = remaining.get(1).map(|x| x.trim().to_lowercase()).unwrap_or_default();
             let name_ = raw_.strip_suffix(".jj").unwrap_or(&raw_).to_string();
@@ -795,7 +817,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             o.insert("data".into(), data_dir);
             crate::node::run(o);
         }
-        _ => return Err("commands: create · restore · mnemonic · address · balance · send · name-register · names · name-transfer · bond · unbond · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
+        _ => return Err("commands: create · restore · mnemonic · address · balance · send · raise · name-register · names · name-transfer · bond · unbond · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
     }
     Ok(())
 }

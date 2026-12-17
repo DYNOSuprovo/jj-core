@@ -188,11 +188,14 @@ The keystore is kept in `JJ/cuzdan.json` under the user's home folder, or under 
 the 24 words are never accepted on the command line. They are not shown while you type them at a terminal; if a terminal cannot hide
 them, the wallet says so first.
 
-**Fees.** `send`, `name-register` (its commitment), `name-transfer`, `bond`, `unbond` and payments requested by a page pay a network
+**Fees.** `send`, `raise`, `name-register` (its commitment), `name-transfer`, `bond`, `unbond` and payments requested by a page pay a network
 fee. The wallet reads the minimum from its node, and a dishonest node could name any amount. So the wallet pays up to 0.01 JJ (10 times
 the standard minimum) without asking. Above that it shows the fee and pays only if you type `yes`. Without a terminal it refuses and
 sends nothing, unless `--fee <JJ>` covers the amount. `--fee` works with all these commands. A `--fee` below the minimum is raised to
 the minimum with a note, and above 0.01 JJ only after the same question.
+
+**A payment that waits too long.** `raise` gives the first waiting transaction of the account a higher fee (`raise <sequence number>` another one); nothing else in it
+changes. The least is a quarter more and at least the minimum fee more; `--fee <JJ>` pays more. Only one of the two versions can ever enter a block.
 
 **Balances.** `balance` asks the node about the keystore's own addresses only (`GET /balance/<address>`). A node of an older version does not
 know that question; then the wallet reads the lists in `/status` and `/confirmed`, with the same output.
