@@ -686,6 +686,8 @@ Node behaviour; no consensus effect. A node that gets a block without knowing th
 
 It does the same for a peer whose newest block is an older one of its own and has not changed for 30 seconds. That is seen in the round that asks the peers for `/tip` anyway, and it helps when the answer to the block was lost too, or when no further block comes.
 
+If a peer stands for 3 minutes although it lacks at least 3 blocks, handing over has not helped. The log and `peerWarnings` in `/status` then say `my blocks do not arrive at <peer> ...`, and `NO PEER TAKES MY BLOCKS ...` if that is so for every peer.
+
 It does this at most once a minute for each peer. The peer needs nothing new for it, so it also works with older versions on the other side.
 
 ## Balance of one address

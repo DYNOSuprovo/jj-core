@@ -643,7 +643,8 @@ impl Node {
     /// peer selection warnings (no new block for a long time; all outgoing peers in one group): kept for /status, logged when they change
     fn check_peer_warnings(&mut self) {
         if self.tip_seen.0 != self.z.tip { self.tip_seen = (self.z.tip.clone(), Instant::now()); }
-        let w = self.peer_set.lock().unwrap().warnings(Some(self.tip_seen.1.elapsed().as_millis() as i64), self.stall_warn_ms);
+        let mut w = self.peer_set.lock().unwrap().warnings(Some(self.tip_seen.1.elapsed().as_millis() as i64), self.stall_warn_ms);
+        w.extend(handover::warnings(&self.peers.lock().unwrap()));
         let kinds = |l: &[String]| -> Vec<String> { l.iter().map(|x| x.split(" for ").next().unwrap_or(x).to_string()).collect() };
         if kinds(&w) != kinds(&self.peer_warnings) {
             for x in w.iter().filter(|x| !kinds(&self.peer_warnings).contains(&kinds(&[(*x).clone()])[0])) { self.write_(&format!("PEER WARNING: {}", x)); }
@@ -2502,9 +2503,10 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                     let _ = main1.send(Event::FinalClaim { peer: peer.clone(), id, claim: answer.as_ref().and_then(crate::final_claims::parse) });
                 }
                 // the other direction: the peer lacks blocks of ours, and may not be able to fetch them
-                let ours = make_request(&main1, "GET", "/tip", Vec::new()).and_then(|r| serde_json::from_slice::<Value>(&r.body).ok()).and_then(|t| t["tepe"].as_str().map(String::from));
-                let known = !busy1.load(Ordering::SeqCst) && ours.map_or(false, |o| o != tip && o != root1) && (tip == root1 || ask(&main1, Query::BlockKnown(tip.clone())));
-                if behind.seen(&peer, &tip, known, Instant::now()) {
+                let mine = make_request(&main1, "GET", "/tip", Vec::new()).and_then(|r| serde_json::from_slice::<Value>(&r.body).ok()).unwrap_or(Value::Null);
+                let heights = (answer.as_ref().and_then(height_of).unwrap_or(0), height_of(&mine).unwrap_or(0));
+                let known = !busy1.load(Ordering::SeqCst) && mine["tepe"].as_str().map_or(false, |o| o != tip && o != root1) && (tip == root1 || ask(&main1, Query::BlockKnown(tip.clone())));
+                if behind.seen(&peer, &tip, known, heights, Instant::now()) {
                     let (m, p, a, n) = (main1.clone(), peer.clone(), self_addr1.clone(), name1.clone());
                     std::thread::spawn(move || handover::start(m, p, a, depth1, &n));
                 }
