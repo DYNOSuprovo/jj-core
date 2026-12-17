@@ -29,7 +29,7 @@ agree on to talk to each other, without effect on which blocks are valid).
 
 ## Record kinds
 
-Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `denemeler`, `uye-ol`, `uye-cik`) and service record kinds
+Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niyet`, `devir`, `bag`, `deneme`, `denemeler`, `uye-ol`, `uye-cik`, `takas-kilit`, `takas-al`) and service record kinds
 (`t` in `hizmet.jsonl`: `site`, `kutu`, `bag`, `bag-sil`, `mail`, `mail-gone`).
 
 | Name | Meaning |
@@ -40,6 +40,8 @@ Transaction kinds (`tur`, inside signed transactions: `para`, `isim`, `isim-niye
 | `devir` | name transfer |
 | `uye-ol` | become a finality member: lock the bond (from bondHeight on) |
 | `uye-cik` | leave the finality members: start unbonding (from bondHeight on) |
+| `takas-kilit` | lock coins for a swap: for a recipient, under a hash, until a height and a time (from swapHeight on) |
+| `takas-al` | take the coins of a lock with the secret, or give them back without it (from swapHeight on) |
 | `bag` | bind a node identity to a reward address |
 | `bag-sil` | remove a bind |
 | `kutu` | mailbox announcement |
@@ -878,6 +880,33 @@ Bonded membership (rules key `bondHeight`): specification, section 11.
 | `bondSlashRewardBps` | 500 | basis points of the slashed part | 0 to 5000 | `bondHeight` | 5%: a reason to include evidence. At most half, so a member that mines the evidence against itself still loses. |
 | `bondGraceEpochs` | 2 | epochs | 0 to 1000 | `bondHeight` | Time to bond before the bond is required. |
 | `bondGraceMax` | 8 | epochs | 0 to 1000 | `bondHeight` | A hard end: with too few bonds finality stops instead of resting on scores for ever. |
+
+### Locked swaps
+
+Rules key `swapHeight`: specification, 5.6. **The conditions at the top of that section come first: finality v2 in force with independent members, and several independent miners, before coins of value are locked.**
+
+| Name | Default | Unit | Range | Active from | Why this default |
+|---|---|---|---|---|---|
+| `swapMin` | 100000000 | units (1 JJ) | 1 to 100000000000000 (at least `minFee` with the key) | `swapHeight` | Addresses are free, so a limit per sender would limit nobody. The least amount does: there can be no more open locks than JJ. |
+| `swapMinBlocks` | 60 | blocks | 1 to 1000000 | `swapHeight` | About an hour: less leaves no time to see the lock become final and to act on the other chain. |
+| `swapMaxBlocks` | 10080 | blocks | 1 to 1000000 | `swapHeight` | About a week: a typing error cannot lock coins for years. |
+| `swapMaxTime` | 604800000 | ms | 60000 to 31536000000 | `swapHeight` | The same week by the clock. |
+| `swapReturnsPerBlock` | 1000 | locks | 1 to 100000 | `swapHeight` | As many as a block can hold transactions, so returns keep up with new locks, and locks that all end together cannot make a block slow. |
+
+**Why it is built this way**
+
+| What could go wrong | Answer | Where |
+|---|---|---|
+| Blocks come faster than one a minute: the lock ends early by the other chain's clock | it also needs the end time, and a block's time is at most `futureLimit` ahead | rule |
+| No blocks for hours, then one: the recipient had no block to take the coins in | it also needs the end height | rule |
+| The sender knows the secret and sends a claim with a low fee, to keep the recipient's own claim out of the queues | only the recipient can claim | rule |
+| A reorganization brings another lock in the place of the first | the id covers every term; a claim for the first one is then `no-swap` | rule |
+| The other chain accepts a secret that this one refuses | the secret has exactly 32 bytes; a swap program must use a contract with the same limit | rule and program |
+| Fees rise near the end | the recipient can raise the fee of a waiting claim, also without other coins | node |
+| An older transaction of the recipient waits, and the claim waits behind it | an address of its own for each swap | program |
+| The sender locks, the other side never does | the coins return by themselves; the recipient can give them back at once | rule |
+| The secret is shown before the other side is locked and final, or too late | refuse | program |
+| One side waits to see where the price goes | short times; it cannot be removed | program |
 
 Limits of the free-tx queue are node options, not consensus parameters: each node chooses them for its own queue.
 

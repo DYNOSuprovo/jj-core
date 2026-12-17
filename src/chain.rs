@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use crate::blocks::{Blocks, Memory};
 use crate::bond::{BondRules, BondView, Bonds};
+use crate::swap::{self, Lock, SwapRules, Swaps};
 use crate::finality::{self as fin, BlockTree};
 pub use crate::headers::Block;
 use crate::headers::{Headers, Id};
@@ -95,6 +96,14 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     ("proberNodesMax", 5000, 1, 20_000),
     ("proberNodeIdle", 10_080, 1, 1_000_000),
     ("proberNodeIdleRounds", 50, 2, 100_000),
+    // Locked swaps (`swap` module; read only from swapHeight on). swapMin: the least amount of a lock; addresses are free, so this is what bounds
+    // the number of open locks. swapMinBlocks, swapMaxBlocks: how far ahead the end height may lie; swapMaxTime: the end time, in ms after the
+    // parent's time. swapReturnsPerBlock: how many locks one block returns at most; the others follow in the next blocks.
+    ("swapMin", UNIT, 1, 1_000_000 * UNIT),
+    ("swapMinBlocks", 60, 1, 1_000_000),
+    ("swapMaxBlocks", 10_080, 1, 1_000_000),
+    ("swapMaxTime", 604_800_000, 60_000, 31_536_000_000),
+    ("swapReturnsPerBlock", 1000, 1, 100_000),
 ];
 const SAFE: f64 = 9_007_199_254_740_991.0;
 const SPKI: &str = "302a300506032b6570032100";
@@ -255,6 +264,8 @@ pub struct Config {
     /// bonded finality membership (`bond` module) from this height on: the tx kinds `uye-ol` and `uye-cik`, slashing by `kanit`, and
     /// after a grace only bonded candidates in the epoch sets. Needs finalityV2Height at or below it.
     pub bond_height: Option<i64>,
+    /// locked swaps (`swap` module) from this height on: the tx kinds `takas-kilit` and `takas-al`, and the return of locks that are over
+    pub swap_height: Option<i64>,
     /// parameter schedule (rules `params`: [{ height, values: { name: value } }]), sorted by height; see PARAMS
     pub params: Vec<(i64, Map<String, Value>)>,
     /// first malformed value found while loading (`shape_error`, `params_of`); reported by `check_params`: such rules are refused
@@ -289,7 +300,7 @@ fn params_of(k: &Value) -> (Vec<(i64, Map<String, Value>)>, Option<String>) {
 /// The numbers of a rules file besides `params`: key, smallest and largest value. Heights: 0 is "never".
 const INTEGERS: &[(&str, i64, i64)] = &[
     ("networkSigHeight", 0, MAX), ("timedHeight", 0, MAX), ("timeHeight", 0, MAX), ("scoreHeight", 0, MAX), ("feeHeight", 0, MAX), ("transferHeight", 0, MAX), ("nameCommitHeight", 0, MAX),
-    ("proberSetHeight", 0, MAX), ("proberRecordHeight", 0, MAX), ("blockLimitHeight", 0, MAX), ("strictBlockHeight", 0, MAX), ("finalityV2Height", 0, MAX), ("bondHeight", 0, MAX), ("randomxHeight", 0, MAX),
+    ("proberSetHeight", 0, MAX), ("proberRecordHeight", 0, MAX), ("blockLimitHeight", 0, MAX), ("strictBlockHeight", 0, MAX), ("finalityV2Height", 0, MAX), ("bondHeight", 0, MAX), ("swapHeight", 0, MAX), ("randomxHeight", 0, MAX),
     // above 52 no block could state the first required work, 2^difficulty
     ("difficulty", 0, 52), ("initialWork", 1, MAX), ("randomxInitialWork", 1, MAX), ("blockTime", 1, MAX), ("window", 1, 1_000_000), ("futureLimit", 0, MAX), ("minFee", 0, MAX),
     ("randomxVersion", 1, 2), ("randomxEpoch", 0, MAX), ("randomxLag", 0, MAX), ("stateDepth", 0, MAX), ("finalityMin", 0, MAX),
@@ -376,6 +387,7 @@ impl Config {
                 _ => (-1, String::new()),
             }),
             bond_height: height("bondHeight"),
+            swap_height: height("swapHeight"),
             params: params_of(k).0,
             rules_error: shape_error(k).or(params_of(k).1),
         }
@@ -453,6 +465,17 @@ impl Config {
                 let (u, e) = (self.param("bondUnbondBlocks", h), self.param("finalityEpochBlocks", h));
                 if u < 4 * e { return Err(format!("params: bondUnbondBlocks {} must be at least 4 times finalityEpochBlocks {} (height {})", u, e, h)); }
                 if self.param("bondGraceEpochs", h) > self.param("bondGraceMax", h) { return Err(format!("params: bondGraceEpochs must not be above bondGraceMax (height {})", h)); }
+            }
+        }
+        // locks: an end time needs block times; the id of a lock covers the text of its transaction, so it needs the strict forms; and a
+        // return that gives back less than the fee of `takas-al` must not exist
+        if let Some(s) = self.swap_height {
+            for (key, from) in [("timedHeight", self.timed_height), ("feeHeight", self.fee_height), ("strictBlockHeight", self.strict_block_height)] {
+                if !from.map_or(false, |x| x <= s) { return Err(format!("swapHeight {} needs {} at or below it", s, key)); }
+            }
+            for h in std::iter::once(s).chain(self.params.iter().map(|(h, _)| *h).filter(|h| *h > s)) {
+                if self.param("swapMinBlocks", h) > self.param("swapMaxBlocks", h) { return Err(format!("params: swapMinBlocks must not be above swapMaxBlocks (height {})", h)); }
+                if self.param("swapMin", h) < self.min_fee.unwrap_or(MIN_FEE) { return Err(format!("params: swapMin must be at least minFee (height {})", h)); }
             }
         }
         // per-prober columns need a start value below THRESHOLD: before `scoreHeight` it is 0.7, and the probers that have not
@@ -550,8 +573,12 @@ pub struct State {
     /// Keyed by sender too: the hash covers the sender, so another sender's copy of a hash can never be revealed and must not block the owner's commitment.
     pub commits: PMap<(String, String), Commit>,
     /// bonds of finality members, locked and unbonding; only filled from config.bond_height on.
-    /// Supply = sum of balances + locked name deposits + bonds.
+    /// Supply = sum of balances + locked name deposits + bonds + locked swaps.
     pub bonds: Bonds,
+    /// coins locked for swaps; only filled from config.swap_height on
+    pub swaps: Swaps,
+    /// `zaman` of the block this state belongs to (0 without one). While the transactions of the next block are applied it is still the parent's.
+    pub time: i64,
     /// finality v2 data of this block's branch (`finality::ChainFinality`): Some from the start checkpoint on, None before it, on a chain
     /// without it, and whenever finalityV2Height is not set. It holds the first member set, so the state of the start block need not be kept. Kept here so that it belongs to a block like the rest of the
     /// state, follows reorgs and is pruned with the state by `prune_tree`.
@@ -603,8 +630,11 @@ pub fn name_commit_on(d: &State, config: &Config) -> bool {
 }
 /// Under the commit-reveal rule `isim` may carry `tuz` and the `isim-niyet` kind exists; before it the field lists are unchanged.
 /// `uye-ol` and `uye-cik` exist from `bondHeight` on.
-fn allowed_fields(kind: &str, commit_on: bool, bond_on: bool) -> Option<&'static [&'static str]> {
+/// `takas-kilit` and `takas-al` from `swapHeight` on.
+fn allowed_fields(kind: &str, commit_on: bool, bond_on: bool, swap_on: bool) -> Option<&'static [&'static str]> {
     Some(match kind {
+        "takas-kilit" if swap_on => &["tur", "gon", "al", "miktar", "ozet", "son", "vakit", "sira", "ucret", "imza"],
+        "takas-al" if swap_on => &["tur", "gon", "kilit", "acar", "sira", "ucret", "imza"],
         "isim" if commit_on => &["tur", "gon", "isim", "sira", "tuz", "imza"],
         "isim-niyet" if commit_on => &["tur", "gon", "ozet", "depozito", "sira", "ucret", "imza"],
         "uye-ol" | "uye-cik" if bond_on => &["tur", "gon", "sira", "ucret", "imza"],
@@ -651,18 +681,19 @@ pub fn fee_order(pending: &[Value]) -> Vec<&Value> {
     seq
 }
 pub fn tx_fee(t: &Value) -> i64 {
-    // `isim-niyet` exists only under the commit-reveal rule, `uye-ol` and `uye-cik` only from bondHeight on; before it such a tx is invalid and never reaches a block or the queue
-    match text(t.get("tur")) { Some("para") | Some("devir") | Some("isim-niyet") | Some("uye-ol") | Some("uye-cik") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
+    // `isim-niyet` exists only under the commit-reveal rule, `uye-ol` and `uye-cik` only from bondHeight on, `takas-kilit` and `takas-al` from swapHeight on; before it such a tx is invalid and never reaches a block or the queue
+    match text(t.get("tur")) { Some("para") | Some("devir") | Some("isim-niyet") | Some("uye-ol") | Some("uye-cik") | Some("takas-kilit") | Some("takas-al") => full(t.get("ucret")).unwrap_or(0), _ => 0 }
 }
 
 /// The least fee with which a waiting tx that pays `fee` can be replaced (node policy, see `Chain::replace_tx`): a quarter more, and at
 /// least the minimum fee more. The quarter bounds how often one tx can be replaced, whatever the sender owns: see `tests/replace_tx.rs`.
 pub fn replacement_fee(fee: i64, min_fee: i64) -> i64 { fee.saturating_add((fee / 4 + i64::from(fee % 4 != 0)).max(min_fee).max(1)) }
-/// The most a tx takes from its sender's balance (what it brings back, such as a deposit, is left out)
+/// The most a tx takes from its sender's balance (what it brings back, such as a deposit, is left out). `takas-al` takes its fee from the lock.
 fn most_spent(t: &Value, config: &Config, height: i64) -> i64 {
     let n = |k: &str| full(t.get(k)).unwrap_or(0).max(0);
     let other = match text(t.get("tur")) {
-        Some("para") => n("miktar"),
+        Some("takas-al") => return 0,
+        Some("para") | Some("takas-kilit") => n("miktar"),
         Some("isim-niyet") => n("depozito"),
         Some("isim") => text(t.get("isim")).map_or(0, name_price),
         Some("uye-ol") => config.param("bondAmount", height),
@@ -798,12 +829,13 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
     let strict = fee_on(d, config);
     let commit_on = name_commit_on(d, config);
     let bonds = BondRules::at(config, d.height);
+    let swaps = SwapRules::at(config, d.height);
     let kind = text(t.get("tur"));
     if probe_records(config, d.height) {
         match kind { Some(probes::KIND) => return apply_record(d, t, config), Some("deneme") => return Some("kind"), _ => {} }
     }
     if strict {
-        let permission = match kind.and_then(|k| allowed_fields(k, commit_on, bonds.is_some())) { Some(i) => i, None => return Some("kind") };
+        let permission = match kind.and_then(|k| allowed_fields(k, commit_on, bonds.is_some(), swaps.is_some())) { Some(i) => i, None => return Some("kind") };
         if t.keys().any(|k| !permission.contains(&k.as_str()) && !(k == "ag" && config.network.is_some())) || Value::Object(t.clone()).to_string().encode_utf16().count() > TX_SIZE { return Some("format"); }
     }
     // Network name: on a named network a tx carries the network name (field `ag`; the signature covers the whole body, so it covers this too).
@@ -903,6 +935,33 @@ pub fn apply_tx(d: &mut State, t: &Value, config: &Config) -> Option<&'static st
                 fee
             };
             *d.balance.entry(from_.clone()).or_insert(0) -= cost;
+        }
+        Some("takas-kilit") if swaps.is_some() => {
+            let rules = swaps.unwrap();
+            let to = match text(t.get("al")) { Some(a) if is_address(a) && a != from_ => a.to_string(), _ => return Some("recipient") };
+            let amount = match full(t.get("miktar")) { Some(m) if m >= rules.min => m, _ => return Some("amount") };
+            let hash = match text(t.get("ozet")) { Some(o) if o.len() == 64 && lower_hex(o) => o.to_string(), _ => return Some("format") };
+            let fee = match full(t.get("ucret")) { Some(u) if u >= at_least => u, _ => return Some("fee") };
+            let height = match full(t.get("son")) { Some(s) if (d.height + rules.min_blocks..=d.height + rules.max_blocks).contains(&s) => s, _ => return Some("swap-end") };
+            let time = match full(t.get("vakit")) { Some(z) if (0..=d.time.saturating_add(rules.max_time)).contains(&z) => z, _ => return Some("swap-end") };
+            if *d.balance.get(&from_).unwrap_or(&0) < amount + fee { return Some("balance"); }
+            *d.balance.entry(from_.clone()).or_insert(0) -= amount + fee;
+            d.swaps.lock(sha(&body(t)), Lock { from: from_.clone(), to, amount, hash, height, time });
+        }
+        Some("takas-al") if swaps.is_some() => {
+            let id = match text(t.get("kilit")) { Some(k) if k.len() == 64 && lower_hex(k) => k, _ => return Some("format") };
+            let secret = match t.get("acar") { None => None, Some(v) => match v.as_str() { Some(s) if s.len() == 64 && lower_hex(s) => Some(s), _ => return Some("format") } };
+            let lock = match d.swaps.get(id) { Some(l) => l, None => return Some("no-swap") };
+            if lock.to != from_ { return Some("swap-recipient"); }
+            let fee = match full(t.get("ucret")) { Some(u) if u >= at_least && u <= lock.amount => u, _ => return Some("fee") };
+            match secret {
+                Some(s) => if !swap::opens(s, &lock.hash) { return Some("swap-secret"); },
+                // giving back costs the one who locked the coins as little as possible
+                None => if fee != at_least { return Some("fee"); },
+            }
+            let lock = d.swaps.take(id).unwrap();
+            let gets = if secret.is_some() { from_.clone() } else { lock.from };
+            *d.balance.entry(gets).or_insert(0) += lock.amount - fee;
         }
         _ => return Some("kind"),
     }
@@ -1124,6 +1183,7 @@ fn tx_name(r: &'static str) -> &'static str {
         "name-commit" => "tx-name-commit", "commit-exists" => "tx-commit-exists", "too-many-commits" => "tx-too-many-commits", "deposit-low" => "tx-deposit-low",
         "probe-twice" => "tx-probe-twice", "probe-list" => "tx-probe-list", "probe-full" => "tx-probe-full",
         "bond-exists" => "tx-bond-exists", "bond-excluded" => "tx-bond-excluded", "no-bond" => "tx-no-bond", "bond-unbonding" => "tx-bond-unbonding",
+        "swap-end" => "tx-swap-end", "no-swap" => "tx-no-swap", "swap-recipient" => "tx-swap-recipient", "swap-secret" => "tx-swap-secret",
         _ => "tx",
     }
 }
@@ -1368,6 +1428,10 @@ impl Chain {
         let finality = self.finality_after(&before, &d, &hash, &prev, height_field, &votes, &evidence)?;
         d.finality = finality;
         if let Some(r) = BondRules::at(&self.config, height_field) { bond_block_end(&mut d, &r, &evidence, &miner); }
+        d.time = time_.unwrap_or(0);
+        if let Some(r) = SwapRules::at(&self.config, height_field) {
+            for l in d.swaps.release(height_field, d.time, r.returns) { *d.balance.entry(l.from).or_insert(0) += l.amount; }
+        }
         let total_work = self.total_work(b, &prev, work);
         self.contents.put(&hash, b);
         self.blocks.insert(&hash, Block::new(height_field, Id::of(&prev).ok_or("unknown-parent")?, time_, work, total_work));
@@ -1814,6 +1878,11 @@ impl Chain {
         let waiting = self.pending.iter().enumerate().filter(|(_, x)| x.get("gon") == t.get("gon"))
             .fold(0i64, |sum, (j, x)| sum.saturating_add(most_spent(if j == i { t } else { x }, &self.config, next)));
         if self.state().balance.get(&from_).copied().unwrap_or(0) < waiting { return Some(Err("replace-balance")); }
+        if text(t.get("tur")) == Some("takas-al") {
+            // the fee comes out of the lock, which has to be on the chain; giving back has one fixed fee
+            if !t.get("acar").is_some() { return Some(Err("fee")); }
+            if text(t.get("kilit")).and_then(|k| self.state().swaps.get(k)).map_or(true, |l| l.amount < fee) { return Some(Err("replace-balance")); }
+        }
         if !signed_by_sender(t) { return Some(Err("sig")); }
         self.pending[i] = t.clone();
         self.replaced += 1;

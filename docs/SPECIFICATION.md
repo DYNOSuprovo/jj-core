@@ -296,6 +296,8 @@ A transaction is a JSON object. `tur` is its kind, `gon` the sender (2.6), `sira
 | `deneme` | `dugum` node, `is` work kind, `basari` true or false | always, below `proberRecordHeight` | none | one test result |
 | `denemeler` | 7.4 | `proberRecordHeight` | none | the test results of one round |
 | `uye-ol`, `uye-cik` | `ucret` | `bondHeight` | yes | bond, unbond (11) |
+| `takas-kilit` | `al` recipient, `miktar` amount, `ozet` hash, `son` end height, `vakit` end time, `ucret` | `swapHeight` | yes | locks coins for a swap (5.6) |
+| `takas-al` | `kilit` id of the lock, `acar` secret (or absent), `ucret` | `swapHeight` | yes, out of the lock | takes the coins, or gives them back (5.6) |
 
 `ag` is the network's name (5.2).
 
@@ -379,7 +381,47 @@ These transactions are in old chains, so their rules stay. Nothing but the follo
 - `deneme`: the node is named in the same way from `dugum`. `basari` counts as failed if it is absent, `null`, `false`, 0 or the empty string, otherwise as good.
 - `bag` needs no stamp.
 
-**Vectors for all of section 5:** `tx-checks.json`.
+**Vectors for 5.1 to 5.5:** `tx-checks.json`.
+
+### 5.6 Locked swaps
+
+> **Not for coins of value yet.** Two people use these locks to exchange JJ for a coin of another chain, and the one who pays there relies on this chain keeping the lock. `swapHeight` belongs on a network whose coins have value only when
+> 1. finality v2 is in force there, with members run by independent operators, and has been stable, and
+> 2. several independent miners make blocks, so that no single one can leave out a claim.
+>
+> A program cannot check either, so the rules file is accepted without them. On a test network the key can be set at any time.
+
+A **lock** has a sender, a recipient, an amount, a hash, an end height and an end time. Its **id** is the SHA-256 (2.4) of the signed text (2.3) of its `takas-kilit`, so it stands for every term, the sequence number and the network.
+
+**`takas-kilit`**, in this order:
+
+1. `al` is an address other than `gon` (`recipient`).
+2. `miktar` is an integer of at least `swapMin` (`amount`).
+3. `ozet` is 64 lower-case hexadecimal characters (`format`).
+4. `ucret` >= minFee (`fee`).
+5. `son` is an integer from h + `swapMinBlocks` to h + `swapMaxBlocks` (`swap-end`).
+6. `vakit` is an integer from 0 to `zaman` of the parent + `swapMaxTime`, where a parent without a time counts as 0 (`swap-end`).
+7. The balance is at least `miktar` + `ucret` (`balance`).
+
+Sender - (`miktar` + `ucret`). The lock is open.
+
+**`takas-al`**, in this order:
+
+1. `kilit` is 64 lower-case hexadecimal characters (`format`). `acar` is absent or a text of 64 such characters (`format`).
+2. There is an open lock with the id `kilit` (`no-swap`), and `gon` is its recipient (`swap-recipient`).
+3. minFee <= `ucret` <= the amount of the lock (`fee`).
+4. With `acar`: the SHA-256 of the **32 bytes** that it spells is the hash of the lock (`swap-secret`). Without: `ucret` is exactly minFee (`fee`).
+
+The lock is gone. Its amount - `ucret` goes to the recipient with `acar`, and back to the sender of the lock without it. The balance of `gon` is not needed, so an address that never had coins can do this.
+
+**End**, after the bonds (step 8 of section 6), with h and `zaman` of the block. A lock is first *early*, then *due*:
+
+1. Of the early locks with end height <= h, the first `swapReturnsPerBlock` become due, in the order of end height, then id.
+2. Of the due locks with end time <= `zaman`, the first `swapReturnsPerBlock` go, in the order of end time, then id: the amount returns to the sender, without a fee.
+
+So a lock can still be taken in the block that ends it, and until it has gone it is open, also while it waits behind the limit. Ids are compared as text.
+
+**Vectors:** `swap-checks.json`, `chain-swaps.json`.
 
 ## 6. Order of events in a block
 
@@ -395,7 +437,9 @@ With h the height of the block and "before" the state of its parent:
    candidates for the set from the state after step 5.
 7. From `bondHeight` on: every `kanit` of the block slashes its identity's bond, then the bonds whose time is over return to the balances (11).
 
-Supply = sum of all balances + deposits of unused commitments + bonds, after every block.
+8. From `swapHeight` on: the locks that are over return to their senders (5.6).
+
+Supply = sum of all balances + deposits of unused commitments + bonds + open locks, after every block.
 
 ## 7. Probers and scores
 
@@ -531,6 +575,7 @@ parameter at height h is that of the entry with the largest height <= h that nam
 | `finalityV2Height` | height | never | H |
 | `finalityV2Start` | `{ "height": S, "hash": <64 hex> }` | 10.2 | S |
 | `bondHeight` | height | never | bonds |
+| `swapHeight` | height | never | locked swaps (5.6; read the note there first) |
 | `params` | list | empty | section 12 |
 | `stateDepth` | integer, blocks | 300 | how far back a node keeps states (13.1); limits E |
 
@@ -549,6 +594,7 @@ A rules file is refused, at any height and not only at the present one, unless:
   and entries) > `stateDepth`; neither `finalityEpochBlocks` nor `finalitySpanEpochs` changes in an entry at or above H compared with height H - 1; `finalitySpanEpochs` >= 2 and
   `finalityInactivityBlocks` >= `finalityEpochBlocks` at height 0 and at every entry. Without H there is no `finalityV2Start`;
 - with `bondHeight`: H <= `bondHeight`; at `bondHeight` and at every later entry `bondUnbondBlocks` >= 4 * `finalityEpochBlocks` and `bondGraceEpochs` <= `bondGraceMax`;
+- with `swapHeight`: `timedHeight`, `feeHeight` and `strictBlockHeight` <= `swapHeight`; at `swapHeight` and at every later entry `swapMinBlocks` <= `swapMaxBlocks` and `swapMin` >= minFee;
 - with `proberSetHeight`: `scoreHeight` <= `proberSetHeight`;
 - with `proberRecordHeight`: `proberSetHeight` <= `proberRecordHeight`; and, at that height and at every later change of `params`, of `proberSchedule` or by `blockLimitHeight`, if `blockLimitHeight` is in force there: number of different probers
   * (2 * `proberNodesMax` + 2000) <= floor(`blockMaxBytes` / 4).
@@ -734,6 +780,11 @@ Values that `params` can change from a height on (9.1). All are integers. Reason
 | `bondSlashRewardBps` | 500 | 0 to 5000 | 1/10000 of the cut | `bondHeight` | 11.3 |
 | `bondGraceEpochs` | 2 | 0 to 1000 | epochs | `bondHeight` | 11.4 |
 | `bondGraceMax` | 8 | 0 to 1000 | epochs | `bondHeight` | 11.4 |
+| `swapMin` | 100000000 | 1 to 100000000000000 | units | `swapHeight` | 5.6 |
+| `swapMinBlocks` | 60 | 1 to 1000000 | blocks | `swapHeight` | 5.6 |
+| `swapMaxBlocks` | 10080 | 1 to 1000000 | blocks | `swapHeight` | 5.6 |
+| `swapMaxTime` | 604800000 | 60000 to 31536000000 | ms | `swapHeight` | 5.6 |
+| `swapReturnsPerBlock` | 1000 | 1 to 100000 | locks | `swapHeight` | 5.6 |
 
 ---
 
