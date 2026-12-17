@@ -8,9 +8,8 @@ fn run(args: &[&str]) -> (bool, String) {
 }
 #[test]
 fn coins_of_value_are_not_open() {
-    let (ok, e) = run(&["swap-ask", "5", "NIM", "70"]);
-    assert!(!ok && e.contains("not open yet"), "{}", e);
-    for coin in ["BTC", "nim-test", ""] { let (ok, e) = run(&["swap-ask", "5", coin, "70"]); assert!(!ok && e.contains("NIM-test only"), "{}: {}", coin, e); }
+    for coin in ["NIM", "XRP"] { let (ok, e) = run(&["swap-ask", "5", coin, "70"]); assert!(!ok && e.contains("not open yet"), "{}: {}", coin, e); }
+    for coin in ["BTC", "nim-test", "xrp", ""] { let (ok, e) = run(&["swap-ask", "5", coin, "70"]); assert!(!ok && e.contains("NIM-test and XRP-test only"), "{}: {}", coin, e); }
 }
 #[test]
 fn amounts_are_read_exactly_or_refused() {
