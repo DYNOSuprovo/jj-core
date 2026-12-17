@@ -655,7 +655,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 }
                 if open == 0 { println!("No swap is open."); }
                 if !watch || open == 0 { break; }
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                std::thread::sleep(std::time::Duration::from_secs(15));
             }
         }
         "name-register" => {

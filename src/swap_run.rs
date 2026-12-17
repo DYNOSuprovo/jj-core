@@ -136,6 +136,9 @@ fn listed(w: &World, address: &str) -> Vec<Value> {
     }
     all
 }
+/// The locks that the buyer has made. Nimiq's nodes list a lock for the one who paid and for the lock itself, not for its recipient; the payer is in the
+/// request. Whether one of them is the agreed lock is checked by its own bytes.
+fn locks_by(w: &World, payer: &str) -> Vec<Value> { listed(w, payer).into_iter().filter(|t| t["flags"] == 1 && t["toType"] == 2).collect() }
 fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
     let d = kept.deal.clone().ok_or("The file of this swap is damaged: the deal is missing.")?;
     let v = view(w, &d.lock, &d.ask.network)?;
@@ -165,8 +168,7 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World, net: Net) -> Outcome<Said> {
         return match send(w, &tx) { Ok(()) => Ok(Said::Wait("Your JJ are being locked. Wait for the next block.".into())), Err(e) => Err(e) };
     }
     let mut why = String::new();
-    for t in listed(w, &d.receives_at) {
-        if t["flags"] != 1 || t["toType"] != 2 { continue; }
+    for t in locks_by(w, &d.ask.pays_from) {
         let Some(h) = t["hash"].as_str() else { continue };
         let (lock, other) = match nimiq::read_lock(w.nodes, net, h, w.ask) { Ok(x) => x, Err(u) => { why = unsure(&u); continue; } };
         if other.hash != d.hash { continue; }
@@ -210,7 +212,7 @@ pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {
     // silence is not the same as "nothing is there"
     if let Err(u) = nimiq::right_network(w.nodes, net, w.ask) { return Some(format!("it cannot be seen now whether {} are locked for you ({}) Give the password soon: once they are locked, they have to be taken within two hours.", kept.ask.coin, unsure(&u))); }
     let slack = counterpart(&kept.ask.coin).map_or(0, |c| c.slack_ms);
-    let found = listed(w, &d.receives_at).iter().filter(|t| t["flags"] == 1 && t["toType"] == 2).filter_map(|t| nimiq::read_lock(w.nodes, net, t["hash"].as_str()?, w.ask).ok()).find(|l| l.1.hash == d.hash);
+    let found = locks_by(w, &d.ask.pays_from).iter().filter_map(|t| nimiq::read_lock(w.nodes, net, t["hash"].as_str()?, w.ask).ok()).find(|l| l.1.hash == d.hash);
     Some(match found {
         Some((_, l)) => {
             let last = l.end - slack - SHOW_MS;

@@ -60,7 +60,8 @@ impl Nim {
             "getLatestBlock" => json!({ "batch": self.height.div_ceil(60) }),
             "getBlockByNumber" => json!({ "batch": p[0].as_u64()?.div_ceil(60) }),
             "getTransactionByHash" => self.all.iter().find(|t| t["hash"] == p[0])?.clone(),
-            "getTransactionsByAddress" => { let x = a(0); let l: Vec<Value> = self.all.iter().filter(|t| t["from"] == x.as_str() || t["to"] == x.as_str() || (t["flags"] == 1 && t["recipientData"].as_str().unwrap()[40..80] == hex::encode(read_address(&x).unwrap()))).cloned().collect(); json!(l) }
+            // a lock is listed for the one who paid and for the lock itself, NOT for its recipient (seen on their test network, 17.12.2026)
+            "getTransactionsByAddress" => { let x = a(0); let l: Vec<Value> = self.all.iter().filter(|t| t["from"] == x.as_str() || t["to"] == x.as_str()).cloned().collect(); json!(l) }
             "getAccountByAddress" => match self.locks.get(&a(0)) { Some((_, v)) => json!({ "type": "htlc", "balance": v }), None => json!({ "type": "basic", "balance": self.balance.get(&a(0)).copied().unwrap_or(0) }) },
             "sendRawTransaction" => { if self.lose { return None; } let t = Self::read(&hex::decode(a(0)).unwrap())?; if self.all.iter().chain(&self.waiting).any(|x| x["hash"] == t["hash"]) { return None; } let h = t["hash"].clone(); self.waiting.push(t); h }
             _ => panic!("{}", m),

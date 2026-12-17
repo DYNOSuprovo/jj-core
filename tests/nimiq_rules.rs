@@ -237,7 +237,7 @@ fn on_their_test_network() {
         let r = ask("sendRawTransaction", json!([hex::encode(t.bytes())]));
         assert_eq!(r, Some(json!(t.hash())), "{}", what);
         seen.borrow_mut().push((what.into(), t.hash()));
-        until(what, &|| ask("getTransactionByHash", json!([t.hash()])).map_or(false, |v| v["blockNumber"].as_u64().is_some()));
+        until(what, &|| ask("getTransactionByHash", json!([t.hash()])).map_or(false, |v| v["blockNumber"].as_u64().is_some() && v["executionResult"] == true));
     };
     let (one, two) = (create(&buyer, addr(&seller), 100_000, h, now() + 3_600_000, head(), TEST), create(&buyer, addr(&seller), 200_000, h, now() + 45_000, head(), TEST));
     send("lock", &one);
@@ -245,11 +245,15 @@ fn on_their_test_network() {
     until("the lock is final", &|| read_lock(&nodes, TEST, &one.hash(), &|u, m, p| ask_node(u, m, p)).map_or(false, |l| l.1.is_final));
     let (at, l) = read_lock(&nodes, TEST, &one.hash(), &|u, m, p| ask_node(u, m, p)).unwrap();
     assert_eq!((at, l.amount, l.plain_sha256, &l.to, &l.hash), (one.recipient, 100_000, true, &write_address(&addr(&seller)), &hex::encode(h)));
-    // too early back, and with a wrong secret: refused
-    let early = refund(&buyer, one.recipient, 100_000, head(), TEST);
-    println!("refund before the end: {:?}", ask("sendRawTransaction", json!([hex::encode(early.bytes())])));
-    let wrong = take(&seller, one.recipient, 100_000, h, [0; 32], head(), TEST);
-    assert_eq!(ask("sendRawTransaction", json!([hex::encode(wrong.bytes())])), None, "a wrong secret");
+    // too early back, and with a wrong secret. The node answers with the hash all the same: its answer says nothing, only the chain does
+    for (what, t) in [("refund before the end", refund(&buyer, one.recipient, 100_000, head(), TEST)), ("a wrong secret", take(&seller, one.recipient, 100_000, h, [0; 32], head(), TEST))] {
+        let answer = ask("sendRawTransaction", json!([hex::encode(t.bytes())]));
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        let there = ask("getTransactionByHash", json!([t.hash()]));
+        println!("{}: answer {:?}; in the chain: {:?}", what, answer, there.as_ref().map(|v| v["executionResult"].clone()));
+        assert!(there.map_or(true, |v| v["executionResult"] == false), "{}", what);
+    }
+    assert!(read_lock(&nodes, TEST, &one.hash(), &|u, m, p| ask_node(u, m, p)).is_ok(), "the lock is untouched");
     let claim = take(&seller, one.recipient, 100_000, h, secret, head(), TEST);
     send("claim", &claim);
     until("the seller has the coins", &|| balance(&addr(&seller)) == 100_000);
