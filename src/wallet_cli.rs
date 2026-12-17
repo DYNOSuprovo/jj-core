@@ -14,7 +14,7 @@ use crate::client::{get_json, request, send_to};
 use crate::hidden_input::HiddenInput;
 use crate::wallet::*;
 use crate::services::{is_address, read_address, write_address, base64_encode, mail_stamp_text, message_stamp_text, FILE_LIMIT, MAILBOX_BITS, MAIL_BITS, MESSAGE_BITS, SITE_FILE_COUNT, SITE_LIMIT};
-use crate::chain::{name_price, min_name_deposit, replacement_fee, sha, signed_by_sender, tx_fee, Config, UNIT, MIN_FEE};
+use crate::chain::{full, name_price, min_name_deposit, replacement_fee, sha, signed_by_sender, tx_fee, Config, UNIT, MIN_FEE};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
@@ -508,7 +508,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let list = get_json(&format!("{}/pending", node_)).ok_or_else(unreachable_)?;
             // the node only shows what waits. It is signed again only if this account signed it before: a node that lies about the recipient or the amount gets nothing
             let own = |t: &&Value| t["gon"] == h.address.as_str() && tx_fee(t) > 0 && wanted.map_or(true, |s| t["sira"] == s) && signed_by_sender(t);
-            let Some(old) = list.as_array().and_then(|l| l.iter().filter(own).min_by_key(|t| t["sira"].as_i64())) else {
+            let Some(old) = list.as_array().and_then(|l| l.iter().filter(own).min_by_key(|t| full(t.get("sira")))) else {
                 return Err("no waiting transaction of this account with a fee was found. It may be in a block already (see: balance). Nothing was sent.".into());
             };
             let rules_r = get_json(&format!("{}/rules", node_)).unwrap_or(Value::Null);
