@@ -7,17 +7,19 @@
 //!
 //! The coin of a deal is bound to the network that the nodes name (`Net`): "NIM" to the main network, "NIM-test" to the test network. Every transaction
 //! carries the network's number in its signed bytes as well.
-use crate::deal::OtherLock;
+use crate::deal::{Counterpart, OtherLock};
+use crate::other::{self, Made, Other, Outcome, Place};
 use crate::randomx::blake2b256;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
 /// networks.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Net { pub coin: &'static str, pub id: u8, pub name: &'static str, pub nodes_needed: usize }
-pub const MAIN: Net = Net { coin: "NIM", id: 24, name: "MainAlbatross", nodes_needed: 3 };
-pub const TEST: Net = Net { coin: "NIM-test", id: 5, name: "TestAlbatross", nodes_needed: 1 };
+pub struct Net { pub coin: &'static str, pub id: u8, pub name: &'static str }
+pub const MAIN: Net = Net { coin: "NIM", id: 24, name: "MainAlbatross" };
+pub const TEST: Net = Net { coin: "NIM-test", id: 5, name: "TestAlbatross" };
 pub fn net(coin: &str) -> Option<Net> { [MAIN, TEST].into_iter().find(|n| n.coin == coin) }
+impl Net { pub fn about(&self) -> &'static Counterpart { crate::deal::counterpart(self.coin).expect("on the list of the deals") } }
 
 // ---------------------------------------------------------------- addresses (keys/src/address.rs)
 pub type Address = [u8; 20];
@@ -181,6 +183,19 @@ pub enum Unsure {
     Gone,
     Disagree,
 }
+impl std::fmt::Display for Unsure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Unsure::NoAnswer(n) => write!(f, "{} does not answer.", n),
+            Unsure::TooFewNodes(n) => write!(f, "{} different Nimiq nodes are needed for this coin.", n),
+            Unsure::WrongNetwork(t) => write!(f, "Wrong Nimiq network: {}.", t),
+            Unsure::NotThere => write!(f, "The lock is not in Nimiq's chain yet."),
+            Unsure::NoLock(t) => write!(f, "That is no lock: {}.", t),
+            Unsure::Gone => write!(f, "The coins in the lock have been taken out."),
+            Unsure::Disagree => write!(f, "The Nimiq nodes say different things."),
+        }
+    }
+}
 /// the transaction as a node writes it, read back into bytes; None if it is not what its hash says
 fn tx_of(v: &Value, hash: &str) -> Option<Tx> {
     let n = |k: &str| v[k].as_u64();
@@ -190,10 +205,7 @@ fn tx_of(v: &Value, hash: &str) -> Option<Tx> {
 }
 /// Does every node run the network of this coin, and are they enough?
 pub fn right_network(nodes: &[String], net: Net, ask: AskNode) -> Result<(), Unsure> {
-    let mut different: Vec<&String> = nodes.iter().collect();
-    different.sort();
-    different.dedup();
-    if different.len() < net.nodes_needed { return Err(Unsure::TooFewNodes(net.nodes_needed)); }
+    other::enough(nodes, net.about()).map_err(|_| Unsure::TooFewNodes(net.about().nodes_needed))?;
     for u in nodes {
         match ask(u, "getNetworkId", json!([])).as_ref().and_then(|v| v.as_str()) {
             Some(n) if n == net.name => {}
@@ -230,4 +242,125 @@ pub fn read_lock(nodes: &[String], net: Net, hash: &str, ask: AskNode) -> Result
         }
     }
     found.ok_or(Unsure::TooFewNodes(1))
+}
+
+// ---------------------------------------------------------------- as the other chain of a swap. A lock is found again by its address.
+pub struct Nimiq<'a> { pub key: SigningKey, pub net: Net, pub nodes: &'a [String], pub ask: AskNode<'a> }
+const NO_TIME: &str = "No Nimiq node answers.";
+impl Nimiq<'_> {
+    /// The key comes from the wallet's 24 words, at the place that Nimiq's keyguard uses for its first address (`DEFAULT_DERIVATION_PATH`, m/44'/242'/0'/0').
+    /// tests/nimiq_rules.rs checks the derivation with their test words; that their wallet opens ours has not been tried.
+    pub fn key(seed: &[u8], account: u32) -> Outcome<SigningKey> { Ok(SigningKey::from_bytes(&crate::wallet::derive_(seed, &format!("m/44'/242'/0'/{}'", account))?)) }
+    /// The newest block, as each node that answers says it
+    fn heights(&self) -> Outcome<Vec<u32>> {
+        let l = other::different(self.nodes.iter().filter_map(|u| (self.ask)(u, "getBlockNumber", json!([])).and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok())));
+        if l.is_empty() { Err(NO_TIME.into()) } else { Ok(l) }
+    }
+    fn height(&self) -> Outcome<u32> { self.heights().map(|l| l.into_iter().min().unwrap_or(0)) }
+    /// One node's transactions of an address, the newest first. Their nodes list a lock for the one who paid and for the lock itself, not for its recipient.
+    fn list(&self, node: &str, address: &str, each: impl FnMut(&Value) -> bool) -> Outcome<()> {
+        other::pages(|at| {
+            let l = (self.ask)(node, "getTransactionsByAddress", json!([address, 500, at])).and_then(|l| l.as_array().cloned()).ok_or_else(|| Unsure::NoAnswer(node.into()).to_string())?;
+            // the next page begins after this transaction; the end is an empty page, because a node may give fewer than it was asked for
+            let next = l.last().map_or(Value::Null, |t| t["hash"].clone());
+            Ok((l, next))
+        }, each)
+    }
+    /// What every node lists, with the same block and the same result, not older than block `since`. One lying node can so neither invent a transaction nor
+    /// undo one. An error if one of them is silent: silence is not the same as an empty list.
+    /// `one`: something has to have happened there, so it is an error too if only some of them know of it.
+    fn listed(&self, address: &str, since: u64, one: bool, wanted: impl Fn(&Value) -> bool) -> Outcome<Vec<Value>> {
+        let mut lists = Vec::new();
+        for u in self.nodes {
+            let mut l = Vec::new();
+            self.list(u, address, |t| { if wanted(t) { l.push(t.clone()); } t["blockNumber"].as_u64().map_or(false, |n| n < since) })?;
+            lists.push(l);
+        }
+        let same = |a: &Value, b: &Value| ["hash", "blockNumber", "executionResult"].iter().all(|k| a[*k] == b[*k]);
+        let (first, others) = lists.split_first().ok_or("No Nimiq node is named.")?;
+        let all: Vec<Value> = first.iter().filter(|t| others.iter().all(|l| l.iter().any(|x| same(t, x)))).cloned().collect();
+        // some know of one and they do not agree: that is not "there is none"
+        if one && all.is_empty() && lists.iter().any(|l| !l.is_empty()) { return Err(Unsure::Disagree.to_string()); }
+        Ok(all)
+    }
+    /// For a claim or a refund: every height and every amount that a node names. Only the right ones can enter a block, and no node can keep the coins in the
+    /// lock by being silent or by saying something wrong.
+    fn out(&self, id: &str, make: impl Fn(u64, u32) -> Tx) -> Outcome<()> {
+        let said: Vec<Value> = self.nodes.iter().filter_map(|u| (self.ask)(u, "getAccountByAddress", json!([id]))).collect();
+        if said.is_empty() { return Err(NO_TIME.into()); }
+        let held = other::different(said.iter().filter(|a| a["type"] == "htlc").filter_map(|a| a["balance"].as_u64()).filter(|n| *n > 0));
+        if held.is_empty() { return Ok(()); }
+        for h in self.heights()? { for v in &held { self.send(&make(*v, h).bytes()); } }
+        Ok(())
+    }
+    /// What is in the lock. The most that any node says: one that shows coins is enough to go on looking after them.
+    fn holds(&self, id: &str) -> Outcome<u64> {
+        let mut most = 0;
+        for u in self.nodes {
+            let a = (self.ask)(u, "getAccountByAddress", json!([id])).ok_or_else(|| Unsure::NoAnswer(u.clone()).to_string())?;
+            if a["type"] == "htlc" { most = most.max(a["balance"].as_u64().unwrap_or(0)); }
+        }
+        Ok(most)
+    }
+    /// Final: every node shows the block in an earlier batch than its newest one
+    fn is_final(&self, block: u64) -> bool {
+        let batch = |u: &str, m: &str, p: Value| (self.ask)(u, m, p).and_then(|b| b["batch"].as_u64());
+        self.nodes.iter().all(|u| matches!((batch(u, "getBlockByNumber", json!([block, false])), batch(u, "getLatestBlock", json!([false]))), (Some(a), Some(b)) if a < b))
+    }
+}
+impl Other for Nimiq<'_> {
+    fn about(&self) -> &'static Counterpart { self.net.about() }
+    fn check(&self) -> Outcome<()> { right_network(self.nodes, self.net, self.ask).map_err(|u| u.to_string()) }
+    fn address(&self) -> String { write_address(&address_of(self.key.verifying_key().as_bytes())) }
+    fn is_address(&self, text: &str) -> bool { read_address(text).is_some() }
+    fn can_lock(&self, amount: i64) -> Outcome<()> {
+        let have = (self.ask)(self.nodes.first().ok_or(NO_TIME)?, "getAccountByAddress", json!([self.address()])).and_then(|a| a["balance"].as_u64()).ok_or(NO_TIME)?;
+        if have < amount as u64 { return Err("There is not enough NIM at your address for this swap.".into()); }
+        Ok(())
+    }
+    /// An address needs nothing to take coins: there is no fee
+    fn can_take(&self) -> Outcome<()> { Ok(()) }
+    fn lock(&self, to: &str, amount: i64, hash: &[u8; 32], end: i64, now: i64) -> Outcome<Made> {
+        let t = create(&self.key, read_address(to).ok_or("The seller's Nimiq address is not valid. Pay nothing.")?, amount as u64, *hash, end as u64, self.height()?, self.net);
+        // valid for 120 batches of 60 blocks, about a second each (policy.rs); twenty minutes more for a chain that is slow
+        Ok(Made { id: write_address(&t.recipient), bytes: t.bytes(), until: now + 7_200_000 + 1_200_000 })
+    }
+    fn send(&self, bytes: &[u8]) { for u in self.nodes { (self.ask)(u, "sendRawTransaction", json!([hex::encode(bytes)])); } }
+    fn find(&self, from: &str, hash: &str) -> Outcome<(Vec<(String, OtherLock)>, Option<String>)> {
+        // the same buyer may have made other locks before: only those with the hash of this swap
+        let fits = |t: &Value| t["recipientData"].as_str().and_then(|x| hex::decode(x).ok()).and_then(|x| Terms::read(&x)).map_or(false, |x| hex::encode(x.hash) == hash);
+        let (mut found, mut why) = (Vec::new(), None);
+        // two days back: a lock lasts two hours
+        let since = u64::from(self.height()?).saturating_sub(172_800);
+        for t in self.listed(from, since, false, |t| t["flags"] == 1 && t["toType"] == 2 && fits(t))? {
+            let Some(h) = t["hash"].as_str() else { continue };
+            match read_lock(self.nodes, self.net, h, self.ask) { Ok((a, l)) if l.hash == hash => found.push((write_address(&a), l)), Ok(_) => {} Err(u) => why = Some(u.to_string()) }
+        }
+        Ok((found, why))
+    }
+    fn place(&self, id: &str) -> Outcome<Place> {
+        if self.holds(id)? > 0 { return Ok(Place::Open); }
+        let at = read_address(id);
+        let moves = self.listed(id, 0, true, |t| t["from"].as_str().and_then(read_address) == at && t["executionResult"] == true && t["blockNumber"].is_u64())?;
+        let Some(out) = moves.first() else { return Ok(Place::Nowhere) };
+        // a claim is variant 0 of the proofs; the two others need the sender's signature
+        let claimed = out["proof"].as_str().map_or(false, |p| p.starts_with("00"));
+        let is_final = self.is_final(out["blockNumber"].as_u64().unwrap_or(u64::MAX));
+        Ok(if claimed { Place::Taken(is_final) } else { Place::Returned(is_final) })
+    }
+    fn shown(&self, id: &str, hash: &[u8; 32]) -> Option<Vec<u8>> {
+        self.nodes.iter().find_map(|u| {
+            let mut s = None;
+            let _ = self.list(u, id, |t| { s = t["proof"].as_str().and_then(|x| hex::decode(x).ok()).and_then(|x| secret_in(&x, hash)); s.is_some() });
+            s
+        })
+    }
+    fn take(&self, id: &str, hash: &[u8; 32], secret: &[u8; 32]) -> Outcome<()> {
+        let at = read_address(id).ok_or("The address of the lock is damaged.")?;
+        self.out(id, |value, height| take(&self.key, at, value, *hash, *secret, height, self.net))
+    }
+    fn refund(&self, id: &str) -> Outcome<()> {
+        let at = read_address(id).ok_or("The address of the lock is damaged.")?;
+        self.out(id, |value, height| refund(&self.key, at, value, height, self.net))
+    }
 }

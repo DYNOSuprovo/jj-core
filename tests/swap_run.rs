@@ -2,7 +2,7 @@
 // rules of its locks. Every way to stop in the middle has to end with both paid or both refunded. Run: cargo test --release --test swap_run
 use jj_core::chain::{Chain, Config, MIN_FEE, UNIT};
 use jj_core::deal::*;
-use jj_core::nimiq::{self, read_address, write_address, Terms};
+use jj_core::nimiq::{self, read_address, write_address, Nimiq, Terms};
 use jj_core::swap_run::*;
 use jj_core::wallet::account_from_seed;
 use ed25519_dalek::SigningKey;
@@ -61,7 +61,7 @@ impl Nim {
             "getBlockByNumber" => json!({ "batch": p[0].as_u64()?.div_ceil(60) }),
             "getTransactionByHash" => self.all.iter().find(|t| t["hash"] == p[0])?.clone(),
             // a lock is listed for the one who paid and for the lock itself, NOT for its recipient (seen on their test network, 17.12.2026)
-            "getTransactionsByAddress" => { let x = a(0); let l: Vec<Value> = self.all.iter().filter(|t| t["from"] == x.as_str() || t["to"] == x.as_str()).cloned().collect(); json!(l) }
+            "getTransactionsByAddress" => { let x = a(0); let l: Vec<Value> = self.all.iter().rev().filter(|t| t["from"] == x.as_str() || t["to"] == x.as_str()).cloned().collect(); json!(after(&l, p)) }
             "getAccountByAddress" => match self.locks.get(&a(0)) { Some((_, v)) => json!({ "type": "htlc", "balance": v }), None => json!({ "type": "basic", "balance": self.balance.get(&a(0)).copied().unwrap_or(0) }) },
             "sendRawTransaction" => { if self.lose { return None; } let t = Self::read(&hex::decode(a(0)).unwrap())?; if self.all.iter().chain(&self.waiting).any(|x| x["hash"] == t["hash"]) { return None; } let h = t["hash"].clone(); self.waiting.push(t); h }
             _ => panic!("{}", m),
@@ -69,6 +69,8 @@ impl Nim {
     }
 }
 // ---------------------------------------------------------------- JJ: the real chain, and the answers of a node
+/// the entries after the one that is named (p[2]), at most p[1] of them
+fn after(l: &[Value], p: &Value) -> Vec<Value> { let from = if p[2].is_null() { 0 } else { l.iter().position(|t| t["hash"] == p[2]).map_or(l.len(), |i| i + 1) }; l[from..].iter().take(p[1].as_u64().unwrap() as usize).cloned().collect() }
 struct Node { z: RefCell<Chain>, now: Cell<i64> }
 impl Node {
     fn new() -> Node {
@@ -102,8 +104,8 @@ impl Jj for Node {
     fn send(&self, tx: &Value) -> Option<Value> { Some(json!({ "sonuc": self.z.borrow_mut().admit_tx(tx, 5000, 100) })) }
 }
 // ---------------------------------------------------------------- the two people
-struct Person { keys: Keys, disk: RefCell<Option<Value>>, crash: Cell<bool> }
-impl Person { fn new(n: u8) -> Person { Person { keys: Keys { jj: account_from_seed([n; 32]), nim: SigningKey::from_bytes(&[n + 100; 32]), secrets: [n + 50; 32] }, disk: RefCell::new(None), crash: Cell::new(false) } } }
+struct Person { keys: Keys, nim: SigningKey, disk: RefCell<Option<Value>>, crash: Cell<bool> }
+impl Person { fn nim_address(&self) -> String { write_address(&nimiq::address_of(self.nim.verifying_key().as_bytes())) } fn new(n: u8) -> Person { Person { keys: Keys { jj: account_from_seed([n; 32]), secrets: [n + 50; 32] }, nim: SigningKey::from_bytes(&[n + 100; 32]), disk: RefCell::new(None), crash: Cell::new(false) } } }
 /// what the node "b" says instead of the truth: method, parameters, the true answer
 type Lie = Box<dyn Fn(&str, &Value, Option<Value>) -> Option<Value>>;
 struct Both { lie: RefCell<Option<Lie>>, jj: Node, nim: RefCell<Nim>, seller: Person, buyer: Person, coin: &'static str, nodes: Vec<String> }
@@ -113,14 +115,15 @@ impl Both {
     fn new(coin: &'static str) -> Both {
         let b = Both { lie: RefCell::new(None), jj: Node::new(), nim: RefCell::new(Nim { height: 10, name: if coin == "NIM" { "MainAlbatross" } else { "TestAlbatross" }, ..Default::default() }), seller: Person::new(1), buyer: Person::new(2), coin, nodes: vec!["a".into(), "b".into(), "c".into()] };
         for _ in 0..4 { b.jj.now.set(b.jj.now.get() + MINUTE); b.jj.block(&b.seller.keys.jj.address); }
-        b.nim.borrow_mut().balance.insert(b.buyer.keys.nim_address(), 100 * NIM);
+        b.nim.borrow_mut().balance.insert(b.buyer.nim_address(), 100 * NIM);
         b
     }
     /// what this person's program does; what it knows comes from the disk and goes there
     fn with<T>(&self, p: &Person, f: impl FnOnce(&World) -> T) -> T {
         let ask = |u: &str, m: &str, v: Value| { let t = self.nim.borrow_mut().say(m, &v); match &*self.lie.borrow() { Some(l) if u == "b" => l(m, &v, t), _ => t } };
         let save = |k: &Kept| { *p.disk.borrow_mut() = Some(k.json()); if p.crash.replace(false) { Err("crash".to_string()) } else { Ok(()) } };
-        f(&World { jj: &self.jj, nodes: &self.nodes, ask: &ask, now: self.jj.now.get(), save: &save })
+        let chain = Nimiq { key: p.nim.clone(), net: nimiq::net(self.coin).unwrap(), nodes: &self.nodes, ask: &ask };
+        f(&World { jj: &self.jj, other: &chain, now: self.jj.now.get(), save: &save })
     }
     fn file(&self, p: &Person) -> Kept { Kept::read(p.disk.borrow().as_ref().unwrap()).unwrap() }
     fn secret(&self) -> String { let k = self.file(&self.seller); hex::encode(secret(&self.seller.keys, &k.ask, k.salt.as_ref().unwrap())) }
@@ -130,10 +133,10 @@ impl Both {
     fn money(&self) -> (i64, i64, u64, u64) {
         let z = self.jj.z.borrow();
         let j = |p: &Person| z.state().balance.get(&p.keys.jj.address).copied().unwrap_or(0);
-        let n = |p: &Person| self.nim.borrow().balance.get(&p.keys.nim_address()).copied().unwrap_or(0);
+        let n = |p: &Person| self.nim.borrow().balance.get(&p.nim_address()).copied().unwrap_or(0);
         (j(&self.seller), j(&self.buyer), n(&self.seller), n(&self.buyer))
     }
-    fn asked(&self) -> Ask { let k = ask(&self.buyer.keys, "jj-x", JJ, self.coin, PRICE, self.jj.now.get() + HOUR); *self.buyer.disk.borrow_mut() = Some(k.json()); Ask::from_text(&k.ask.text(&self.buyer.keys.jj)).unwrap() }
+    fn asked(&self) -> Ask { let k = self.with(&self.buyer, |w| ask(&self.buyer.keys, w.other, "jj-x", JJ, PRICE, self.jj.now.get() + HOUR)); *self.buyer.disk.borrow_mut() = Some(k.json()); Ask::from_text(&k.ask.text(&self.buyer.keys.jj)).unwrap() }
     /// up to the seller's answer, with the JJ locked in a block
     fn locked(&self) -> Deal {
         let a = self.asked();
@@ -188,11 +191,11 @@ fn an_older_lock_of_the_same_buyer_does_not_confuse() {
     let d = b.locked();
     b.pay(d).unwrap();
     b.run(true, true, 30);
-    b.nim.borrow_mut().balance.insert(b.seller.keys.nim_address(), 0);
+    b.nim.borrow_mut().balance.insert(b.seller.nim_address(), 0);
     let before = b.money();
     let d = b.locked();
     for _ in 0..3 { let Ok(Said::Wait(t)) = b.go(&b.seller) else { panic!() }; assert!(t.contains("has not locked anything yet"), "{}", t); b.minute(); }
-    b.nim.borrow_mut().balance.insert(b.buyer.keys.nim_address(), 100 * NIM);
+    b.nim.borrow_mut().balance.insert(b.buyer.nim_address(), 100 * NIM);
     let before = (before.0, before.1, before.2, 100 * NIM);
     b.pay(d).unwrap();
     b.run(true, true, 30);
@@ -317,7 +320,7 @@ fn the_disk_of_the_seller_does_not_hold_the_secret() {
     // the thief has the file and his own wallet: no secret is shown, also when the NIM are there
     b.pay(d).unwrap();
     for _ in 0..3 { b.minute(); }
-    let thief = Keys { jj: account_from_seed([1; 32]), nim: SigningKey::from_bytes(&[101; 32]), secrets: [77; 32] };
+    let thief = Keys { jj: account_from_seed([1; 32]), secrets: [77; 32] };
     let mut x = k.clone();
     assert!(b.with(&b.seller, |w| go_on(&mut x, &thief, w, None)).unwrap_err().contains("did not make the secret"));
 }
@@ -327,7 +330,7 @@ fn how_the_secret_is_made() {
     use hmac::{Hmac, Mac};
     let mac = |key: &[u8], text: &[u8]| { let mut m = Hmac::<sha2::Sha512>::new_from_slice(key).unwrap(); m.update(text); m.finalize().into_bytes().to_vec() };
     let seed = [42u8; 64];
-    let k = Keys::from_seed(&seed, account_from_seed([1; 32])).unwrap();
+    let k = Keys::from_seed(&seed, account_from_seed([1; 32]));
     let b = Both::new("NIM");
     let (a, salt) = (b.asked(), "ab".repeat(32));
     let s: [u8; 32] = secret(&k, &a, &salt);
@@ -335,7 +338,7 @@ fn how_the_secret_is_made() {
     // another network, request, number or wallet: another secret
     let other_net = Ask { network: "jj-y".into(), ..a.clone() };
     assert_ne!(a.id(), other_net.id(), "the id covers the network as well");
-    let other_key = Keys::from_seed(&[43; 64], account_from_seed([1; 32])).unwrap();
+    let other_key = Keys::from_seed(&[43; 64], account_from_seed([1; 32]));
     for x in [secret(&k, &other_net, &salt), secret(&k, &Ask { nonce: jj_core::chain::sha("x"), ..a.clone() }, &salt), secret(&k, &a, &"ac".repeat(32)), secret(&other_key, &a, &salt)] { assert_ne!(x, s); }
     // the label is used for swaps only
     let labels: Vec<&str> = jj_core::wire::SIGNED_TEXTS.iter().map(|l| l.0).filter(|l| l.starts_with("jj takas sirri")).collect();
@@ -411,7 +414,10 @@ fn transactions_that_get_lost_are_sent_again() {
     b.nim.borrow_mut().lose = false;
     b.run(true, true, 5);
     b.nim.borrow_mut().off = true;
-    assert!(b.go(&b.seller).is_err() && b.go(&b.buyer).is_err(), "a node that does not answer");
+    let (x, y) = (b.go(&b.seller), b.go(&b.buyer));
+    assert!(x.is_err(), "a node that does not answer: {:?}", x);
+    // the buyer has the secret and the JJ by now: the other chain is not needed any more
+    assert!(matches!(&y, Ok(Said::Done(t)) if t.starts_with("The swap is complete")), "{:?}", y);
     for _ in 0..5 { b.minute(); }
     b.nim.borrow_mut().off = false;
     b.run(true, true, 30);
@@ -421,10 +427,10 @@ fn transactions_that_get_lost_are_sent_again() {
 // ---------------------------------------------------------------- one person cheats, the other one's program refuses
 /// what the buyer's program sends instead of the agreed lock
 fn cheat(b: &Both, d: &Deal, f: impl FnOnce(&mut nimiq::Tx)) {
-    let mut t = nimiq::create(&b.buyer.keys.nim, read_address(&d.receives_at).unwrap(), PRICE as u64, hex::decode(&d.hash).unwrap().try_into().unwrap(), (b.jj.now.get() + 2 * HOUR) as u64, b.nim.borrow().height as u32, nimiq::MAIN);
+    let mut t = nimiq::create(&b.buyer.nim, read_address(&d.receives_at).unwrap(), PRICE as u64, hex::decode(&d.hash).unwrap().try_into().unwrap(), (b.jj.now.get() + 2 * HOUR) as u64, b.nim.borrow().height as u32, nimiq::MAIN);
     f(&mut t);
     t.recipient = t.creates();
-    t.proof = t.signature(&b.buyer.keys.nim);
+    t.proof = t.signature(&b.buyer.nim);
     b.nim.borrow_mut().say("sendRawTransaction", &json!([hex::encode(t.bytes())])).unwrap();
 }
 #[test]
@@ -474,13 +480,13 @@ fn the_buyer_does_not_pay_for_a_wrong_lock() {
 /// The node "b" shows a lock for the seller that does not exist, final and with all coins, and that fits the deal to the last byte
 fn invented_lock(b: &Both, d: &Deal) {
     let net = if b.coin == "NIM" { nimiq::MAIN } else { nimiq::TEST };
-    let t = nimiq::create(&b.buyer.keys.nim, read_address(&d.receives_at).unwrap(), PRICE as u64, hex::decode(&d.hash).unwrap().try_into().unwrap(), (b.jj.now.get() + 2 * HOUR) as u64, b.nim.borrow().height as u32, net);
+    let t = nimiq::create(&b.buyer.nim, read_address(&d.receives_at).unwrap(), PRICE as u64, hex::decode(&d.hash).unwrap().try_into().unwrap(), (b.jj.now.get() + 2 * HOUR) as u64, b.nim.borrow().height as u32, net);
     let mut v = Nim::read(&t.bytes()).unwrap();
     v["blockNumber"] = json!(1);
     v["executionResult"] = json!(true);
     let (lock, payer) = (write_address(&t.recipient), d.ask.pays_from.clone());
     *b.lie.borrow_mut() = Some(Box::new(move |m, p, truth| match m {
-        "getTransactionsByAddress" if p[0] == payer.as_str() => Some(json!([v])),
+        "getTransactionsByAddress" if p[0] == payer.as_str() => Some(json!(after(&[v.clone()], p))),
         "getTransactionByHash" if p[0] == v["hash"] => Some(v.clone()),
         "getAccountByAddress" if p[0] == lock.as_str() => Some(json!({ "type": "htlc", "balance": PRICE })),
         _ => truth,
@@ -524,6 +530,38 @@ fn a_hidden_claim_is_found_by_the_other_node() {
     *b.lie.borrow_mut() = Some(Box::new(|m, _, truth| if m == "getTransactionsByAddress" { Some(json!([])) } else { truth }));
     assert!(b.run(false, true, 10).1.unwrap().starts_with("The swap is complete"));
     assert!(b.swapped(before));
+}
+/// The seller takes the coins and then buries the claim under failed transactions to the lock's address, which cost nothing there. The buyer is away.
+#[test]
+fn a_claim_under_a_heap_of_junk_is_found() {
+    let b = Both::new("NIM");
+    let before = b.money();
+    let d = b.locked();
+    b.pay(d).unwrap();
+    assert!(b.run(true, false, 12).0.unwrap().starts_with("The swap is complete"));
+    let lock = b.file(&b.seller).notes["claim"]["lock"].clone();
+    for i in 0..1700 { let t = json!({ "hash": format!("junk{}", i), "from": "x", "to": lock, "blockNumber": b.nim.borrow().height, "executionResult": false, "proof": "", "flags": 0 }); b.nim.borrow_mut().all.push(t); }
+    assert!(b.run(false, true, 10).1.unwrap().starts_with("The swap is complete"));
+    assert!(b.swapped(before));
+}
+/// The secret is out, and its claim was lost. One node is silent now, or names a wrong height and a wrong amount, and the seller's own JJ node is off.
+/// The claim is sent again all the same.
+#[test]
+fn nothing_holds_up_a_claim_once_the_secret_is_out() {
+    for which in 0..2 {
+        let b = Both::new("NIM");
+        let d = b.locked();
+        b.pay(d).unwrap();
+        b.nim.borrow_mut().lose = false;
+        for _ in 0..200 { b.minute(); b.nim.borrow_mut().lose = true; let _ = b.go(&b.seller); if b.file(&b.seller).notes.contains_key("claim") { break; } b.nim.borrow_mut().lose = false; }
+        assert!(b.file(&b.seller).notes.contains_key("claim"));
+        b.nim.borrow_mut().lose = false;
+        *b.lie.borrow_mut() = Some(if which == 0 { Box::new(|_, _, _| None) } else { Box::new(|m, _, truth| match m { "getBlockNumber" => Some(json!(1)), "getAccountByAddress" => truth.map(|mut a| { if a["type"] == "htlc" { a["balance"] = json!(a["balance"].as_u64().unwrap() + 1); } a }), _ => truth }) });
+        let n = b.money().2;
+        b.go(&b.seller).unwrap();
+        b.minute();
+        assert_eq!(b.money().2, n + PRICE as u64, "{}", which);
+    }
 }
 /// The liar says that all is over: that the coins have arrived, or that the lock is empty. Nobody stops looking because of it.
 #[test]

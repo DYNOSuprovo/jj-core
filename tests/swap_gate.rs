@@ -54,14 +54,18 @@ fn deal(a: &Ask, seller: &Account) -> Deal { Deal { ask: a.clone(), seller: sell
 
 #[test]
 fn nothing_opens_swaps_against_coins_of_value() {
-    let s = setup("open");
+    for real in COUNTERPARTS.iter().filter(|c| !c.test) { closed_against(real.coin); }
+    assert!(COUNTERPARTS.iter().filter(|c| !c.test).count() >= 2, "the list has real coins, so this test tries them");
+}
+fn closed_against(coin: &str) {
+    let s = setup(coin);
     let (url, them) = (s.url(), account_from_seed([7; 32]));
-    let (from_them, from_me) = (ask(&them, "NIM"), ask(&s.me, "NIM"));
+    let (from_them, from_me) = (ask(&them, coin), ask(&s.me, coin));
     let (request, answer) = (from_them.text(&them), deal(&from_me, &them).text(&them));
     // options that exist, and names somebody might hope for
-    let node = ["--node", url.as_str(), "--nimiq", url.as_str()];
-    for extra in [&[][..], &["--account", "0"], &["--fee", "1"], &["--hours", "6"], &["--force", "1"], &["--yes", "1"], &["--real", "1"], &["--coin", "NIM-test"], &["--test", "1"], &["--allow", "NIM"], &["--watch", "1"]] {
-        for command in [&["swap-ask", "5", "NIM", "70"][..], &["swap-lock", &request], &["swap-pay", &answer]] { s.closed(&[command, &node, extra].concat()); }
+    let node = ["--node", url.as_str(), "--nimiq", url.as_str(), "--xrp", url.as_str()];
+    for extra in [&[][..], &["--account", "0"], &["--fee", "1"], &["--hours", "6"], &["--force", "1"], &["--yes", "1"], &["--real", "1"], &["--coin", "NIM-test"], &["--test", "1"], &["--allow", coin], &["--watch", "1"]] {
+        for command in [&["swap-ask", "5", coin, "70"][..], &["swap-lock", &request], &["swap-pay", &answer]] { s.closed(&[command, &node, extra].concat()); }
     }
     // the files of swaps, as if they had been begun: the buyer's before and after paying, the seller's with a claim that was shown
     let paid = json!({ "pay": { "hash": sha("x"), "bytes": "00", "lock": "NQ7700000000000000000000000000000001", "end": 1 } }).as_object().unwrap().clone();
@@ -80,8 +84,6 @@ fn nothing_opens_swaps_against_coins_of_value() {
         s.closed(&[&["swap-pay", &answer][..], &node].concat());
         std::fs::remove_file(&p).unwrap();
     }
-    // the only coins that are open have no value
-    assert!(COUNTERPARTS.iter().any(|c| !c.test), "the list has a real coin, so this test tries one");
 }
 
 /// After a restart the program names the open swaps before it asks for the password, so that whoever does not have it at hand knows what is at stake
