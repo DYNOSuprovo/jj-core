@@ -27,10 +27,10 @@ other_listeners() {
 check_machine() {
   say "Machine"
   need_tools systemctl ss python3 sha256sum
-  [ "$(uname -m)" = x86_64 ] || die "x86_64 is needed, this is $(uname -m)"
+  case $(uname -m) in x86_64|aarch64) ;; *) die "x86_64 or aarch64 (64-bit ARM) is needed, this is $(uname -m)";; esac
   local mb gb cpus flags others
   mb=$(($(sed -n 's/^MemTotal: *\([0-9]*\) kB/\1/p' /proc/meminfo) / 1024)) gb=$(($(df -Pk /var | awk 'NR==2 {print $4}') / 1048576)) cpus=$(nproc)
-  flags=$(grep -m1 '^flags' /proc/cpuinfo || true)
+  flags="$(grep -m1 -E '^(flags|Features)' /proc/cpuinfo || true) "
   note "memory $mb MB, free disk $gb GB, $cpus processors"
   if [ "$ROLE" = node ]; then
     [ "$mb" -ge 1800 ] || die "a node needs at least 2 GB of memory, 4 GB for more than a few weeks"

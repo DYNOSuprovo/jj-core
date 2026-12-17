@@ -39,6 +39,26 @@ on separate machines, better with separate operators and providers. A prober ope
 
 Machines at different providers protect against a failed provider. They do not make one operator into several.
 
+### A rented server does not mine
+
+Many providers forbid mining in their terms, and some switch a machine off when they suspect it. So read the terms first, and set `MINING_THREADS=0` in `node.conf` on every rented machine unless the provider allows it. The node still checks every block, which takes one
+RandomX computation each (about 20 ms, once a minute). That is the same library that miners use, so ask the provider if its terms are not clear.
+
+What such a node does:
+
+| It does | It does not |
+|---|---|
+| has a fixed address, so others find the network through it (a seed) | make blocks |
+| checks, keeps and passes on blocks, transactions, sites, mail and messages | keep the network going alone |
+| gets scores from the probers, and so a share of the rewards | need a faster processor |
+| signs finality votes as a member once it is scored | |
+
+**Blocks then have to come from elsewhere:** from computers at home, at least two of two people, one thread each. If none of them runs, no block comes, nothing is confirmed and nothing becomes final until one is back. A miner needs no open port.
+
+A prober needs no open port either, and `node.conf` has one role for each machine. So it runs on another computer, also at home. A prober on the same machine as the node would not notice when that machine cannot be reached from outside.
+
+**Free servers:** some providers take back machines that look idle. A node without mining uses a few percent of a processor and 0.3 to 0.6 GB of memory, so it looks idle. Read the conditions, and do not let the only seed depend on such a machine.
+
 ### When outside operators join
 
 Count operators, not machines. Two people who share an employer, a household or an administrator count as one. With n members, finality v2 needs more than two thirds of the votes.
@@ -88,7 +108,7 @@ Every operator gives the others a way to be reached that does not depend on the 
    The second command starts the real program with the file and shows the rules hash that it reports. Publish file and hash in two places that do
    not depend on each other. From here on the file is not edited: any change of a key without a height splits the network. Addresses of
    seeds are therefore not in it but in `node.conf`.
-5. **First node.** `NETWORK` and `RULES_HASH` in `node.conf`, `PEERS` empty, `MINING_THREADS=1`. Then, on that machine:
+5. **First node.** `NETWORK` and `RULES_HASH` in `node.conf`, `PEERS` empty, `MINING_THREADS=1` (0 on a rented server, see "A rented server does not mine"; then start a miner at home right after it). Then, on that machine:
    ```
    sudo bash ops/testnet/server/setup.sh --dry-run install node.conf --program <jjnet> --sha256 <hash> --rules rules.json
    sudo bash ops/testnet/server/setup.sh install node.conf --program <jjnet> --sha256 <hash> --rules rules.json
@@ -100,7 +120,7 @@ Every operator gives the others a way to be reached that does not depend on the 
    firewall of its own, open the same two ports there.
 6. **From another machine:** `curl http://<host>:7821/tip` answers; ports 7801 and 7811 do not. `POST /pay` on 7821 answers 403.
 7. **The other nodes,** one after the other. `PEERS` holds the line that `start` printed on the nodes before (`<identity>@http://<host>:<port>`):
-   the identity in front protects the first contact. Then add the new nodes to `PEERS` of the first one. At least two machines of two operators mine.
+   the identity in front protects the first contact. Then add the new nodes to `PEERS` of the first one. At least two machines of two operators mine; they need not be servers.
 8. **Probers.** `PROBE_NODES` lists every node with an open port, the same list on all three. Then `setup.sh firewall`, `firewall-keep`, `start`.
    The interval is 300 s in this phase: a new node reaches the threshold with its third good round, after about 10 minutes, and a dead one falls
    below it after about 25.
@@ -277,7 +297,7 @@ So for one node:
 
 | | Least | Recommended |
 |---|---|---|
-| Processor | 1 x86_64 core with AES, no mining | 2, one of them for mining |
+| Processor | 1 core with AES, x86_64 or 64-bit ARM, no mining | 2, one of them for mining where that is allowed |
 | Memory | 2 GB, with a lower `MemoryMax` | 4 GB, with the limit of 3 GB in the unit |
 | Disk | 15 GB | 40 GB (sites and mail of users also land here: up to 1 GB of mail, sites as many as people pay the stake for) |
 | Traffic | 50 GB a month (estimate) | 200 GB a month, for floods and many new nodes |

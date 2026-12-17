@@ -2,7 +2,7 @@
 
 For maintainers; the last section is for everyone who downloads a release. Operators: [`UPGRADING.md`](UPGRADING.md).
 
-A release is two files, `jjnet-<version>-linux-x86_64` and `jjnet-<version>-windows-x86_64.exe`, one `BUILD-INFO` file each (commit,
+A release is three files, `jjnet-<version>-linux-x86_64`, `jjnet-<version>-linux-aarch64` (64-bit ARM) and `jjnet-<version>-windows-x86_64.exe`, one `BUILD-INFO` file each (commit,
 compiler, linker), `SHA256SUMS`, and `SHA256SUMS.sig`, a signature made by a maintainer outside GitHub.
 
 **Without a good signature it is not a release**, wherever the files come from. The workflow makes unsigned drafts only. Until the release
@@ -19,6 +19,7 @@ linked in, so the program needs no Visual C++ runtime. `jjnet --version` shows t
 |---|---|---|
 | Windows x86_64 | identical (checked 2026-12-15, Rust 1.94.1, MSVC 14.44.35207) | identical on two runners of GitHub (images of 2022 and 2025, both with MSVC 14.44.35207 and SDK 10.0.26100.0). With another MSVC the file is another one |
 | Linux x86_64 | identical (checked 2026-12-15) | identical on two runners of GitHub (hosts Ubuntu 22.04 and 24.04, both with the tools of an Ubuntu 24.04 container: gcc 13.3.0-6ubuntu2~24.04.2, binutils 2.42, glibc 2.39-0ubuntu8.13, OpenSSL 3.0.13). A change in the last digits of gcc and glibc gave another file |
+| Linux aarch64 | identical (checked 2026-12-17) | identical on two runners of GitHub (hosts Ubuntu 22.04 and 24.04 on ARM, both with the same tools as above) |
 
 So this is **not** yet a build that anyone can repeat anywhere, as Bitcoin Core has with Guix. RandomX is C and C++ code, and its
 compiler and the linker come from the system. Until they are pinned too (a container image by digest for Linux, a fixed tools version
@@ -54,11 +55,11 @@ GitHub's machines.
 1. **Version.** Raise `version` in `Cargo.toml` (and `Cargo.lock`) in a pull request. If the release changes consensus, the pull request
    says which rules keys it adds and that nothing changes without them. Merge; CI on `main` must be green.
 2. **Draft.** Actions, "Release (draft)", "Run workflow", on `main`, with that version. Or `gh workflow run release.yml -f version=0.2.0`.
-   It runs all of CI, the Rust tests on Windows, builds both files twice, stops if two builds differ, and creates a **draft**. A draft has no
+   It runs all of CI, the Rust tests on Windows, builds each file twice, stops if two builds differ, and creates a **draft**. A draft has no
    tag and is visible to maintainers only.
 3. **Your own build.** On your own computer: `bash scripts/repro-build.sh --commit <the commit in the draft> --out mine`. With the same tools as
    in `BUILD-INFO` the hash should be the one in `SHA256SUMS`. If the tools differ, so may the hash; write down which of the
-   two files you could confirm.
+   files you could confirm.
 4. **Notes.** Complete the text of the draft: the changes, what operators must do, the rules hash of the network the release is for, and which
    hashes were confirmed outside GitHub.
 5. **Check.** Download all files of the draft into an empty directory. `sha256sum -c SHA256SUMS` must say OK for each. Start
