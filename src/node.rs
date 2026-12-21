@@ -274,6 +274,7 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
 }
 // node-to-node requests: node/peer_http.rs is the only way out (the plain socket code is private to it)
 mod balance;
+mod handover;
 mod locks;
 mod offers;
 mod peer_http;
@@ -352,6 +353,8 @@ enum Event {
     /// a peer that lied and why
     ResyncWant(mpsc::Sender<resync_run::Want>),
     ResyncNote(String),
+    /// a line for the log
+    Say(String),
     Resynced(Box<resync_run::Found>, mpsc::Sender<Result<(), ()>>),
     RefusePeer(String, String),
     /// the ordinary sync from this peer reached its floor without finding a state to build on
@@ -439,11 +442,17 @@ fn apply_unbind(main_: &mpsc::Sender<Event>, bridge: &BridgeConfig, log: &Value,
     if main_.send(Event::Tomb { log: log.clone(), sender, response: g }).is_err() { return error("closed"); }
     match a.recv() { Ok(Ok(())) | Ok(Err("old-version")) => ok_(), Ok(Err(n)) => error(n), Err(_) => error("closed") }
 }
+/// So many blocks are fetched one by one before whole runs are asked for
+const SINGLES: usize = 10;
+const RETRIES: usize = 4;
 /// Downloads missing ancestors from a peer and hands them to the node in order (however long the chain is)
 /// Downloads missing blocks from a peer going backwards; once a known state is reached, hands them all to the node in order. Limits against attacks:
 ///  - every downloaded block must have the requested hash (the hash must match its content) and a height exactly one below the previous one
 ///  - floor: never goes below the pruned state or finality (if no known state is reached by then, this chain cannot be accepted anyway)
 ///  - a sync started by a block pushed from outside uses a separate slot and lasts at most 10 minutes: internal syncing (peer polling) does not wait for it
+/// A few blocks are fetched one by one. More of them, from a peer that this node chose itself, in runs (`GET /blocks/<hash>`, up to 500 in one answer): over a
+/// line with 90 ms one block takes about 0.4 s, and a node that was off for a weekend lacks thousands. A request without an answer is repeated a few times,
+/// because everything is handed over only at the end, and one broken connection must not throw all of it away.
 fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b: Value, b_fetched: bool, floor_: i64, from_public: bool, pin: Option<(i64, String, bool)>) {
     if busy.swap(true, Ordering::SeqCst) { return; }
     let started = Instant::now();
@@ -451,6 +460,8 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
     // pushed by somebody else names any address it likes)
     let other_chain = || { if b_fetched { let _ = main_.send(Event::Path { peer: peer.clone(), path: None }); } };
     let mut heap = vec![b];
+    // a peer may have no runs to give, or the connection broke: then the next block comes alone, and after a few times all of them
+    let (mut said, mut no_runs) = (false, 0);
     loop {
         let last_ = heap.last().unwrap();
         let (prev, last_height) = (last_["onceki"].as_str().unwrap_or("").to_string(), height_of(last_).unwrap_or(-1));
@@ -461,11 +472,28 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
         // the fork lies below what this way can load: only now is a deep resync worth it (node/resync_run.rs)
         if last_height - 1 <= floor_ { let _ = main_.send(Event::SyncFloor(peer.clone())); drop_it(&busy); return; }
         if !lower_hex(&prev, 64) || heap.len() > 5_000_000 || (from_public && started.elapsed() > Duration::from_secs(600)) { drop_it(&busy); return; }
-        match peer_json(&format!("{}/block/{}", peer, prev), 3000) {
-            // the hash with a finality records field (v2) or without it (as before); add_block decides which one the height needs
-            Some(x) if x["hash"].as_str() == Some(prev.as_str()) && (crate::chain::block_hash(&x) == prev || block_hash_legacy(&x) == prev) && height_of(&x) == Some(last_height - 1) => heap.push(x),
-            _ => { drop_it(&busy); return; }
+        let mut run = None;
+        if !from_public && heap.len() > SINGLES && no_runs < 3 {
+            match peer_json(&format!("{}/blocks/{}", peer, prev), 20_000) { Some(Value::Array(l)) if !l.is_empty() => { no_runs = 0; run = Some(l); } _ => no_runs += 1 }
         }
+        for i in 0..=if from_public { 0 } else { RETRIES } {
+            if run.is_some() { break; }
+            if i > 0 { std::thread::sleep(Duration::from_secs(1)); }
+            run = peer_json(&format!("{}/block/{}", peer, prev), 3000).map(|x| vec![x]);
+        }
+        let run = match run { Some(l) => l, _ => { if said { let _ = main_.send(Event::Say(format!("fetching from {} broke off after {} blocks; it begins again by itself", peer, heap.len()))); } drop_it(&busy); return; } };
+        let (mut want, mut height) = (prev, last_height - 1);
+        let had = heap.len();
+        for x in run {
+            // a run goes further down than needed: what is known already is not looked at
+            if heap.len() > had && ask(&main_, Query::StateKnown(want.clone())) { break; }
+            // the hash with a finality records field (v2) or without it (as before); add_block decides which one the height needs
+            if x["hash"].as_str() != Some(want.as_str()) || (crate::chain::block_hash(&x) != want && block_hash_legacy(&x) != want) || height_of(&x) != Some(height) { drop_it(&busy); return; }
+            (want, height) = (x["onceki"].as_str().unwrap_or("").to_string(), height - 1);
+            heap.push(x);
+        }
+        if heap.len() == had { drop_it(&busy); return; }
+        if heap.len() > SINGLES && !from_public && !said { said = true; let _ = main_.send(Event::Say(format!("this node is behind {} by more than {} blocks: fetching them", peer, SINGLES))); }
     }
     // the entry checkpoint is not in our chain yet: nothing of this chain is taken before it is known to contain that block
     if let Some((height, hash, false)) = pin {
@@ -474,6 +502,7 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
             path => { let _ = main_.send(Event::Path { peer: peer.clone(), path }); }
         }
     }
+    if said { let _ = main_.send(Event::Say(format!("{} blocks from {} are here; checking them", heap.len(), peer))); }
     for (i, y) in heap.into_iter().enumerate().rev() {
         let fetched_from = (i > 0 || b_fetched).then(|| peer.clone());
         let _ = main_.send(Event::Block { block: y, sender: None, fetched_from, propagate: false, response: None });
@@ -582,7 +611,7 @@ struct Node {
     clock: ClockGuard, clock_offset: i64, mined: u64,
     envelopes: HashMap<String, Vec<EnvelopeRecord>>, envelope_seen: HashSet<String>,
     mailboxes: BTreeMap<String, MailboxRecord>, mails: HashMap<String, Vec<MailRecord>>, mail_seen: HashSet<String>, mail_bytes: usize,
-    offers: crate::offers::Board,
+    offers: crate::offers::Board, orphans: handover::Orphans,
     sites: BTreeMap<String, SiteRecord>, memory_files: HashMap<String, Vec<u8>>, pending_files: HashMap<String, (usize, i64, Option<String>)>, site_request: u64, file_hold: i64,
     binds: BTreeMap<String, BindRecord>, bridge_on: bool,
     /// name bridge: per name, the time of its last removal (tombstone; a new record must be newer) · failed re-checks before suspension · max age of a new record (ms)
@@ -629,14 +658,22 @@ impl Node {
         for peer in self.peers.lock().unwrap().iter() {
             if Some(peer.as_str()) == except { continue; }
             let (u, g) = (format!("{}{}", peer, path_), body.to_string());
-            std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); });
+            if path_ != "/block" { std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); }); continue; }
+            let (main_, peers, peer, self_addr, name) = (self.main_.clone(), self.peers.clone(), peer.clone(), self.self_addr.clone(), self.name.clone());
+            std::thread::spawn(move || {
+                let answer = peer_http("POST", &u, Some(&g), 2000).and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok());
+                if answer.map_or(false, |a| a["sonuc"] == "unknown-parent") { handover::start(main_, peers, peer, self_addr, &name); }
+            });
         }
     }
     fn height(&self) -> i64 { self.z.height_at(&self.z.tip) }
     /// peer selection warnings (no new block for a long time; all outgoing peers in one group): kept for /status, logged when they change
     fn check_peer_warnings(&mut self) {
         if self.tip_seen.0 != self.z.tip { self.tip_seen = (self.z.tip.clone(), Instant::now()); }
-        let w = self.peer_set.lock().unwrap().warnings(Some(self.tip_seen.1.elapsed().as_millis() as i64), self.stall_warn_ms);
+        let mut w = self.peer_set.lock().unwrap().warnings(Some(self.tip_seen.1.elapsed().as_millis() as i64), self.stall_warn_ms);
+        w.extend(handover::warnings(&self.peers.lock().unwrap()));
+        let own = self.height();
+        w.extend(self.orphans.warning(own, Instant::now()));
         let kinds = |l: &[String]| -> Vec<String> { l.iter().map(|x| x.split(" for ").next().unwrap_or(x).to_string()).collect() };
         if kinds(&w) != kinds(&self.peer_warnings) {
             for x in w.iter().filter(|x| !kinds(&self.peer_warnings).contains(&kinds(&[(*x).clone()])[0])) { self.write_(&format!("PEER WARNING: {}", x)); }
@@ -789,6 +826,7 @@ impl Node {
                 None
             }
             Err("unknown-parent") if sender.is_some() => {
+                if from_public || !fetched { self.orphans.seen(height_of(b).unwrap_or(0), Instant::now()); }
                 let floor_ = (self.height() - self.z.config.state_depth.unwrap_or(300)).max(self.z.finalized_height);
                 let (main_, busy, peer, b) = (self.main_.clone(), if from_public { self.busy_public.clone() } else { self.busy.clone() }, sender.unwrap().to_string(), b.clone());
                 let pin = self.z.pin.as_ref().map(|p| (p.height, p.hash.clone(), !self.z.awaits_pin()));
@@ -2317,7 +2355,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let mut d = Node { z: Chain::new_(config), name, self_addr: self_addr.clone(), port, peers: common_peers.clone(), candidates: candidates.clone(), rules, difficulty, data,
         peer_set: peer_set.clone(), tip_seen: (String::new(), Instant::now()), stall_warn_ms, peer_warnings: Vec::new(), rule_notes: Arc::new(Mutex::new(crate::rules::Notes::default())), final_claims: crate::final_claims::Claims::new(((5.0 * block_time_ms) as i64).max(10_000)), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, verified: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(), finality_on: o.get("finality").map(|k| k != "0").unwrap_or(true), finality_min, identity, reward, faucet: o.get("faucet").map(|k| k != "0").unwrap_or(false),
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
-        envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(),
+        envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(), orphans: Default::default(),
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
         vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() };
     d.open_store();
@@ -2444,6 +2482,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let pick = |peers: &Peers, r: &mut Rng| -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } };
     {
         let (main1, peers1, busy1, root1, set1) = (main_.clone(), common_peers.clone(), d.busy.clone(), d.z.root.clone(), peer_set.clone());
+        let (self_addr1, name1) = (self_addr.clone(), d.name.clone());
         let v2_set = d.z.config.finality_v2_height.is_some();
         if v2_set { resync_run::start(main_.clone(), peer_set.clone(), d.busy.clone(), chain_file.clone(), d.store.clone()); }
         // a node of another network cannot be a peer: every peer in the list (including those given with --peers) is polled now and then; if the network name in its rules
@@ -2482,6 +2521,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         std::thread::spawn(move || {
             let mut r = Rng::new_();
+            let mut behind = handover::Behind::default();
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
                 let peer = match pick(&peers1, &mut r) { Some(e) => e, None => continue };
@@ -2491,6 +2531,14 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 if v2_set && !busy1.load(Ordering::SeqCst) {
                     let id = crate::p2p::context().and_then(|c| c.pins.lock().unwrap().pinned_id(&peer).map(String::from));
                     let _ = main1.send(Event::FinalClaim { peer: peer.clone(), id, claim: answer.as_ref().and_then(crate::final_claims::parse) });
+                }
+                // the other direction: the peer lacks blocks of ours, and may not be able to fetch them
+                let mine = make_request(&main1, "GET", "/tip", Vec::new()).and_then(|r| serde_json::from_slice::<Value>(&r.body).ok()).unwrap_or(Value::Null);
+                let heights = (answer.as_ref().and_then(height_of).unwrap_or(0), height_of(&mine).unwrap_or(0));
+                let known = !busy1.load(Ordering::SeqCst) && mine["tepe"].as_str().map_or(false, |o| o != tip && o != root1) && (tip == root1 || ask(&main1, Query::BlockKnown(tip.clone())));
+                if behind.seen(&peer, &tip, known, heights, Instant::now()) {
+                    let (m, l, p, a, n) = (main1.clone(), peers1.clone(), peer.clone(), self_addr1.clone(), name1.clone());
+                    std::thread::spawn(move || handover::start(m, l, p, a, &n));
                 }
                 if tip == root1 { continue; }
                 if busy1.load(Ordering::SeqCst) || ask(&main1, Query::BlockKnown(tip.clone())) { continue; }
@@ -2774,6 +2822,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             } },
             Ok(Event::Read(f)) => f(&d.z),
             Ok(Event::ResyncWant(g)) => { let _ = g.send(d.resync_want()); }
+            Ok(Event::Say(t)) => d.write_(&t),
             Ok(Event::ResyncNote(t)) => d.resync_note(&t),
             Ok(Event::Resynced(f, g)) => { let _ = g.send(d.adopt(*f)); }
             Ok(Event::RefusePeer(p, why)) => d.refuse_peer(&p, &why),
@@ -2850,7 +2899,7 @@ mod tests {
         Node { z: Chain::new_(Config::from_rules(&rules, 1)), name: "t".into(), self_addr: "http://127.0.0.1:1".into(), port: 1, peers: Default::default(), candidates: Default::default(), rules, difficulty: 1, data: None,
             peer_set: Arc::new(Mutex::new(PeerSet::new(PeerSettings::default()))), tip_seen: (String::new(), Instant::now()), stall_warn_ms: 600_000, peer_warnings: Vec::new(), rule_notes: Default::default(), final_claims: crate::final_claims::Claims::new(120_000), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, verified: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(),
             finality_on: true, finality_min: 3, identity: Identity::new_(), reward: "0".repeat(88), faucet: false, sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock: ClockGuard::new(0), clock_offset: 0, mined: 0,
-            envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(),
+            envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(), orphans: Default::default(),
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
             vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
