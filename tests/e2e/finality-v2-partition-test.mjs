@@ -64,6 +64,15 @@ const cutIsReal = async (name, a, b) => {
   check(`${name}: precondition, the two sides' tips diverge within 10 s`, apart);
   return crossing.length === 0 && apart;
 };
+/**
+ * The height of the last block that the chains of `a` and `b` have in common. After a cut a side may still finalize up to there: the votes for those blocks
+ * can have arrived before it. It must never finalize a block of its own. How far the finals were behind at the cut is chance, so nothing is compared with that.
+ */
+const lastCommon = async (a, b) => {
+  const chain = async (port) => { const l = []; for (let h = (await get(D(port) + '/tip'))?.tepe; h && l.length < 3 * E;) { const x = await get(D(port) + '/block/' + h); if (!x) break; l.push(x); h = x.onceki; } return l; };
+  const [x, y] = [await chain(a), new Set((await chain(b)).map((k) => k.hash))];
+  return x.find((k) => y.has(k.hash))?.yukseklik ?? -1;
+};
 const parseVote = (text) => { const [, root, ht, t, hs, s] = text.split('|'); return { root, ht: +ht, t, hs: +hs, s }; };
 
 try {
@@ -89,7 +98,8 @@ try {
   await until(async () => { during = await status(MEMBERS); return grown().every((n) => n >= 3) || Math.max(...grown()) >= E - 8; }, 120);
   check(`2/2: blocks keep flowing on both sides (heights ${h0} -> ${during.map((s) => s?.yukseklik)})`, grown().every((n) => n >= 3),
     JSON.stringify(during.map((s, i) => ({ port: MEMBERS[i], halted: s?.finalityV2?.halted, clock: s?.clockWarning, disk: s?.diskWarnings, log: (outputs.get(MEMBERS[i]) || '').split('\n').slice(-4) }))));
-  check(`2/2: no side finalizes (final before ${f0}, during ${during.map(fin)})`, during.every((s) => fin(s) <= f0 + 1));
+  const fork = await lastCommon(A, C);
+  check(`2/2: no side finalizes a block of its own (last common block ${fork}, finals ${during.map(fin)})`, fork > 0 && during.every((s) => fin(s) <= fork && s.yukseklik > fork));
   check('2/2: the two sides are on different tips', during[0]?.tepe !== during[2]?.tepe);
   start(X); start(Z);
   const merged = await until(async () => { st = await status(MEMBERS); return st.every((s) => s && s.tepe === st[0].tepe && fin(s) >= f0 + 3); }, 50);
@@ -103,7 +113,8 @@ try {
   let during3 = [];
   await waitUntil(async () => { during3 = await status(MEMBERS); return during3.slice(0, 3).every((s) => fin(s) >= f3 + 5); }, { least: 15, most: 120 });
   check(`3/1: the side of three keeps finalizing (final ${f3} -> ${during3.slice(0, 3).map(fin)})`, during3.slice(0, 3).every((s) => fin(s) >= f3 + 5));
-  check(`3/1: D alone does not (final ${fin(during3[3])})`, fin(during3[3]) <= f3 + 1);
+  const fork3 = await lastCommon(A, Dd);
+  check(`3/1: D alone does not (last common block ${fork3}, final ${fin(during3[3])})`, fork3 > 0 && fin(during3[3]) <= fork3);
   start(Y); start(Z);
   const back = await until(async () => { st = await status(MEMBERS); return st.every((s) => s && s.tepe === st[0].tepe) && fin(st[3]) > fin(during3[0]); }, 40);
   check(`3/1: D rejoins and follows the finalized chain (D final ${fin(st[3])}, others ${fin(st[0])})`, back);
