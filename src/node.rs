@@ -459,6 +459,9 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
     // the peer's chain does not contain the entry checkpoint: the peer is dropped, but only if this node asked it for that chain (a block
     // pushed by somebody else names any address it likes)
     let other_chain = || { if b_fetched { let _ = main_.send(Event::Path { peer: peer.clone(), path: None }); } };
+    // the two limits, asked after every block, also inside a run: a run must not carry the search past them down to the root that all chains share
+    let below_pin = |last_height: i64| pin.as_ref().map_or(false, |(height, _, reached)| *reached && last_height <= height + 1);
+    let below_floor = |last_height: i64| last_height - 1 <= floor_;
     let mut heap = vec![b];
     // a peer may have no runs to give, or the connection broke: then the next block comes alone, and after a few times all of them
     let (mut said, mut no_runs) = (false, 0);
@@ -468,9 +471,9 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
         if ask(&main_, Query::StateKnown(prev.clone())) { break; }
         let drop_it = |m: &Arc<AtomicBool>| m.store(false, Ordering::SeqCst);
         // our chain has the entry checkpoint and this one leaves it below: nothing of it could be taken
-        if pin.as_ref().map_or(false, |(height, _, reached)| *reached && last_height <= height + 1) { other_chain(); drop_it(&busy); return; }
+        if below_pin(last_height) { other_chain(); drop_it(&busy); return; }
         // the fork lies below what this way can load: only now is a deep resync worth it (node/resync_run.rs)
-        if last_height - 1 <= floor_ { let _ = main_.send(Event::SyncFloor(peer.clone())); drop_it(&busy); return; }
+        if below_floor(last_height) { let _ = main_.send(Event::SyncFloor(peer.clone())); drop_it(&busy); return; }
         if !lower_hex(&prev, 64) || heap.len() > 5_000_000 || (from_public && started.elapsed() > Duration::from_secs(600)) { drop_it(&busy); return; }
         let mut run = None;
         if !from_public && heap.len() > SINGLES && no_runs < 3 {
@@ -486,7 +489,7 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
         let had = heap.len();
         for x in run {
             // a run goes further down than needed: what is known already is not looked at
-            if heap.len() > had && ask(&main_, Query::StateKnown(want.clone())) { break; }
+            if heap.len() > had && (below_pin(height + 1) || below_floor(height + 1) || ask(&main_, Query::StateKnown(want.clone()))) { break; }
             // the hash with a finality records field (v2) or without it (as before); add_block decides which one the height needs
             if x["hash"].as_str() != Some(want.as_str()) || (crate::chain::block_hash(&x) != want && block_hash_legacy(&x) != want) || height_of(&x) != Some(height) { drop_it(&busy); return; }
             (want, height) = (x["onceki"].as_str().unwrap_or("").to_string(), height - 1);
