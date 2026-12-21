@@ -2,7 +2,8 @@
 // themselves, and how long did it take? Runs every night on GitHub Actions (.github/workflows/bad-day.yml), not with every push.
 //
 // The world: a seed that everybody can reach, and homes, which nobody can (as behind a router; they name an address at which nobody answers). Each home reaches
-// the seed over a line of its own, with delay and lost connections. Time is short here: a block every few hundred milliseconds instead of every minute.
+// the seed over a line of its own, with delay and lost connections. Time is short here: a block every few hundred milliseconds instead of every minute. But on a
+// line with 60 ms each way one block takes about half a second to hand over, so a miner behind such a line must be slower than that, as it is in reality.
 //
 // A new finding from a real network is one more line in SCENARIOS. The words of `story`:
 //   blocks N [who]   wait until the highest node (or `who`) has N blocks more      wait S        S seconds
@@ -21,18 +22,19 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { waitUntil } from './lib/wait.mjs';
 
-// `homes`: name -> share of the mining. `line`: ms each way, and how many of 1000 connections break. `within`: seconds the nodes have to meet. `block`: ms
-const DAY = { homes: { miner: 1, follower: 0 }, line: [20, 0], block: 400, within: 120 };
+// `homes`: name -> share of the mining. `line`: ms each way, and how many of 1000 connections break, for all; `lines`: for single homes. `within`: seconds the nodes have to meet. `block`: ms
+const DAY = { homes: { miner: 1, follower: 0 }, line: [20, 0], block: 400, within: 120, lines: {} };
 const SCENARIOS = [
   { name: 'one block of an unreachable miner is lost', seen: '17.12.2026', since: '0.2.0', story: 'blocks 10, cut miner, blocks 1 miner, mend miner' },
-  { name: 'a node is 476 blocks behind on a slow line', seen: '21.12.2026', since: '0.2.0', line: [60, 25], story: 'blocks 10, off follower, blocks 476, on follower', within: 90 },
+  { name: 'a node is 476 blocks behind on a slow line', seen: '21.12.2026', since: '0.2.0', lines: { follower: [60, 25] }, story: 'blocks 10, off follower, blocks 476, on follower', within: 90 },
   { name: 'the miner is alone for 472 blocks', seen: '21.12.2026', since: '0.2.0', story: 'blocks 10, cut miner, blocks 472 miner, mend miner', within: 300 },
-  { name: 'a long weekend: a node is off for 2900 blocks', line: [60, 25], block: 200, story: 'blocks 10, off follower, blocks 2900, on follower', within: 240 },
+  { name: 'a long weekend: a node is off for 2900 blocks', lines: { follower: [60, 25] }, block: 200, story: 'blocks 10, off follower, blocks 2900, on follower', within: 240 },
   { name: 'the seed restarts again and again', story: 'blocks 10, off seed, blocks 2 miner, on seed, blocks 5, off seed, blocks 1 miner, on seed, wait 3, off seed, blocks 8 miner, on seed' },
-  { name: 'the power fails while a node catches up', line: [60, 25], story: 'blocks 10, off follower, blocks 400, on follower, wait 6, off follower, wait 2, on follower, wait 4, off follower, on follower' },
+  { name: 'the power fails while a node catches up', lines: { follower: [60, 25] }, story: 'blocks 10, off follower, blocks 400, on follower, wait 6, off follower, wait 2, on follower, wait 4, off follower, on follower' },
   { name: 'the miner stops right after a lost block', homes: { miner: 1, second: 1, follower: 0 }, story: 'blocks 10, cut miner, blocks 3 miner, off miner, mend miner, blocks 5, on miner' },
   { name: 'two miners, and the seed is away for 60 blocks', homes: { miner: 1, second: 1, follower: 0 }, story: 'blocks 10, off seed, blocks 60 miner, on seed', within: 240 },
-  { name: 'everybody is at home, on bad lines, in a storm', homes: { miner: 2, second: 1, a: 0, b: 0, c: 0 }, line: [80, 40], block: 1000, story: 'blocks 10, storm 240', within: 300 },
+  { name: 'everybody is at home, on bad lines, in a storm', homes: { miner: 2, second: 1, a: 0, b: 0, c: 0 }, line: [80, 40], block: 3000, story: 'blocks 10, storm 240', within: 300 },
+  { name: 'the miner sits behind a bad line and was alone for 60 blocks', seen: '21.12.2026, first run of this suite', lines: { miner: [60, 40] }, block: 2500, story: 'blocks 5, cut miner, blocks 60 miner, mend miner', within: 120 },
 ];
 
 const args = process.argv.slice(2), option = (n) => { const i = args.indexOf('--' + n); return i < 0 ? undefined : args[i + 1]; };
@@ -57,11 +59,11 @@ class World {
     const RATE = 4000, shares = Object.values(this.homes).reduce((a, b) => a + b, 0);
     this.rate = (n) => RATE * this.homes[n] / shares;
     this.rules = JSON.stringify({ network: 'bad-day', networkSigHeight: 1, difficulty: 8, timedHeight: 1, blockTime: this.block, window: 20, initialWork: Math.round(RATE * this.block / 1000), feeHeight: 1, strictBlockHeight: 1 });
-    this.lines = Object.keys(this.homes).map((n, i) => this.lineOf(n, FIRST + 50 + i));
+    this.ways = Object.keys(this.homes).map((n, i) => this.lineOf(n, FIRST + 50 + i));
   }
   /** the way of one home to the seed */
   lineOf(name, port) {
-    const [delay, breaks] = this.line, open = new Set();
+    const [delay, breaks] = this.lines[name] ?? this.line, open = new Set();
     const server = net.createServer((a) => {
       a.on('error', () => {});
       if (this.down.has(name)) return a.destroy();
@@ -84,7 +86,7 @@ class World {
     writeFileSync(join(d, 'rules.json'), this.rules);
     const mines = home && this.homes[name] > 0;
     const a = ['node', '--port', String(this.port.get(name)), '--name', name, '--data', d, ...(mines ? ['--mine', '1', '--rate', String(this.rate(name))] : ['--mine', '0'])];
-    if (home) a.push('--peers', 'http://127.0.0.1:' + this.lines[i - 1].port, '--address', 'http://127.0.0.1:' + (10 + i));
+    if (home) a.push('--peers', 'http://127.0.0.1:' + this.ways[i - 1].port, '--address', 'http://127.0.0.1:' + (10 + i));
     const p = spawn(EXE, a);
     const log = (x) => this.logs.set(name, (this.logs.get(name) + x).slice(-20000));
     p.stdout.on('data', log); p.stderr.on('data', log);
@@ -92,7 +94,7 @@ class World {
     this.running.set(name, p);
   }
   async off(name) { const p = this.running.get(name); if (!p) return; this.running.delete(name); p.kill('SIGKILL'); await p.gone; }
-  cut(name) { this.down.add(name); this.lines.find((l) => l.name === name)?.drop(); }
+  cut(name) { this.down.add(name); this.ways.find((l) => l.name === name)?.drop(); }
   mend(name) { this.down.delete(name); }
   async get(name, path) { try { const r = await fetch(`http://127.0.0.1:${this.port.get(name)}${path}`, { signal: AbortSignal.timeout(8000) }); return r.ok ? await r.json() : null; } catch { return null; } }
   async height(name) { return (await this.get(name, '/tip'))?.yukseklik ?? -1; }
@@ -141,7 +143,7 @@ class World {
   }
   async end() {
     for (const n of [...this.running.keys()]) await this.off(n);
-    for (const l of this.lines) { l.drop(); l.close(); }
+    for (const l of this.ways) { l.drop(); l.close(); }
     try { rmSync(this.temp, { recursive: true, force: true }); } catch { /* a file may still be open on Windows */ }
   }
 }

@@ -689,7 +689,7 @@ Node behaviour; no consensus effect. A node that gets a block without knowing th
 
 1. It waits 5 seconds, in which the peer may fetch the blocks itself. Then it asks for the peer's newest block (`GET /tip`).
 2. If it does not know that block, it has to fetch, not give, and does nothing. Otherwise it takes its own blocks after the last common one. If the peer would have to go back more than `stateDepth` (300) blocks for that, it does nothing: no peer does.
-3. It sends them, the oldest first, with `POST /block`. To `busy` it waits a second, 30 times at most; any other refusal ends it. After 300 blocks it pauses for a minute and goes on until the peer has everything, however long the gap is.
+3. It sends them, the oldest first, with `POST /block`. To `busy` it waits a second, 30 times at most. Without an answer it sends the block again after a second, 4 times at most; if it had arrived, the answer is `exists`, and it goes on. Any other refusal ends it. After 300 blocks it pauses for a minute and goes on until the peer has everything, however long the gap is.
 4. Before each block it looks whether the peer is still in its peer list, the same one that gets every new block. If not, it stops at once.
 
 It does the same for a peer whose newest block is an older one of its own and has not changed for 30 seconds. That is seen in the round that asks the peers for `/tip` anyway, and it helps when the answer to the block was lost too, or when no further block comes.

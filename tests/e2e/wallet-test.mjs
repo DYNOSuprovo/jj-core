@@ -124,15 +124,18 @@ try {
   // restore: the words come from a file, written three different ways
   const kw = newMnemonic(), expected = writeAddress(account(seed(kw), 0).address), w = kw.split(' ');
   const layouts = { a: w.map((x, i) => `${i + 1}. ${x}`).join('\n'), b: 'my backup words:\n' + w.join(' ') + '\n', c: Array.from({ length: 6 }, (_, s) => [0, 1, 2, 3].map((c) => w[c * 6 + s]).join('    ')).join('\n') };      // numbered, plain, four columns
+  // The program's own sentences contain words of the list too ("hidden on screen"). What it says about another phrase is no leak of this one
+  const other = join(temp, 'words-other.txt'); writeFileSync(other, 'abandon '.repeat(11) + 'about');
+  const own = new Set(rc('restore-other.json', 'restore', '--file', other).output.toLowerCase().match(/[a-z]+/g));
   let restored = 0; const ro = [];
   for (const [name, text] of Object.entries(layouts)) { const f = join(temp, 'words-' + name + '.txt'); writeFileSync(f, text); const r = rc(`restore-${name}.json`, 'restore', '--file', f); ro.push(r.output); if (r.code === 0 && rc(`restore-${name}.json`, 'address').output.trim() === expected) restored++; }
-  check('restore: numbered, plain and four-column word files give the same address (3/3); the words were not printed', restored === 3 && ro.every((c) => leaked(c, w) < 3), ro[0].slice(0, 200));
+  check('restore: numbered, plain and four-column word files give the same address (3/3); the words were not printed', restored === 3 && ro.every((c) => leaked(c, w.filter((x) => !own.has(x))) < 3), ro[0].slice(0, 200));
   const brokenFile = join(temp, 'words-broken.txt'); writeFileSync(brokenFile, brokenWords(kw));
   check('no keystore is made from a missing or broken word file', rc('restore-broken.json', 'restore', '--file', brokenFile).code !== 0 && rc('restore-broken.json', 'address').code !== 0);
   const kr1 = rc('restore-k1.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'rust.json')), kr2 = rc('restore-k2.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'restore-b.json'));
   check('comparing with an old keystore: no keystore from another wallet\'s words, one from the same wallet\'s words', kr1.code !== 0 && /do not give the address in the old keystore/.test(kr1.output) && kr2.code === 0 && /same wallet/.test(kr2.output), (kr1.output + kr2.output).slice(0, 240));
   const mn = rc('restore-b.json', 'mnemonic');
-  check('the mnemonic command does not run from a pipe and does not print the words', mn.code !== 0 && leaked(mn.output, w) < 3, mn.output.slice(0, 160));
+  check('the mnemonic command does not run from a pipe and does not print the words', mn.code !== 0 && leaked(mn.output, w.filter((x) => !own.has(x))) < 3, mn.output.slice(0, 160));
   // name transfer
   const nt = rc('rust.json', 'name-transfer', 'rustwallet', jjN);
   const nts = await until(async () => (await get(D + '/name/rustwallet'))?.sahip === inN, 30000);

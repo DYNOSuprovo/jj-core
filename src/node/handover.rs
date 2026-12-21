@@ -48,7 +48,7 @@ pub(super) fn hand_over(w: &dyn Way) -> usize {
         let full = l.len() == BATCH;
         for h in l {
             let Some(b) = w.own(&h) else { return given };
-            let mut waits = 0;
+            let (mut waits, mut silent) = (0, 0);
             loop {
                 if !w.still_peer() { return given; }
                 match w.push(&b) {
@@ -56,6 +56,8 @@ pub(super) fn hand_over(w: &dyn Way) -> usize {
                     Some(Some(n)) if n == "exists" => break,
                     // it checks only so many proofs of work at a time for somebody it does not know yet
                     Some(Some(n)) if n == "busy" && waits < 30 => { waits += 1; w.pause(Duration::from_secs(1)); }
+                    // a connection that broke, or an answer that was lost: on a bad line every 40th push may end so. If the block did arrive, the answer is "exists"
+                    None if silent < RETRIES => { silent += 1; w.pause(Duration::from_secs(1)); }
                     _ => return given,
                 }
             }
@@ -208,7 +210,7 @@ mod tests {
         assert!(warnings(&names[1..].to_vec()).is_empty() && warnings(&names).is_empty(), "a peer that is gone is forgotten");
     }
     /// own blocks 1..=tip, and a peer that has those in `has`; `branch`: its newest block is one of its own, on top of that number
-    struct Two { tip: Cell<usize>, has: RefCell<Vec<usize>>, branch: bool, grows: Cell<usize>, busy: Cell<usize>, refuses: Option<&'static str>, silent: bool, leaves_after: usize, pauses: Cell<usize>, liar: bool }
+    struct Two { tip: Cell<usize>, has: RefCell<Vec<usize>>, branch: bool, grows: Cell<usize>, busy: Cell<usize>, refuses: Option<&'static str>, silent: bool, breaks: usize, pushes: Cell<usize>, leaves_after: usize, pauses: Cell<usize>, liar: bool }
     fn h(n: usize) -> String { format!("{:064x}", n) }
     fn n(h: &str) -> usize { usize::from_str_radix(h, 16).unwrap() }
     impl Two { fn top(&self) -> usize { self.has.borrow().last().copied().unwrap_or(0) } }
@@ -218,6 +220,10 @@ mod tests {
         fn next(&self, from: &str) -> Option<(i64, Vec<String>)> { let f = n(from); Some((f as i64, (f + 1..=self.tip.get().min(f + BATCH)).map(h).collect())) }
         fn own(&self, x: &str) -> Option<Value> { Some(json!({ "hash": x })) }
         fn push(&self, b: &Value) -> Option<Option<String>> {
+            self.pushes.set(self.pushes.get() + 1);
+            // a broken connection: the block arrived every second time
+            if self.breaks > 0 && self.pushes.get() % self.breaks == 0 { let x = n(b["hash"].as_str().unwrap()); if self.pushes.get() / self.breaks % 2 == 0 && x == self.top() + 1 { self.has.borrow_mut().push(x); } return None; }
+            if self.breaks > 0 && n(b["hash"].as_str().unwrap()) <= self.top() { return Some(Some("exists".into())); }
             if self.busy.get() > 0 { self.busy.set(self.busy.get() - 1); return Some(Some("busy".into())); }
             if let Some(n) = self.refuses { return Some(Some(n.into())); }
             let x = n(b["hash"].as_str().unwrap());
@@ -228,7 +234,7 @@ mod tests {
         }
         fn pause(&self, t: Duration) { if t == PAUSE { self.pauses.set(self.pauses.get() + 1); } }
     }
-    fn two(tip: usize, has: usize) -> Two { Two { tip: Cell::new(tip), has: RefCell::new((1..=has).collect()), branch: false, grows: Cell::new(0), busy: Cell::new(0), refuses: None, silent: false, leaves_after: usize::MAX, pauses: Cell::new(0), liar: false } }
+    fn two(tip: usize, has: usize) -> Two { Two { tip: Cell::new(tip), has: RefCell::new((1..=has).collect()), branch: false, grows: Cell::new(0), busy: Cell::new(0), refuses: None, silent: false, breaks: 0, pushes: Cell::new(0), leaves_after: usize::MAX, pauses: Cell::new(0), liar: false } }
 
     /// 472 is the gap of a test network on 21.12.2026, after two days in which nobody looked
     #[test]
@@ -237,6 +243,13 @@ mod tests {
             let t = two(tip, has);
             assert_eq!((hand_over(&t), t.top(), t.pauses.get()), (tip - has, tip, pauses), "{} {}", tip, has);
         }
+    }
+    /// Found by the first run of the nightly suite: every broken connection ended the round, and the next one began a minute later
+    #[test]
+    fn a_line_that_breaks_now_and_then_does_not_stop_it() {
+        for breaks in [2, 3, 40] { let t = Two { breaks, ..two(200, 5) }; hand_over(&t); assert_eq!((t.top(), t.pauses.get()), (200, 0), "every {}th", breaks); }
+        let t = Two { breaks: 1, ..two(10, 5) };
+        assert_eq!((hand_over(&t), t.pushes.get()), (0, 5), "nobody there any more: five times, then it is over");
     }
     #[test]
     fn blocks_that_are_found_meanwhile_follow() {
