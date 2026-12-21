@@ -86,17 +86,54 @@ impl Way for Peer {
 }
 /// Peers whose newest block stays the same for this long although this node has more are behind
 const STANDS_STILL: Duration = Duration::from_secs(30);
+/// If a peer stands that long and lacks at least that many blocks, handing over has not helped, and the operator has to know
+const SAY_SO: (Duration, i64) = (Duration::from_secs(180), 3);
 /// What the round that asks the peers for their tips has seen: the tip of each peer, and since when it stands there
 #[derive(Default)]
 pub(super) struct Behind(HashMap<String, (String, Instant)>);
+/// Peers that do not take this node's blocks: since when, their height, the own height
+static STUCK: Mutex<BTreeMap<String, (Instant, i64, i64)>> = Mutex::new(BTreeMap::new());
+/// For the log and /status. `peers`: all of them now; whoever is not among them any more is forgotten.
+pub(super) fn warnings(peers: &[String]) -> Vec<String> { let mut l = STUCK.lock().unwrap(); l.retain(|p, _| peers.contains(p)); lines(&l, peers.len(), Instant::now()) }
+fn lines(stuck: &BTreeMap<String, (Instant, i64, i64)>, peers: usize, now: Instant) -> Vec<String> {
+    let secs = |t: &Instant| now.duration_since(*t).as_secs();
+    let mut l = Vec::new();
+    if let (true, Some(t)) = (stuck.len() == peers, stuck.values().map(|x| &x.0).max()) { l.push(format!("NO PEER TAKES MY BLOCKS for {} s: this node goes on alone, and what it mines counts nowhere else", secs(t))); }
+    l.extend(stuck.iter().map(|(p, (t, theirs, ours))| format!("my blocks do not arrive at {} for {} s: it stands at height {}, this node is at {}", p, secs(t), theirs, ours)));
+    l
+}
 impl Behind {
     /// `known`: the tip is a block that this node has, and not its newest. Whether the peer really lacks something is then checked by `hand_over`.
-    pub(super) fn seen(&mut self, peer: &str, tip: &str, known: bool, now: Instant) -> bool {
-        if !known { self.0.remove(peer); return false; }
+    /// `heights`: of the peer, as it says, and the own one
+    pub(super) fn seen(&mut self, peer: &str, tip: &str, known: bool, heights: (i64, i64), now: Instant) -> bool {
+        let still = self.stands(peer, tip, known, now);
+        let mut stuck = STUCK.lock().unwrap();
+        match still { Some(t) if now.duration_since(t) >= SAY_SO.0 && heights.1 - heights.0 >= SAY_SO.1 => { stuck.insert(peer.into(), (t, heights.0, heights.1)); } _ => { stuck.remove(peer); } }
+        still.map_or(false, |t| now.duration_since(t) >= STANDS_STILL)
+    }
+    fn stands(&mut self, peer: &str, tip: &str, known: bool, now: Instant) -> Option<Instant> {
+        if !known { self.0.remove(peer); return None; }
         if self.0.len() > 1000 { self.0.clear(); }
         let x = self.0.entry(peer.into()).or_insert_with(|| (tip.into(), now));
         if x.0 != tip { *x = (tip.into(), now); }
-        now.duration_since(x.1) >= STANDS_STILL
+        Some(x.1)
+    }
+}
+/// The other side of it: pushed blocks that follow on no block here. If they keep coming and the gap is not filled, somebody goes on without this node, or this
+/// node without them. Nobody checks such a block before its parent is there, so anybody can cause the line; it says so.
+#[derive(Default)]
+pub(super) struct Orphans(Option<(Instant, Instant, i64)>);
+impl Orphans {
+    const LASTS: Duration = Duration::from_secs(600);
+    pub(super) fn seen(&mut self, height: i64, now: Instant) {
+        let since = self.0.filter(|x| now.duration_since(x.1) < Self::LASTS).map_or(now, |x| x.0);
+        self.0 = Some((since, now, height));
+    }
+    /// `own`: the height of this node
+    pub(super) fn warning(&mut self, own: i64, now: Instant) -> Option<String> {
+        let (since, last, height) = self.0?;
+        if own >= height || now.duration_since(last) >= Self::LASTS { self.0 = None; return None; }
+        (now.duration_since(since) >= SAY_SO.0 && height - own >= SAY_SO.1).then(|| format!("blocks arrive that follow on none here for {} s: the last one says height {} (not checked), this node is at {}. A miner may be going on alone", now.duration_since(since).as_secs(), height, own))
     }
 }
 /// When each peer was last served; far in the future while it is being served
@@ -124,10 +161,51 @@ mod tests {
     fn a_peer_is_behind_when_its_tip_stands_still() {
         let (mut b, t) = (Behind::default(), Instant::now());
         let at = |s: u64| t + Duration::from_secs(s);
-        assert!(!b.seen("p", "a", true, at(0)) && !b.seen("p", "a", true, at(29)) && b.seen("p", "a", true, at(30)));
-        assert!(!b.seen("p", "b", true, at(31)), "it goes on: from the beginning");
-        assert!(!b.seen("p", "b", false, at(62)), "its tip is ours, or one we do not have");
-        assert!(!b.seen("p", "b", true, at(63)) && !b.seen("q", "b", true, at(93)) && b.seen("p", "b", true, at(93)), "each peer for itself");
+        let mut seen = |p: &str, tip: &str, known: bool, now: Instant| b.seen(p, tip, known, (5, 6), now);
+        assert!(!seen("p", "a", true, at(0)) && !seen("p", "a", true, at(29)) && seen("p", "a", true, at(30)));
+        assert!(!seen("p", "b", true, at(31)), "it goes on: from the beginning");
+        assert!(!seen("p", "b", false, at(62)), "its tip is ours, or one we do not have");
+        assert!(!seen("p", "b", true, at(63)) && !seen("q", "b", true, at(93)) && seen("p", "b", true, at(93)), "each peer for itself");
+    }
+    /// The seed of a test network on 19.12.2026: at 1639, with a block of the miner about once a minute
+    #[test]
+    fn a_seed_that_is_left_behind_says_so() {
+        let (mut o, t) = (Orphans::default(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        assert_eq!(o.warning(1639, at(0)), None);
+        for i in 0..3 { assert_eq!(o.warning(1639, at(60 * i)), None); o.seen(1641 + i as i64, at(60 * i)); }
+        o.seen(1644, at(180));
+        assert!(o.warning(1639, at(185)).unwrap().starts_with("blocks arrive that follow on none here for 185 s: the last one says height 1644 (not checked), this node is at 1639"));
+        assert!(o.warning(1642, at(186)).is_none(), "almost there");
+        assert!(o.warning(1639, at(187)).is_some());
+        assert!(o.warning(1644, at(188)).is_none() && o.warning(1639, at(189)).is_none(), "the gap was filled");
+        o.seen(1700, at(200));
+        assert!(o.warning(1650, at(379)).is_none() && o.warning(1650, at(380)).is_some() && o.warning(1650, at(800)).is_none(), "nothing for ten minutes: over");
+        o.seen(1700, at(900));
+        assert!(o.warning(1650, at(1000)).is_none(), "a new beginning");
+    }
+    /// What the operator gets to read, and when: not for a peer that is syncing, nor for one that has just missed a block
+    #[test]
+    fn the_operator_hears_that_blocks_do_not_arrive() {
+        let (mut b, t) = (Behind::default(), Instant::now());
+        let at = |s: u64| t + Duration::from_secs(s);
+        let names: Vec<String> = ["test-a", "test-b"].map(String::from).to_vec();
+        for (s, tip, has) in [(0, "x", 531), (179, "x", 531)] { b.seen("test-a", tip, true, (has, 560), at(s)); }
+        assert!(warnings(&names).is_empty(), "not yet");
+        b.seen("test-a", "x", true, (531, 554), at(180));
+        let l = lines(&STUCK.lock().unwrap(), 2, at(200));
+        assert_eq!(l, ["my blocks do not arrive at test-a for 200 s: it stands at height 531, this node is at 554"]);
+        let l = lines(&STUCK.lock().unwrap(), 1, at(200));
+        assert!(l.len() == 2 && l[0].starts_with("NO PEER TAKES MY BLOCKS for 200 s"), "{:?}", l);
+        // one or two blocks: the next one is on its way
+        b.seen("test-a", "x", true, (552, 554), at(201));
+        assert!(warnings(&names).is_empty());
+        b.seen("test-a", "x", true, (531, 554), at(202));
+        assert_eq!(warnings(&names).len(), 1);
+        b.seen("test-a", "y", true, (540, 554), at(203));
+        assert!(warnings(&names).is_empty(), "it goes on");
+        b.seen("test-a", "y", true, (540, 554), at(400));
+        assert!(warnings(&names[1..].to_vec()).is_empty() && warnings(&names).is_empty(), "a peer that is gone is forgotten");
     }
     /// own blocks 1..=tip, and a peer that has those in `has`; `branch`: its newest block is one of its own, on top of that number
     struct Two { tip: Cell<usize>, has: RefCell<Vec<usize>>, branch: bool, grows: Cell<usize>, busy: Cell<usize>, refuses: Option<&'static str>, silent: bool, leaves_after: usize, pauses: Cell<usize>, liar: bool }

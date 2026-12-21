@@ -217,6 +217,33 @@ Logs: `journalctl --namespace=jj-testnet -u jj-testnet`. They are kept for at mo
 - **Back:** `update.sh rollback`. Refused when a rule of the new file is already in force, because the old rules are another chain from there.
 - **Restore:** `restore.sh <backup directory>`. Read UPGRADING.md, "Restoring a member node", first. With a bond, use a new identity instead.
 
+## A miner goes on alone
+
+**What it looks like.** The seed and everybody behind it stand at one height, and a miner that cannot be reached from outside (at home, behind a router) goes on. The seed missed one of its blocks, so it takes none of the later ones, and it cannot fetch the missing one. From 0.2.0 on the miner's `peerWarnings` say
+`NO PEER TAKES MY BLOCKS ...`, and those of the seed `blocks arrive that follow on none here ...`; before, the seed only says `no new block`. Restarting the miner, the seed or a follower does not help, because all of them only fetch.
+
+From 0.2.0 on the miner hands the missing blocks over itself (PROTOCOL.md, "Handing over missing blocks"), 300 a minute and as many as it takes. It has to run the newer program; the seed need not. An older miner needs the repair by hand. It was done twice: on 2026-12-18 with a gap of 32 blocks, and on 2026-12-21, after two days in which nobody looked,
+with a gap of 472 (seed at 1639, miner at 2111). The seed checked 512 blocks in 43 seconds.
+
+**First stop the miner.** Then the gap does not grow. Nothing is lost.
+
+1. Copy the miner's `zincir.jsonl`. Note its SHA-256 and the number of lines: one for each block.
+2. Stop the seed. Keep its own `zincir.jsonl` under another name. Put the miner's file in its place, for the same user and readable only by that user. Compare the SHA-256 there. In a container:
+
+   ```
+   docker stop -t 30 jj-seed
+   docker run --rm -v jj-seed:/data --entrypoint sh jj-testnet -c 'cp -p /data/node/zincir.jsonl /data/node/zincir-old.jsonl'
+   docker run --rm -i -v jj-seed:/data --entrypoint sh jj-testnet -c 'umask 077; cat > /data/node/zincir.jsonl' < zincir.jsonl
+   docker run --rm -v jj-seed:/data --entrypoint sha256sum jj-testnet /data/node/zincir.jsonl
+   ```
+3. Start the seed. Its log says how many lines it read; that must be all of them, and `/tip` must show the miner's last height. The node checks every block itself, also in a file from somebody else.
+4. Start the miner. Within a few minutes all nodes have one tip, and it grows. If the seed stands still again, stop the miner and begin again.
+
+If step 3 fails, stop the seed, put the old file back and start it.
+
+**Only if nothing but the missing blocks is different.** If the seed went on with blocks of other miners, there are two chains, and this would throw one away. Compare first: the block at the seed's height must be the same one in the miner's file. With finality, read "Restoring a member node" in [`UPGRADING.md`](UPGRADING.md) before
+files of a member are touched.
+
 ## Faucet
 
 The node has a test faucet, `POST /pay` with `--faucet 1`. **It is not fit for the public, and it stays off.** The services here do not turn it on, and the
