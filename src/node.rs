@@ -460,7 +460,8 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
     // pushed by somebody else names any address it likes)
     let other_chain = || { if b_fetched { let _ = main_.send(Event::Path { peer: peer.clone(), path: None }); } };
     let mut heap = vec![b];
-    let mut said = false;
+    // a peer may have no runs to give, or the connection broke: then the next block comes alone, and after a few times all of them
+    let (mut said, mut no_runs) = (false, 0);
     loop {
         let last_ = heap.last().unwrap();
         let (prev, last_height) = (last_["onceki"].as_str().unwrap_or("").to_string(), height_of(last_).unwrap_or(-1));
@@ -471,11 +472,16 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
         // the fork lies below what this way can load: only now is a deep resync worth it (node/resync_run.rs)
         if last_height - 1 <= floor_ { let _ = main_.send(Event::SyncFloor(peer.clone())); drop_it(&busy); return; }
         if !lower_hex(&prev, 64) || heap.len() > 5_000_000 || (from_public && started.elapsed() > Duration::from_secs(600)) { drop_it(&busy); return; }
-        let runs = !from_public && heap.len() > SINGLES;
-        let (path_, wait) = if runs { (format!("{}/blocks/{}", peer, prev), 20_000) } else { (format!("{}/block/{}", peer, prev), 3000) };
-        let mut answer = peer_json(&path_, wait);
-        for _ in 0..if from_public { 0 } else { RETRIES } { if answer.is_some() { break; } std::thread::sleep(Duration::from_secs(1)); answer = peer_json(&path_, wait); }
-        let run = match answer { Some(Value::Array(l)) if runs => l, Some(x) if !runs => vec![x], _ => { if said { let _ = main_.send(Event::Say(format!("fetching from {} broke off after {} blocks; it begins again by itself", peer, heap.len()))); } drop_it(&busy); return; } };
+        let mut run = None;
+        if !from_public && heap.len() > SINGLES && no_runs < 3 {
+            match peer_json(&format!("{}/blocks/{}", peer, prev), 20_000) { Some(Value::Array(l)) if !l.is_empty() => { no_runs = 0; run = Some(l); } _ => no_runs += 1 }
+        }
+        for i in 0..=if from_public { 0 } else { RETRIES } {
+            if run.is_some() { break; }
+            if i > 0 { std::thread::sleep(Duration::from_secs(1)); }
+            run = peer_json(&format!("{}/block/{}", peer, prev), 3000).map(|x| vec![x]);
+        }
+        let run = match run { Some(l) => l, _ => { if said { let _ = main_.send(Event::Say(format!("fetching from {} broke off after {} blocks; it begins again by itself", peer, heap.len()))); } drop_it(&busy); return; } };
         let (mut want, mut height) = (prev, last_height - 1);
         let had = heap.len();
         for x in run {
@@ -487,7 +493,7 @@ fn sync_chain(main_: mpsc::Sender<Event>, busy: Arc<AtomicBool>, peer: String, b
             heap.push(x);
         }
         if heap.len() == had { drop_it(&busy); return; }
-        if runs && !said { said = true; let _ = main_.send(Event::Say(format!("this node is behind {} by more than {} blocks: fetching them", peer, had))); }
+        if heap.len() > SINGLES && !from_public && !said { said = true; let _ = main_.send(Event::Say(format!("this node is behind {} by more than {} blocks: fetching them", peer, SINGLES))); }
     }
     // the entry checkpoint is not in our chain yet: nothing of this chain is taken before it is known to contain that block
     if let Some((height, hash, false)) = pin {

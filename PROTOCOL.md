@@ -679,7 +679,7 @@ Node behaviour only; no consensus effect.
 ## Fetching missing blocks
 
 Node behaviour; no consensus effect. A node asks its peers for their tips every 2.5 seconds. If it does not know one, it goes back from there block by block until one follows on a block it has, and then takes them all in order. After 10 single blocks it asks for whole runs (`GET /blocks/<hash>`, at most 500 blocks and about 4 MB
-in one answer), and repeats a request without an answer up to 4 times. The log says that it is behind and fetching. For blocks that somebody pushed to the public port it stays with single blocks and 10 minutes.
+in one answer), or goes on with single blocks if the peer has no runs, and repeats a request without an answer up to 4 times. The log says that it is behind and fetching. For blocks that somebody pushed to the public port it stays with single blocks and 10 minutes.
 
 A node may be off for any time in this way, as long as its last block is on the others' chain. Only if its own chain parted from theirs more than `stateDepth` (300) blocks below its tip, or below its last final, does it not follow block by block; see "Deep resync" for that.
 
