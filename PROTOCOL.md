@@ -676,6 +676,19 @@ Node behaviour only; no consensus effect.
   block, and after the next cleaning only the identity. On a chain without block times expired mail stays in the file.
   Expired messages leave `zarflar.jsonl` at a start under the same two conditions, and no identity is kept.
 
+## Handing over missing blocks
+
+Node behaviour; no consensus effect. A node that gets a block without knowing the one before it answers `unknown-parent` and fetches the gap from the sender. It cannot do that if the sender cannot be reached from outside, such as a miner at home behind a router. So the sender hands the gap over itself (`src/node/handover.rs`):
+
+1. It waits 5 seconds, in which the peer may fetch the blocks itself. Then it asks for the peer's newest block (`GET /tip`).
+2. If it does not know that block, it has to fetch, not give, and does nothing. Otherwise it takes its own blocks after the last common one. If the peer would have to go back more than `stateDepth` (300) blocks for that, it does nothing: no peer does.
+3. It sends them, the oldest first, with `POST /block`. To `busy` it waits a second, 30 times at most; any other refusal ends it. After 300 blocks it pauses for a minute and goes on until the peer has everything, however long the gap is.
+4. Before each block it looks whether the peer is still in its peer list, the same one that gets every new block. If not, it stops at once.
+
+It does the same for a peer whose newest block is an older one of its own and has not changed for 30 seconds. That is seen in the round that asks the peers for `/tip` anyway, and it helps when the answer to the block was lost too, or when no further block comes.
+
+When it has ended, it begins again for the same peer after a minute at the earliest. The peer needs nothing new for it, so it also works with older versions on the other side.
+
 ## Balance of one address
 
 Network: the HTTP API.
