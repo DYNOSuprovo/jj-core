@@ -1,0 +1,82 @@
+# Bad days, every night (docs/LONG-RUNS.md): homes that nobody can reach, bad lines, nodes that are off for long. Do they all meet on one chain by themselves?
+# Estimated runner minutes per run: about 60, both builds included. Also on a pull request that changes the suite or the parts of a node that find the others' blocks.
+name: Bad day
+
+on:
+  schedule:
+    - cron: "13 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Number of an earlier run, to repeat it (empty: a new one)"
+        required: false
+  pull_request:
+    paths:
+      - ".github/workflows/bad-day.yml"
+      - "tests/e2e/bad-day.mjs"
+      - "src/node/handover.rs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bad-day-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # version 0.1.0, from before the fixes for the faults of 17. and 21.12.2026
+  OLD: c2dab3d41e24bed36d59a5c88c73cc05bf22cb0a
+
+jobs:
+  bad-day:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: "22"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      # the cache written by ci.yml on main (same path and key); read only
+      - uses: actions/cache/restore@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'build.rs') }}
+
+      - name: Build
+        run: cargo build --release --bin jjnet
+
+      - name: Every scenario (local nodes only, no outside network)
+        shell: bash
+        env:
+          CHANCE: ${{ inputs.seed }}
+        run: |
+          set -o pipefail
+          node tests/e2e/bad-day.mjs ${CHANCE:+--seed "$CHANCE"} | tee "$RUNNER_TEMP/bad-day.log"
+
+      # a suite that never fails shows nothing: with the version from before the fixes these scenarios must not end well
+      - name: The same faults are still noticed (version 0.1.0)
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          git worktree add "$RUNNER_TEMP/old" "$OLD"
+          (cd "$RUNNER_TEMP/old" && cargo build --release --bin jjnet)
+          node tests/e2e/bad-day.mjs --old "$RUNNER_TEMP/old/target/release/jjnet" | tee "$RUNNER_TEMP/old.log"
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          for f in bad-day old; do { echo "### $f"; echo '```'; grep -E "^(ok|FAIL|[0-9]+ )" "$RUNNER_TEMP/$f.log" || echo "not run"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; done

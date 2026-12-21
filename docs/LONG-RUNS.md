@@ -7,11 +7,15 @@ block a pull request. All times are UTC; GitHub may start a scheduled run later.
 |---|---|---|---|---|
 | `fuzz-nightly.yml` | daily 01:17 | every target in `fuzz/fuzz_targets`, 20 minutes each; the corpus is kept between runs | about 250 | a crash, a hang or a memory limit (or the build broke) |
 | `long-e2e.yml` | daily 03:41 | the ignored sweeps of `tests/finality_sim.rs`, and `finality-v2-long-partition-test.mjs` (a partition longer than E on real nodes) and `finality-v2-resync-test.mjs` (deep resync, stored halt, operator checkpoint) | about 30 | a sweep or a check failed |
+| `bad-day.yml` | daily 02:13 | `tests/e2e/bad-day.mjs`: homes that nobody can reach, delay and lost connections, nodes off for thousands of blocks, a seed that restarts. At the end: did all nodes meet on one chain by themselves, and after how long? Then the faults of December 2026 with version 0.1.0, which must not end well | about 60 | nodes stayed apart, or the suite no longer notices an old fault |
 | `mutation-weekly.yml` | Sunday 04:23 | `cargo-mutants` on `src/chain.rs` and `src/finality.rs`, 6 of 48 shards; 8 weeks cover both files | about 250 | the tool or the unchanged tests failed; survivors never turn it red |
 
 `by-hand.yml` has no schedule. It builds one commit on two machines for each system and compares the files ([`RELEASING.md`](RELEASING.md), "Two machines"), and measures the memory of
 a whole node on Linux with chains of 2,000 to 100,000 blocks (`tests/node_memory.rs`).
 It also runs an earlier version and this one in one network (`two-versions-test.mjs`): nodes, wallets and probers mixed, upgraded one after the other, one taken back. About 150 minutes. Run it before a release; it also runs on a pull request that changes it.
+
+**A finding from a real network becomes a scenario:** one line in `SCENARIOS` of `tests/e2e/bad-day.mjs`, with the date it was seen (`seen`) and the version that has the fix (`since`). Then the nightly run also tries it with version 0.1.0 and expects that it does not end well; for a fault that 0.1.0 does not have, leave `since` out.
+A run prints the number of its chance; `--seed <number>` repeats the same cuts and restarts, though not the same blocks.
 
 ## Start a run by hand
 
