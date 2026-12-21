@@ -219,11 +219,11 @@ Logs: `journalctl --namespace=jj-testnet -u jj-testnet`. They are kept for at mo
 
 ## A miner goes on alone
 
-**What it looks like.** The seed and everybody behind it stand at one height, and a miner that cannot be reached from outside (at home, behind a router) goes on. The seed missed one of its blocks, so it takes none of the later ones, and it cannot fetch the missing one. The miner's `peerWarnings` say
-`NO PEER TAKES MY BLOCKS ...`; the seed only says `no new block`. Restarting the miner, the seed or a follower does not help, because all of them only fetch.
+**What it looks like.** The seed and everybody behind it stand at one height, and a miner that cannot be reached from outside (at home, behind a router) goes on. The seed missed one of its blocks, so it takes none of the later ones, and it cannot fetch the missing one. From 0.2.0 on the miner's `peerWarnings` say
+`NO PEER TAKES MY BLOCKS ...`, and those of the seed `blocks arrive that follow on none here ...`; before, the seed only says `no new block`. Restarting the miner, the seed or a follower does not help, because all of them only fetch.
 
-From 0.2.0 on the miner hands the missing blocks over itself (PROTOCOL.md, "Handing over missing blocks"), up to 300 of them. It has to run the newer program; the seed need not. Older miners, and a longer gap, need the repair by hand. It was done once, on 2026-12-18, with a seed at height 531 and a miner at 563;
-100 seconds after the last step all three nodes were at 566.
+From 0.2.0 on the miner hands the missing blocks over itself (PROTOCOL.md, "Handing over missing blocks"), 300 a minute and as many as it takes. It has to run the newer program; the seed need not. An older miner needs the repair by hand. It was done twice: on 2026-12-18 with a gap of 32 blocks, and on 2026-12-21, after two days in which nobody looked,
+with a gap of 472 (seed at 1639, miner at 2111). The seed checked 512 blocks in 43 seconds.
 
 **First stop the miner.** Then the gap does not grow. Nothing is lost.
 
