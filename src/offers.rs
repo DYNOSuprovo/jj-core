@@ -47,9 +47,9 @@ pub struct Offer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Posted { pub offer: Offer, pub signature: String, pub stamp: i64 }
 pub fn stamp_text(o: &Offer) -> String { format!("teklif|{}", o.id()) }
-/// The work in a stamp: zero bits at the front of the hash
-fn work(o: &Offer, stamp: i64) -> i64 {
-    let h = sha(&format!("{}|{}", stamp_text(o), stamp));
+/// The work in a stamp over a text: zero bits at the front of the hash
+pub(crate) fn work(text: &str, stamp: i64) -> i64 {
+    let h = sha(&format!("{}|{}", text, stamp));
     let zeros = h.bytes().take_while(|c| *c == b'0').count();
     4 * zeros as i64 + h.as_bytes().get(zeros).and_then(|c| (*c as char).to_digit(16)).map_or(0, |d| i64::from(d.leading_zeros()) - 28)
 }
@@ -79,10 +79,12 @@ impl Offer {
 }
 impl Posted {
     pub fn json(&self) -> Value { json!({ "offer": self.offer.json(), "signature": self.signature, "stamp": self.stamp }) }
+    /// Only the form: neither the work nor the signature
+    pub(crate) fn form(v: &Value) -> Option<Posted> { Some(Posted { offer: Offer::read(&v["offer"])?, signature: v["signature"].as_str()?.into(), stamp: full(v.get("stamp")).filter(|n| *n >= 0)? }) }
     /// The work first, because it costs the least to check. Also used by the wallet: a node is not believed.
     pub fn read(v: &Value) -> Result<Posted, &'static str> {
         let p = Posted { offer: Offer::read(&v["offer"]).ok_or("invalid")?, signature: v["signature"].as_str().ok_or("invalid")?.into(), stamp: full(v.get("stamp")).filter(|n| *n >= 0).ok_or("stamp")? };
-        if work(&p.offer, p.stamp) < OFFER_BITS { return Err("stamp"); }
+        if work(&stamp_text(&p.offer), p.stamp) < OFFER_BITS { return Err("stamp"); }
         if !sig_valid(&p.offer.maker, &p.signature, format!("jj-teklif|{}", p.offer.id()).as_bytes()) { return Err("signature"); }
         Ok(p)
     }
@@ -91,6 +93,14 @@ impl Posted {
 pub fn best_first(a: &Offer, b: &Offer) -> std::cmp::Ordering {
     let (x, y) = (i128::from(a.other) * i128::from(b.jj), i128::from(b.other) * i128::from(a.jj));
     if a.sells { x.cmp(&y) } else { y.cmp(&x) }.then_with(|| a.made.cmp(&b.made)).then_with(|| a.maker.cmp(&b.maker))
+}
+
+/// What is left of an offer after a part was agreed: the rest for the rest of the price, in the same place. Less than the smallest part: a cancellation.
+pub fn rest(o: &Offer, taken: i64, now: i64) -> Offer {
+    let mut r = Offer { made: now.max(o.made + 1), jj: o.jj - taken, other: o.other - o.for_part(taken).unwrap_or(o.other), ..o.clone() };
+    r.until = o.until.max(r.made + 1);
+    if r.jj < r.least || r.for_part(r.least).is_none() { (r.jj, r.least, r.other) = (0, 0, 0); }
+    r
 }
 
 /// What a node holds
@@ -111,7 +121,7 @@ impl Board {
         let p = Posted::read(v)?;
         self.sweep(now);
         if o.sells && !o.cancels() && self.offered(&o.maker, o.slot).saturating_add(o.jj) > balance(&o.maker) { return Err("balance"); }
-        let bits = work(&o, p.stamp);
+        let bits = work(&stamp_text(&o), p.stamp);
         // Who has a place already can always change or cancel what stands there. A cancellation counts among the offers to buy: it must not push out what is
         // for sale
         let room = |o: &Offer| usize::from(!o.sells || o.cancels());
@@ -128,6 +138,8 @@ impl Board {
         Ok(true)
     }
     fn offered(&self, maker: &str, but: i64) -> i64 { (0..SLOTS).filter(|s| *s != but).filter_map(|s| self.offers.get(&(maker.to_string(), s))).filter(|(p, _)| p.offer.sells).fold(0, |n, (p, _)| n.saturating_add(p.offer.jj)) }
+    /// Exactly this offer, if it stands here now. A later one in its place, a cancellation or its end: None
+    pub fn standing(&self, o: &Offer, now: i64) -> Option<&Posted> { self.offers.get(&(o.maker.clone(), o.slot)).map(|(p, _)| p).filter(|p| p.offer == *o && !o.cancels() && o.until > now) }
     fn sweep(&mut self, now: i64) { self.offers.retain(|_, (p, _)| p.offer.until > now); }
     /// All of them, with the cancellations, for another node
     pub fn all(&mut self, now: i64) -> Vec<Value> { self.sweep(now); self.offers.values().map(|(p, _)| p.json()).collect() }
