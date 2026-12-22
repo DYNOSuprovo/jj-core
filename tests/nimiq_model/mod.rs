@@ -1,4 +1,4 @@
-// A small model of Nimiq's chain that follows the rules of its locks, and answers like one of their nodes. For tests/swap_run.rs and tests/swap_program.rs.
+// A small model of Nimiq's chain that follows the rules of its locks, and answers like one of their nodes. For the tests of swaps.
 use jj_core::nimiq::{self, write_address, Terms};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

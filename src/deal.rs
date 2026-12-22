@@ -67,7 +67,7 @@ pub fn counterpart(coin: &str) -> Option<&'static Counterpart> { COUNTERPARTS.it
 /// Why a step is refused: a name for programs and a sentence for people
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct No(pub &'static str, pub String);
-type Check = Result<(), No>;
+pub type Check = Result<(), No>;
 fn no<T>(name: &'static str, text: impl Into<String>) -> Result<T, No> { Err(No(name, text.into())) }
 
 /// What the buyer of the JJ wants. Signed with the JJ address that will take them.
