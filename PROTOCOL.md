@@ -597,9 +597,14 @@ there too. A node given `--network` never takes this path.
 
 Node behaviour, not a block validity rule (`src/join.rs`, `src/pin.rs`). The rules hash of no network changes.
 
-**The list** (`assets/networks.json`) is part of the program: `name`, `label`, `state`, `rulesHash`, `seeds`, `checkpoint`. No option, environment variable
-or file adds to it. It is empty today. `--join <name>` uses the entry's rules hash as `--rules-hash` and asks its seeds for the rules after the `--peers`.
+**The list** (`assets/networks.json`) is part of the program: `name`, `label`, `state`, `rulesHash`, `seeds`, `checkpoint`, `test`, `startWithoutCheckpoint`. No option, environment variable
+or file adds to it. No network in it is open today; `jj-fable-test-1` stands in it as planned, without a seed. `--join <name>` uses the entry's rules hash as `--rules-hash` and asks its seeds for the rules after the `--peers`.
 A network is recognised by its rules hash, however the node got the rules; its seeds are then added to those of the rules.
+
+`test: true` marks a test network whose coins have no value. The setup says so, and the node says so in its log and in `/status` (`testNetwork`), always. Only such an
+entry may also have `startWithoutCheckpoint: true`: its first start then needs neither a checkpoint nor `--trust-peers-from-genesis`, and the setup shows one line instead
+of asking. A list with `startWithoutCheckpoint` on any other entry is refused, and the program with it does not start. As soon as the entry has a `checkpoint`,
+`startWithoutCheckpoint` is ignored, also if that checkpoint turns out not to be valid.
 
 **A checkpoint file** is the signed text, six lines ending in `\n`, and directly after it the SSH signature block of `ssh-keygen -Y sign` (SSHSIG
 version 1, `ssh-ed25519`, SHA-512 or SHA-256, namespace `jj-checkpoint`). `block` is a final block of the network, `height` its height, `date` the UTC day of
@@ -607,7 +612,7 @@ the signature. The text has one spelling only. It is accepted from the checkpoin
 list of their own: a signature of one of them counts only if the key stands in both. Both lists are empty, so no checkpoint is accepted yet.
 
 **First start.** With no chain in the data directory and the rules of a listed network, the node starts only with a valid checkpoint (from the list
-or `--checkpoint-file`, or the one in `join.json`) or with `--trust-peers-from-genesis`. Rules that name a listed network but have another hash are refused.
+or `--checkpoint-file`, or the one in `join.json`), with `--trust-peers-from-genesis`, or if the entry says `startWithoutCheckpoint`. Rules that name a listed network but have another hash are refused.
 A bad `--checkpoint-file` refuses the start in every case. The highest checkpoint counts; two with different blocks at one height refuse the start. One older
 than 30 days counts, with a warning that says to get a newer release or checkpoint. Nodes that have a chain, and networks that are not in the list, start as before.
 

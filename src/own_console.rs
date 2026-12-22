@@ -16,9 +16,11 @@ mod sys { pub fn users() -> u32 { 0 } pub fn key() {} }
 
 /// The rule: a person can read and press a key (both ends are the console), and nobody else uses the console
 pub fn waits(input: bool, output: bool, users: u32) -> bool { input && output && users == 1 }
+/// Was the program started by double-click?
+pub fn double_clicked() -> bool { waits(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), sys::users()) }
 /// Waits for a key if the window would close with the program
 pub fn wait() {
-    if !waits(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), sys::users()) { return; }
+    if !double_clicked() { return; }
     print!("\nPress any key to close this window. / Pencereyi kapatmak için bir tuşa bas. ");
     let _ = std::io::stdout().flush();
     sys::key();

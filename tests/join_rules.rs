@@ -23,11 +23,14 @@ fn pinned(e: Entry) -> Option<(i64, char)> { e.pin.map(|p| (p.height, p.hash.cha
 
 // ---------------------------------------------------------------- what is shipped
 #[test]
-fn the_shipped_catalogue_offers_no_network_and_no_key() {
-    // There is no public network and no key. When one of them exists, this test changes together with docs/JOINING.md and
+fn the_shipped_catalogue_offers_no_open_network_and_no_key() {
+    // The test network is only announced, without a seed. There is no public network and no key. When one of them exists, this test changes together with docs/JOINING.md and
     // docs/RELEASING.md.
     let t = Trust::shipped();
-    assert!(t.networks.is_empty() && t.release_keys.is_empty() && t.checkpoint_keys.is_empty() && RELEASE_KEYS.is_empty() && CHECKPOINT_KEYS.is_empty());
+    assert!(t.release_keys.is_empty() && t.checkpoint_keys.is_empty() && RELEASE_KEYS.is_empty() && CHECKPOINT_KEYS.is_empty());
+    let [n] = &t.networks[..] else { panic!("one entry") };
+    assert!(n.name == "jj-fable-test-1" && n.state == NetworkState::Planned && n.seeds.is_empty() && n.test && n.free_start);
+    assert!(t.open("jj-fable-test-1").unwrap_err().starts_with("NETWORK NOT OPEN"));
     let e = t.open("main").unwrap_err();
     assert!(e.starts_with("UNKNOWN NETWORK") && e.contains("there is no public JJ network"), "{e}");
 }
@@ -41,6 +44,22 @@ fn a_bad_catalogue_is_not_read() {
     assert!(Trust::parse(&json!({ "networks": [good, good] }).to_string(), &[], &[]).is_err(), "listed twice");
     assert!(Trust::parse("{}", &[], &[]).is_err() && Trust::parse("", &[], &[]).is_err());
     for (r, c) in [(&["ssh-rsa AAAA"][..], &[][..]), (&[], &["ssh-rsa AAAA"])] { assert!(Trust::parse("{\"networks\":[]}", r, c).is_err(), "only Ed25519 keys"); }
+}
+#[test]
+fn only_a_test_network_may_start_without_a_checkpoint() {
+    let r = rules();
+    let read = |test: Value, without: Value, checkpoint: Value| Trust::parse(&json!({ "networks": [{ "name": "join-1", "label": "A", "state": "open", "rulesHash": jj_core::rules::hash(&r), "seeds": [],
+        "checkpoint": checkpoint, "test": test, "startWithoutCheckpoint": without }] }).to_string(), &[], &[]);
+    // the list itself is refused, so a release with such an entry does not start at all
+    for test in [json!(false), Value::Null] { assert!(read(test, json!(true), Value::Null).unwrap_err().contains("only a test network")); }
+    for (a, b) in [(json!("yes"), json!(false)), (json!(true), json!(1))] { assert!(read(a, b, Value::Null).is_err()); }
+    let e = entry(&read(json!(true), json!(true), Value::Null).unwrap(), &first(&r)).unwrap();
+    assert!(e.test && !e.from_genesis && e.pin.is_none(), "no consent is written down that nobody gave");
+    assert!(e.notes.iter().any(|n| n.contains("COINS HAVE NO VALUE")) && e.notes.iter().any(|n| n.starts_with("NO CHECKPOINT")), "{:?}", e.notes);
+    // a test network without the second mark, and one whose entry has a checkpoint, even a bad one, ask as always
+    for t in [read(json!(true), json!(false), Value::Null), read(json!(true), json!(true), json!("not signed"))] { assert!(entry(&t.unwrap(), &first(&r)).unwrap_err().starts_with("CHECKPOINT MISSING")); }
+    // an ordinary network says nothing about value
+    assert!(!entry(&read(json!(false), json!(false), Value::Null).unwrap(), &Given { from_genesis: true, ..first(&r) }).unwrap().test);
 }
 #[test]
 fn only_an_open_network_can_be_joined() {

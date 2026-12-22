@@ -1,3 +1,14 @@
 {
-  "networks": []
+  "networks": [
+    {
+      "name": "jj-fable-test-1",
+      "label": "JJ test network",
+      "state": "planned",
+      "rulesHash": "0e3667d0ad0cb3a95b38cbbbd227c2b30b6e77e9020e97a259c0276fa7feb787",
+      "seeds": [],
+      "checkpoint": null,
+      "test": true,
+      "startWithoutCheckpoint": true
+    }
+  ]
 }
