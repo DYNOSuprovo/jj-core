@@ -595,7 +595,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 println!("{}  {}  {}  {}  fee {} JJ  account {}  {}", when, e.kind, amount, detail, jj(e.fee), e.account, state);
             }
             let from = blocks.last().and_then(crate::chain::height_of).unwrap_or(0);
-            println!("blocks {} to {}{}", from, tip["yukseklik"].as_i64().unwrap_or(0), if l.len() > SHOWN { format!(" · the newest {} of {} entries", SHOWN, l.len()) } else { String::new() });
+            println!("blocks {} to {}{}", from, crate::chain::height_of(&tip).unwrap_or(0), if l.len() > SHOWN { format!(" · the newest {} of {} entries", SHOWN, l.len()) } else { String::new() });
             if from > 1 { println!("older ones: --blocks <number>"); }
         }
         "send" => {
