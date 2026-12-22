@@ -834,9 +834,12 @@ The main port is bound to 127.0.0.1, but a page in a browser on the same compute
 `POST /wallet-requests` with `{ "anahtar": <gateway key> }` lists the open requests of sites, and `POST /wallet-result` answers one. The key is never part of an
 address.
 
-`POST /mine` starts or stops the node's own mining: `{ "anahtar": <gateway key>, "on": true|false, "reward": <address, optional> }`. The key is the one of the
-wallet gateway (`kapi-anahtari.txt` in the data directory, new at every start). The answer is that of `/live`. The choice and the reward address are kept in
-`join.json` for the next start. `POST /stop` with the same key ends the node (`jjnet stop --data <dir>`).
+`POST /mine` starts or stops the node's own mining: `{ "anahtar": <gateway key>, "on": true|false, "reward": <address, optional>, "threads": <1 to the
+number of cores, optional>, "onlyIdle": true|false (optional) }`. The key is the one of the wallet gateway (`kapi-anahtari.txt` in the data directory, new at
+every start). With `onlyIdle` the node does not mine until mouse and keyboard have rested for a minute; a system that does not tell (all but Windows today)
+answers `idle-unknown`. Without `on`, one of these two must be there, and mining stays as it is. The answer is that of `/live` with `miner`: `on`, `threads`, `cores`, `onlyIdle`, `waiting` (somebody is at the computer) and `speed`
+(attempts per second). The choices are kept in `join.json` for the next start. `POST /miner` with the same key answers `miner` alone; it is not in `/status`, which would tell
+everyone whether somebody is at the computer. `POST /stop` with the same key ends the node (`jjnet stop --data <dir>`).
 None of these paths exists on the public port. `/status` has `mining`.
 
 Other reads hold public network data and keep `access-control-allow-origin: *`. The site gateway has its own rule (a site's request must

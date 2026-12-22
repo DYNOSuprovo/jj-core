@@ -87,10 +87,12 @@ mod gentle {
     #[link(name = "kernel32")] extern "system" { fn GetCurrentThread() -> isize; fn SetThreadPriority(h: isize, priority: i32) -> i32; fn GetTickCount() -> u32; }
     #[link(name = "user32")] extern "system" { fn GetLastInputInfo(p: *mut LastInput) -> i32; }
     pub fn lowest_priority() { unsafe { SetThreadPriority(GetCurrentThread(), -15); } }      // THREAD_PRIORITY_IDLE
-    pub fn in_use() -> bool { unsafe { let mut g = LastInput { height: 8, time_: 0 }; GetLastInputInfo(&mut g) != 0 && GetTickCount().wrapping_sub(g.time_) < 20_000 } }
+    /// time since mouse or keyboard were last used; None: this system does not tell
+    pub fn since_input() -> Option<std::time::Duration> { unsafe { let mut g = LastInput { height: 8, time_: 0 }; (GetLastInputInfo(&mut g) != 0).then(|| std::time::Duration::from_millis(GetTickCount().wrapping_sub(g.time_) as u64)) } }
+    pub fn in_use() -> bool { since_input().map_or(false, |t| t.as_secs() < 20) }
 }
 #[cfg(not(windows))]
-mod gentle { pub fn lowest_priority() {} pub fn in_use() -> bool { false } }
+mod gentle { pub fn lowest_priority() {} pub fn since_input() -> Option<std::time::Duration> { None } pub fn in_use() -> bool { false } }
 
 // ---------------------------------------------------------------- public port (--public-port <port>): the node's internet-facing port
 // Default OFF: without the option the node listens only on 127.0.0.1, as before. When open, only node-to-node
@@ -276,12 +278,15 @@ fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
 mod balance;
 mod handover;
 mod locks;
+mod miners;
 mod offers;
 mod peer_http;
 pub use peer_http::read_rules;
 mod resync_run;
 mod service_file;
 mod totals;
+/// threads a node made by the setup mines with
+pub fn half_the_cores() -> u64 { miners::half() }
 use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain, rules_to_compare};
 
 // ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
@@ -1566,14 +1571,18 @@ impl Node {
     fn gateway_authorized(&self, key: &str) -> bool { !key.is_empty() && key == self.gateway_key }
     /// Switches the node's own mining on or off while it runs (POST /mine, for the wallet window on this computer), and keeps the choice for the next
     /// start, unless the command line of that start says otherwise. `reward`: where the JJ go from now on (jj1... or the 88-hex form); None: as it is.
-    fn switch_mining(&mut self, on: bool, reward: Option<&str>) -> Result<(), &'static str> {
+    fn switch_mining(&mut self, on: bool, reward: Option<&str>, (threads, only_idle): (Option<u64>, Option<bool>)) -> Result<(), &'static str> {
         let reward = match reward { Some(a) => Some(reward_address(a).ok_or("reward")?), None => None };
         if let Some(dir) = self.data.clone() {
             let mut kept = vec![("mine", if on { "1" } else { "0" })];
             if let Some(a) = &reward { kept.push(("reward", a)); }
+            let threads = threads.map(|n| n.to_string());
+            if let Some(n) = &threads { kept.push(("mining-thread", n)); }
+            if let Some(x) = only_idle { kept.push(("mine-only-idle", if x { "1" } else { "0" })); }
             if let Err(e) = crate::join::Record::keep(&dir, &kept) { self.write_(&e); return Err("not-kept"); }
         }
         if let Some(a) = reward { self.reward = a; }
+        miners::set(threads, only_idle);
         if self.mining != on { self.write_(if on { "mining switched on" } else { "mining switched off" }); }
         self.mining = on;
         Ok(())
@@ -1734,8 +1743,14 @@ impl Node {
             // starts or stops this node's own mining. With the key of the wallet gateway, which only programs on this computer can read
             (true, "/mine") => {
                 if !self.gateway_authorized(b["anahtar"].as_str().unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
-                let Some(on) = b["on"].as_bool() else { return error("invalid") };
-                match self.switch_mining(on, b["reward"].as_str()) { Ok(()) => own_only(j(200, self.live())), Err(why) => error(why) }
+                // without "on" only the number of threads or the waiting changes
+                let on = match &b["on"] { Value::Null if !b["threads"].is_null() || !b["onlyIdle"].is_null() => self.mining, x => match x.as_bool() { Some(on) => on, None => return error("invalid") } };
+                match miners::asked(&b).and_then(|how| self.switch_mining(on, b["reward"].as_str(), how)) { Ok(()) => { let mut l = self.live(); l["miner"] = miners::state(self.mining); own_only(j(200, l)) } Err(why) => error(why) }
+            }
+            // how it mines, with the same key and not in /status: that would tell everyone whether somebody is at this computer
+            (true, "/miner") => {
+                if !self.gateway_authorized(b["anahtar"].as_str().unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
+                own_only(j(200, json!({ "miner": miners::state(self.mining) })))
             }
             // ends the node, with the same key: the main loop ends after this answer, between two writes
             (true, "/stop") => {
@@ -1961,7 +1976,8 @@ impl Node {
 /// BUILT-IN MINER (RandomX): the node's own mining runs in a separate thread; the main loop only handles events.
 /// (While mining in the main loop, the node could answer only 11 requests per second.)
 /// Gets its work the same way as external miners: `MiningJob` (current job) and `MiningResult` (found nonce). Waits while the RandomX rule is not active.
-/// `rate`: maximum attempts per second for this thread (to limit CPU use).
+/// `rate`: maximum attempts per second of all threads together (to limit CPU use).
+/// `seq`: number of this thread; those beyond the wanted number (`miners::threads`) stand still.
 /// Its reward address is the node's own, so it stands empty in the request. While mining is switched off (`Node::mining`) it gets no work and gives
 /// its memory back.
 fn builtin_miner(main_: mpsc::Sender<Event>, rate: f64, seq: u64) {
@@ -1971,6 +1987,7 @@ fn builtin_miner(main_: mpsc::Sender<Event>, rate: f64, seq: u64) {
     let mut machine: Option<([u8; 32], bool, Light)> = None;
     let (mut last_no, mut no, mut nonce, mut work, mut v2, mut data) = (String::new(), 0u64, 0u32, 1i64, false, Vec::<u8>::new());
     loop {
+        if seq >= miners::threads() { machine = None; last_no.clear(); std::thread::sleep(Duration::from_secs(1)); continue; }
         let (g, a) = mpsc::channel();
         if main_.send(Event::MiningJob { reward: String::new(), response: g }).is_err() { return; }
         let job = match a.recv() { Ok(Some(j)) => j, Ok(None) => { machine = None; last_no.clear(); std::thread::sleep(Duration::from_secs(1)); continue; } Err(_) => return };
@@ -1999,6 +2016,7 @@ fn builtin_miner(main_: mpsc::Sender<Event>, rate: f64, seq: u64) {
             if rx_enough(&value, work) { found = Some(nonce); break; }
             nonce = nonce.wrapping_add(1);
         }
+        miners::tried(done_ as u64);
         if let Some(n) = found {
             let (g, a) = mpsc::channel();
             if main_.send(Event::MiningResult { no, nonce: n, response: g }).is_err() { return; }
@@ -2006,7 +2024,7 @@ fn builtin_miner(main_: mpsc::Sender<Event>, rate: f64, seq: u64) {
             last_no.clear();                                                 // a new job is taken whatever the result
         }
         if MINE_LOW_PRIORITY.load(Ordering::Relaxed) && gentle::in_use() { std::thread::sleep(t0.elapsed() * 3); }      // computer in use: quarter rate
-        let target = Duration::from_secs_f64(done_ as f64 / rate.max(0.1));
+        let target = Duration::from_secs_f64(done_ as f64 * miners::threads().max(1) as f64 / rate.max(0.1));
         if t0.elapsed() < target { std::thread::sleep(target - t0.elapsed()); }
     }
 }
@@ -2804,11 +2822,16 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
     }
     // built-in miner: if the chain's rules have RandomX and the node mines. --mining-thread N (default 1; 0: external miners only).
+    // --mine-only-idle 1: mining stands still while mouse or keyboard are in use (node/miners.rs).
     // --rate sets the total attempts-per-second limit at RandomX height (split among the threads); the default 3000 sets no limit.
-    // The threads are there also when the node does not mine now: POST /mine switches it on and off (`Node::switch_mining`).
+    // All threads this computer can use are there from the start, also when the node does not mine now: POST /mine switches mining on and off and sets
+    // the number (`Node::switch_mining`). One that is not wanted sleeps and holds no memory for mining.
+    let n = number("mining-thread", 1).clamp(0, 64) as u64;
+    let only_idle = o.get("mine-only-idle").map_or(false, |k| k != "0");
+    miners::set(Some(n), Some(only_idle));
+    if only_idle && !miners::knows_idle() { d.write_("--mine-only-idle: this system does not tell when the computer is idle; mining does not wait"); }
     if d.z.config.randomx_height.is_some() {
-        let n = number("mining-thread", 1).clamp(0, 64) as u64;
-        for seq in 0..n { let (main_, share) = (main_.clone(), rate as f64 / n as f64); std::thread::spawn(move || builtin_miner(main_, share, seq)); }
+        for seq in 0..n.max(miners::cores()) { let main_ = main_.clone(); std::thread::spawn(move || builtin_miner(main_, rate as f64, seq)); }
         if o.get("mine-low-priority").map(|k| k != "0").unwrap_or(false) { MINE_LOW_PRIORITY.store(true, Ordering::Relaxed); }
         if mine && n > 0 { d.write_(&format!("built-in miner: {} threads, lowest priority{} (runs from RandomX height on)", n, if MINE_LOW_PRIORITY.load(Ordering::Relaxed) { ", quarter rate while the computer is in use" } else { "" })); }
     }
@@ -2877,7 +2900,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 };
                 if let Some(n) = note { d.write_(&format!("name bind {} {}", name_, n)); }
             }
-            Ok(Event::MiningJob { reward, response }) => { let _ = response.send(if !reward.is_empty() { d.mining_job(&reward) } else if d.mining { let own = d.reward.clone(); d.mining_job(&own) } else { None }); }
+            Ok(Event::MiningJob { reward, response }) => { let _ = response.send(if !reward.is_empty() { d.mining_job(&reward) } else if d.mining && !miners::waiting() { let own = d.reward.clone(); d.mining_job(&own) } else { None }); }
             Ok(Event::MiningResult { no, nonce, response }) => { let _ = response.send(d.mining_result(no, nonce)); }
             Ok(Event::Clock(y, answers)) => {
                 take_clock(&mut d.clock, (y, answers), &clock_file, &d.name);
@@ -2913,7 +2936,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         // a node whose clock has not been measured against peers does not timestamp blocks: a future-stamped block from a skewed node disturbs the difficulty (waits at most 10 s)
         // a clock beyond the correction cap (ClockGuard) stops block production until it is fixed
-        if !d.mining { candidate = None; continue; }
+        if !d.mining || miners::waiting() { candidate = None; continue; }
         if d.halted.is_some() || !d.clock.may_produce() || d.z.awaits_pin() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
         // mining: in small slices; the candidate is renewed when the tip or the pending txs change
         let passed = last_tick.elapsed().as_millis() as u64;
@@ -3049,7 +3072,7 @@ mod tests {
         d.z = Chain::new_(Config::from_rules(&rules, 1));
         d.rules = rules;
         let path_ = format!("/probe-list/{}", p.address);
-        assert!(public_allowed("GET", &path_) && !public_allowed("GET", "/live") && !public_allowed("POST", "/mine") && !public_allowed("POST", "/stop"), "the live page's data stays on this computer");
+        assert!(public_allowed("GET", &path_) && !public_allowed("GET", "/live") && !public_allowed("POST", "/mine") && !public_allowed("POST", "/miner") && !public_allowed("POST", "/stop"), "the live page's data stays on this computer");
         let view = |d: &mut Node| View::from_json(&serde_json::from_slice(&d.request("GET", &path_, b"").body).unwrap()).unwrap();
         let mine = |d: &mut Node| { let (mut b, work) = d.z.candidate(&d.reward, 200, local_time()); find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); d.z.add_block(&b, i64::MAX).unwrap(); };
         assert_eq!(view(&mut d), View { height: 1, compact: false, mined: 0, waiting: 0, nodes_max: 5000, nodes: vec![] });
@@ -3428,7 +3451,7 @@ mod tests {
         let send = |d: &mut Node, v: Value| { let r = d.request("POST", "/mine", v.to_string().as_bytes()); (r.code_, serde_json::from_slice::<Value>(&r.body).unwrap()) };
         let own = Identity::new_().address;
         // without the key, or with an address that is none, nothing changes and nothing is written
-        for v in [json!({ "on": true }), json!({ "on": true, "anahtar": "x" }), json!({ "anahtar": "k" }), json!({ "anahtar": "k", "on": 1 }), json!({ "anahtar": "k", "on": true, "reward": "jj1nonsense" })] {
+        for v in [json!({ "on": true }), json!({ "on": true, "anahtar": "x" }), json!({ "anahtar": "k" }), json!({ "anahtar": "k", "on": 1 }), json!({ "anahtar": "k", "on": true, "reward": "jj1nonsense" }), json!({ "anahtar": "k", "on": true, "threads": 0 }), json!({ "anahtar": "k", "on": true, "onlyIdle": "yes" })] {
             assert!(send(&mut d, v.clone()).0 >= 400, "{v}");
             assert!(!d.mining && !dir.join("join.json").exists(), "{v}");
         }
@@ -3438,6 +3461,14 @@ mod tests {
         assert_eq!((kept("mine"), kept("reward")), (Some("1".into()), Some(own.clone())));
         assert_eq!(send(&mut d, json!({ "anahtar": "k", "on": false })).1["mining"], false);
         assert_eq!((d.mining, kept("mine"), kept("reward")), (false, Some("0".into()), Some(own)), "switched off, the address stays");
+        let (code, v) = send(&mut d, json!({ "anahtar": "k", "threads": 1, "onlyIdle": false }));
+        assert_eq!((code, &v["miner"]["threads"], &v["miner"]["onlyIdle"], &v["miner"]["on"]), (200, &json!(1), &json!(false), &json!(false)));
+        assert_eq!((kept("mining-thread"), kept("mine-only-idle")), (Some("1".into()), Some("0".into())));
+        let read = |d: &mut Node, method: &str, path_: &str, v: Value| { let r = d.request(method, path_, v.to_string().as_bytes()); (r.code_, String::from_utf8(r.body).unwrap()) };
+        assert!(read(&mut d, "POST", "/miner", json!({ "anahtar": "k" })).1.contains("onlyIdle"));
+        assert_eq!(read(&mut d, "POST", "/miner", json!({})).0, 403);
+        // others may read these: they do not say what computer this is or whether somebody is at it
+        for p in ["/live", "/status"] { let (code, t) = read(&mut d, "GET", p, json!({})); assert!(code == 200 && !t.contains("onlyIdle") && !t.contains("cores"), "{p}"); }
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// blocks found and JJ paid for them, per miner, against what the live page shows
@@ -3626,7 +3657,7 @@ mod tests {
             assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER)).2, 1, "{}", port);
         }
     }
-    const POSTS: [&str; 21] = ["/mine", "/stop", "/wallet-requests", "/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
+    const POSTS: [&str; 22] = ["/mine", "/miner", "/stop", "/wallet-requests", "/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
     #[test]
     fn a_web_page_cannot_post_to_the_main_port() {
         let pages: [&[(&str, &str)]; 6] = [
@@ -3643,7 +3674,7 @@ mod tests {
     }
     #[test]
     fn programs_and_the_nodes_own_pages_still_reach_the_node() {
-        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-requests", "/wallet-result", "/mine", "/stop"].contains(*p)) {
+        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-requests", "/wallet-result", "/mine", "/miner", "/stop"].contains(*p)) {
             // a peer may reach this node under any host name
             for host in ["127.0.0.1:7801", "node.example:7801"] { let (code_, _, reached) = http("main", "POST", path_, &[("Host", host)], "{}"); assert!(code_ != 403 && reached == 1, "{} {}", path_, code_); }
         }
