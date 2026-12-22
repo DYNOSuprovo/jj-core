@@ -4,6 +4,7 @@ pub mod client;
 pub mod supervisor;
 pub mod wallet;
 pub mod wallet_cli;
+pub mod history;            // jjnet history
 mod hidden_input;
 pub mod prober;
 pub mod probes;
