@@ -847,7 +847,11 @@ Node behaviour, no consensus effect. The texts of "Agreeing on a swap" travel th
 - **Room**: 2000 takes, 20 of one offer, 5 by one address. Then new ones are refused (`full`); nobody's take is pushed out by another. Whoever wants to sell to a buyer needs the JJ for all of his takes (`balance`). Also refused: `expired`, `time`, `network`, `coin`, `other-answer` (a second answer to the same word).
 - `GET /takes/<address>` (88 hex digits): `time` and `takes`, those that this address has made or received. `GET /takes-all` and `GET /takes-trace` are for nodes, as with offers.
 
-**What this does not prevent.** Twenty takes with work of 22 bits fill the places of one offer for twenty minutes, and 2000 the whole room; new addresses cost nothing. Then people agree by hand, as before. A taker may also never pay: the JJ of the maker are then locked for a day. A maker who does not watch loses nothing; a taker whose take runs out has lost the work of the stamp.
+**The wallet** checks everything again and believes no node. It asks at every step that commits its owner, with the full terms and a number that has to be typed with the yes. So a take that appears while somebody is typing cannot get that yes. It writes down when its own offers were made and how much of them is agreed: a node that still shows an old
+one gets nothing for the old price, and nothing is sold twice. After a yes it posts what is left of the offer, or takes it off the board.
+
+**What this does not prevent.** Twenty takes with work of 22 bits fill the places of one offer for twenty minutes, and 2000 the whole room; new addresses cost nothing. Then people agree by hand, as before. A taker may also never pay: the JJ of the maker are then locked for a day. The wallet shows whether the address that the buyer names has enough
+coins, but anybody can name such an address. A maker who does not watch loses nothing; a taker whose take runs out has lost the work of the stamp.
 
 ## Web pages and the main port
 

@@ -85,6 +85,8 @@ pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
     send(w, &tx)?;
     Ok(kept)
 }
+/// Would `pay` find anything against this answer now? The outer error: a node is silent.
+pub fn payable(mine: &Ask, d: &Deal, w: &World) -> Outcome<Check> { Ok(d.may_pay(mine, &view(w, &d.lock, &rules(w, None)?.network)?, w.now)) }
 /// The buyer locks the other coin, after all checks of `Deal::may_pay`. The transaction is in the file before it is sent.
 pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World) -> Outcome<()> {
     if kept.notes.contains_key("pay") { return Err("You have already locked your coins for this swap.".into()); }
@@ -191,7 +193,7 @@ pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {
 fn time_text(ms: i64) -> String { crate::wallet_cli::date_text(ms) }
 
 /// A request for which this wallet has not paid. It ends by itself, but only when `Deal::may_pay` has refused every answer for a while (`CLOSE_MS`).
-fn unanswered(a: &Ask, now: i64) -> Said {
+pub fn unanswered(a: &Ask, now: i64) -> Said {
     let last = a.until + ANSWER_MS;
     if now <= a.until { Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into()) }
     else if now <= last + CLOSE_MS { Said::Wait(format!("The time of your request is over, and you have not locked anything. An answer that was made in time can still be used until {}. Then the request ends by itself.", time_text(last))) }

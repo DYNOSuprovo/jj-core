@@ -243,6 +243,7 @@ impl Other for Xrp<'_> {
         if have < need { return Err(format!("There is not enough XRP at your address: {} are needed, with what the ledger keeps back as long as the lock is open.", need as f64 / 1e6)); }
         Ok(())
     }
+    fn holds(&self, address: &str, amount: i64) -> Option<bool> { Some(self.account(address).ok()?.map_or(false, |(have, _, _)| have >= amount as u64)) }
     fn can_take(&self) -> Outcome<()> {
         match self.account(&self.address())? {
             Some((have, _, _)) if have >= 10 * TAKE_FEE => Ok(()),
