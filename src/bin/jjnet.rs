@@ -28,7 +28,7 @@ fn main() {
         return;
     }
     if a.first().map(|x| x == "stop").unwrap_or(false) {
-        match jj_core::node::stop(&jj_core::node::options(a[1..].to_vec())) { Ok(t) => println!("{}", t), Err(e) => { eprintln!("ERROR: {}", e); std::process::exit(1) } }
+        match jj_core::stop::stop(&jj_core::node::options(a[1..].to_vec())) { Ok(t) => println!("{}", t), Err(e) => { eprintln!("ERROR: {}", e); std::process::exit(1) } }
         return;
     }
     if a.first().map(|x| x == "supervisor").unwrap_or(false) {             // keeps the network running: jjnet supervisor [status|stop|backup] (top of src/supervisor.rs)

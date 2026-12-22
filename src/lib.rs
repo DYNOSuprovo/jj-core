@@ -14,6 +14,7 @@ pub mod join;
 pub mod pin;
 pub mod pmap;
 pub mod setup;
+pub mod stop;               // jjnet stop
 pub mod sshsig;
 pub mod own_console;
 pub mod double_click;
