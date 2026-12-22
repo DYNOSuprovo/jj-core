@@ -580,6 +580,34 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             println!("chain height {}{}", d["yukseklik"], if final_known { format!(" · finalized block {}", finalized_height) } else if finalized_height > 0 { format!(" · finality is behind (finalized block {}): balances are not final yet", finalized_height) } else { " · no block finality on this network: no balance is final".into() });
             for (name, account_no, day) in warnings_ { if let Some(g) = day.filter(|g| *g < 30) { println!("WARNING: the name {}.jj expires in {} days (account {}); register it again to extend it.", name, g, account_no); } }
         }
+        "history" => {
+            const SHOWN: usize = 100;
+            let k = read_keystore()?;
+            let addresses: Vec<&str> = k["adresler"].as_array().map(|l| l.iter().filter_map(|a| a.as_str()).collect()).unwrap_or_default();
+            let most: usize = pick.get("blocks").map_or(Ok(3000), |x| x.parse()).ok().filter(|n| *n > 0).ok_or("--blocks must be a number of blocks (example: 3000)")?;
+            let tip = get_json(&format!("{}/tip", node_)).ok_or_else(unreachable_)?;
+            let (mut blocks, mut at) = (Vec::<Value>::new(), tip["tepe"].as_str().unwrap_or("").to_string());
+            while blocks.len() < most && at.len() == 64 && at.bytes().all(|c| c.is_ascii_hexdigit()) {
+                let l = get_json(&format!("{}/blocks/{}", node_, at)).and_then(|v| v.as_array().cloned()).ok_or_else(unreachable_)?;
+                let Some(last) = l.last() else { break };
+                if crate::chain::height_of(last).map_or(true, |h| h <= 1) { at.clear(); } else { at = last["onceki"].as_str().unwrap_or("").to_string(); }
+                blocks.extend(l);
+            }
+            blocks.truncate(most);
+            let waiting = get_json(&format!("{}/pending", node_)).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+            let last_final = get_json(&format!("{}/confirmed", node_)).as_ref().and_then(crate::chain::height_of).unwrap_or(0);
+            let l = crate::history::entries(&blocks, &waiting, &addresses, |t| date_text(t)[..10].to_string(), is_name);
+            for e in l.iter().take(SHOWN) {
+                let when = match e.height { None => "waiting".to_string(), Some(_) if e.kind == "earned" => date_text(e.time)[..10].to_string(), Some(_) => date_text(e.time) };
+                let amount = e.amount.map_or("?".to_string(), |x| format!("{}{} JJ", if x > 0 { "+" } else { "" }, jj(x)));
+                let detail = if e.kind == "earned" { format!("{} blocks, {} found", e.blocks.0, e.blocks.1) } else if e.other.is_empty() { "-".to_string() } else { e.other.clone() };
+                let state = match e.height { None => "in no block yet", Some(h) if h <= last_final => "final", Some(_) => "not final" };
+                println!("{}  {}  {}  {}  fee {} JJ  account {}  {}", when, e.kind, amount, detail, jj(e.fee), e.account, state);
+            }
+            let from = blocks.last().and_then(crate::chain::height_of).unwrap_or(0);
+            println!("blocks {} to {}{}", from, crate::chain::height_of(&tip).unwrap_or(0), if l.len() > SHOWN { format!(" · the newest {} of {} entries", SHOWN, l.len()) } else { String::new() });
+            if from > 1 { println!("older ones: --blocks <number>"); }
+        }
         "send" => {
             let amount = remaining.get(2).and_then(|x| x.replace(',', ".").parse::<f64>().ok()).map(|x| (x * UNIT as f64).round() as i64).unwrap_or(0);
             if remaining.get(1).is_none() || amount <= 0 { return Err("usage: send <name or jj1... address> <JJ amount> [--account 0]".into()); }
@@ -1029,7 +1057,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             o.insert("data".into(), data_dir);
             crate::node::run(o);
         }
-        _ => return Err("commands: create · restore · mnemonic · address · resolve · balance · send · raise · swap-ask · swap-lock · swap-pay · swaps · name-register · names · name-transfer · bond · unbond · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
+        _ => return Err("commands: create · restore · mnemonic · address · resolve · balance · history · send · raise · swap-ask · swap-lock · swap-pay · swaps · name-register · names · name-transfer · bond · unbond · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
     }
     Ok(())
 }

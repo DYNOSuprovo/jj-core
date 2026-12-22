@@ -595,7 +595,7 @@ impl State {
 }
 
 /// signed body of a tx: the `imza` field is removed, the remaining fields are written in the same order
-fn body(t: &Map<String, Value>) -> String {
+pub(crate) fn body(t: &Map<String, Value>) -> String {
     let mut g = t.clone();
     g.shift_remove("imza");
     Value::Object(g).to_string()

@@ -184,6 +184,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 jjnet create        # new keystore: asks for a password and shows the 24 words once
 jjnet address       # prints your jj1... address
 jjnet balance
+jjnet history       # what came in and went out
 jjnet send <to> <amount>
 jjnet help
 ```
@@ -217,6 +218,11 @@ a restart `swaps` asks for the password. Before that it says which swaps wait fo
 
 **Balances.** `balance` asks the node about the keystore's own addresses only (`GET /balance/<address>`). A node of an older version does not
 know that question; then the wallet reads the lists in `/status` and `/confirmed`, with the same output.
+
+**What came in and went out.** `jjnet history` reads the last 3000 blocks of the wallet's node (`--blocks <number>` for more) and lists what they
+say about the keystore's accounts: payments, names, bonds, swaps, and the block rewards of each day in one line, each with its state (final, not
+final, in no block yet). It needs no password. JJ that come back without a transaction, such as a bond after its waiting time or a swap that ran
+out, are in no block and are not listed, so the lines need not add up to the balance.
 
 **Remote nodes.** With `--node http://<another machine>` the wallet warns on stderr: over plain HTTP the node's answers, including the
 fee, can be read and changed on the way. Prefer a node on the same computer, or an encrypted tunnel.
