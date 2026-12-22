@@ -649,8 +649,14 @@ Node settings only; no consensus effect (`src/peers.rs`).
   own slots (`--max-incoming`, 16) and never fill or block an outgoing slot.
 - **Anchors.** `anchors.json` in the data directory holds the 2 outgoing peers that answered most recently; on restart they
   are tried first.
-- **Seeds.** The rules key `seeds` (an array of `http://host:port`) and the `--seeds a,b` option. Nothing is built in. Seeds are
-  tried whenever the node has fewer outgoing peers than the minimum.
+- **Seeds.** The rules key `seeds` (an array of `http://host:port`), the network's entry in the list built into the program
+  (`assets/networks.json`, `seeds`) and the `--seeds a,b` option. Each can name several. Seeds are tried whenever the node has fewer
+  outgoing peers than the minimum.
+- **Known peers.** `known-peers.json` in the data directory: outgoing peers that answered under the same rules, at most 256 and 4 of
+  one network group, forgotten after 30 days of silence. When it is full, only an address that was silent for 3 days makes room. They
+  are tried like seeds, 5 in a round and each again after 10 rounds (5 min), so a network goes on and nodes find each other again when
+  no seed is left. Addresses that only announced themselves are never written there. This helps only nodes that can be reached: two
+  nodes behind home routers know no address of each other, and one of them has to be opened, or named with `--peers`.
 - A found peer that has not answered for 10 min (`--peer-drop <s>`) is dropped.
 - **Warnings.** `/status` has `peerWarnings` (absent when empty), and the log has `PEER WARNING`, when no new block has arrived
   for `--stall-warn <s>` (default: 30 block times, at least 10 min), or when 2 or more outgoing peers are all in one group.
@@ -659,7 +665,7 @@ Node settings only; no consensus effect (`src/peers.rs`).
   node's final has not moved for 5 block times (at least 2 min), is named in `peerWarnings`, in the log (at most once an hour per
   peer and kind) and in `/status` `finalityV2.unverifiedFinals` (`peer`, `identity`, `height`, `hash`, `kind`, `since`). A claim is not
   proof: it never halts the node or changes its tip or votes.
-- `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no seeds, no announcements.
+- `--discovery 0` (tests) keeps the old behaviour: exactly `--peers`, no anchors, no known peers, no seeds, no announcements.
 
 ## What a node checks before it keeps and passes on
 

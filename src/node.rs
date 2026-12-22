@@ -2269,10 +2269,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let peer_settings = { let d = PeerSettings::default(); PeerSettings { min_outgoing: number("min-outgoing", d.min_outgoing as i64).max(0) as usize, max_outgoing: number("max-outgoing", d.max_outgoing as i64).max(1) as usize,
         max_incoming: number("max-incoming", d.max_incoming as i64).max(0) as usize, groups: o.get("peer-groups").map(|k| k != "0").unwrap_or(true), drop_after_ms: number("peer-drop", d.drop_after_ms / 1000).max(1).saturating_mul(1000) } };
     let anchors_file = data.as_ref().map(|v| v.join("anchors.json"));
+    let known_file = data.as_ref().map(|v| v.join("known-peers.json"));
     let mut group_cache = GroupCache::default();
     let mut peer_set = PeerSet::new(peer_settings);
     if discovery_on { for a in anchors_file.as_ref().map(|f| crate::peers::load_anchors(f)).unwrap_or_default() {
-        if !peers.contains(&a) && a != self_addr { let g = group_cache.get(&a); let _ = peer_set.admit(&a, Origin::Outgoing, g, local_time()); }
+        if !peers.contains(&a) && a != self_addr { let g = group_cache.get(&a); peer_set.add_anchor(&a, g, local_time()); }
     } }
     for e in &peers { let g = group_cache.get(e); peer_set.add_fixed(e, g, local_time()); }
     let (common_peers, candidates): (Peers, Peers) = (Arc::new(Mutex::new(peer_set.all())), Arc::new(Mutex::new(Vec::new())));
@@ -2746,6 +2747,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         std::thread::spawn(move || {
             if !discovery_on { return; }
             let mut r = Rng::new_();
+            // read here and not at the start: a name in it is looked up, which can take a while without a network
+            let mut known = known_file.as_ref().map(|f| crate::peers::Known::load(f, &mut group_cache, local_time())).unwrap_or_default();
             let report = |peer: &str| { peer_http("POST", &format!("{}/peer", peer), Some(&json!({ "kimden": self_addr5 }).to_string()), 2000); };
             let beginning = peers5.lock().unwrap().clone();
             for peer in beginning { report(&peer); }
@@ -2753,12 +2756,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             loop {
                 std::thread::sleep(Duration::from_secs(if first_ { 1 } else { interval5 }));
                 first_ = false;
-                // announced addresses are incoming; addresses from a peer's /peers and the seeds (only while outgoing peers are too
-                // few) are outgoing. Each is checked against the peer set (slots, groups) before it is probed.
+                // announced addresses are incoming; addresses from a peer's /peers, the known ones and the seeds (both only while
+                // outgoing peers are too few) are outgoing. Each is checked against the peer set (slots, groups) before it is probed.
                 let mut to_check: Vec<(String, Origin)> = candidates5.lock().unwrap().drain(..).map(|u| (u, Origin::Incoming)).collect();
                 let peer = pick(&peers5, &mut r);
                 if let Some(peer) = &peer { to_check.extend(peer_json(&format!("{}/peers", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(|u| (u.to_string(), Origin::Outgoing))).take(20)); }
-                let fallback = set5.lock().unwrap().seed_fallback(&seeds5);
+                let fallback = { let set = set5.lock().unwrap(); let mut l = known.to_try(&set, local_time(), crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64); l.extend(set.seed_fallback(&seeds5)); l };
                 to_check.extend(fallback.into_iter().map(|u| (u, Origin::Outgoing)));
                 for (u, origin) in to_check {
                     if !is_peer_address(&u) || u == self_addr5 { continue; }
@@ -2776,6 +2779,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                     for u in &silent { set.remove(u); println!("{} {} peer dropped (no answer for {} s): {}", clock_text(), name5, set.settings.drop_after_ms / 1000, u); }
                     if !silent.is_empty() { *peers5.lock().unwrap() = set.all(); }
                     let anchors = set.anchors(2);
+                    let answered: Vec<(String, String, i64)> = set.outgoing().iter().filter_map(|e| Some((e.url.clone(), e.group.clone(), e.last_ok_ms?))).collect();
+                    let refused: Vec<String> = set.refused.iter().cloned().collect();
+                    drop(set);
+                    let mut changed = known.learn(&answered, local_time());
+                    for u in &refused { changed |= known.forget(u); }
+                    if changed { if let Some(f) = &known_file { known.save(f); } }
                     if !anchors.is_empty() { if let Some(f) = &anchors_file5 { if crate::peers::load_anchors(f) != anchors { crate::peers::save_anchors(f, &anchors); } } }
                 }
                 if let Some(peer) = peer {
