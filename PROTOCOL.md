@@ -831,6 +831,10 @@ The main port is bound to 127.0.0.1, but a page in a browser on the same compute
 - refuses (403) these reads, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
   computer (DNS rebinding). Accepted: an IP address, `localhost`, `<name>.localhost`, the name in `--address`, or no `Host` at all.
 
+`POST /mine` starts or stops the node's own mining: `{ "anahtar": <gateway key>, "on": true|false, "reward": <address, optional> }`. The key is the one of the
+wallet gateway (`kapi-anahtari.txt` in the data directory, new at every start). The answer is that of `/live`. The choice and the reward address are kept in
+`join.json` for the next start. Neither path exists on the public port. `/status` has `mining`.
+
 Other reads hold public network data and keep `access-control-allow-origin: *`. The site gateway has its own rule (a site's request must
 come from that site's page), and the public port serves anyone, without `access-control-allow-origin` on `/status`,
 `/confirmed` and `/balance/<address>`.
