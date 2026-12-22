@@ -158,7 +158,7 @@ pub struct Record {
     pub left: Option<Value>,
 }
 /// the node options join.json may carry
-pub const KEPT: [&str; 4] = ["port", "peers", "mine", "reward"];
+pub const KEPT: [&str; 6] = ["port", "peers", "mine", "reward", "mining-thread", "mine-only-idle"];
 impl Record {
     /// Ok(None): no such file
     pub fn load(dir: &Path) -> Result<Option<Record>, String> {

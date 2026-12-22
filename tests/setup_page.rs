@@ -166,7 +166,8 @@ fn a_new_network_and_the_folder() {
     p.write().unwrap();
     let o = |k: &str| p.options[k].as_str();
     assert_eq!((o("network"), o("block-time"), o("mine"), o("data"), o("port")), ("join-1", "60", "1", c.dir.as_str(), p.port.to_string().as_str()));
-    assert_eq!(p.options.len(), 5);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(64);
+    assert_eq!((o("mining-thread"), p.options.len()), ((cores / 2).max(1).to_string().as_str(), 6), "half the cores");
     assert_eq!(Record::load(&d.0.join("node")), Ok(Some(p.record.clone())));
     assert!(!d.0.join("node/rules.json").exists(), "the node makes the rules from the options");
     // the folder is not empty now; a wallet or another node in it is never touched
@@ -194,7 +195,7 @@ fn the_page_checks_then_starts_once() {
     assert_eq!(p.handle(&post("/api/state", &t, json!({}))).code, 409);
     assert_eq!(p.handle(&post("/api/start", &t, body.clone())).code, 200);
     let n = p.started.as_ref().unwrap();
-    assert_eq!((n.options["peers"].as_str(), n.options["mine"].as_str(), n.options.len()), (GOOD, "0", 4));
+    assert_eq!((n.options["peers"].as_str(), n.options["mine"].as_str(), n.options.len()), (GOOD, "0", 5));
     assert_eq!(std::fs::read_to_string(dir.join("rules.json")).unwrap(), rules().to_string());
     assert_eq!(p.handle(&post("/api/start", &t, body)).code, 409, "once");
     assert_eq!(p.handle(&post("/api/check", &t, json!({ "kind": "x" }))).code, 409);
