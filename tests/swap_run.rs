@@ -2,75 +2,21 @@
 // rules of its locks. Every way to stop in the middle has to end with both paid or both refunded. Run: cargo test --release --test swap_run
 use jj_core::chain::{Chain, Config, MIN_FEE, UNIT};
 use jj_core::deal::*;
-use jj_core::nimiq::{self, read_address, write_address, Nimiq, Terms};
+use jj_core::nimiq::{self, read_address, write_address, Nimiq};
 use jj_core::swap_run::*;
 use jj_core::wallet::account_from_seed;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+
+mod nimiq_model;
+use nimiq_model::{after, Nim};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 const NIM: u64 = 100_000;
 
-// ---------------------------------------------------------------- Nimiq, as far as locks need it
-#[derive(Default)]
-struct Nim { height: u64, balance: BTreeMap<String, u64>, locks: BTreeMap<String, (Terms, u64)>, all: Vec<Value>, waiting: Vec<Value>, name: &'static str, off: bool, lose: bool }
-impl Nim {
-    /// reads the whole transaction back from its bytes (as their node does)
-    fn read(b: &[u8]) -> Option<Value> {
-        let n = |i: usize| u64::from_be_bytes(b[i..i + 8].try_into().unwrap());
-        let (from, to) = (b.get(1..21)?, b.get(23..43)?);
-        let len = b[44] as usize;
-        let p = 45 + len;
-        let (value, fee, start, net, flags) = (n(p), n(p + 8), u32::from_be_bytes(b[p + 16..p + 20].try_into().unwrap()), b[p + 20], b[p + 21]);
-        let proof = &b[if b[p + 22] > 127 { p + 24 } else { p + 23 }..];
-        let t = nimiq::Tx { sender: from.try_into().unwrap(), sender_type: b[21], recipient: to.try_into().unwrap(), recipient_type: b[43], data: b[45..p].to_vec(), value, fee, start, network: net, flags, proof: proof.to_vec() };
-        assert_eq!(t.bytes(), b);
-        Some(json!({ "hash": t.hash(), "from": write_address(&t.sender), "fromType": t.sender_type, "to": write_address(&t.recipient), "toType": t.recipient_type, "value": value, "fee": fee, "senderData": "", "recipientData": hex::encode(&t.data), "flags": flags, "validityStartHeight": start, "proof": hex::encode(proof), "networkId": net }))
-    }
-    fn block(&mut self, now: i64) {
-        self.height += 1;
-        for mut t in std::mem::take(&mut self.waiting) {
-            let (from, to, value) = (t["from"].as_str().unwrap().to_string(), t["to"].as_str().unwrap().to_string(), t["value"].as_u64().unwrap());
-            let proof = hex::decode(t["proof"].as_str().unwrap()).unwrap();
-            let ok = if t["flags"] == 1 {
-                let have = self.balance.entry(from).or_default();
-                if *have >= value { *have -= value; self.locks.insert(to, (Terms::read(&hex::decode(t["recipientData"].as_str().unwrap()).unwrap()).unwrap(), value)); true } else { false }
-            } else {
-                let fits = self.locks.get(&from).map_or(false, |(l, v)| *v == value && match proof[0] {
-                    0 => l.timeout >= now as u64 && to == write_address(&l.recipient) && nimiq::secret_in(&proof, &l.hash.clone().try_into().unwrap()).is_some(),
-                    _ => l.timeout < now as u64 && to == write_address(&l.sender),
-                });
-                if fits { self.locks.remove(&from); *self.balance.entry(to).or_default() += value; }
-                fits
-            };
-            t["blockNumber"] = json!(self.height);
-            t["executionResult"] = json!(ok);
-            self.all.push(t);
-        }
-    }
-    fn say(&mut self, m: &str, p: &Value) -> Option<Value> {
-        if self.off { return None; }
-        let a = |i: usize| p[i].as_str().unwrap_or("").to_string();
-        Some(match m {
-            "getNetworkId" => json!(self.name),
-            "getBlockNumber" => json!(self.height),
-            "getLatestBlock" => json!({ "batch": self.height.div_ceil(60) }),
-            "getBlockByNumber" => json!({ "batch": p[0].as_u64()?.div_ceil(60) }),
-            "getTransactionByHash" => self.all.iter().find(|t| t["hash"] == p[0])?.clone(),
-            // a lock is listed for the one who paid and for the lock itself, NOT for its recipient (seen on their test network, 17.12.2026)
-            "getTransactionsByAddress" => { let x = a(0); let l: Vec<Value> = self.all.iter().rev().filter(|t| t["from"] == x.as_str() || t["to"] == x.as_str()).cloned().collect(); json!(after(&l, p)) }
-            "getAccountByAddress" => match self.locks.get(&a(0)) { Some((_, v)) => json!({ "type": "htlc", "balance": v }), None => json!({ "type": "basic", "balance": self.balance.get(&a(0)).copied().unwrap_or(0) }) },
-            "sendRawTransaction" => { if self.lose { return None; } let t = Self::read(&hex::decode(a(0)).unwrap())?; if self.all.iter().chain(&self.waiting).any(|x| x["hash"] == t["hash"]) { return None; } let h = t["hash"].clone(); self.waiting.push(t); h }
-            _ => panic!("{}", m),
-        })
-    }
-}
 // ---------------------------------------------------------------- JJ: the real chain, and the answers of a node
-/// the entries after the one that is named (p[2]), at most p[1] of them
-fn after(l: &[Value], p: &Value) -> Vec<Value> { let from = if p[2].is_null() { 0 } else { l.iter().position(|t| t["hash"] == p[2]).map_or(l.len(), |i| i + 1) }; l[from..].iter().take(p[1].as_u64().unwrap() as usize).cloned().collect() }
 struct Node { z: RefCell<Chain>, now: Cell<i64> }
 impl Node {
     fn new() -> Node {
@@ -211,6 +157,48 @@ fn the_buyer_never_pays() {
     assert!(s.unwrap().contains("Your JJ are back"));
     assert!(!b.swapped(before));
 }
+/// A request that nobody answers ends by itself. Until then an answer that was made in time can be used, and afterwards none: coins that were locked for
+/// a request that is closed would be forgotten.
+#[test]
+fn a_request_without_an_answer_ends() {
+    let b = Both::new("NIM");
+    let a = b.asked();
+    let before = b.money();
+    let last = a.until + ANSWER_MS;
+    let text = |now: i64| { b.jj.now.set(now); match b.go(&b.buyer) { Ok(Said::Wait(t)) => (false, t), Ok(Said::Done(t)) => (true, t), x => panic!("{:?}", x) } };
+    assert!(text(a.until).1.contains("Wait for the seller's answer"));
+    assert!(text(a.until + 1).1.contains("can still be used until"));
+    assert!(!text(last + CLOSE_MS).0);
+    let (over, t) = text(last + CLOSE_MS + 1);
+    assert!(over && t.contains("you have not locked anything"), "{}", t);
+    assert_eq!(b.money(), before);
+}
+/// The seller locks in the last moment, and the answer arrives after the end of the request
+#[test]
+fn an_answer_that_was_made_in_time_can_be_used_after_the_end() {
+    for minutes in [90, 125] {
+        let b = Both::new("NIM");
+        let a = b.asked();
+        while b.jj.now.get() + MINUTE <= a.until { b.minute(); }
+        let before = b.money();
+        let k = b.with(&b.seller, |w| lock(&a, &b.seller.keys, w, None)).unwrap();
+        for _ in 0..minutes { b.minute(); }
+        assert!(matches!(b.go(&b.buyer), Ok(Said::Wait(_))));
+        let paid = b.pay(k.deal.unwrap());
+        assert_eq!(paid.is_ok(), minutes == 90, "{:?}", paid);
+        if paid.is_ok() { b.run(true, true, 30); assert!(b.swapped(before)); }
+    }
+}
+/// Also when the clock is set back afterwards, or the lock would be long enough
+#[test]
+fn nothing_is_paid_for_a_request_that_is_over() {
+    let b = Both::new("NIM");
+    let d = b.locked();
+    let mut k = b.file(&b.buyer);
+    k.notes.insert("over".into(), json!("The request is over."));
+    let e = b.with(&b.buyer, |w| pay(&mut k, d, &b.buyer.keys, w)).unwrap_err();
+    assert!(e.contains("over") && b.nim.borrow().waiting.is_empty(), "{}", e);
+}
 #[test]
 fn the_seller_never_takes() {
     let b = Both::new("NIM");
@@ -266,6 +254,21 @@ fn a_crash_at_every_step() {
         b.run(true, true, 30);
         assert!(b.swapped(before), "crash {}", crash);
     }
+}
+/// A block takes in the claim just when the buyer's program, started again, has written the next one into its file: the JJ have arrived, and it says so
+#[test]
+fn an_earlier_claim_of_the_buyer_counts() {
+    let b = Both::new("NIM");
+    let before = b.money();
+    let d = b.locked();
+    b.pay(d).unwrap();
+    while !matches!(b.go(&b.buyer), Ok(Said::Did(_))) { let _ = b.go(&b.seller); b.minute(); }
+    let mut k = b.file(&b.buyer);
+    k.notes["take"]["imza"] = json!("ab".repeat(64));
+    *b.buyer.disk.borrow_mut() = Some(k.json());
+    let (_, y) = b.run(true, true, 30);
+    assert!(y.as_ref().unwrap().starts_with("The swap is complete"), "{:?}", y);
+    assert!(b.swapped(before));
 }
 /// A claim that fails on Nimiq is in the chain all the same, with the secret in it. The buyer can take the JJ with it, so the seller must get the NIM too.
 #[test]

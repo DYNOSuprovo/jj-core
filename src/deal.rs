@@ -29,6 +29,11 @@ pub const GAP_BLOCKS: i64 = 600;
 /// What has to be left of the other lock when the seller shows the secret, besides the clock slack of that chain. A claim that comes too late shows
 /// the secret and brings nothing.
 pub const SHOW_MS: i64 = 30 * MINUTE;
+/// How long after the end of a request (`until`) the buyer may still pay for it. A seller who locked in the last moment needs time to send the answer; after
+/// this time a lock that was made before the end is too short anyway (`GAP_MS`).
+pub const ANSWER_MS: i64 = JJ_LOCK_MS - GAP_MS - OTHER_LOCK_MS;
+/// How long after that the buyer's file of an unanswered request is closed: more than any step takes that began while paying was still allowed
+pub const CLOSE_MS: i64 = 10 * MINUTE;
 /// The newest block may be this old. Older: the node is behind or cut off, and what it says about the lock may be over.
 pub const TIP_AGE_MS: i64 = HOUR;
 /// How far the time of a JJ block may be ahead of the clock (`futureLimit`, the default): the end time can come this much early
@@ -141,6 +146,7 @@ impl Deal {
         if !jj.lock_final && !c.test { return no("not-final", "The lock on the JJ is not final yet: it could still disappear. Wait."); }
         if l.returns.is_some() || l.height - jj.tip < GAP_BLOCKS { return no("blocks", "The lock on the JJ ends after too few blocks. Pay nothing, and ask for a new one."); }
         if l.time - JJ_SLACK_MS - (now + OTHER_LOCK_MS + c.slack_ms) < GAP_MS { return no("time", "The lock on the JJ ends too soon after yours would. Pay nothing, and ask for a new one."); }
+        if now > mine.until + ANSWER_MS { return no("late", "This answer comes too late: your request is over. Pay nothing, and make a new one."); }
         Ok(())
     }
     /// Before the seller takes the other coin: from then on everybody knows the secret. `other`: the lock there, read by that chain's module.

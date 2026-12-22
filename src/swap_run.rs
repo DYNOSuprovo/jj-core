@@ -85,6 +85,8 @@ pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
 /// The buyer locks the other coin, after all checks of `Deal::may_pay`. The transaction is in the file before it is sent.
 pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World) -> Outcome<()> {
     if kept.notes.contains_key("pay") { return Err("You have already locked your coins for this swap.".into()); }
+    // a closed file is not looked at again: coins that were locked for it would be forgotten
+    if kept.notes.contains_key("over") { return Err("This request is over. Pay nothing, and make a new one.".into()); }
     same_coin(&kept.ask, w)?;
     if kept.ask.buyer != k.jj.address || kept.ask.pays_from != w.other.address() { return Err("This request was made with another account.".into()); }
     w.other.check()?;
@@ -185,9 +187,16 @@ pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {
 }
 fn time_text(ms: i64) -> String { crate::wallet_cli::date_text(ms) }
 
+/// A request for which this wallet has not paid. It ends by itself, but only when `Deal::may_pay` has refused every answer for a while (`CLOSE_MS`).
+fn unanswered(a: &Ask, now: i64) -> Said {
+    let last = a.until + ANSWER_MS;
+    if now <= a.until { Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into()) }
+    else if now <= last + CLOSE_MS { Said::Wait(format!("The time of your request is over, and you have not locked anything. An answer that was made in time can still be used until {}. Then the request ends by itself.", time_text(last))) }
+    else { Said::Done("The request is over. It was not used in time, and you have not locked anything.".into()) }
+}
 fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said> {
     let coin = kept.ask.coin.clone();
-    let (Some(d), Some(p)) = (kept.deal.clone(), kept.notes.get("pay").cloned()) else { return Ok(Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into())) };
+    let (Some(d), Some(p)) = (kept.deal.clone(), kept.notes.get("pay").cloned()) else { return Ok(unanswered(&kept.ask, w.now)) };
     let (Some(id), Some(end), Some(until), Some(bytes), Some(hash)) = (p["lock"].as_str(), p["end"].as_i64(), p["until"].as_i64(), p["bytes"].as_str().and_then(|b| hex::decode(b).ok()), hash32(&d.hash)) else { return Err("The file of this swap is damaged.".into()) };
     // 1. has the secret been shown? A failed claim shows it too
     if note(kept, "secret").is_none() {
@@ -213,9 +222,12 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said
 fn take_jj(kept: &mut Kept, d: &Deal, k: &Keys, w: &World, secret: &str, fee: Option<i64>) -> Outcome<Said> {
     let v = view(w, &d.lock, &d.ask.network)?;
     let Some(l) = v.lock else {
-        let Some(t) = kept.notes.get("take") else { return Ok(Said::Done("The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.".into())) };
-        if !mined(w, |x| x["imza"] == t["imza"])? { return Ok(Said::Done("The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.".into())); }
-        return Ok(Said::Done(format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default())));
+        // Any claim of this address counts, not only the last one in the file: a block can take in the first claim just when this program, started again, makes
+        // the next one
+        if mined(w, |x| x["tur"] == "takas-al" && x["kilit"] == d.lock.as_str() && x["gon"] == k.jj.address.as_str() && x.get("acar").is_some())? {
+            return Ok(Said::Done(format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default())));
+        }
+        return Ok(Said::Done(if kept.notes.contains_key("take") { "The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.".into() } else { "The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.".into() }));
     };
     let r = rules(w, fee)?;
     // one transaction as long as it waits; a new one if it was lost

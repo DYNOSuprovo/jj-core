@@ -744,7 +744,7 @@ Two people who do not trust each other give each other two texts. They can go th
 3. The buyer locks the other coin for 2 hours. 4. The seller takes it, which shows the secret. 5. The buyer takes the JJ.
 
 **The buyer's program pays only if** the answer holds the buyer's own request unchanged; its own node is on that network and has a block of the last hour; the lock is there, from this seller, for this buyer, with exactly this amount and hash; it is final; and it ends at least 600 blocks
-from now and 20 hours after the buyer's own lock would, with the clock slack of both chains taken off.
+from now and 20 hours after the buyer's own lock would, with the clock slack of both chains taken off; and the request ended at most 2 hours ago. A request that was not used by then is closed 10 minutes later, and the program never pays for a closed one.
 
 **The seller's program shows the secret only if** the other lock is on the agreed chain, opens completely with one SHA-256 of the secret, has this hash, is for the seller's address, holds at least the agreed amount, is final, and leaves 30 minutes and the clock slack of that chain.
 
