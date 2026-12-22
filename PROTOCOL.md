@@ -826,10 +826,13 @@ The main port is bound to 127.0.0.1, but a page in a browser on the same compute
 
 - refuses (403) every `POST` that carries an `Origin` or `Referer` header, whatever the path. Programs, peers and the wallet send neither. The
   one exception is `/bind` from the node's own bridge page (`/bridge`): both headers must name the host the request was sent to;
-- sends no `access-control-allow-origin` with `/status`, `/confirmed`, `/balance/<address>` and `/wallet-requests`, so a page of another origin
+- sends no `access-control-allow-origin` with `/status`, `/confirmed` and `/balance/<address>`, so a page of another origin
   cannot read them. `/balance` is among them for every address: a rule for the operator's own address alone would tell a page which one that is;
 - refuses (403) these reads, and the `/bind` exception, when the `Host` header is a name that could be someone else's, pointed at this
   computer (DNS rebinding). Accepted: an IP address, `localhost`, `<name>.localhost`, the name in `--address`, or no `Host` at all.
+
+`POST /wallet-requests` with `{ "anahtar": <gateway key> }` lists the open requests of sites, and `POST /wallet-result` answers one. The key is never part of an
+address.
 
 `POST /mine` starts or stops the node's own mining: `{ "anahtar": <gateway key>, "on": true|false, "reward": <address, optional> }`. The key is the one of the
 wallet gateway (`kapi-anahtari.txt` in the data directory, new at every start). The answer is that of `/live`. The choice and the reward address are kept in

@@ -47,7 +47,7 @@ const gateway = (port, method, path, body, host, origin) => new Promise((resolve
   r.on('error', () => resolve({ code: 0, body: null, text: '', headers: {} })); r.setTimeout(10000, () => r.destroy()); r.end(g);
 });
 const keyOf = (dir) => readFileSync(join(dir, 'kapi-anahtari.txt'), 'utf8').trim();
-const pendingOn = async (base, dir) => await get(`${base}/wallet-requests?key=${keyOf(dir)}`) || [];
+const pendingOn = async (base, dir) => (await post(base + '/wallet-requests', { anahtar: keyOf(dir) })).body || [];
 const resultOn = (base, dir, body) => post(base + '/wallet-result', { anahtar: keyOf(dir), ...body });
 const pending = () => pendingOn(D, data), result = (body) => resultOn(D, data, body);
 // WALLET AGENT (what the desktop wallet window does after the user approves): runs the wallet with the password, leaves the result
@@ -121,7 +121,7 @@ try {
   const through = [
     await gateway(SP, 'POST', '/pay', { al: attacker.address, miktar: 1e8 }, HOST, ORIGIN),
     await gateway(SP, 'POST', '/wallet-result', { anahtar: keyOf(data), no: 'x', sonuc: {} }, HOST, ORIGIN),
-    await gateway(SP, 'GET', `/wallet-requests?key=${keyOf(data)}`, undefined, HOST),
+    await gateway(SP, 'POST', '/wallet-requests', { anahtar: keyOf(data) }, HOST, ORIGIN),
     await gateway(SP, 'GET', '/status', undefined, HOST),
     await gateway(SP, 'POST', '/tx', { tx: { tur: 'para' } }, HOST, ORIGIN),
   ];
