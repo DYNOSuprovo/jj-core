@@ -601,6 +601,10 @@ struct Node {
     left_branch: Option<Value>,
     /// the network is a test network of the list (`join::Network::test`)
     test_network: bool,
+    /// the built-in miner is on, as far as the options go
+    mining: bool,
+    /// the height each peer last named, and when (only for the live page: nobody checks it)
+    peer_heights: Arc<Mutex<HashMap<String, (i64, Instant)>>>,
     /// blocks of the chain that are not in the chain file yet, by hash (`store_blocks`)
     unsaved: crate::appends::Waiting,
     /// where the contents of the blocks are (blocks.rs); None without a data directory: then the chain holds them in memory
@@ -1527,6 +1531,14 @@ impl Node {
     /// Network metrics: the network's real numbers and the trend of the last 14 days (public info; the /metrics page shows it).
     /// The part derived from the chain is kept as running totals (node/totals.rs); stored message, mail and peer counts are read fresh on each query.
     /// "real tx" = para, isim, devir. The prober's probe txs are counted separately so they do not inflate activity.
+    /// What the live page shows (`setup::Page`, assets/setup). Not on the public port.
+    fn live(&self) -> Value {
+        let (blocks, mined, earned) = self.totals.borrow_mut().live(&self.z, &self.reward, 11);
+        let peers = self.peers.lock().unwrap().clone();
+        let heights: Vec<i64> = { let mut l = self.peer_heights.lock().unwrap(); l.retain(|p, (_, t)| peers.contains(p) && t.elapsed() < Duration::from_secs(90)); l.values().map(|x| x.0).collect() };
+        json!({ "height": self.height(), "clock": self.now_(), "blocks": blocks, "peers": peers.len(), "answering": heights.len(), "best": heights.iter().max(), "fetching": self.busy.load(Ordering::SeqCst),
+            "mining": self.mining, "mined": mined, "earned": earned, "unit": UNIT, "test": self.test_network })
+    }
     fn metrics(&self) -> Value {
         let (d, height) = (self.z.state(), self.height());
         let chain_ = self.totals.borrow_mut().json(&self.z);
@@ -1550,6 +1562,20 @@ impl Node {
 
     // ---- wallet gateway
     fn gateway_authorized(&self, key: &str) -> bool { !key.is_empty() && key == self.gateway_key }
+    /// Switches the node's own mining on or off while it runs (POST /mine, for the wallet window on this computer), and keeps the choice for the next
+    /// start, unless the command line of that start says otherwise. `reward`: where the JJ go from now on (jj1... or the 88-hex form); None: as it is.
+    fn switch_mining(&mut self, on: bool, reward: Option<&str>) -> Result<(), &'static str> {
+        let reward = match reward { Some(a) => Some(if is_address(a) { a.to_string() } else { read_address(a).ok_or("reward")? }), None => None };
+        if let Some(dir) = self.data.clone() {
+            let mut kept = vec![("mine", if on { "1" } else { "0" })];
+            if let Some(a) = &reward { kept.push(("reward", a)); }
+            if let Err(e) = crate::join::Record::keep(&dir, &kept) { self.write_(&e); return Err("not-kept"); }
+        }
+        if let Some(a) = reward { self.reward = a; }
+        if self.mining != on { self.write_(if on { "mining switched on" } else { "mining switched off" }); }
+        self.mining = on;
+        Ok(())
+    }
     /// a pending request counts as rejected when it times out; finished requests are deleted after one minute
     fn gateway_clean(&mut self) {
         let (now_, hold) = (local_time(), self.gateway_wait);
@@ -1647,6 +1673,7 @@ impl Node {
             }
             (_, "/rules") => j(200, self.rules.clone()),
             (false, "/metrics.json") => { let mut y = j(200, self.metrics()); y.extra.push(("cache-control", "no-store".into())); y }
+            (false, "/live") => own_only(j(200, self.live())),
             (_, "/time") => j(200, json!({ "saat": self.local(), "version": crate::version::PROGRAM })),
             (_, "/confirmed") if self.z.finality_v2_tip().is_some() => {
                 // finality v2: "confirmed" is the highest block shown as kilit (a final that is not RECOVERY); ?h=<height> gives the
@@ -1679,6 +1706,7 @@ impl Node {
                 let mut disk = self.appends.borrow().warnings();
                 disk.extend(self.store.as_ref().and_then(|s| s.status()));
                 if !disk.is_empty() { st["diskWarnings"] = json!(disk); }          // only while a file cannot be written, or a stored block not read back
+                st["mining"] = self.mining.into();
                 st["version"] = crate::version::PROGRAM.into();
                 st["peerVersionClaims"] = crate::version::PEERS.lock().unwrap().of(&self.peers.lock().unwrap());          // what they say, not checked
                 own_only(j(200, st))
@@ -1699,6 +1727,12 @@ impl Node {
                     Some(k) => { if b.get("red").is_some() { k.state = 2; k.result = b["red"].clone(); } else { k.state = 1; k.result = b["sonuc"].clone(); } k.time_ = local_time(); ok_() }
                     None => error("no-request"),
                 }
+            }
+            // starts or stops this node's own mining. With the key of the wallet gateway, which only programs on this computer can read
+            (true, "/mine") => {
+                if !self.gateway_authorized(b["anahtar"].as_str().unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
+                let Some(on) = b["on"].as_bool() else { return error("invalid") };
+                match self.switch_mining(on, b["reward"].as_str()) { Ok(()) => own_only(j(200, self.live())), Err(why) => error(why) }
             }
             (_, "/peers") => j(200, json!(*self.peers.lock().unwrap())),
             (true, "/peer") => ok_(),                                      // a node announcing itself: added to the candidate list above
@@ -1919,7 +1953,9 @@ impl Node {
 /// (While mining in the main loop, the node could answer only 11 requests per second.)
 /// Gets its work the same way as external miners: `MiningJob` (current job) and `MiningResult` (found nonce). Waits while the RandomX rule is not active.
 /// `rate`: maximum attempts per second for this thread (to limit CPU use).
-fn builtin_miner(main_: mpsc::Sender<Event>, reward: String, rate: f64, seq: u64) {
+/// Its reward address is the node's own, so it stands empty in the request. While mining is switched off (`Node::mining`) it gets no work and gives
+/// its memory back.
+fn builtin_miner(main_: mpsc::Sender<Event>, rate: f64, seq: u64) {
     let mut r = Rng::new_();
     r.0 ^= (seq + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     gentle::lowest_priority();
@@ -1927,8 +1963,8 @@ fn builtin_miner(main_: mpsc::Sender<Event>, reward: String, rate: f64, seq: u64
     let (mut last_no, mut no, mut nonce, mut work, mut v2, mut data) = (String::new(), 0u64, 0u32, 1i64, false, Vec::<u8>::new());
     loop {
         let (g, a) = mpsc::channel();
-        if main_.send(Event::MiningJob { reward: reward.clone(), response: g }).is_err() { return; }
-        let job = match a.recv() { Ok(Some(j)) => j, Ok(None) => { std::thread::sleep(Duration::from_secs(1)); continue; } Err(_) => return };
+        if main_.send(Event::MiningJob { reward: String::new(), response: g }).is_err() { return; }
+        let job = match a.recv() { Ok(Some(j)) => j, Ok(None) => { machine = None; last_no.clear(); std::thread::sleep(Duration::from_secs(1)); continue; } Err(_) => return };
         let job_no = job["job_id"].as_str().unwrap_or("").to_string();
         if job_no != last_no {
             let key: [u8; 32] = match hex::decode(job["seed_hash"].as_str().unwrap_or("")).ok().and_then(|x| x.try_into().ok()) { Some(x) => x, None => { std::thread::sleep(Duration::from_secs(1)); continue; } };
@@ -2363,7 +2399,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(), orphans: Default::default(),
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() };
+        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() };
     d.open_store();
 
     // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
@@ -2386,6 +2422,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     d.z.allow_deep_reorg = o.get("allow-deep-reorg").map(|k| k != "0").unwrap_or(false);
     d.z.checkpoint = o.get("finality-checkpoint").filter(|h| lower_hex(h, 64)).cloned();
     d.test_network = entry.test;
+    d.mining = mine;
     for n in &entry.notes { d.write_(n); }
     // the checkpoint (or the decision to start without one) is kept in join.json, so that later starts know it
     if entry.pin.is_some() || (entry.from_genesis && entry.network.is_some()) {
@@ -2489,7 +2526,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let pick = |peers: &Peers, r: &mut Rng| -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } };
     {
         let (main1, peers1, busy1, root1, set1) = (main_.clone(), common_peers.clone(), d.busy.clone(), d.z.root.clone(), peer_set.clone());
-        let (self_addr1, name1) = (self_addr.clone(), d.name.clone());
+        let (self_addr1, name1, heights1) = (self_addr.clone(), d.name.clone(), d.peer_heights.clone());
         let v2_set = d.z.config.finality_v2_height.is_some();
         if v2_set { resync_run::start(main_.clone(), peer_set.clone(), d.busy.clone(), chain_file.clone(), d.store.clone()); }
         // a node of another network cannot be a peer: every peer in the list (including those given with --peers) is polled now and then; if the network name in its rules
@@ -2539,6 +2576,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                     let id = crate::p2p::context().and_then(|c| c.pins.lock().unwrap().pinned_id(&peer).map(String::from));
                     let _ = main1.send(Event::FinalClaim { peer: peer.clone(), id, claim: answer.as_ref().and_then(crate::final_claims::parse) });
                 }
+                if let Some(h) = answer.as_ref().and_then(height_of) { heights1.lock().unwrap().insert(peer.clone(), (h, Instant::now())); }
                 // the other direction: the peer lacks blocks of ours, and may not be able to fetch them
                 let mine = make_request(&main1, "GET", "/tip", Vec::new()).and_then(|r| serde_json::from_slice::<Value>(&r.body).ok()).unwrap_or(Value::Null);
                 let heights = (answer.as_ref().and_then(height_of).unwrap_or(0), height_of(&mine).unwrap_or(0));
@@ -2752,11 +2790,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     }
     // built-in miner: if the chain's rules have RandomX and the node mines. --mining-thread N (default 1; 0: external miners only).
     // --rate sets the total attempts-per-second limit at RandomX height (split among the threads); the default 3000 sets no limit.
-    if mine && d.z.config.randomx_height.is_some() {
+    // The threads are there also when the node does not mine now: POST /mine switches it on and off (`Node::switch_mining`).
+    if d.z.config.randomx_height.is_some() {
         let n = number("mining-thread", 1).clamp(0, 64) as u64;
-        for seq in 0..n { let (main_, reward, share) = (main_.clone(), d.reward.clone(), rate as f64 / n as f64); std::thread::spawn(move || builtin_miner(main_, reward, share, seq)); }
+        for seq in 0..n { let (main_, share) = (main_.clone(), rate as f64 / n as f64); std::thread::spawn(move || builtin_miner(main_, share, seq)); }
         if o.get("mine-low-priority").map(|k| k != "0").unwrap_or(false) { MINE_LOW_PRIORITY.store(true, Ordering::Relaxed); }
-        if n > 0 { d.write_(&format!("built-in miner: {} threads, lowest priority{} (runs from RandomX height on)", n, if MINE_LOW_PRIORITY.load(Ordering::Relaxed) { ", quarter rate while the computer is in use" } else { "" })); }
+        if mine && n > 0 { d.write_(&format!("built-in miner: {} threads, lowest priority{} (runs from RandomX height on)", n, if MINE_LOW_PRIORITY.load(Ordering::Relaxed) { ", quarter rate while the computer is in use" } else { "" })); }
     }
     ready.store(true, Ordering::SeqCst);
     // main loop: events, timed jobs and mining
@@ -2817,7 +2856,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 };
                 if let Some(n) = note { d.write_(&format!("name bind {} {}", name_, n)); }
             }
-            Ok(Event::MiningJob { reward, response }) => { let _ = response.send(d.mining_job(&reward)); }
+            Ok(Event::MiningJob { reward, response }) => { let _ = response.send(if !reward.is_empty() { d.mining_job(&reward) } else if d.mining { let own = d.reward.clone(); d.mining_job(&own) } else { None }); }
             Ok(Event::MiningResult { no, nonce, response }) => { let _ = response.send(d.mining_result(no, nonce)); }
             Ok(Event::Clock(y, answers)) => {
                 take_clock(&mut d.clock, (y, answers), &clock_file, &d.name);
@@ -2853,7 +2892,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         // a node whose clock has not been measured against peers does not timestamp blocks: a future-stamped block from a skewed node disturbs the difficulty (waits at most 10 s)
         // a clock beyond the correction cap (ClockGuard) stops block production until it is fixed
-        if !mine || d.halted.is_some() || !d.clock.may_produce() || d.z.awaits_pin() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
+        if !d.mining { candidate = None; continue; }
+        if d.halted.is_some() || !d.clock.may_produce() || d.z.awaits_pin() || last_tick.elapsed() < Duration::from_millis(50) || (!clock_ok && startup.elapsed() < Duration::from_secs(10)) { continue; }
         // mining: in small slices; the candidate is renewed when the tip or the pending txs change
         let passed = last_tick.elapsed().as_millis() as u64;
         last_tick = Instant::now();
@@ -2909,7 +2949,7 @@ mod tests {
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(), orphans: Default::default(),
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
+            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
     }
     #[test]
     fn the_limit_for_pushed_blocks_follows_the_rules() {
@@ -2988,7 +3028,7 @@ mod tests {
         d.z = Chain::new_(Config::from_rules(&rules, 1));
         d.rules = rules;
         let path_ = format!("/probe-list/{}", p.address);
-        assert!(public_allowed("GET", &path_));
+        assert!(public_allowed("GET", &path_) && !public_allowed("GET", "/live") && !public_allowed("POST", "/mine"), "the live page's data stays on this computer");
         let view = |d: &mut Node| View::from_json(&serde_json::from_slice(&d.request("GET", &path_, b"").body).unwrap()).unwrap();
         let mine = |d: &mut Node| { let (mut b, work) = d.z.candidate(&d.reward, 200, local_time()); find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); d.z.add_block(&b, i64::MAX).unwrap(); };
         assert_eq!(view(&mut d), View { height: 1, compact: false, mined: 0, waiting: 0, nodes_max: 5000, nodes: vec![] });
@@ -3002,6 +3042,13 @@ mod tests {
         mine(&mut d);
         assert_eq!(view(&mut d), View { height: 3, compact: true, mined: 1, waiting: 0, nodes_max: 5000, nodes: vec![d.identity.address.clone()] });
         assert_eq!(d.metrics()["denemeIslemi"], 1);
+        // the live page: the blocks this node found, and what a peer says about its height
+        let own = |d: &Node| (d.live()["mined"].clone(), d.live()["best"].clone(), d.live()["answering"].clone());
+        assert_eq!(own(&d), (json!(d.height()), Value::Null, json!(0)));
+        assert!(d.live()["earned"].as_i64().unwrap() > 0 && d.live()["blocks"][0]["paid"].as_i64().unwrap() > 0);
+        d.peers.lock().unwrap().push("http://192.0.2.1:7801".into());
+        for p in ["http://192.0.2.1:7801", "http://192.0.2.2:7801"] { d.peer_heights.lock().unwrap().insert(p.into(), (900, Instant::now())); }
+        assert_eq!((own(&d).1, own(&d).2), (json!(900), json!(1)), "only what a peer of ours says counts");
         assert_eq!(d.request("GET", "/probe-list/x", b"").code_, 404);
     }
     #[test]
@@ -3338,6 +3385,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     /// what /metrics.json says about the chain, counted from scratch over all its blocks, as it was before the totals
+    #[test]
+    fn mining_is_switched_with_the_key_and_kept_for_the_next_start() {
+        let mut d = test_node(mpsc::channel().0);
+        let dir = std::env::temp_dir().join(format!("jj-switch-{}", hex::encode(&crate::services::random32()[..6])));
+        std::fs::create_dir_all(&dir).unwrap();
+        d.data = Some(dir.clone());
+        let send = |d: &mut Node, v: Value| { let r = d.request("POST", "/mine", v.to_string().as_bytes()); (r.code_, serde_json::from_slice::<Value>(&r.body).unwrap()) };
+        let own = Identity::new_().address;
+        // without the key, or with an address that is none, nothing changes and nothing is written
+        for v in [json!({ "on": true }), json!({ "on": true, "anahtar": "x" }), json!({ "anahtar": "k" }), json!({ "anahtar": "k", "on": 1 }), json!({ "anahtar": "k", "on": true, "reward": "jj1nonsense" })] {
+            assert!(send(&mut d, v.clone()).0 >= 400, "{v}");
+            assert!(!d.mining && !dir.join("join.json").exists(), "{v}");
+        }
+        let (code, v) = send(&mut d, json!({ "anahtar": "k", "on": true, "reward": write_address(&own).unwrap() }));
+        assert_eq!((code, &v["mining"], d.mining, &d.reward), (200, &json!(true), true, &own));
+        let kept = |k: &str| crate::join::Record::load(&dir).unwrap().unwrap().node.into_iter().find(|x| x.0 == k).map(|x| x.1);
+        assert_eq!((kept("mine"), kept("reward")), (Some("1".into()), Some(own.clone())));
+        assert_eq!(send(&mut d, json!({ "anahtar": "k", "on": false })).1["mining"], false);
+        assert_eq!((d.mining, kept("mine"), kept("reward")), (false, Some("0".into()), Some(own)), "switched off, the address stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// blocks found and JJ paid for them, per miner, against what the live page shows
+    fn same_earnings(z: &Chain, t: &mut totals::Totals) {
+        let mut l: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        for h in z.path_(&z.tip) { let b = z.block(&h).unwrap(); let m = b["kazan"].as_str().unwrap(); let x = l.entry(m.into()).or_default(); x.0 += 1; x.1 += b["odeme"][m].as_i64().unwrap_or(0); }
+        for (m, (n, paid)) in &l {
+            let (blocks, mined, earned) = t.live(z, m, 5);
+            assert_eq!((mined, earned), (*n, *paid), "{m}");
+            assert!(blocks.len() <= 5 && blocks[0]["height"] == z.height_at(&z.tip));
+        }
+        assert_eq!((t.live(z, "nobody", 5).1, t.live(z, "nobody", 5).2), (0, 0));
+    }
     fn metrics_from_scratch(z: &Chain) -> Value {
         let path_ = z.path_(&z.tip);
         let short = |a: &str| write_address(a).map(|j| if j.chars().count() > 20 { format!("{}…{}", j.chars().take(10).collect::<String>(), j.chars().skip(j.chars().count() - 6).collect::<String>()) } else { j }).unwrap_or_default();
@@ -3400,7 +3479,7 @@ mod tests {
                 z.add_block(&b, i64::MAX).unwrap();
                 at = b["hash"].as_str().unwrap().to_string();
                 t.follow(z, if i % 2 == 0 { Some(&b) } else { None });
-                if i % often == 0 || i + 1 == n { assert_eq!(t.json(z), metrics_from_scratch(z), "height {height}"); seen += 1; }
+                if i % often == 0 || i + 1 == n { assert_eq!(t.json(z), metrics_from_scratch(z), "height {height}"); same_earnings(z, t); seen += 1; }
             }
         };
         z.config.state_depth = Some(10_000);
@@ -3412,7 +3491,7 @@ mod tests {
             assert!(!z.is_ancestor(&before, &z.tip), "a reorg of {back} blocks");
         }
         // a tip far below the last one (finality can choose a branch with fewer blocks), and back up
-        for back in [700, 600, 0] { let top = z.tip.clone(); z.tip = z.path_(&top)[back].clone(); assert_eq!(t.json(&z), metrics_from_scratch(&z), "{back} blocks down"); if back == 600 { z.tip = top; } }
+        for back in [700, 600, 0] { let top = z.tip.clone(); z.tip = z.path_(&top)[back].clone(); assert_eq!(t.json(&z), metrics_from_scratch(&z), "{back} blocks down"); same_earnings(&z, &mut t); if back == 600 { z.tip = top; } }
         assert!(seen > 40 && t.json(&z)["yakilan"].as_i64().unwrap() > 0);
     }
     /// Replaced, not overwritten: a second name of the old file still shows the old content, so there is no moment with half a file.
@@ -3513,7 +3592,7 @@ mod tests {
             assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER)).2, 1, "{}", port);
         }
     }
-    const POSTS: [&str; 18] = ["/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
+    const POSTS: [&str; 19] = ["/mine", "/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
     #[test]
     fn a_web_page_cannot_post_to_the_main_port() {
         let pages: [&[(&str, &str)]; 6] = [
@@ -3530,7 +3609,7 @@ mod tests {
     }
     #[test]
     fn programs_and_the_nodes_own_pages_still_reach_the_node() {
-        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-result"].contains(*p)) {
+        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-result", "/mine"].contains(*p)) {
             // a peer may reach this node under any host name
             for host in ["127.0.0.1:7801", "node.example:7801"] { let (code_, _, reached) = http("main", "POST", path_, &[("Host", host)], "{}"); assert!(code_ != 403 && reached == 1, "{} {}", path_, code_); }
         }

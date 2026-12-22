@@ -13,7 +13,9 @@ const SPARE: usize = 300;
 
 /// what the totals need of one block
 #[derive(Clone, Default)]
-struct Part { hash: String, height: i64, time: Option<i64>, work: Option<i64>, miner: String, txs: usize, kinds: Vec<(String, i64)>, fee: i64, burned: i64, printed: i64 }
+struct Part { hash: String, height: i64, time: Option<i64>, work: Option<i64>, miner: String, txs: usize, kinds: Vec<(String, i64)>, fee: i64, burned: i64, printed: i64,
+    /// what this block paid to the address that found it
+    paid: i64 }
 impl Part {
     /// `b`: None if the contents cannot be read back; then only what the header says counts
     fn of(z: &Chain, hash: &str, b: Option<&Value>) -> Part {
@@ -21,6 +23,7 @@ impl Part {
         let mut p = Part { hash: hash.to_string(), height: head.height_field, time: head.time_(), work: head.work(), ..Part::default() };
         let Some(b) = b else { return p };
         p.miner = b["kazan"].as_str().unwrap_or("").to_string();
+        p.paid = full(b["odeme"].get(&p.miner)).unwrap_or(0);
         p.printed = b["odeme"].as_object().map_or(0, |o| o.values().filter_map(|v| full(Some(v))).sum());
         for t in b["txler"].as_array().map(|l| l.as_slice()).unwrap_or(&[]) {
             let kind = t["tur"].as_str().unwrap_or("?");
@@ -39,6 +42,8 @@ pub struct Totals {
     kinds: BTreeMap<String, i64>, fee: i64, burned: i64, printed: i64,
     /// blocks per miner; per day: blocks, real transactions, probes, new names
     miners: HashMap<String, i64>, days: BTreeMap<i64, [i64; 4]>,
+    /// per miner: what the blocks it found paid to it
+    earned: HashMap<String, i64>,
     /// the last blocks up to the one the totals stand at, highest last
     recent: VecDeque<Part>,
     blocks: i64,
@@ -47,7 +52,7 @@ impl Totals {
     fn add(&mut self, p: &Part, sign: i64) {
         for (k, n) in &p.kinds { let x = self.kinds.entry(k.clone()).or_insert(0); *x += sign * n; if *x == 0 { self.kinds.remove(k); } }
         self.fee += sign * p.fee; self.burned += sign * p.burned; self.printed += sign * p.printed; self.blocks += sign;
-        if !p.miner.is_empty() { let x = self.miners.entry(p.miner.clone()).or_insert(0); *x += sign; if *x == 0 { self.miners.remove(&p.miner); } }
+        if !p.miner.is_empty() { let x = self.miners.entry(p.miner.clone()).or_insert(0); *x += sign; if *x == 0 { self.miners.remove(&p.miner); self.earned.remove(&p.miner); } else { *self.earned.entry(p.miner.clone()).or_insert(0) += sign * p.paid; } }
         if let Some(t) = p.time {
             let g = t.div_euclid(DAY);
             let d = self.days.entry(g).or_insert([0; 4]);
@@ -74,6 +79,12 @@ impl Totals {
             self.recent.push_back(p);
             if self.recent.len() > RECENT + SPARE { self.recent.pop_front(); }
         }
+    }
+    /// For the live page of this node (`/live`): the last `most` blocks, newest first, and how many blocks of the chain paid `me`, and how much
+    pub fn live(&mut self, z: &Chain, me: &str, most: usize) -> (Vec<Value>, i64, i64) {
+        self.follow(z, None);
+        let l = self.recent.iter().rev().take(most).map(|p| json!({ "height": p.height, "time": p.time, "paid": (p.miner == me).then_some(p.paid) })).collect();
+        (l, self.miners.get(me).copied().unwrap_or(0), self.earned.get(me).copied().unwrap_or(0))
     }
     /// The answer's part, with the totals at the tip
     pub fn json(&mut self, z: &Chain) -> Value {
