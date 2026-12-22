@@ -35,6 +35,11 @@ fn network_name(node_: &str) -> Outcome<Option<String>> {
     let k = get_json(&format!("{}/rules", node_)).ok_or_else(|| format!("cannot reach node: {}", node_))?;
     Ok(k.get("network").and_then(|v| v.as_str()).filter(|a| !a.is_empty()).map(String::from))
 }
+/// a keystore that belongs to one network (`create --network`), used with a node of `node_network` (None: a network without a name)
+fn other_network(own: &str, node_network: Option<&str>) -> Outcome<()> {
+    if node_network == Some(own) { return Ok(()); }
+    Err(format!("OTHER NETWORK: this keystore belongs to the network '{}', the node runs {}. Nothing was sent", own, node_network.map_or("one without a name".into(), |n| format!("'{}'", n))))
+}
 fn now_() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 fn today() -> i64 { now_() / 86_400_000 }
 /// JJ amount in Turkish notation: 1.234,50
@@ -463,6 +468,7 @@ fn html_escape(m: &str) -> String {
 pub fn run(a: Vec<String>) -> Outcome<()> {
     // options: --name value; the rest in order. With JJ_INPUT=json everything (password included) is piped in as one record (the desktop app calls it this way)
     let (mut pick, mut remaining): (HashMap<String, String>, Vec<String>) = (HashMap::new(), Vec::new());
+    let mut words: Option<String> = None;          // the 24 words of `create`, from the piped record only: never an option on the command line
     let mut input = Input { lines_: None, terminal: std::io::stdin().is_terminal() && std::io::stdout().is_terminal() };
     if std::env::var("JJ_INPUT").as_deref() == Ok("json") {
         let mut s = String::new();
@@ -472,6 +478,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         remaining = g["kalan"].as_array().map(|l| l.iter().map(text_).collect()).unwrap_or_default();
         if let Some(o) = g["sec"].as_object() { for (k, v) in o { pick.insert(k.clone(), text_(v)); } }
         let password = g["parola"].as_str().unwrap_or("").to_string();
+        words = g["words"].as_str().map(String::from);
         input = Input { lines_: Some(vec![password.clone(), password]), terminal: false };
     } else {
         let mut i = 0;
@@ -482,11 +489,15 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
     let keystore_path = pick.get("keystore").map(PathBuf::from).unwrap_or_else(|| data.join("cuzdan.json"));
     let node_ = pick.get("node").cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", pick.get("port").cloned().unwrap_or_else(|| "7801".into())));
     // `mine` runs its own node; the others listed here do not talk to one
-    if !["", "create", "restore", "mnemonic", "address", "mine"].contains(&command.as_str()) { if let Some(w) = plain_http_warning(&node_) { eprintln!("{}", w); } }
+    let offline = ["", "create", "restore", "words", "mnemonic", "address", "mine"].contains(&command.as_str());
+    if !offline { if let Some(w) = plain_http_warning(&node_) { eprintln!("{}", w); } }
     let no: u32 = pick.get("account").and_then(|x| x.parse().ok()).unwrap_or(0);
+    // a keystore made with --network works with that network only: what it signs for a node of another one is refused here, before the password is asked
     let read_keystore = || -> Outcome<Value> {
         if !keystore_path.exists() { return Err(format!("no keystore: {}  (first run: create)", keystore_path.display())); }
-        serde_json::from_str(&std::fs::read_to_string(&keystore_path).map_err(|e| e.to_string())?).map_err(|_| "keystore file is broken".to_string())
+        let k: Value = serde_json::from_str(&std::fs::read_to_string(&keystore_path).map_err(|e| e.to_string())?).map_err(|_| "keystore file is broken".to_string())?;
+        if let Some(own) = k["network"].as_str().filter(|_| !offline) { other_network(own, network_name(&node_)?.as_deref())?; }
+        Ok(k)
     };
     let unreachable_ = || format!("cannot reach node: {}", node_);
     // opens the keystore with the password: (seed, account). The derived address must match the one in the keystore.
@@ -516,7 +527,15 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
     };
 
     match command.as_str() {
+        // 24 new words for a window that shows them, has some typed back and then makes the keystore (`create` with these words). They belong to no
+        // keystore yet; the words of an existing one are never given out this way (see `mnemonic`)
+        "words" => {
+            if input.lines_.is_none() || std::io::stdout().is_terminal() { return Err("words: only for a program that reads them through a pipe (JJ_INPUT=json); in a terminal use create".into()); }
+            println!("{}", new_mnemonic());
+        }
         "create" | "restore" => {
+            let network = pick.get("network").filter(|n| !n.is_empty());
+            if let Some(n) = network { if !crate::join::name_ok(n) { return Err(format!("--network {}: not a network name (a-z, 0-9 and -, at most 32)", n)); } }
             if keystore_path.exists() { return Err(format!("this computer already has a JJ keystore: {}  (it is never overwritten)", keystore_path.display())); }
             let mut ready: Option<String> = None;
             if command == "restore" {
@@ -533,15 +552,20 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                     println!("The words give the address of the old keystore: same wallet.");
                 }
                 ready = Some(mnemonic);
+            } else if let Some(k) = &words {
+                let k = k.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+                if to_bytes_(&k).map_err(String::from)?.len() != 32 { return Err("wrong number of words".into()); }
+                ready = Some(k);
             }
             let p1 = input.ask("Keystore password (at least 8 characters; hidden on screen): ", true);
             if p1.chars().count() < 8 { return Err("the password must be at least 8 characters".into()); }
             if input.ask("Type the password again: ", true) != p1 { return Err("the two passwords do not match".into()); }
             let mnemonic = ready.unwrap_or_else(new_mnemonic);
-            let k = write_keystore(&mnemonic, &p1, 5).map_err(String::from)?;
+            let mut k = write_keystore(&mnemonic, &p1, 5).map_err(String::from)?;
+            if let Some(n) = network { k["network"] = json!(n); }
             if let Some(parent_) = keystore_path.parent() { std::fs::create_dir_all(parent_).map_err(|e| e.to_string())?; }
             crate::chain_file::create(&keystore_path, serde_json::to_string_pretty(&k).unwrap().as_bytes()).map_err(|e| e.to_string())?;       // NEVER overwrites an existing keystore
-            if command == "restore" {
+            if command == "restore" || words.is_some() {
             } else if input.terminal {
                 let k24: Vec<&str> = mnemonic.split(' ').collect();
                 loop {

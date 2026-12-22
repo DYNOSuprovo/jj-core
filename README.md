@@ -195,6 +195,9 @@ The keystore is kept in `JJ/cuzdan.json` under the user's home folder, or under 
 the 24 words are never accepted on the command line. They are not shown while you type them at a terminal; if a terminal cannot hide
 them, the wallet says so first.
 
+`create --network <name>` (and `restore --network <name>`) makes a keystore for one network only. With a node of any other network the wallet
+refuses it before it asks for the password. A keystore without this works with every network, as before.
+
 **Fees.** `send`, `raise`, `name-register` (its commitment), `name-transfer`, `bond`, `unbond` and payments requested by a page pay a network
 fee. The wallet reads the minimum from its node, and a dishonest node could name any amount. So the wallet pays up to 0.01 JJ (10 times
 the standard minimum) without asking. Above that it shows the fee and pays only if you type `yes`. Without a terminal it refuses and
