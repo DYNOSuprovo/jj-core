@@ -41,7 +41,7 @@ try {
   await until(async () => (await get(u(A) + '/status'))?.bakiye?.[w.address] >= 6 * UNIT, 60000);
   const closed = [
     ['faucet (POST /pay)', await status(u(PUB) + '/pay', postOpts({ al: x.address, miktar: UNIT }))],
-    ['wallet gateway request list', await status(u(PUB) + '/wallet-requests?key=x')],
+    ['wallet gateway request list', await status(u(PUB) + '/wallet-requests', postOpts({ anahtar: 'x' }))],
     ['wallet gateway result', await status(u(PUB) + '/wallet-result', postOpts({ anahtar: 'x', no: '1' }))],
     ['bridge page', await status(u(PUB) + '/bridge')],
     ['name bind (POST /bind)', await status(u(PUB) + '/bind', postOpts({ bag: {} }))],

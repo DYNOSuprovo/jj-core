@@ -1717,8 +1717,9 @@ impl Node {
             (_, "/bind-tombs") => j(200, Value::Array(self.bind_signed_tombs.values().take(5000).map(|x| x.1.clone()).collect())),        // signed tombstones (shared; local automatic drops are not listed)
             (_, "/binds") => j(200, Value::Array(self.binds.values().take(1000).map(|b| if query.contains("full=1") { json!({ "bag": b.log, "sahip": b.owner }) } else { b.log.clone() }).collect())),
             // wallet gateway, wallet window side: hands out pending site requests and takes results. Calls without the key are rejected.
-            (false, "/wallet-requests") => {
-                if !self.gateway_authorized(query.split('&').find_map(|p| p.strip_prefix("key=")).unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
+            // The key comes in the body, never in the address: addresses end up in logs and lists of connections.
+            (true, "/wallet-requests") => {
+                if !self.gateway_authorized(b["anahtar"].as_str().unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
                 self.gateway_clean();
                 own_only(j(200, Value::Array(self.gateway_requests.iter().filter(|k| k.state == 0).map(|k| json!({ "no": k.no, "site": k.site, "sahip": k.owner, "is": k.work, "zaman": k.time_ })).collect())))
             }
@@ -2068,8 +2069,8 @@ fn miner_connection(mut connection: TcpStream, main_: mpsc::Sender<Event>, sessi
 // ---- web pages and the main port. The port is bound to 127.0.0.1, but any page open in a browser on this computer can send requests to it.
 /// host name of this node's own address (`--address`)
 static OWN_HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-/// Reads that show the operator's addresses and balances, or the wallet requests of sites.
-const OWN_READS: [&str; 3] = ["/status", "/confirmed", "/wallet-requests"];
+/// Reads that show the operator's addresses and balances.
+const OWN_READS: [&str; 2] = ["/status", "/confirmed"];
 /// the host of a Host header value or of an address after `http://`, without the port
 fn host_of(x: &str) -> &str {
     let x = x.split('/').next().unwrap_or("");
@@ -3625,7 +3626,7 @@ mod tests {
             assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER)).2, 1, "{}", port);
         }
     }
-    const POSTS: [&str; 20] = ["/mine", "/stop", "/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
+    const POSTS: [&str; 21] = ["/mine", "/stop", "/wallet-requests", "/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
     #[test]
     fn a_web_page_cannot_post_to_the_main_port() {
         let pages: [&[(&str, &str)]; 6] = [
@@ -3642,7 +3643,7 @@ mod tests {
     }
     #[test]
     fn programs_and_the_nodes_own_pages_still_reach_the_node() {
-        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-result", "/mine", "/stop"].contains(*p)) {
+        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-requests", "/wallet-result", "/mine", "/stop"].contains(*p)) {
             // a peer may reach this node under any host name
             for host in ["127.0.0.1:7801", "node.example:7801"] { let (code_, _, reached) = http("main", "POST", path_, &[("Host", host)], "{}"); assert!(code_ != 403 && reached == 1, "{} {}", path_, code_); }
         }
@@ -3658,9 +3659,8 @@ mod tests {
     }
     #[test]
     fn a_web_page_cannot_read_the_operators_address_or_balances() {
-        for path_ in ["/status", "/confirmed", "/status?x=1", "/wallet-requests?key=k"] {
+        for path_ in ["/status", "/confirmed", "/status?x=1"] {
             for port in ["main", "public"] {
-                if port == "public" && path_.starts_with("/wallet") { continue; }
                 let (code_, head, _) = http(port, "GET", path_, &[("Host", "127.0.0.1:7801")], "");
                 assert_eq!(code_, 200, "{} {}", port, path_);
                 assert!(!head.contains("access-control-allow-origin"), "{} {}", port, path_);

@@ -35,7 +35,7 @@ const gateway = (method, path, body, host, origin) => new Promise((resolve) => {
   r.on('error', () => resolve({ code: 0, body: null, text: '' })); r.end(g);
 });
 const key = () => readFileSync(join(data, 'kapi-anahtari.txt'), 'utf8').trim();      // the node writes the gateway key here (data-dir file name)
-const pending = async () => await get(`${D}/wallet-requests?key=${key()}`) || [];
+const pending = async () => (await post(D + '/wallet-requests', { anahtar: key() })).body || [];
 // WALLET AGENT (what the desktop wallet window does): takes pending requests; if approved, runs the wallet with the password and leaves the result with the node
 async function agent(keystore, { password = PASSWORD, reject = false } = {}) {
   const l = await pending();
@@ -93,7 +93,7 @@ try {
 
   console.log('identity');
   const k1 = await ask({ is: 'kimlik' });
-  const waiting = await get(`${D}/wallet-requests?key=${key()}`);
+  const waiting = (await post(D + '/wallet-requests', { anahtar: key() })).body;
   check('the site left a request; the wallet side sees it with the site\'s name and owner', k1.code === 200 && /^[0-9a-f]{32}$/.test(k1.body?.no || '') && waiting?.length === 1 && waiting[0].site === jjA && waiting[0].sahip === inA && waiting[0].is.is === 'kimlik', JSON.stringify(waiting));
   check('the site cannot see a result before the wallet answers (waiting)', (await poll(k1.body.no)).body?.durum === 'bekliyor');
   await agent('alice.json');
@@ -110,7 +110,7 @@ try {
   await agent('alice.json');
   const so = await finished(o1.body.no), m = so?.sonuc?.mailler?.[0];
   check('the site read the inbox: the wallet opened it, the page got the plain text and the sender', so?.durum === 'tamam' && m?.konu === 'reply' && m?.metin === 'reply from bob to alice' && m?.imzaTamam === true && typeof m?.kimdenAd === 'string' && m?.kimdenJj === jjB && so.sonuc.adres === inA, JSON.stringify(so).slice(0, 300));
-  const onNode = JSON.stringify(await get(D + '/status')) + JSON.stringify(await get(`${D}/wallet-requests?key=${key()}`));
+  const onNode = JSON.stringify(await get(D + '/status')) + JSON.stringify((await post(D + '/wallet-requests', { anahtar: key() })).body);
   check('the node\'s status holds neither the gateway key nor the password', !onNode.includes(key()) && !onNode.includes(PASSWORD));
 
   console.log('payment');
@@ -157,10 +157,11 @@ try {
   console.log('security');
   const OTHER = `${jjB}.localhost:${SP}`;
   const c1 = await gateway('POST', '/.jj/cuzdan', { is: 'kimlik' }, HOST, 'http://' + OTHER), c2 = await gateway('POST', '/.jj/cuzdan', { is: 'kimlik' }, HOST);
-  check('another site\'s page cannot leave a request in this site\'s name (wrong or missing origin)', c1.code === 403 && c1.body?.hata === 'kaynak' && c2.code === 403 && (await get(`${D}/wallet-requests?key=${key()}`)).length === 0, JSON.stringify(c1.body));
+  check('another site\'s page cannot leave a request in this site\'s name (wrong or missing origin)', c1.code === 403 && c1.body?.hata === 'kaynak' && c2.code === 403 && ((await post(D + '/wallet-requests', { anahtar: key() })).body).length === 0, JSON.stringify(c1.body));
   const p1 = await ask({ is: 'mail-oku' });
   check('another site cannot ask for the result of this site\'s request', (await poll(p1.body.no, OTHER)).code === 404 && (await poll(p1.body.no)).body?.durum === 'bekliyor');
-  const w403 = await fetch(`${D}/wallet-requests?key=wrong`).then((r) => r.status).catch(() => 0), w0 = await fetch(`${D}/wallet-requests`).then((r) => r.status).catch(() => 0);
+  const w403 = (await post(D + '/wallet-requests', { anahtar: 'wrong' })).code, w0 = (await post(D + '/wallet-requests', {})).code;
+  check('the key is not taken from an address', (await fetch(`${D}/wallet-requests?key=${key()}`).then((r) => r.status).catch(() => 0)) === 404 && (await post(`${D}/wallet-requests?key=${key()}`, {})).code === 403);
   const fake = await post(D + '/wallet-result', { anahtar: 'wrong', no: p1.body.no, sonuc: { mailler: [{ konu: 'fake' }] } });
   check('without the key or with a wrong key requests cannot be read and no fake result can be left', w403 === 403 && w0 === 403 && fake.code === 403 && (await poll(p1.body.no)).body?.durum === 'bekliyor');
   await ask({ is: 'kimlik' }); await ask({ is: 'kimlik' });
