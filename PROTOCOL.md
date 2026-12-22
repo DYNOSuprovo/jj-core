@@ -161,6 +161,7 @@ The prober does not have to trust this answer: a record for a wrong list is refu
 | `mail2\|{}\|{}` | mail stamp |
 | `zarf2\|{}\|{}` | envelope stamp |
 | `teklif\|{}` | stamp of an offer (sha256 of its JSON) |
+| `teklif-al\|{}` | stamp of a word about an offer (sha256 of its JSON) |
 
 For mail and envelopes the two values are the tag and the sha256 of the whole envelope: compact JSON of its fields in the order `gecici`, `iv`, `etiket`, `icerik`, a missing one left out. So a stamp fits one envelope only.
 Test vectors: `tests/vectors/spec/stamps.json`. Older programs stamped `mail|` or `zarf|`, the tag and the sha256 of `icerik` alone; such a stamp is refused (`stamp`). Records that a node has stored before stay readable there, but other nodes do not take them any more.
@@ -823,6 +824,36 @@ conditions in "Locked swaps" are met.
 - `GET /offers`: `time` and `offers`, the best price first, without cancellations and without offers of JJ that have been spent. `GET /offers-all` (with cancellations) and `GET /offers-trace` (equal if two nodes hold the same) are for nodes: one that was off asks its peers.
 
 A node can leave offers out, or keep showing one that was cancelled; it cannot invent or change one. A wallet checks signature, stamp and end itself. A price on the board is not a market price: anybody can post any offer, also to themselves.
+
+## Taking an offer
+
+Node behaviour, no consensus effect. The texts of "Agreeing on a swap" travel through the nodes instead of by hand (`src/takes.rs`), in memory only and for minutes. Anybody can read them, as anybody can read the swap on the two chains later. In both directions the JJ are locked first, and for longer:
+
+| The offer | 1. The taker | 2. The maker | 3. The taker |
+|---|---|---|---|
+| sells JJ | sends its request (`jj-takas-istek`) | locks the JJ, sends the answer (`jj-takas-soz`) | pays (on the other chain) |
+| buys JJ | says that it sells | sends its request | locks the JJ, sends the answer; the maker pays |
+
+`POST /take`, on the main and the public port: `offer`, as it stands on the board, with signature and stamp; and `words`, one to three of them, each with `word`, `signature` and `stamp`. It is always sent as a whole. A `word` has exactly these fields, in this order:
+
+| Field | Meaning |
+|---|---|
+| `network` | the JJ network's name, `""` without one |
+| `offer` | sha256 of the offer's JSON: its maker, place, time, amounts and price |
+| `maker`, `taker` | the two JJ addresses, 88 hex digits |
+| `jj` | how much of the offer |
+| `step`, `before` | 0, 1, 2; and the sha256 of the word before, `""` in the first |
+| `text` | the request, the answer, or `""` if a taker only says that it sells; at most 2000 characters |
+| `made`, `until` | ms; at most 20 minutes apart |
+
+- **Signature**: over `jj-teklif-al|{}` with the sha256 of the word's JSON, by the taker for the steps 0 and 2, by the maker for step 1. **Stamp**: 22 bits over `teklif-al|{}`, as for an offer.
+- **Bound to one offer.** A take enters a node only while exactly this offer stands there (`offer`). A later offer in its place, another price or a cancellation ends it at once, unless the maker has answered it already.
+- **Only what follows from the offer.** Network, buyer, amount, coin, price and end in a request are compared with the offer and the word, those in an answer with the request; anything else is refused (`text`), by nodes and by wallets. The hash and the times of the lock are not taken from the answer: the buyer's program reads the lock on
+  the chain and compares ("Agreeing on a swap").
+- **Room**: 2000 takes, 20 of one offer, 5 by one address. Then new ones are refused (`full`); nobody's take is pushed out by another. Whoever wants to sell to a buyer needs the JJ for all of his takes (`balance`). Also refused: `expired`, `time`, `network`, `coin`, `other-answer` (a second answer to the same word).
+- `GET /takes/<address>` (88 hex digits): `time` and `takes`, those that this address has made or received. `GET /takes-all` and `GET /takes-trace` are for nodes, as with offers.
+
+**What this does not prevent.** Twenty takes with work of 22 bits fill the places of one offer for twenty minutes, and 2000 the whole room; new addresses cost nothing. Then people agree by hand, as before. A taker may also never pay: the JJ of the maker are then locked for a day. A maker who does not watch loses nothing; a taker whose take runs out has lost the work of the stamp.
 
 ## Web pages and the main port
 
