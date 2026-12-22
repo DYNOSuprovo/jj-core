@@ -17,11 +17,12 @@ const HOUR: i64 = 60 * MINUTE;
 const NIM: u64 = 100_000;
 
 // ---------------------------------------------------------------- JJ: the real chain, and the answers of a node
-struct Node { z: RefCell<Chain>, now: Cell<i64> }
+/// `hides`: from this height down it hands out no block
+struct Node { z: RefCell<Chain>, now: Cell<i64>, hides: Cell<i64> }
 impl Node {
     fn new() -> Node {
         let r = json!({ "network": "jj-x", "networkSigHeight": 1, "timedHeight": 1, "initialWork": 2, "feeHeight": 1, "strictBlockHeight": 1, "swapHeight": 1 });
-        Node { z: RefCell::new(Chain::new_(Config::from_rules(&r, 1))), now: Cell::new(1_800_000_000_000) }
+        Node { z: RefCell::new(Chain::new_(Config::from_rules(&r, 1))), now: Cell::new(1_800_000_000_000), hides: Cell::new(0) }
     }
     fn block(&self, miner: &str) {
         let mut z = self.z.borrow_mut();
@@ -42,7 +43,7 @@ impl Jj for Node {
             "pending" => json!(z.pending),
             "seq" => json!({ "sira": d.seq.get(part).copied().unwrap_or(0) + z.pending.iter().filter(|t| t["gon"] == part).count() as i64 }),
             "tip" => json!({ "tepe": z.tip }),
-            "block" => (*z.block(part)?).clone(),
+            "block" => { let b = (*z.block(part)?).clone(); if b["yukseklik"].as_i64().unwrap() <= self.hides.get() { json!({ "hata": "none" }) } else { b } }
             "swap" => { let l = d.swaps.get(part); json!({ "height": z.height_at(&z.tip), "time": d.time, "lock": l.map(|l| json!({ "from": l.from, "to": l.to, "amount": l.amount, "hash": l.hash, "height": l.height, "time": l.time, "returns": l.returns })), "final": l.is_some() }) }
             x => panic!("{}", x),
         })
@@ -269,6 +270,32 @@ fn an_earlier_claim_of_the_buyer_counts() {
     let (_, y) = b.run(true, true, 30);
     assert!(y.as_ref().unwrap().starts_with("The swap is complete"), "{:?}", y);
     assert!(b.swapped(before));
+}
+/// The node does not hand out the block that would tell where the JJ went: nobody is told an end, neither a good nor a bad one, until it does
+#[test]
+fn where_the_jj_went_is_never_guessed() {
+    // the swap went through / nobody paid / the buyer came back when the JJ had returned
+    for case in 0..3 {
+        let b = Both::new("NIM");
+        let d = b.locked();
+        let low = b.jj.get("/swap/x").unwrap()["height"].as_i64().unwrap();
+        b.go(&b.seller).unwrap();
+        if case != 1 { b.pay(d.clone()).unwrap(); }
+        let who = if case == 1 { &b.seller } else { &b.buyer };
+        if case == 0 { while !matches!(b.go(&b.buyer), Ok(Said::Did(_))) { let _ = b.go(&b.seller); b.minute(); } b.minute(); }
+        else { b.run(case == 2, false, 30); for _ in 0..25 * 60 { b.minute(); } }
+        assert!(b.jj.get(&format!("/swap/{}", d.lock)).unwrap()["lock"].is_null());
+        let end = b.jj.get("/swap/x").unwrap()["height"].as_i64().unwrap();
+        // the newest block is missing, or only the one with the lock: a claim could stand in any of them
+        for hidden in if case == 0 { vec![end] } else { vec![end, low + 1, low] } {
+            b.jj.hides.set(hidden);
+            for _ in 0..2 { match b.go(who) { Ok(Said::Wait(t)) => assert!(t.contains("cannot be seen yet"), "{}", t), x => panic!("case {}, hidden {}: {:?}", case, hidden, x) } }
+        }
+        // what stands below the lock is not needed
+        b.jj.hides.set(low - 1);
+        let Ok(Said::Done(t)) = b.go(who) else { panic!() };
+        assert!(t.contains(["The swap is complete", "Your JJ are back", "have returned to the seller"][case]), "case {}: {}", case, t);
+    }
 }
 /// A claim that fails on Nimiq is in the chain all the same, with the secret in it. The buyer can take the JJ with it, so the seller must get the NIM too.
 #[test]
