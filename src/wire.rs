@@ -59,11 +59,12 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("jj-takas-istek|{}", "request for a swap, signed by the buyer of the JJ (sha256 of its JSON)"),
     ("jj-takas-soz|{}", "answer to it after the JJ are locked, signed by the seller (sha256 of its JSON)"),
     ("jj-teklif|{}", "offer to sell or buy JJ against another coin, signed by its maker (sha256 of its JSON)"),
+    ("jj-teklif-al|{}", "word about an offer that somebody takes, signed by the taker or the maker (sha256 of its JSON)"),
     ("jj-noise/1|{}", "node-to-node transport: Noise prologue (network root); also the HTTP Upgrade token jj-noise/1"),
 ];
 
 /// Work-stamp inputs (anti-spam proof of work over these texts; nodes recompute them).
-pub const STAMP_TEXTS: &[(&str, &str)] = &[("kutu|{}", "mailbox announcement stamp"), ("mail2|{}|{}", "mail stamp"), ("zarf2|{}|{}", "envelope stamp"), ("teklif|{}", "stamp of an offer")];
+pub const STAMP_TEXTS: &[(&str, &str)] = &[("kutu|{}", "mailbox announcement stamp"), ("mail2|{}|{}", "mail stamp"), ("zarf2|{}|{}", "envelope stamp"), ("teklif|{}", "stamp of an offer"), ("teklif-al|{}", "stamp of a word about an offer")];
 
 /// Wallet-gateway job names. Sites already published on the network call `jj.istek({ is: <job> })` with these words.
 pub const GATEWAY_JOBS: &[(&str, &str)] = &[("kimlik", "identity"), ("mail-oku", "read mail"), ("mail-gonder", "send mail"), ("ode", "pay"), ("imzala", "sign")];

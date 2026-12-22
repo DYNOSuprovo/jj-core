@@ -41,6 +41,7 @@ pub mod swap;
 pub mod deal;
 pub mod other;
 pub mod offers;
+pub mod takes;
 pub mod nimiq;
 pub mod xrp;
 pub mod swap_run;
