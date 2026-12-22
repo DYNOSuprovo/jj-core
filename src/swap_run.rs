@@ -42,16 +42,19 @@ fn free_sequence(w: &World, a: &str) -> Outcome<i64> {
     w.jj.get(&format!("/seq/{}", a)).and_then(|s| full(s.get("sira"))).ok_or_else(|| OFF.into())
 }
 fn with_network(mut f: Vec<(&'static str, Value)>, network: &str) -> Vec<(&'static str, Value)> { if !network.is_empty() { f.push(("ag", json!(network))); } f }
-/// Is there a transaction like this in one of the last 2000 blocks?
-fn mined(w: &World, like: impl Fn(&Value) -> bool) -> Outcome<bool> {
-    let mut h = w.jj.get("/tip").and_then(|t| t["tepe"].as_str().map(String::from)).ok_or(OFF)?;
-    for _ in 0..2000 {
-        let Some(b) = w.jj.get(&format!("/block/{}", h)) else { return Ok(false) };
-        if b["txler"].as_array().map_or(false, |l| l.iter().any(&like)) { return Ok(true); }
-        match b["onceki"].as_str() { Some(p) => h = p.into(), None => return Ok(false) }
+/// Were the JJ of this lock taken with the secret (by `who`, if given)? Looks from the tip down to the block that made the lock: a claim can only stand above it.
+/// None: the node did not hand out every block down to there, so nobody knows. Where coins went is never guessed.
+fn taken(w: &World, lock: &str, who: Option<&str>) -> Option<bool> {
+    let mut h = w.jj.get("/tip")?["tepe"].as_str()?.to_string();
+    loop {
+        let b = w.jj.get(&format!("/block/{}", h)).filter(|b| b["hash"] == h.as_str())?;
+        let l = b["txler"].as_array()?;
+        if l.iter().any(|t| t["tur"] == "takas-al" && t["kilit"] == lock && t.get("acar").is_some() && who.map_or(true, |a| t["gon"] == a)) { return Some(true); }
+        if full(b.get("yukseklik"))? <= 1 || l.iter().any(|t| t["tur"] == "takas-kilit" && id_of(t) == lock) { return Some(false); }
+        h = b["onceki"].as_str()?.to_string();
     }
-    Ok(false)
 }
+const UNKNOWN: &str = "The lock on the JJ is gone. Your JJ node does not show all blocks now, so it cannot be seen yet where the JJ went. Leave the program on.";
 fn send(w: &World, tx: &Value) -> Outcome<()> {
     let r = w.jj.send(tx).ok_or("Your JJ node does not answer. It is not known whether it took the transaction; start again to go on.")?;
     match r["sonuc"].as_str() { None if r.get("sonuc").map_or(false, |x| x.is_null()) => Ok(()), Some("seq") => Ok(()), x => Err(format!("The node refused the transaction: {}.", x.unwrap_or("no reason given"))) }
@@ -85,6 +88,8 @@ pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
 /// The buyer locks the other coin, after all checks of `Deal::may_pay`. The transaction is in the file before it is sent.
 pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World) -> Outcome<()> {
     if kept.notes.contains_key("pay") { return Err("You have already locked your coins for this swap.".into()); }
+    // a closed file is not looked at again: coins that were locked for it would be forgotten
+    if kept.notes.contains_key("over") { return Err("This request is over. Pay nothing, and make a new one.".into()); }
     same_coin(&kept.ask, w)?;
     if kept.ask.buyer != k.jj.address || kept.ask.pays_from != w.other.address() { return Err("This request was made with another account.".into()); }
     w.other.check()?;
@@ -124,7 +129,7 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World) -> Outcome<Said> {
     let v = view(w, &d.lock, &d.ask.network)?;
     if v.lock.is_some() && kept.notes.get("seen").is_none() { kept.notes.insert("seen".into(), json!(true)); (w.save)(kept)?; }
     // The JJ are gone although this program never showed the secret: somebody else knows it. Then there is nothing left to protect, only to take
-    let leaked = v.lock.is_none() && kept.notes.contains_key("seen") && mined(w, |t| t["tur"] == "takas-al" && t["kilit"] == d.lock.as_str() && t.get("acar").is_some())?;
+    let leaked = v.lock.is_none() && kept.notes.contains_key("seen") && match taken(w, &d.lock, None) { Some(t) => t, None => return Ok(Said::Wait(UNKNOWN.into())) };
     if v.lock.is_none() && !leaked {
         if kept.notes.contains_key("seen") { return Ok(Said::Done("The swap did not happen. Your JJ are back.".into())); }
         let tx = kept.notes.get("lockTx").cloned().ok_or("The file of this swap is damaged: the lock is missing.")?;
@@ -185,9 +190,16 @@ pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {
 }
 fn time_text(ms: i64) -> String { crate::wallet_cli::date_text(ms) }
 
+/// A request for which this wallet has not paid. It ends by itself, but only when `Deal::may_pay` has refused every answer for a while (`CLOSE_MS`).
+fn unanswered(a: &Ask, now: i64) -> Said {
+    let last = a.until + ANSWER_MS;
+    if now <= a.until { Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into()) }
+    else if now <= last + CLOSE_MS { Said::Wait(format!("The time of your request is over, and you have not locked anything. An answer that was made in time can still be used until {}. Then the request ends by itself.", time_text(last))) }
+    else { Said::Done("The request is over. It was not used in time, and you have not locked anything.".into()) }
+}
 fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said> {
     let coin = kept.ask.coin.clone();
-    let (Some(d), Some(p)) = (kept.deal.clone(), kept.notes.get("pay").cloned()) else { return Ok(Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into())) };
+    let (Some(d), Some(p)) = (kept.deal.clone(), kept.notes.get("pay").cloned()) else { return Ok(unanswered(&kept.ask, w.now)) };
     let (Some(id), Some(end), Some(until), Some(bytes), Some(hash)) = (p["lock"].as_str(), p["end"].as_i64(), p["until"].as_i64(), p["bytes"].as_str().and_then(|b| hex::decode(b).ok()), hash32(&d.hash)) else { return Err("The file of this swap is damaged.".into()) };
     // 1. has the secret been shown? A failed claim shows it too
     if note(kept, "secret").is_none() {
@@ -213,9 +225,14 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said
 fn take_jj(kept: &mut Kept, d: &Deal, k: &Keys, w: &World, secret: &str, fee: Option<i64>) -> Outcome<Said> {
     let v = view(w, &d.lock, &d.ask.network)?;
     let Some(l) = v.lock else {
-        let Some(t) = kept.notes.get("take") else { return Ok(Said::Done("The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.".into())) };
-        if !mined(w, |x| x["imza"] == t["imza"])? { return Ok(Said::Done("The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.".into())); }
-        return Ok(Said::Done(format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default())));
+        // Any claim of this address counts, not only the last one in the file: a block can take in the first claim just when this program, started again, makes
+        // the next one
+        match taken(w, &d.lock, Some(&k.jj.address)) {
+            Some(true) => return Ok(Said::Done(format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default()))),
+            Some(false) => {}
+            None => return Ok(Said::Wait(UNKNOWN.into())),
+        }
+        return Ok(Said::Done(if kept.notes.contains_key("take") { "The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.".into() } else { "The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.".into() }));
     };
     let r = rules(w, fee)?;
     // one transaction as long as it waits; a new one if it was lost

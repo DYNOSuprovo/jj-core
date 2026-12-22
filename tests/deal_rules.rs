@@ -62,6 +62,9 @@ fn the_buyer_pays_only_when_everything_is_as_agreed() {
     let with = |f: &dyn Fn(&mut JjView)| { let mut v = view(&d); f(&mut v); name(d.may_pay(&mine, &v, NOW)) };
     let lock = |f: &dyn Fn(&mut Lock)| with(&|v: &mut JjView| f(v.lock.as_mut().unwrap()));
     assert_eq!(with(&|_| ()), "ok");
+    // an answer to a request that ended: for a while, and then never, however long the lock is
+    let ended = |ms: i64| { let mut x = d.clone(); x.ask.until = NOW - ms; name(x.may_pay(&x.ask, &view(&d), NOW)) };
+    assert_eq!((ended(ANSWER_MS), ended(ANSWER_MS + 1)), ("ok", "late"));
     // the answer has to belong to the buyer's own ask, with nothing changed
     for other_ask in [Ask { jj: mine.jj - 1, ..mine.clone() }, Ask { other: mine.other + 1, ..mine.clone() }, Ask { pays_from: "NQ99".into(), ..mine.clone() }, Ask { nonce: sha("x"), ..mine.clone() }] { assert_eq!(name(d.may_pay(&other_ask, &view(&d), NOW)), "ask"); }
     assert_eq!(with(&|v| v.network = "jj-y".into()), "network");
