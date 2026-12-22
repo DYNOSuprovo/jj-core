@@ -74,7 +74,8 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   `rules.json` there, the start difficulty (`--difficulty`, 16) included. A `--difficulty` that contradicts the rules stops the start.
 - The node mines by default; `--mine 0` turns mining off. `--reward <address>` sets where block rewards go.
   A program on the same computer can start and stop it while the node runs (`POST /mine`, PROTOCOL.md); the node keeps that choice in `join.json`,
-  and an option on the command line still wins.
+  and an option on the command line still wins. An address that is not a JJ address stops the start.
+- `jjnet stop --data <dir>` ends a node. One that `jjnet supervisor` keeps running is ended with `jjnet supervisor stop`.
 - More nodes join with `--peers http://127.0.0.1:7801`, the same `--network`, and the network's rules: either a copy of
   `rules.json` in the new data directory, or `--rules-hash <hash>`, which takes exactly that file from a peer. The first node
   prints the hash at start and shows it in `/status` as `rulesHash`. With neither, a joining node does not start. Get the hash

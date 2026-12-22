@@ -603,6 +603,8 @@ struct Node {
     test_network: bool,
     /// the built-in miner is on, as far as the options go
     mining: bool,
+    /// set by POST /stop
+    stopping: bool,
     /// the height each peer last named, and when (only for the live page: nobody checks it)
     peer_heights: Arc<Mutex<HashMap<String, (i64, Instant)>>>,
     /// blocks of the chain that are not in the chain file yet, by hash (`store_blocks`)
@@ -1565,7 +1567,7 @@ impl Node {
     /// Switches the node's own mining on or off while it runs (POST /mine, for the wallet window on this computer), and keeps the choice for the next
     /// start, unless the command line of that start says otherwise. `reward`: where the JJ go from now on (jj1... or the 88-hex form); None: as it is.
     fn switch_mining(&mut self, on: bool, reward: Option<&str>) -> Result<(), &'static str> {
-        let reward = match reward { Some(a) => Some(if is_address(a) { a.to_string() } else { read_address(a).ok_or("reward")? }), None => None };
+        let reward = match reward { Some(a) => Some(reward_address(a).ok_or("reward")?), None => None };
         if let Some(dir) = self.data.clone() {
             let mut kept = vec![("mine", if on { "1" } else { "0" })];
             if let Some(a) = &reward { kept.push(("reward", a)); }
@@ -1733,6 +1735,12 @@ impl Node {
                 if !self.gateway_authorized(b["anahtar"].as_str().unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
                 let Some(on) = b["on"].as_bool() else { return error("invalid") };
                 match self.switch_mining(on, b["reward"].as_str()) { Ok(()) => own_only(j(200, self.live())), Err(why) => error(why) }
+            }
+            // ends the node, with the same key: the main loop ends after this answer, between two writes
+            (true, "/stop") => {
+                if !self.gateway_authorized(b["anahtar"].as_str().unwrap_or("")) { return j(403, json!({ "hata": "anahtar" })); }
+                self.stopping = true;
+                own_only(j(200, json!({ "stopping": true })))
             }
             (_, "/peers") => j(200, json!(*self.peers.lock().unwrap())),
             (true, "/peer") => ok_(),                                      // a node announcing itself: added to the candidate list above
@@ -2208,6 +2216,24 @@ fn verified_part(d: &Node, recheck: bool) -> std::io::Result<Option<crate::verif
 /// Runs the node; does not return (runs until the process exits).
 pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shipped()) }
 /// `run` with a given catalogue and keys. The program itself only ever passes `Trust::shipped()`.
+/// where block rewards go, as an option or a program gives it: jj1..., or the 88-hex form of the chain
+fn reward_address(a: &str) -> Option<String> { if is_address(a) { Some(a.to_string()) } else { read_address(a) } }
+/// `jjnet stop --data <folder>`: ends the node that runs in this folder. The key in the folder is new at every start, so no other node takes the request.
+pub fn stop(o: &HashMap<String, String>) -> Result<String, String> {
+    let dir = o.get("data").map(std::path::Path::new).ok_or("usage: jjnet stop --data <folder of the node> [--port <port>]   (a node started by `jjnet supervisor`: jjnet supervisor stop)")?;
+    let kept = crate::join::Record::load(dir)?.and_then(|r| r.node.into_iter().find(|x| x.0 == "port").map(|x| x.1));
+    let port: u16 = o.get("port").cloned().or(kept).map_or(Ok(7801), |p| p.parse()).map_err(|_| "--port needs a number")?;
+    let key = std::fs::read_to_string(dir.join("kapi-anahtari.txt")).map_err(|_| format!("no node has run in {}", dir.display()))?;
+    let at = format!("http://127.0.0.1:{}", port);
+    match crate::client::request("POST", &format!("{}/stop", at), Some(&json!({ "anahtar": key.trim() }).to_string()), 60000) {
+        Some((200, _)) => {}
+        Some((403, _)) => return Err(format!("the node on port {} does not run in {}; it was not stopped", port, dir.display())),
+        Some(_) => return Err(format!("the node on port {} does not know this request (older than this program); it was not stopped", port)),
+        None => return Err(format!("no node answers on port {}", port)),
+    }
+    for _ in 0..150 { if TcpStream::connect(("127.0.0.1", port)).is_err() { return Ok("the node has stopped".into()); } std::thread::sleep(Duration::from_millis(100)); }
+    Err("the node took the request but still runs".into())
+}
 pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let refuse = |why: String| -> ! { println!("{} {} (node not starting)", clock_text(), why); crate::own_console::exit(3) };
     // join.json (join.rs): options kept by `jjnet setup`, and the entry checkpoint. Without the file nothing changes.
@@ -2253,7 +2279,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let identity = match &data { Some(v) => Identity::from_file(&v.join("kimlik.json")).expect("cannot read node identity"), None => Identity::new_() };
     // an identity made just now never voted: its empty vote log is marked as complete (votelog.rs)
     if new_identity { if let Some(v) = &data { crate::votelog::mark_new_identity(v, &identity.address).expect("cannot write the vote log marker"); } }
-    let reward = o.get("reward").filter(|a| lower_hex(a, 88)).cloned().unwrap_or_else(|| identity.address.clone());
+    // an address that is none stops the start: the rewards would go to the node's own address without a word
+    let reward = match o.get("reward") {
+        None => identity.address.clone(),
+        Some(a) => reward_address(a).unwrap_or_else(|| refuse(format!("--reward {}: not a JJ address (a character is wrong or missing)", a))),
+    };
     let mine = o.get("mine").map(|k| k != "0").unwrap_or(true);
     let rate = number("rate", 3000).max(1) as u64;
     let clock_offset = number("clock-offset", 0);
@@ -2399,7 +2429,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock, clock_offset, mined: 0,
         envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(), orphans: Default::default(),
         sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: number("file-hold", 900) * 1000, binds: BTreeMap::new(), bridge_on: bridge.open_(), bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: (number("bind-fail-limit", BIND_FAIL_LIMIT as i64).max(1)) as u32, bind_max_age: if o.contains_key("bind-max-age") { number("bind-max-age", 0).max(0) * 86_400_000 } else { BIND_MAX_AGE_MS }, gateway_requests: Vec::new(), gateway_key: gateway_key.clone(), gateway_wait: number("gateway-wait", 120) * 1000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_: main_.clone(), busy: Arc::new(AtomicBool::new(false)), busy_public: Arc::new(AtomicBool::new(false)), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() };
+        vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, stopping: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() };
     d.open_store();
 
     // node-to-node transport (p2p.rs): mode from --p2p-encryption, else the rules, else "prefer" (the legacy network only)
@@ -2812,6 +2842,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 let y = if method == "GET" { d.stored_blocks(&path_) } else { None };
                 let y = y.unwrap_or_else(|| { d.request_from = who; d.request_plain = plain_net; let y = d.request(&method, &path_, &body); d.request_from = None; d.request_plain = false; Answer::Now(y) });
                 let _ = response.send(y);
+                if d.stopping {
+                    d.store_blocks();
+                    d.write_("stopping, as asked by a program on this computer");
+                    std::thread::sleep(Duration::from_millis(300));      // the answer goes out; nothing is written meanwhile, the files belong to this loop
+                    std::process::exit(0);
+                }
             }
             Ok(Event::Block { block, sender, fetched_from, propagate, response }) => {
                 let r = d.block_arrived_inner(&block, sender.as_deref(), propagate, false, fetched_from.is_some());
@@ -2949,7 +2985,7 @@ mod tests {
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(), orphans: Default::default(),
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
-            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
+            vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, stopping: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
     }
     #[test]
     fn the_limit_for_pushed_blocks_follows_the_rules() {
@@ -3028,7 +3064,7 @@ mod tests {
         d.z = Chain::new_(Config::from_rules(&rules, 1));
         d.rules = rules;
         let path_ = format!("/probe-list/{}", p.address);
-        assert!(public_allowed("GET", &path_) && !public_allowed("GET", "/live") && !public_allowed("POST", "/mine"), "the live page's data stays on this computer");
+        assert!(public_allowed("GET", &path_) && !public_allowed("GET", "/live") && !public_allowed("POST", "/mine") && !public_allowed("POST", "/stop"), "the live page's data stays on this computer");
         let view = |d: &mut Node| View::from_json(&serde_json::from_slice(&d.request("GET", &path_, b"").body).unwrap()).unwrap();
         let mine = |d: &mut Node| { let (mut b, work) = d.z.candidate(&d.reward, 200, local_time()); find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); d.z.add_block(&b, i64::MAX).unwrap(); };
         assert_eq!(view(&mut d), View { height: 1, compact: false, mined: 0, waiting: 0, nodes_max: 5000, nodes: vec![] });
@@ -3384,7 +3420,20 @@ mod tests {
         mined(&mut d, 1, &me);
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// what /metrics.json says about the chain, counted from scratch over all its blocks, as it was before the totals
+    #[test]
+    fn a_reward_address_is_read_or_refused() {
+        let own = Identity::new_().address;
+        let written = write_address(&own).unwrap();
+        assert_eq!((reward_address(&own), reward_address(&written)), (Some(own.clone()), Some(own)));
+        assert!(["", "jj1nonsense", &written[..61], "302a"].iter().all(|a| reward_address(a).is_none()));
+    }
+    #[test]
+    fn only_the_key_stops_the_node() {
+        let mut d = test_node(mpsc::channel().0);
+        let send = |d: &mut Node, method: &str, v: Value| d.request(method, "/stop", v.to_string().as_bytes()).code_;
+        for (method, v) in [("POST", json!({})), ("POST", json!({ "anahtar": "" })), ("POST", json!({ "anahtar": "x" })), ("GET", json!({ "anahtar": "k" }))] { assert!(send(&mut d, method, v) >= 400 && !d.stopping); }
+        assert!(send(&mut d, "POST", json!({ "anahtar": "k" })) == 200 && d.stopping);
+    }
     #[test]
     fn mining_is_switched_with_the_key_and_kept_for_the_next_start() {
         let mut d = test_node(mpsc::channel().0);
@@ -3592,7 +3641,7 @@ mod tests {
             assert_eq!(http(port, "POST", "/tx", &[("Host", "127.0.0.1:7801")], &other(TX_BODY_OTHER)).2, 1, "{}", port);
         }
     }
-    const POSTS: [&str; 19] = ["/mine", "/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
+    const POSTS: [&str; 20] = ["/mine", "/stop", "/peer", "/block", "/vote", "/evidence", "/finality", "/tx", "/pay", "/file", "/site", "/mailbox-of", "/mail", "/envelope", "/bind", "/unbind", "/wallet-result", "/tip", "/tx?x=1", "/no-such"];
     #[test]
     fn a_web_page_cannot_post_to_the_main_port() {
         let pages: [&[(&str, &str)]; 6] = [
@@ -3609,7 +3658,7 @@ mod tests {
     }
     #[test]
     fn programs_and_the_nodes_own_pages_still_reach_the_node() {
-        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-result", "/mine"].contains(*p)) {
+        for path_ in POSTS.iter().filter(|p| !["/bind", "/unbind", "/pay", "/wallet-result", "/mine", "/stop"].contains(*p)) {
             // a peer may reach this node under any host name
             for host in ["127.0.0.1:7801", "node.example:7801"] { let (code_, _, reached) = http("main", "POST", path_, &[("Host", host)], "{}"); assert!(code_ != 403 && reached == 1, "{} {}", path_, code_); }
         }
