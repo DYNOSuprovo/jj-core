@@ -3,7 +3,7 @@
 use super::*;
 use crate::offers::{rest, OFFER_BITS};
 use crate::swap_run::Keys;
-use crate::takes::{Take, Turn, TAKE_MS};
+use crate::takes::{declined, Take, Turn, TAKE_MS};
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 const HOUR: i64 = 3_600_000;
 /// New questions in one round: each may ask a slow node of the other chain something, and an open swap must not wait for that
 const NEW_PER_ROUND: usize = 5;
+/// So many addresses of the other chain are looked at in one round, and each again after this time: coins can move on
+const LOOKS_PER_ROUND: usize = 20;
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------- the own offers
 pub(super) fn post_offer(node_: &str, p: &Posted) -> Outcome<()> {
@@ -44,16 +47,18 @@ impl Book {
 /// Written down before the offer goes out: from then on the one before it does not count any more
 pub(super) fn remember(keystore: &Path, o: &Offer) -> Outcome<()> { Book::open(keystore)?.write(o, 0) }
 
-fn send_take(node_: &str, t: &Take) -> Outcome<()> { tell(node_, t)? }
+fn send_take(node_: &str, t: &Take) -> Outcome<()> { tell(node_, &t.json())? }
 /// The outer error: no answer, so nobody knows whether it arrived. The inner one: the node refused it
-fn tell(node_: &str, t: &Take) -> Outcome<Outcome<()>> {
-    let v = send_to(&format!("{}/take", node_), &t.json()).ok_or_else(|| format!("cannot reach node: {}", node_))?;
+fn tell(node_: &str, t: &Value) -> Outcome<Outcome<()>> {
+    let v = send_to(&format!("{}/take", node_), t).ok_or_else(|| format!("cannot reach node: {}", node_))?;
     if v["tamam"] == true { return Ok(Ok(())); }
     Ok(Err(match v["hata"].as_str().unwrap_or("") {
         "offer" => "this offer does not stand any more. See what does: offers".into(),
         "full" => "too many people are taking offers at the moment, or this one, or you have taken five. Try again in twenty minutes, or agree by hand: swap-ask, swap-lock, swap-pay.".into(),
         "balance" => "there are not enough JJ at your address for this.".into(),
         "swaps" => "this JJ network has no swaps yet, so there are no offers.".into(),
+        "declined" => "the maker has declined you for this offer. Take another one, or wait until the maker changes it.".into(),
+        "time" => "the clock of this computer is ahead. Set it right and try again.".into(),
         "expired" => "it took too long: twenty minutes are over.".into(),
         n => format!("the node did not take it: {}", if n.is_empty() { "it may be of an older version" } else { n }),
     }))
@@ -66,7 +71,14 @@ enum Step { Request, Lock(Ask), Pay(Box<(Kept, Deal)>) }
 struct Question { number: usize, key: String, take: Option<Take>, step: Step }
 /// What was said already, and what waits for a yes
 #[derive(Default)]
-struct Talk { questions: Vec<Question>, count: usize, said: HashMap<String, String> }
+struct Talk {
+    questions: Vec<Question>, count: usize, said: HashMap<String, String>,
+    /// coin and address of the other chain -> which request may count on its coins
+    holder: HashMap<String, String>,
+    /// request -> when its address was looked at, and whether the coins were there
+    looks: HashMap<String, (Instant, Option<bool>)>,
+}
+enum Judged { Fine, Later, Declined }
 impl Talk { fn say(&mut self, key: &str, name: &str, text: &str) { if self.said.insert(key.into(), text.into()).as_deref() != Some(text) { println!("{}  {}{}{}", date_text(now_()), name, if name.is_empty() { "" } else { ": " }, text); } } }
 
 impl Desk<'_> {
@@ -87,26 +99,59 @@ impl Desk<'_> {
         let gone = || String::from("the offer does not allow this part");
         if o.sells {
             let mut kept = swap_run::ask(self.keys, &*chain, &o.network, amount, other, now + TAKE_MS);
-            let t = Take::new(&offer, amount, kept.ask.text(&self.keys.jj), &self.keys.jj, now).ok_or_else(gone)?;
+            let t = Take::new(&offer, amount, kept.ask.text(&self.keys.jj), chain.prove(&kept.ask.id()), &self.keys.jj, now).ok_or_else(gone)?;
             kept.notes.insert("take".into(), json!(t.id()));
+            kept.notes.insert("maker".into(), json!(o.maker));
             keep_swap(self.keystore, &kept)?;
             // refused: this request never went out, so there is nothing to wait for. Without an answer it stays, like every other request
-            if let Err(e) = tell(self.node_, &t)? { let _ = std::fs::remove_file(swap_file(self.keystore, &kept)); return Err(e); }
-        } else { send_take(self.node_, &Take::new(&offer, amount, String::new(), &self.keys.jj, now).ok_or_else(gone)?)?; }
+            if let Err(e) = tell(self.node_, &t.json())? { let _ = std::fs::remove_file(swap_file(self.keystore, &kept)); return Err(e); }
+        } else { send_take(self.node_, &Take::new(&offer, amount, String::new(), String::new(), &self.keys.jj, now).ok_or_else(gone)?)?; }
         println!("Your answer is on its way to the maker of the offer. Nothing is locked. Leave this program on: it tells you when the other side has answered.");
         Ok(())
     }
 
     // ---- what others want from this wallet
+    /// Whoever takes the own offer to sell has to have the coins, and not have named them for another take of it already. Otherwise the place is freed for
+    /// somebody else. That the address is the buyer's own, `Take::read` has checked.
+    fn judge(&self, talk: &mut Talk, t: &Take, a: &Ask, kept: &[Kept], looks: &mut usize) -> Judged {
+        let place = format!("{} {}", a.coin, a.pays_from);
+        let busy = kept.iter().any(|k| k.salt.is_some() && !k.notes.contains_key("over") && k.ask.coin == a.coin && k.ask.pays_from == a.pays_from) || talk.holder.get(&place).map_or(false, |h| *h != a.id());
+        let there = if busy { None } else {
+            match talk.looks.get(&a.id()) {
+                Some((when, there)) if when.elapsed() < LOOK_AGAIN => *there,
+                _ => {
+                    if *looks == 0 { return Judged::Later; }
+                    *looks -= 1;
+                    let there = self.chain(&a.coin).ok().and_then(|c| c.holds(&a.pays_from, a.other));
+                    // the other chain does not answer: an open swap must not wait for more of this
+                    if there.is_none() { *looks = 0; }
+                    talk.looks.insert(a.id(), (Instant::now(), there));
+                    there
+                }
+            }
+        };
+        if !busy && there != Some(false) { talk.holder.insert(place, a.id()); return Judged::Fine; }
+        talk.holder.retain(|_, h| *h != a.id());
+        talk.say("declined", "", "Your program declines people who take your offer without having the coins, or who name the same coins twice. You need not do anything.");
+        let _ = tell(self.node_, &t.decline(&self.keys.jj));
+        Judged::Declined
+    }
     /// Ok: how many things are still open
     fn round(&self, talk: &mut Talk, watch: bool) -> Outcome<usize> {
         let (me, now) = (self.me(), now_());
         let network = network_name(self.node_)?.unwrap_or_default();
         let (mut open, mut fresh, mut alive) = (0, 0, HashSet::new());
         let kept = read_swaps(self.keystore)?;
-        let list = get_json(&format!("{}/takes/{}", self.node_, me)).and_then(|v| v["takes"].as_array().cloned()).unwrap_or_default();
+        let answer = get_json(&format!("{}/takes/{}", self.node_, me)).unwrap_or_default();
+        let list = answer["takes"].as_array().cloned().unwrap_or_default();
+        let nos: Vec<Value> = answer["declined"].as_array().cloned().unwrap_or_default();
         let mut waiting: Vec<(String, Option<Take>, Step)> = Vec::new();
-        for t in list.iter().take(500).filter_map(|v| Take::read(v).ok()).filter(|t| t.until() > now && t.offer.offer.network == network && open_coin(&t.offer.offer.coin).is_ok()) {
+        let list: Vec<Take> = list.iter().take(500).filter_map(|v| Take::read(v).ok()).filter(|t| t.until() > now && t.offer.offer.network == network && open_coin(&t.offer.offer.coin).is_ok()).collect();
+        let asks: HashSet<String> = list.iter().filter_map(|t| t.ask()).map(|a| a.id()).collect();
+        talk.holder.retain(|_, a| asks.contains(a));
+        talk.looks.retain(|a, _| asks.contains(a));
+        let mut looks = LOOKS_PER_ROUND;
+        for t in list {
             let id = t.id();
             match t.turn(me) {
                 None if t.finished() => {}
@@ -122,12 +167,13 @@ impl Desk<'_> {
                     let mine = match &turn { Turn::Lock(a) => kept.iter().find(|k| k.salt.is_some() && k.ask == *a), _ => kept.iter().find(|k| k.salt.is_none() && k.notes.get("take") == Some(&json!(id))) };
                     if let Some(k) = mine {
                         open += 1;
-                        let again = match (&k.salt, &k.deal) { (None, _) => Some(t.answer(k.ask.text(&self.keys.jj), &self.keys.jj, k.ask.until - TAKE_MS)), (_, Some(d)) if k.notes.contains_key("seen") => Some(t.answer(d.text(&self.keys.jj), &self.keys.jj, now)), _ => None };
+                        let again = match (&k.salt, &k.deal) { (None, _) => self.chain(&k.ask.coin).ok().map(|c| t.answer(k.ask.text(&self.keys.jj), c.prove(&k.ask.id()), &self.keys.jj, k.ask.until - TAKE_MS)), (_, Some(d)) if k.notes.contains_key("seen") => Some(t.answer(d.text(&self.keys.jj), String::new(), &self.keys.jj, now)), _ => None };
                         if let Some(Err(e)) = again.map(|t| send_take(self.node_, &t)) { talk.say(&id, "", &e); }
                         continue;
                     }
                     // an offer of mine that has changed since, or of which too little is left
                     if t.maker() == me && Book::open(self.keystore)?.agreed(&t.offer.offer).map_or(true, |a| a + t.jj() > t.offer.offer.jj) { continue; }
+                    if let (Turn::Lock(a), true, true) = (&turn, watch, t.maker() == me) { match self.judge(talk, &t, a, &kept, &mut looks) { Judged::Fine => {} Judged::Later => { open += 1; continue; } Judged::Declined => continue } }
                     open += 1;
                     waiting.push((t.last_id(), Some(t), match turn { Turn::Lock(a) => Step::Lock(a), _ => Step::Request }));
                 }
@@ -143,7 +189,12 @@ impl Desk<'_> {
                 Said::Wait(t) | Said::Did(t) => t,
             };
             open += 1;
-            let Some(d) = k.notes.get("answer").and_then(|x| x.as_str()).and_then(Deal::from_text) else { if now > k.ask.until { talk.say(&k.ask.id(), &name, &waits); } continue; };
+            let Some(d) = k.notes.get("answer").and_then(|x| x.as_str()).and_then(Deal::from_text) else {
+                let note = |n: &str| k.notes.get(n).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if now > k.ask.until { talk.say(&k.ask.id(), &name, &waits); }
+                else if nos.iter().any(|v| declined(v, &note("take"), &note("maker"))) { talk.say(&k.ask.id(), &name, "The maker of the offer has declined. Nothing of yours is locked. You can take another offer; you need not wait for this one."); }
+                continue;
+            };
             let chain = self.chain(&k.ask.coin)?;
             let text = match self.with(&*chain, |w| swap_run::payable(&k.ask, &d, w)) {
                 Ok(Ok(())) => { waiting.push((k.ask.id(), None, Step::Pay(Box::new((k, d))))); continue; }
@@ -179,14 +230,14 @@ impl Desk<'_> {
         Ok(match (step, t) {
             (Step::Request, Some(t)) => {
                 let (a, b) = self.amounts(t.jj(), t.other(), &t.offer.offer.coin)?;
-                format!("{}\n    You get:   {}\n    You give:  {}\n    First the seller locks the JJ. Nothing of yours is locked before you say yes a second time.\n    Until {}. To ask this seller to lock the JJ, type: yes {}", whose(t), a, b, date_text(t.until()), n)
+                format!("{}\n    You get:   {}\n    You give:  {}\n    First the seller locks the JJ. Nothing of yours is locked before you say yes a second time.\n    Until {}. To ask this seller to lock the JJ, type: yes {}\n    To decline, type: no {}", whose(t), a, b, date_text(t.until()), n, n)
             }
             (Step::Lock(a), Some(t)) => {
                 let chain = self.chain(&a.coin)?;
                 let (give, get) = self.amounts(a.jj, a.other, &a.coin)?;
-                let has = match chain.holds(&a.pays_from, a.other) { Some(true) => "There is enough at the address that the buyer names.", Some(false) => "CAREFUL: at the address that the buyer names there is not enough for this now.", None => "Whether the buyer has the coins could not be seen." };
-                format!("{}\n    You give:  {}, to {}\n    You get:   {}, at {}\n    {}\n    Your JJ are locked first, for about {} hours; the other coins after that, for {}. If the other person does nothing, your JJ return by themselves after that time.\n    Until {}. To lock the JJ, type: yes {}",
-                    whose(t), give, address_text(&a.buyer), get, chain.address(), has, crate::deal::JJ_LOCK_MS / HOUR, crate::deal::OTHER_LOCK_MS / HOUR, date_text(a.until), n)
+                let has = match chain.holds(&a.pays_from, a.other) { Some(true) => "There is enough at the address of the buyer, who has shown that it is their own.", Some(false) => "CAREFUL: at the address of the buyer there is not enough for this now.", None => "Whether the buyer has the coins could not be seen." };
+                format!("{}\n    You give:  {}, to {}\n    You get:   {}, at {}\n    {}\n    Your JJ are locked first, for about {} hours; the other coins after that, for {}. If the other person does nothing, your JJ return by themselves after that time.\n    Until {}. To lock the JJ, type: yes {}{}",
+                    whose(t), give, address_text(&a.buyer), get, chain.address(), has, crate::deal::JJ_LOCK_MS / HOUR, crate::deal::OTHER_LOCK_MS / HOUR, date_text(a.until), n, if t.maker() == self.me() { format!("\n    To decline, type: no {}", n) } else { String::new() })
             }
             (Step::Pay(p), _) => {
                 let (get, give) = self.amounts(p.0.ask.jj, p.0.ask.other, &p.0.ask.coin)?;
@@ -200,6 +251,12 @@ impl Desk<'_> {
     fn typed(&self, talk: &mut Talk, line: &str) -> Outcome<()> {
         let w: Vec<&str> = line.split_whitespace().collect();
         if w.is_empty() { return Ok(()); }
+        if let (true, 2, Some(n)) = (w[0].eq_ignore_ascii_case("no"), w.len(), w.get(1).and_then(|n| n.parse::<usize>().ok())) {
+            let t = talk.questions.iter().find(|q| q.number == n).and_then(|q| q.take.as_ref()).filter(|t| t.maker() == self.me()).ok_or_else(|| format!("Nothing was done: there is no number {} to decline.", n))?;
+            tell(self.node_, &t.decline(&self.keys.jj))??;
+            println!("Declined. The place is free for somebody else.");
+            return Ok(());
+        }
         let n = match (w.first().map(|x| x.eq_ignore_ascii_case("yes")), w.get(1).and_then(|n| n.parse::<usize>().ok()), w.len()) { (Some(true), Some(n), 2) => n, _ => return Err("Nothing was done. To accept, type yes and the number, for example: yes 1".into()) };
         let Some(q) = talk.questions.iter().find(|q| q.number == n) else { return Err(format!("Nothing was done: number {} is not open.", n)) };
         match (&q.step, &q.take) {
@@ -219,7 +276,7 @@ impl Desk<'_> {
                 let mut kept = swap_run::ask(self.keys, &*chain, &o.network, t.jj(), t.other(), now + TAKE_MS);
                 kept.notes.insert("take".into(), json!(t.id()));
                 keep_swap(self.keystore, &kept)?;
-                send_take(self.node_, &t.answer(kept.ask.text(&self.keys.jj), &self.keys.jj, now))?;
+                send_take(self.node_, &t.answer(kept.ask.text(&self.keys.jj), chain.prove(&kept.ask.id()), &self.keys.jj, now))?;
                 println!("The seller is asked to lock the JJ. You will be asked again before you pay.");
                 self.shrink(t);
             }
@@ -238,7 +295,7 @@ impl Desk<'_> {
                 };
                 let text = kept.deal.as_ref().unwrap().text(&self.keys.jj);
                 println!("The JJ are being locked. They come back by themselves if the swap does not happen. Leave the program on until the swap is complete.");
-                if let Err(e) = send_take(self.node_, &t.answer(text.clone(), &self.keys.jj, now_())) { println!("The buyer has not been told yet: {} This program tries again. You can also send this answer yourself; the buyer uses it with swap-pay:\n\n{}\n", e, text); }
+                if let Err(e) = send_take(self.node_, &t.answer(text.clone(), String::new(), &self.keys.jj, now_())) { println!("The buyer has not been told yet: {} This program tries again. You can also send this answer yourself; the buyer uses it with swap-pay:\n\n{}\n", e, text); }
                 if own { self.shrink(t); }
             }
             _ => {}

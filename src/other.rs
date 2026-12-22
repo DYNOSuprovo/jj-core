@@ -4,6 +4,7 @@
 //! How the truth about the chain is found is part of every module: the terms of a lock from its own signed bytes, never from what a node says about it; that it
 //! is there and final only if every named node says so. The one exception is `shown`: a secret proves itself by its hash.
 use crate::deal::{Counterpart, OtherLock};
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 
 pub type Outcome<T> = Result<T, String>;
@@ -22,6 +23,19 @@ pub enum Place {
     /// back at the sender; `true`: final
     Returned(bool),
 }
+/// A signature by the owner of an address of the other chain: public key and signature. It names one request (`deal::Ask`), so it is of no use for another
+/// one. The text can be no transaction: XRP signs over "STX\0" first, and in a Nimiq one these first letters would be a length of 27,000 bytes.
+fn owner_text(request: &str) -> String { format!("jj-takas-odeyen|{}", request) }
+pub fn proof(key: &SigningKey, request: &str) -> String { format!("{}.{}", hex::encode(key.verifying_key().as_bytes()), hex::encode(key.sign(owner_text(request).as_bytes()).to_bytes())) }
+/// Does this proof show that whoever made this request has the key of the address?
+pub fn proves(coin: &str, address: &str, request: &str, proof: &str) -> bool {
+    let Some((key, signature)) = proof.split_once('.') else { return false };
+    if !key.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) { return false; }
+    let Some(k) = hex::decode(key).ok().and_then(|k| <[u8; 32]>::try_from(k).ok()) else { return false };
+    let its = match coin { "NIM" | "NIM-test" => crate::nimiq::write_address(&crate::nimiq::address_of(&k)), "XRP" | "XRP-test" => crate::xrp::write_address(&crate::xrp::address_of(&[&[0xED][..], &k].concat())), _ => return false };
+    // the JJ form of a public key, and with it the strict check of signatures
+    its == address && crate::chain::sig_valid(&format!("302a300506032b6570032100{}", hex::encode(k)), signature, owner_text(request).as_bytes())
+}
 pub trait Other {
     /// name, network, limits (`deal::COUNTERPARTS`)
     fn about(&self) -> &'static Counterpart;
@@ -32,7 +46,9 @@ pub trait Other {
     fn is_address(&self, text: &str) -> bool;
     /// Can this address lock the amount: is there enough, with fees and whatever the chain keeps back?
     fn can_lock(&self, amount: i64) -> Outcome<()>;
-    /// Is this much at an address of somebody else now? Only a hint for people: anybody can name an address with coins. None: it could not be seen
+    /// `proof` with the key of the own address
+    fn prove(&self, request: &str) -> String;
+    /// Is this much at an address of somebody else now? None: it could not be seen. Whose address it is, `proves` says
     fn holds(&self, _address: &str, _amount: i64) -> Option<bool> { None }
     /// Can this address take coins out of a lock? Asked before the JJ are locked. On some chains an address has to exist, or needs coins for the fee.
     fn can_take(&self) -> Outcome<()>;
@@ -69,4 +85,23 @@ pub fn enough(nodes: &[String], about: &Counterpart) -> Outcome<()> {
     l.dedup();
     if l.len() < about.nodes_needed { return Err(format!("{} different nodes are needed for {}.", about.nodes_needed, about.coin)); }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_the_key_of_the_address_proves_it_and_for_one_request() {
+        let (k, l) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
+        let raw = |k: &SigningKey| *k.verifying_key().as_bytes();
+        let nim = |k: &SigningKey| crate::nimiq::write_address(&crate::nimiq::address_of(&raw(k)));
+        let xrp = |k: &SigningKey| crate::xrp::write_address(&crate::xrp::address_of(&[&[0xED][..], &raw(k)].concat()));
+        for (coin, mine, theirs) in [("NIM-test", nim(&k), nim(&l)), ("XRP-test", xrp(&k), xrp(&l))] {
+            let p = proof(&k, "r");
+            assert!(proves(coin, &mine, "r", &p));
+            assert!(!proves(coin, &mine, "s", &p) && !proves(coin, &theirs, "r", &p) && !proves(coin, &mine, "r", &proof(&l, "r")) && !proves("BTC", &mine, "r", &p));
+            // one form only: no capitals, nothing before or after
+            for bad in [p.to_uppercase(), format!("{p}."), format!(" {p}"), p[1..].into(), String::new(), ".".into()] { assert!(!proves(coin, &mine, "r", &bad), "{}", bad); }
+        }
+    }
 }

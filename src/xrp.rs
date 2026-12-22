@@ -232,6 +232,7 @@ impl Other for Xrp<'_> {
         Ok(())
     }
     fn address(&self) -> String { write_address(&address_of(&public(&self.key))) }
+    fn prove(&self, request: &str) -> String { other::proof(&self.key, request) }
     fn is_address(&self, text: &str) -> bool { read_address(text).is_some() }
     /// 1 XRP stays on every address, and 0.2 XRP for each thing it has in the ledger, such as this lock
     fn can_lock(&self, amount: i64) -> Outcome<()> {
