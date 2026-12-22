@@ -5,6 +5,7 @@
 //!           bond --identity <kimlik.json> · unbond --identity <kimlik.json>   (finality membership of a node, rules `bondHeight`)
 //!           swap-ask <JJ> <NIM-test or XRP-test> <amount> · swap-lock "<request>" · swap-pay "<answer>" · swaps [--watch 1]   (a swap with another chain; PROTOCOL.md, "Agreeing on a swap")
 //!           offers [<coin>] · offer-post sell|buy <JJ> <coin> <amount> [--least <JJ>] [--hours 24] [--slot 0] · offer-cancel [--slot 0]   (the offer board; PROTOCOL.md, "Offers")
+//!           offer-take <maker> [<JJ>] [--slot 0]   (PROTOCOL.md, "Taking an offer"; the maker answers in `swaps --watch 1`)
 //!           [--nimiq <url,url>] [--xrp <url,url>]: the nodes of the other chain to ask. The files in the folder `takas` belong to open swaps: do not delete them.
 //!           The seller's secret is in none of them; it is made from the 24 words when it is needed
 //! `--identity <file>`: sign with a node's identity key instead of a keystore account (bond, unbond, send). The bond is taken from and
@@ -28,6 +29,8 @@ use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod takes;
 
 type Outcome<T> = Result<T, String>;
 /// The node's network name (rules `network`): on a named network every tx carries this name. If the node cannot be reached, nothing is signed.
@@ -95,8 +98,10 @@ impl Input {
     fn ask(&mut self, question: &str, secret: bool) -> String {
         if self.lines_.is_some() || !std::io::stdin().is_terminal() {
             println!("{}", question);
-            let l = self.lines_.get_or_insert_with(|| { let mut s = String::new(); let _ = std::io::stdin().read_to_string(&mut s); s.lines().rev().map(String::from).collect() });
-            return l.pop().unwrap_or_default();
+            if let Some(l) = &mut self.lines_ { return l.pop().unwrap_or_default(); }
+            let mut s = String::new();
+            let _ = std::io::stdin().read_line(&mut s);
+            return s.trim_end_matches(['\r', '\n']).to_string();
         }
         // typed at a terminal: the echo is off before the question is shown, and on again when `hidden` is dropped
         let hidden = if secret { HiddenInput::start() } else { None };
@@ -107,6 +112,13 @@ impl Input {
         let _ = std::io::stdin().read_line(&mut s);
         if hidden.is_some() { if self.terminal { println!(); } else { eprintln!(); } }
         s.trim_end_matches(['\r', '\n']).to_string()
+    }
+    /// What is typed from now on, without waiting for it. `ask` must not be used after this. None: everything was piped in as one record
+    fn lines(&self) -> Option<std::sync::mpsc::Receiver<String>> {
+        if self.lines_.is_some() { return None; }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || loop { let mut s = String::new(); match std::io::stdin().read_line(&mut s) { Ok(n) if n > 0 => if tx.send(s).is_err() { return; }, _ => return } });
+        Some(rx)
     }
 }
 
@@ -721,17 +733,32 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let (_, h) = unlock(&mut input)?;
             o.maker = h.address.clone();
             let p = o.post(&h, crate::offers::OFFER_BITS);
-            let v = send_to(&format!("{}/offer", node_), &p.json()).ok_or_else(&unreachable_)?;
-            if v["tamam"] != true {
-                return Err(match v["hata"].as_str().unwrap_or("") {
-                    "balance" => "there are not enough JJ at this address for all that you offer. Nothing was posted.".into(),
-                    "full" => "the board is full. Try again later.".into(),
-                    "swaps" => "this JJ network has no swaps yet, so there are no offers.".into(),
-                    n => format!("the node did not take the offer: {}", n),
-                });
-            }
+            takes::remember(&keystore_path, &p.offer)?;
+            takes::post_offer(&node_, &p)?;
             if command == "offer-cancel" { println!("The offer in place {} is cancelled. A node that has not heard of it yet may show it a little longer.", slot); }
-            else { println!("Posted until {}, in place {}. It binds nobody and locks nothing. To change it, post again; to take it back: offer-cancel --slot {}", date_text(p.offer.until), slot, slot); }
+            else { println!("Posted until {}, in place {}. It binds nobody and locks nothing. To change it, post again; to take it back: offer-cancel --slot {}\nLeave this on, to see who takes it and to answer: swaps --watch 1", date_text(p.offer.until), slot, slot); }
+        }
+        "offer-take" => {
+            let usage = "usage: offer-take <address of the maker> [<JJ amount>] [--slot 0] [--account 0]   (what there is: offers)";
+            let maker = find_address(remaining.get(1).ok_or(usage)?, &node_)?;
+            let network = network_name(&node_)?.unwrap_or_default();
+            let v = get_json(&format!("{}/offers", node_)).ok_or_else(&unreachable_)?;
+            let l: Vec<Posted> = v["offers"].as_array().ok_or("the node's answer cannot be read")?.iter().filter_map(|x| Posted::read(x).ok()).filter(|p| p.offer.maker == maker && !p.offer.cancels() && p.offer.network == network && p.offer.until > now_()).collect();
+            let slot = match pick.get("slot") { None if l.len() > 1 => return Err(format!("this address has several offers. Say which one: {}", l.iter().map(|p| format!("--slot {} ({} {} JJ for {})", p.offer.slot, if p.offer.sells { "sells" } else { "wants" }, jj(p.offer.jj), p.offer.coin)).collect::<Vec<_>>().join(", "))), None => l.first().map_or(0, |p| p.offer.slot), Some(x) => x.parse().map_err(|_| usage)? };
+            let p = l.into_iter().find(|p| p.offer.slot == slot).ok_or("there is no such offer on the board (any more). See what stands there: offers")?;
+            let o = &p.offer;
+            let coin = open_coin(&o.coin)?;
+            let amount = match remaining.get(2) { None => o.jj, Some(x) => units(x, UNIT).ok_or(usage)? };
+            let other = o.for_part(amount).ok_or_else(|| format!("this offer is for {} to {} JJ. Nothing was sent.", jj(o.least), jj(o.jj)))?;
+            let (a, b) = (format!("{} JJ", jj(amount)), format!("{} {}", amount_text(other, coin.unit), o.coin));
+            println!("The offer of {}:\n    You give:  {}\n    You get:   {}\nTaking it locks nothing. The maker has twenty minutes to answer. {}", write_address(&o.maker).unwrap_or_default(), if o.sells { &b } else { &a }, if o.sells { &a } else { &b },
+                if o.sells { "Then the JJ are locked for you first, and you are asked before you pay." } else { "Then you are asked before your JJ are locked; they are locked first, and the other coins after them." });
+            let (t, h) = unlock(&mut input)?;
+            if h.address == maker { return Err("this is your own offer.".into()); }
+            let keys = swap_run::Keys::from_seed(&t, h);
+            let desk = takes::Desk { keystore: &keystore_path, node_: &node_, pick: &pick, seed: &t, no, keys: &keys };
+            desk.take(&mut input, p.clone(), amount)?;
+            desk.watch(&mut input, true)?;
         }
         "swap-lock" => {
             let a = Ask::from_text(&remaining[1..].concat()).ok_or("that is not a complete request of a buyer (it begins with jj-takas-istek). Nothing was done.")?;
@@ -770,23 +797,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             }
             let (t, h) = unlock(&mut input)?;
             let keys = swap_run::Keys::from_seed(&t, h);
-            let mut last: HashMap<String, String> = HashMap::new();
-            loop {
-                let mut open = 0;
-                for mut k in read_swaps(&keystore_path)? {
-                    // another account's swap, or one that is over
-                    let me = if k.salt.is_some() { k.deal.as_ref().map_or(false, |d| d.seller == keys.jj.address) } else { k.ask.buyer == keys.jj.address };
-                    if !me || k.notes.contains_key("over") { continue; }
-                    let name = format!("{} JJ against {} {}", jj(k.ask.jj), amount_text(k.ask.other, open_coin(&k.ask.coin)?.unit), k.ask.coin);
-                    let chain = other_chain(&pick, &k.ask.coin, Some((&t, no)))?;
-                    let r = swap_run::go_on(&mut k, &keys, &World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, chosen_fee(&pick)?);
-                    let text = match r { Ok(Said::Done(t)) => { end_swap(&keystore_path, &mut k, &t)?; t } Ok(Said::Did(t)) | Ok(Said::Wait(t)) => { open += 1; t } Err(t) => { open += 1; t } };
-                    if last.insert(format!("{}{}", k.ask.id(), k.salt.is_some()), text.clone()).as_ref() != Some(&text) { println!("{}  {}: {}", date_text(now_()), name, text); }
-                }
-                if open == 0 { println!("No swap is open."); }
-                if !watch || open == 0 { break; }
-                std::thread::sleep(std::time::Duration::from_secs(15));
-            }
+            takes::Desk { keystore: &keystore_path, node_: &node_, pick: &pick, seed: &t, no, keys: &keys }.watch(&mut input, watch)?;
         }
         "name-register" => {
             let raw_ = remaining.get(1).map(|x| x.trim().to_lowercase()).unwrap_or_default();

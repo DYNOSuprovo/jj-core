@@ -216,7 +216,12 @@ PROTOCOL.md, "Locked swaps", are met.
 3. The buyer, once the lock is in a block: `swap-pay "<answer>"`. It checks everything again on the chain and locks the other coin after `yes`.
 4. Both: `swaps --watch 1` until it says that the swap is complete. If one side stops, the same command brings the other side's coins back.
 
-To find somebody to swap with: `offers` lists what others offer, `offer-post sell 5 NIM-test 70` posts an offer of your own for up to a day (`buy` if you want JJ), `offer-cancel` takes it back. An offer locks nothing and binds nobody. So far both agree by hand, for example with `msg-send`; then steps 1 to 4.
+To find somebody to swap with: `offers` lists what others offer, `offer-post sell 5 NIM-test 70` posts an offer of your own for up to a day (`buy` if you want JJ), `offer-cancel` takes it back. An offer locks nothing and binds nobody.
+
+- **Taking one**: `offer-take <address of the maker> 3` (without an amount: all of it). It shows the terms, tells the maker after `yes`, and stays on.
+- **Having one taken**: leave `swaps --watch 1` on after posting. It shows who takes the offer and the full terms.
+
+Both programs then lead through the steps 1 to 4 and ask before each one that locks something. To accept, type `yes` and the number shown, for example `yes 1`. Each answer has twenty minutes; if none comes, nothing has happened. Both directions work the same way: the JJ are always locked first.
 
 The files in the folder `takas` next to the keystore belong to open swaps. Do not delete one while its swap is open. The seller's secret is in none of them: the program makes it from the wallet's 24 words when it is needed, so after
 a restart `swaps` asks for the password. Before that it says which swaps wait for it, and until when.

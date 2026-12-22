@@ -318,6 +318,7 @@ impl Other for Nimiq<'_> {
         if have < amount as u64 { return Err("There is not enough NIM at your address for this swap.".into()); }
         Ok(())
     }
+    fn holds(&self, address: &str, amount: i64) -> Option<bool> { Some((self.ask)(self.nodes.first()?, "getAccountByAddress", json!([address]))?["balance"].as_u64()? >= amount as u64) }
     /// An address needs nothing to take coins: there is no fee
     fn can_take(&self) -> Outcome<()> { Ok(()) }
     fn lock(&self, to: &str, amount: i64, hash: &[u8; 32], end: i64, now: i64) -> Outcome<Made> {

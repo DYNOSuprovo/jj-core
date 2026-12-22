@@ -32,6 +32,8 @@ pub trait Other {
     fn is_address(&self, text: &str) -> bool;
     /// Can this address lock the amount: is there enough, with fees and whatever the chain keeps back?
     fn can_lock(&self, amount: i64) -> Outcome<()>;
+    /// Is this much at an address of somebody else now? Only a hint for people: anybody can name an address with coins. None: it could not be seen
+    fn holds(&self, _address: &str, _amount: i64) -> Option<bool> { None }
     /// Can this address take coins out of a lock? Asked before the JJ are locked. On some chains an address has to exist, or needs coins for the fee.
     fn can_take(&self) -> Outcome<()>;
     fn lock(&self, to: &str, amount: i64, hash: &[u8; 32], end: i64, now: i64) -> Outcome<Made>;
