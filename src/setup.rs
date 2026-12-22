@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 fn home_dir() -> PathBuf { std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).map(PathBuf::from).unwrap_or_else(|_| ".".into()) }
 /// the JJ folder of this user: JJ_DATA, or JJ in the home folder
-fn jj_dir() -> PathBuf { std::env::var("JJ_DATA").map(PathBuf::from).unwrap_or_else(|_| home_dir().join("JJ")) }
+pub fn jj_dir() -> PathBuf { std::env::var("JJ_DATA").map(PathBuf::from).unwrap_or_else(|_| home_dir().join("JJ")) }
 /// Does `jjnet` without arguments open the setup? Only for a person at a terminal who has no JJ folder; everyone else gets the help text,
 /// as before.
 pub fn first_run() -> bool { std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && !jj_dir().exists() }
@@ -182,8 +182,10 @@ pub fn plan(trust: &Trust, c: &Choice, fetch: &dyn Fn(&str) -> Option<Value>) ->
         entry = match join::entry(trust, &join::Given { rules: &k, file: None, from_genesis: c.from_genesis, record: None, chain_exists: false, now_ms: now_ms() }) { Ok(e) => e, Err(e) if e.starts_with("CHECKPOINT MISSING") => return Err(wrong("fromGenesis", "p_checkpoint_none", &[]).detail(e)), Err(e) => return Err(wrong(field, "p_rules_name", &[]).detail(e)) };
         let name = entry.network.clone().unwrap_or_else(|| rules::network(&k).to_string());
         if name.is_empty() { line("w_network", "c_network_unnamed", &[], false); } else { line("w_network", "c_network", &[&name], false); }
+        if entry.test { line("w_coins", "c_test", &[], false); }
         match &entry.pin {
             Some(p) => line("w_checkpoint", "c_checkpoint", &[&p.height.to_string(), &p.hash], false),
+            None if entry.test && !entry.from_genesis => line("w_checkpoint", "c_test_start", &[], true),
             None => line("w_checkpoint", "c_no_checkpoint", &[], true),
         }
         if let Some(days) = entry.old_days { line("w_checkpoint", "c_checkpoint_old", &[&days.to_string()], true); }
@@ -204,7 +206,7 @@ pub fn plan(trust: &Trust, c: &Choice, fetch: &dyn Fn(&str) -> Option<Value>) ->
 fn catalogue(trust: &Trust) -> Vec<Value> {
     trust.networks.iter().map(|n| {
         let c = n.checkpoint.as_ref().and_then(|t| Checkpoint::verify(t, trust).ok()).filter(|c| c.network == n.name && c.rules == n.rules_hash);
-        json!({ "name": n.name, "label": n.label, "state": n.state.text(), "open": n.state == NetworkState::Open, "checkpoint": c.map(|c| json!({ "height": c.height, "date": c.date })) })
+        json!({ "name": n.name, "label": n.label, "state": n.state.text(), "open": n.state == NetworkState::Open, "test": n.test, "freeStart": n.free_start, "checkpoint": c.map(|c| json!({ "height": c.height, "date": c.date })) })
     }).collect()
 }
 
@@ -298,7 +300,7 @@ impl Page {
                 let Some(n) = &self.started else { return refused(409, "not-started") };
                 let s = crate::client::get_json(&format!("http://127.0.0.1:{}/status", n.port));
                 self.seen |= s.is_some();
-                answer(200, json!({ "port": n.port, "dir": n.dir, "command": n.command, "node": s.map(|s| json!({ "rulesHash": s["rulesHash"], "checkpoint": s["entryCheckpoint"] })) }))
+                answer(200, json!({ "port": n.port, "dir": n.dir, "command": n.command, "node": s.map(|s| json!({ "rulesHash": s["rulesHash"], "checkpoint": s["entryCheckpoint"], "test": s["testNetwork"].is_string() })) }))
             }
             "/api/close" => { self.closed = self.started.is_none(); answer(200, json!({})) }
             _ => refused(404, "path"),
@@ -371,7 +373,11 @@ pub fn run(trust: &Trust, a: &[String]) {
         if !std::io::stdin().is_terminal() { eprintln!("jjnet setup asks questions and needs a terminal or a browser. To start a node without questions, see: jjnet help"); crate::own_console::exit(2); }
         terminal(trust, &mut std::io::stdin().lock(), &mut std::io::stdout(), &crate::node::read_rules)
     } else { browser(trust, !has("--no-open")) };
-    match options { Some(o) => crate::node::run_with(o, trust), None => { println!("Nothing was started."); crate::own_console::wait(); } }
+    match options { Some(o) => {
+        // a double-click later has to find this node (`double_click`); without the note it only opens the setup again
+        if let Some(d) = o.get("data") { if let Err(e) = crate::double_click::remember(&jj_dir(), std::path::Path::new(d)) { println!("The folder of this node could not be noted for a later double-click: {}", e); } }
+        crate::node::run_with(o, trust)
+    }, None => { println!("Nothing was started."); crate::own_console::wait(); } }
 }
 fn browser(trust: &Trust, open: bool) -> Option<HashMap<String, String>> {
     let listener = match TcpListener::bind(("127.0.0.1", 0)) { Ok(l) => l, Err(e) => { eprintln!("The setup page cannot be opened: {}. Try: jjnet setup --terminal", e); return None; } };

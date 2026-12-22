@@ -112,7 +112,8 @@ This writes `SHA256SUMS.sig`. If the key is on another computer, carry `SHA256SU
 ## A checkpoint and the list of networks
 
 The program has a list of networks, `assets/networks.json`, and a list of keys whose checkpoints it accepts, `CHECKPOINT_KEYS` in
-`src/join.rs`. **Both are empty: there is no public network and no checkpoint key.** Do not put an example into either. A program without a key
+`src/join.rs`. **There is no public network and no checkpoint key.** The list names one test network, as planned; the second list is
+empty. Do not put an example into either. The marks `test` and `startWithoutCheckpoint` of an entry: PROTOCOL.md, "Known networks and the entry checkpoint". A program without a key
 accepts no checkpoint at all.
 
 **Once there is a key.** Put its public line (`ssh-ed25519 AAAA...`) into the list of each role it has ("Two roles for keys"), in a pull request that also publishes it in

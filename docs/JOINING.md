@@ -1,6 +1,7 @@
 # Joining a network
 
-**There is no public JJ network yet, and no checkpoint key.** The list of networks inside the program is empty. Today you can join a network that
+**There is no public JJ network yet, and no checkpoint key.** The list inside the program names one network, `jj-fable-test-1`, a test
+network whose coins have no value. It is planned: you cannot join it from the list yet. Today you can join a network that
 somebody you know runs, or start a private one of your own to try things out. When a public network exists, a release will list it.
 
 ## The short way
@@ -11,7 +12,9 @@ Put the `jjnet` file anywhere and start it. Check the download first, see [`RELE
 - `jjnet` alone does the same, if you start it yourself in a terminal and this computer has no JJ folder yet (`JJ` in your home folder, or
   `JJ_DATA`). In a script, or once the folder exists, it prints the help text as always.
 - The page is in English or Turkish, as your browser is set. `TR` / `EN` at the top changes it.
-- On Windows you can also double-click the file. If it ends with an error, its window waits for a key, so that you can read why.
+- On Windows you can also double-click the file. The first time it opens the setup. Once a node was set up, it starts that node, and asks which one
+  if there are several. If it runs already, it says so. The window tells you that
+  the node runs, at which block it is, and how to stop it. If it ends with an error, its window waits for a key, so that you can read why.
 - `jjnet setup --terminal` asks the same questions in the terminal, in English. This also happens over SSH and on a Linux machine without a display.
   `--no-open` prints the address of the page and opens no browser.
 
@@ -21,7 +24,7 @@ The page is served by the program, for this computer only, and closes once the n
 before you, the page says so: close the program and start again. **Neither the page nor the questions ask for a password or the 24 words.**
 Whatever does is not ours. The wallet is separate: `jjnet create`.
 
-The node runs while its window is open. Ctrl+C stops it. To start it again:
+The node runs while its window is open. Ctrl+C stops it. To start it again, double-click the file (Windows), or:
 
 ```
 jjnet node --data <folder>

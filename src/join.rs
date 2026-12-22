@@ -1,7 +1,9 @@
 //! Joining a known network: the catalogue compiled into the program, signed checkpoints, and what a node requires before its first start.
 //!
 //! - **Catalogue** (`assets/networks.json`): name, label, state, rules hash, seeds, checkpoint. It is part of the program, so it is as
-//!   trustworthy as the release; no option and no file adds an entry. There is no public JJ network yet, so it is empty.
+//!   trustworthy as the release; no option and no file adds an entry. No network in it is open yet: jj-fable-test-1 is planned.
+//! - **Test networks**: an entry with `test` is a network whose coins have no value, and everything that shows it says so. Only such an entry
+//!   may also say `startWithoutCheckpoint`; the program refuses its own list otherwise. It counts only while the entry has no checkpoint.
 //! - **Signed checkpoint**: a small text naming one final block of one network, followed by its signature (`ssh-keygen -Y sign`,
 //!   namespace `jj-checkpoint`). Accepted only from a key in `CHECKPOINT_KEYS`. There is none yet, so none is accepted.
 //! - **Two roles**: release keys sign releases, checkpoint keys sign checkpoints. One key may have both, but only by standing in both lists.
@@ -44,7 +46,13 @@ pub struct Network {
     pub seeds: Vec<String>,
     /// the checkpoint file's text
     pub checkpoint: Option<String>,
+    /// a test network: its coins have no value
+    pub test: bool,
+    /// its first start needs no checkpoint and no consent (`parse`: only with `test`, and never with a checkpoint)
+    pub free_start: bool,
 }
+/// what a node on a test network says in its log, in /status and in the setup
+pub const TEST_NETWORK: &str = "test network, coins have no value";
 /// What this program knows: its catalogue and the keys it accepts checkpoints from. The program uses `shipped`; tests make their own and
 /// hand it to the same functions. Nothing on the command line, in the environment or in a file changes it.
 #[derive(Debug, Clone, Default)]
@@ -57,7 +65,7 @@ impl Trust {
         let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let mut networks: Vec<Network> = Vec::new();
         for n in v["networks"].as_array().ok_or("no list of networks")? {
-            const KEYS: [&str; 6] = ["name", "label", "state", "rulesHash", "seeds", "checkpoint"];
+            const KEYS: [&str; 8] = ["name", "label", "state", "rulesHash", "seeds", "checkpoint", "test", "startWithoutCheckpoint"];
             let o = n.as_object().ok_or("an entry is not an object")?;
             if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) { return Err(format!("unknown key '{}'", k)); }
             let text = |k: &str| n[k].as_str().map(String::from).ok_or(format!("'{}' is missing", k));
@@ -70,7 +78,12 @@ impl Trust {
             let seeds: Vec<String> = match n["seeds"].as_array() { Some(l) => l.iter().map(|s| s.as_str().map(String::from)).collect::<Option<_>>(), None => None }.ok_or(format!("{}: bad seeds", name))?;
             if crate::peers::seed_list(&json!({ "seeds": seeds }), None).len() != seeds.len() { return Err(format!("{}: a seed is not http://host:port, or is listed twice", name)); }
             let checkpoint = match &n["checkpoint"] { Value::Null => None, Value::String(s) => Some(s.clone()), _ => return Err(format!("{}: bad checkpoint", name)) };
-            networks.push(Network { label: text("label")?, name, state, rules_hash, seeds, checkpoint });
+            let flag = |k: &str| match &n[k] { Value::Null => Ok(false), Value::Bool(b) => Ok(*b), _ => Err(format!("{}: '{}' is not true or false", name, k)) };
+            let (test, without) = (flag("test")?, flag("startWithoutCheckpoint")?);
+            if without && !test { return Err(format!("{}: only a test network may start without a checkpoint", name)); }
+            // an entry with a checkpoint always asks for it, also if it turns out not to be valid
+            let free_start = without && checkpoint.is_none();
+            networks.push(Network { label: text("label")?, name, state, rules_hash, seeds, checkpoint, test, free_start });
         }
         if let Some(k) = checkpoint_keys.iter().chain(release_keys).find(|k| crate::sshsig::public_key(k).is_none()) { return Err(format!("not an Ed25519 public key: {}", k)); }
         let own = |l: &[&str]| l.iter().map(|k| k.to_string()).collect();
@@ -195,6 +208,8 @@ pub struct Entry {
     pub seeds: Vec<String>,
     /// the entry's name
     pub network: Option<String>,
+    /// the entry is a test network
+    pub test: bool,
     /// the checkpoint is older than `OLD_AFTER_DAYS`: its age
     pub old_days: Option<i64>,
     /// for the start log and the setup page
@@ -210,7 +225,8 @@ pub fn entry(trust: &Trust, g: &Given) -> Result<Entry, String> {
             return Err(format!("OTHER RULES: these rules name the network '{}', but their hash is {} and the known network of that name has {}; use its rules, or another name for a network of your own", n.name, hash, if n.rules_hash.is_empty() { "none yet" } else { &n.rules_hash }));
         }
     }
-    let mut e = Entry { seeds: known.map(|n| n.seeds.clone()).unwrap_or_default(), network: known.map(|n| n.name.clone()), ..Entry::default() };
+    let mut e = Entry { seeds: known.map(|n| n.seeds.clone()).unwrap_or_default(), network: known.map(|n| n.name.clone()), test: known.map_or(false, |n| n.test), ..Entry::default() };
+    if e.test { e.notes.push(TEST_NETWORK.to_uppercase()); }
     let check = |text: &str| -> Result<Checkpoint, String> {
         let c = Checkpoint::verify(text, trust)?;
         let name = known.map(|n| n.name.as_str()).unwrap_or(if named.is_empty() { &c.network } else { named });
@@ -239,8 +255,9 @@ pub fn entry(trust: &Trust, g: &Given) -> Result<Entry, String> {
     }
     let chosen = g.from_genesis || g.record.map_or(false, |r| r.from_genesis);
     if known.is_some() && !g.chain_exists {
-        if !chosen { return Err(format!("CHECKPOINT MISSING: the first start on '{}' needs a signed checkpoint ({}). Give one with --checkpoint-file <file>, or start from the first block and trust your peers with --{}", e.network.as_deref().unwrap_or(""), missing, FROM_GENESIS)); }
-        e.notes.push(format!("NO CHECKPOINT (--{}): this node trusts its peers to show it the right chain", FROM_GENESIS));
+        let free = known.map_or(false, |n| n.free_start);
+        if !chosen && !free { return Err(format!("CHECKPOINT MISSING: the first start on '{}' needs a signed checkpoint ({}). Give one with --checkpoint-file <file>, or start from the first block and trust your peers with --{}", e.network.as_deref().unwrap_or(""), missing, FROM_GENESIS)); }
+        e.notes.push(format!("NO CHECKPOINT ({}): this node trusts its peers to show it the right chain", if chosen { format!("--{}", FROM_GENESIS) } else { "this test network starts without one".into() }));
     }
     e.from_genesis = chosen;
     Ok(e)

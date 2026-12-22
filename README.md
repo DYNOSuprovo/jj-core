@@ -34,7 +34,8 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | `src/prober.rs` | Probes nodes for the services they claim to provide and writes the results to the chain. |
 | `src/setup.rs`, `assets/setup` | First run: the setup page on 127.0.0.1 and the same questions in the terminal. |
 | `src/own_console.rs` | Started by double-click on Windows: keeps the window open after an error until a key is pressed. |
-| `src/join.rs`, `src/pin.rs`, `src/sshsig.rs` | The list of known networks (`assets/networks.json`, empty today), signed checkpoints, and the rule that a chain without the checkpoint block is never followed. |
+| `src/double_click.rs` | What a double-click does: the setup, or the node it made before. |
+| `src/join.rs`, `src/pin.rs`, `src/sshsig.rs` | The list of known networks (`assets/networks.json`, none open today), signed checkpoints, and the rule that a chain without the checkpoint block is never followed. |
 | `src/supervisor.rs` | Keeps a node and its helper jobs running. |
 | `src/wire.rs` | Every fixed protocol name, with its English meaning. |
 | `src/bin/` | `jjnet` (node and wallet in one program) and small tools. |

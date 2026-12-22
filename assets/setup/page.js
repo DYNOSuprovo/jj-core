@@ -132,6 +132,7 @@ async function watch() {
       const a = document.createElement('a'); a.href = 'http://127.0.0.1:' + r.port + '/metrics'; say(a, 'live_page');
       const c = r.node.checkpoint;
       rows($('run'), [
+        ...(r.node.test ? [{ what: 'w_coins', key: 'c_test' }] : []),
         ...(c ? [{ what: 'w_checkpoint', key: c.reached ? 'run_reached' : 'run_waiting', values: [String(c.height)] }] : []),
         ...(c && c.left ? [{ what: 'w_left', key: 'run_left', values: [c.left.height, c.left.tip.slice(0, 12), c.left.after, c.height].map(String), warn: true }] : []),
         { what: 'w_hash', text: r.node.rulesHash },
@@ -152,7 +153,8 @@ function list() {
     o.className = 'option'; d.className = 'dot';
     if (n && n.open) { i.type = 'radio'; i.name = 'kind'; i.value = 'catalogue'; i.dataset.name = n.name; l.append(i); } else o.classList.add('none');
     if (n) b.textContent = n.label; else say(b, 'public');
-    if (!n) say(s, 'public_none'); else if (!n.open) say(s, n.state === 'planned' ? 'net_planned' : 'net_closed', n.name);
+    if (!n) say(s, 'public_none'); else if (!n.open) say(s, n.state !== 'planned' ? 'net_closed' : n.test ? 'net_test_planned' : 'net_planned', n.name);
+    else if (n.test && n.freeStart) say(s, 'net_test', n.name);
     else if (n.checkpoint) say(s, 'net_checkpoint', n.name, String(n.checkpoint.height), n.checkpoint.date); else say(s, 'net_no_checkpoint', n.name);
     w.append(b, s); l.append(d, w); o.append(l); return o;
   }));
