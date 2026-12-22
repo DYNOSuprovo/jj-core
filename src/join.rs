@@ -158,7 +158,7 @@ pub struct Record {
     pub left: Option<Value>,
 }
 /// the node options join.json may carry
-pub const KEPT: [&str; 3] = ["port", "peers", "mine"];
+pub const KEPT: [&str; 4] = ["port", "peers", "mine", "reward"];
 impl Record {
     /// Ok(None): no such file
     pub fn load(dir: &Path) -> Result<Option<Record>, String> {
@@ -179,6 +179,12 @@ impl Record {
         let mut v = json!({ "checkpoint": self.checkpoint.as_ref().map(|(h, x)| json!({ "height": h, "hash": x })), "fromGenesis": self.from_genesis, "node": node });
         if let Some(l) = &self.left { v["left"] = l.clone(); }
         crate::chain_file::replace(&dir.join(FILE), (serde_json::to_string_pretty(&v).unwrap() + "\n").as_bytes()).map_err(|e| format!("cannot write {}: {}", FILE, e))
+    }
+    /// writes a node option (one of `KEPT`) into the directory's join.json, which is made if there is none
+    pub fn keep(dir: &Path, options: &[(&str, &str)]) -> Result<(), String> {
+        let mut r = Record::load(dir)?.unwrap_or_default();
+        for (k, v) in options { r.node.retain(|x| x.0 != *k); r.node.push((k.to_string(), v.to_string())); }
+        r.save(dir)
     }
     /// fills in the options the command line does not give
     pub fn fill(&self, o: &mut HashMap<String, String>) {

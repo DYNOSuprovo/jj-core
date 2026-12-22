@@ -229,7 +229,7 @@ fn join_json_keeps_the_decision() {
     rec.fill(&mut o);
     assert_eq!((o["port"].as_str(), o["mine"].as_str(), o.len()), ("7900", "0", 2), "the command line wins");
     // the file cannot bring in other options, and a damaged one is not ignored: it names the checkpoint
-    std::fs::write(d.0.join("join.json"), "{\"node\":{\"reward\":\"x\",\"peers\":\"http://a:1\"}}").unwrap();
+    std::fs::write(d.0.join("join.json"), "{\"node\":{\"rules-hash\":\"x\",\"peers\":\"http://a:1\"}}").unwrap();
     assert_eq!(Record::load(&d.0).unwrap().unwrap().node, vec![("peers".to_string(), "http://a:1".to_string())]);
     for bad in ["", "[]", "{\"checkpoint\":{\"height\":5}}", "{\"checkpoint\":{\"height\":0,\"hash\":\"a\"}}", "{\"checkpoint\":7}"] {
         std::fs::write(d.0.join("join.json"), bad).unwrap();
