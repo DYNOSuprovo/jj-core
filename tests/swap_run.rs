@@ -96,8 +96,8 @@ impl Both {
     fn run(&self, seller: bool, buyer: bool, minutes: i64) -> (Option<String>, Option<String>) {
         let mut done = (None, None);
         for _ in 0..minutes {
-            if seller && done.0.is_none() { if let Ok(Said::Done(t)) = self.go(&self.seller) { done.0 = Some(t); } }
-            if buyer && done.1.is_none() { if let Ok(Said::Done(t)) = self.go(&self.buyer) { done.1 = Some(t); } }
+            if seller && done.0.is_none() { if let Ok(Said::Done(t)) = self.go(&self.seller) { done.0 = Some(t.to_string()); } }
+            if buyer && done.1.is_none() { if let Ok(Said::Done(t)) = self.go(&self.buyer) { done.1 = Some(t.to_string()); } }
             if (done.0.is_some() || !seller) && (done.1.is_some() || !buyer) { break; }
             self.minute();
         }

@@ -108,15 +108,15 @@ impl Setup {
         let (text, mut out) = (Arc::new(Mutex::new(String::new())), BufReader::new(p.stdout.take().unwrap()));
         let t2 = text.clone();
         std::thread::spawn(move || loop { let mut l = String::new(); match out.read_line(&mut l) { Ok(n) if n > 0 => t2.lock().unwrap().push_str(&l), _ => return } });
-        let mut w = Wallet { input: p.stdin.take().unwrap(), p, text };
+        let mut w = Wallet { input: p.stdin.take(), p, text };
         w.type_(PASSWORD);
         w
     }
 }
-struct Wallet { p: Child, input: ChildStdin, text: Arc<Mutex<String>> }
+struct Wallet { p: Child, input: Option<ChildStdin>, text: Arc<Mutex<String>> }
 impl Drop for Wallet { fn drop(&mut self) { let _ = self.p.kill(); let _ = self.p.wait(); } }
 impl Wallet {
-    fn type_(&mut self, l: &str) { writeln!(self.input, "{}", l).unwrap(); }
+    fn type_(&mut self, l: &str) { writeln!(self.input.as_ref().unwrap(), "{}", l).unwrap(); }
     fn text(&self) -> String { self.text.lock().unwrap().clone() }
     fn see(&self, what: &str, seconds: u64) { let t = Instant::now(); while !self.text().contains(what) { assert!(t.elapsed().as_secs() < seconds, "waited {} s for \"{}\" in:\n{}", seconds, what, self.text()); std::thread::sleep(Duration::from_millis(200)); } }
     fn ended(&mut self) -> bool { let r = self.p.wait().unwrap(); std::thread::sleep(Duration::from_millis(300)); r.success() }
@@ -235,4 +235,130 @@ fn a_buyer_without_coins_is_declined() {
     maker.see("Declined. The place is free", 30);
     taker.see("The maker of the offer has declined", 120);
     assert!(get_json(&format!("{}/swaps/{}", s.url(0), s.maker.address)).unwrap()["locks"].as_array().unwrap().is_empty(), "nothing is locked");
+}
+
+// ---------------------------------------------------------------- the same for a program with a window: `swap-room`
+struct Room { w: Wallet, nr: i64 }
+impl Setup {
+    fn data(&self, maker: bool, command: &[&str], password: bool) -> Wallet {
+        let (person, node) = (if maker { &self.maker } else { &self.taker }, self.url(usize::from(!maker)));
+        let mut p = program(&person.dir).env("JJ_INPUT", "json").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+        let (text, mut out) = (Arc::new(Mutex::new(String::new())), BufReader::new(p.stdout.take().unwrap()));
+        let t2 = text.clone();
+        std::thread::spawn(move || loop { let mut l = String::new(); match out.read_line(&mut l) { Ok(n) if n > 0 => t2.lock().unwrap().push_str(&l), _ => return } });
+        let mut w = Wallet { input: p.stdin.take(), p, text };
+        let mut options = json!({ "node": node });
+        options[if self.coin == "NIM-test" { "nimiq" } else { "xrp" }] = json!(self.other);
+        let once = command[0] != "swap-room";
+        if once { options["data"] = json!("1"); }
+        w.type_(&json!({ "kalan": command, "sec": options, "parola": if password { PASSWORD } else { "" } }).to_string());
+        if once { w.input = None; }
+        w
+    }
+    fn room(&self, maker: bool) -> Room { Room { w: self.data(maker, &["swap-room"], true), nr: 0 } }
+}
+impl Room {
+    /// everything that was said; every line is JSON
+    fn all(&self) -> Vec<Value> { let t = self.w.text(); t[..t.rfind('\n').map_or(0, |i| i + 1)].lines().map(|l| serde_json::from_str(l).unwrap_or_else(|_| panic!("no data: {}", l))).collect() }
+    fn state(&self) -> Value { self.all().into_iter().rev().find(|v| v["type"] == "state").unwrap_or_default() }
+    fn say(&mut self, mut v: Value) -> Value {
+        self.nr += 1;
+        v["nr"] = json!(self.nr);
+        self.w.type_(&v.to_string());
+        let n = self.nr;
+        until("an answer", 90, || self.all().iter().any(|v| v["type"] == "answer" && v["to"] == n));
+        self.all().into_iter().find(|v| v["type"] == "answer" && v["to"] == n).unwrap()
+    }
+    fn question(&self, step: &str) -> Value {
+        let find = || self.state()["questions"].as_array().and_then(|l| l.iter().find(|q| q["step"] == step).cloned());
+        let t = Instant::now();
+        loop { if let Some(q) = find() { return q; } assert!(t.elapsed().as_secs() < 150, "no {} in {}", step, self.w.text()); std::thread::sleep(Duration::from_millis(300)); }
+    }
+    fn ended(&self, state: &str) { until(state, 200, || self.state()["ended"].as_array().map_or(false, |l| l.iter().any(|x| x["state"] == state))); }
+    fn yes(&mut self, q: &Value, amount: &str) -> Value { self.say(json!({ "do": "yes", "terms": q["terms"], "amount": amount })) }
+}
+fn error(a: &Value) -> &str { assert_eq!(a["ok"], false, "{}", a); a["error"].as_str().unwrap() }
+
+/// A whole swap by data alone. Nothing happens on other terms than those that were shown, or on another amount, and nothing secret goes out.
+#[test]
+fn a_swap_by_data() {
+    let s = setup("room", "NIM-test", true);
+    let post = |other: &str| assert!(s.wallet(true, &["offer-post", "sell", "5", "NIM-test", other, "--least", "2"]).ended());
+    post("70");
+    until("the offer at the other node", 30, || s.offers(1).len() == 1);
+    // the list needs no password
+    let mut l = s.data(false, &["offers"], false);
+    assert!(l.ended());
+    let l: Value = serde_json::from_str(&l.text()).unwrap();
+    let old = l["offers"][0].clone();
+    assert_eq!((&old["jj"]["text"], &old["other"]["units"], &old["other"]["places"], &old["sellsJJ"]), (&json!("5"), &json!(70 * s.unit()), &json!(5), &json!(true)));
+    let (mut maker, mut taker) = (s.room(true), s.room(false));
+    let take = |jj: &str, offer: &Value| json!({ "do": "take", "offer": offer["id"], "jj": jj });
+    assert_eq!(error(&taker.say(take("1", &old))), "amount");
+    assert_eq!(error(&taker.say(json!({ "do": "take", "offer": "x", "jj": "3" }))), "changed");
+    assert_eq!(error(&taker.say(json!({ "do": "dance" }))), "input");
+    assert!(taker.say(take("3", &old))["ok"] == true);
+    let terms = |r: &Room| r.all().into_iter().rev().find(|v| v["type"] == "terms").unwrap()["terms"].clone();
+    let first = terms(&taker);
+    assert_eq!((&first["step"], &first["give"]["text"], &first["get"]["text"]), (&json!("take-offer"), &json!("42"), &json!("3")));
+    for wrong in ["", "3", "41", "42,1", "yes"] { assert_eq!(error(&taker.yes(&first, wrong)), "amount", "{}", wrong); }
+    // the maker changes the price before the yes
+    post("80");
+    until("the new price at the other node", 60, || s.offers(1)[0]["offer"]["other"].as_u64() == Some(80 * s.unit()));
+    assert_eq!(error(&taker.yes(&first, "42")), "changed");
+    assert!(s.offers(0).len() == 1 && get_json(&format!("{}/takes/{}", s.url(1), s.taker.address)).unwrap()["takes"].as_array().unwrap().is_empty(), "nobody was told anything");
+    let mut l = s.data(false, &["offers"], false);
+    assert!(l.ended());
+    let new = serde_json::from_str::<Value>(&l.text()).unwrap()["offers"][0].clone();
+    assert!(taker.say(take("3", &new))["ok"] == true);
+    let second = terms(&taker);
+    assert!(taker.yes(&second, "48")["ok"] == true);
+    // the maker sees the terms, and locks only on exactly these
+    let q = maker.question("lock-jj");
+    assert_eq!((&q["give"]["text"], &q["get"]["text"], &q["coinsThere"], &q["paysFrom"]), (&json!("3"), &json!("48"), &json!(true), &json!(s.at(&s.taker))));
+    assert_eq!(error(&maker.yes(&q, "48")), "amount");
+    assert_eq!(error(&maker.yes(&first, "3")), "changed");
+    assert_eq!(error(&maker.say(json!({ "do": "yes", "amount": "3" }))), "input");
+    // the coins are gone after the terms were shown
+    s.model.lock().unwrap().give(&s.at(&s.taker), 1);
+    assert_eq!(error(&maker.yes(&q, "3")), "changed");
+    s.model.lock().unwrap().give(&s.at(&s.taker), 100 * s.unit());
+    assert!(get_json(&format!("{}/swaps/{}", s.url(0), s.maker.address)).unwrap()["locks"].as_array().unwrap().is_empty(), "nothing is locked");
+    // and the program declines that buyer, who is told so and can take the offer again once it has changed
+    until("declined", 150, || taker.state()["swaps"].as_array().map_or(false, |l| l.iter().any(|x| x["state"] == "declined")));
+    post("90");
+    until("the third price at the other node", 60, || s.offers(1)[0]["offer"]["other"].as_u64() == Some(90 * s.unit()));
+    let mut l = s.data(false, &["offers"], false);
+    assert!(l.ended());
+    let third = serde_json::from_str::<Value>(&l.text()).unwrap()["offers"][0].clone();
+    assert!(taker.say(take("3", &third))["ok"] == true);
+    let terms = terms(&taker);
+    assert!(taker.yes(&terms, "54,0")["ok"] == true);
+    let q = maker.question("lock-jj");
+    assert_eq!(maker.yes(&q, "3")["ok"], true);
+    assert_eq!(error(&maker.yes(&q, "3")), "changed", "once");
+    let q = taker.question("lock-coins");
+    assert_eq!((&q["give"]["text"], &q["get"]["text"], &q["mayDecline"]), (&json!("54"), &json!("3"), &json!(false)));
+    assert_eq!(error(&taker.say(json!({ "do": "no", "terms": q["terms"] }))), "failed");
+    let open = maker.state()["swaps"][0].clone();
+    assert!(open["mustStayOn"] == true && open["buysJJ"] == false && open["until"].as_i64().unwrap() > now() + 20 * 3_600_000, "{}", open);
+    assert!(taker.yes(&q, "54")["ok"] == true);
+    // seen without the password: this swap needs the program
+    let mut l = s.data(false, &["swaps"], false);
+    assert!(l.ended());
+    assert!(serde_json::from_str::<Value>(&l.text()).unwrap()["swaps"].as_array().unwrap().iter().any(|x| x["state"] == "locked"), "{}", l.text());
+    taker.ended("complete");
+    maker.ended("complete");
+    assert!(s.jj(0, &s.taker.address) > 2 * UNIT);
+    for (r, p) in [(&maker, &s.maker), (&taker, &s.taker)] {
+        let t = r.w.text();
+        let keystore = std::fs::read_to_string(p.dir.join("cuzdan.json")).unwrap();
+        let files: Vec<String> = std::fs::read_dir(p.dir.join("takas")).unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).collect();
+        let secret = files.iter().filter_map(|f| serde_json::from_str::<Value>(f).ok()).find_map(|v| v["notes"]["secret"].as_str().map(String::from));
+        for bad in [Some(PASSWORD.to_string()), Some(hex::encode(&p.seed[..16])), secret, serde_json::from_str::<Value>(&keystore).unwrap()["sifre"]["veri"].as_str().map(String::from), Some(p.dir.display().to_string())].into_iter().flatten() { assert!(!t.contains(&bad), "{} went out", bad); }
+    }
+    // the window is closed: the program ends
+    maker.w.input = None;
+    let t = Instant::now();
+    while maker.w.p.try_wait().unwrap().is_none() { assert!(t.elapsed().as_secs() < 60, "still there"); std::thread::sleep(Duration::from_millis(200)); }
 }

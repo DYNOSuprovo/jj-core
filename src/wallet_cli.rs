@@ -30,6 +30,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod room;
 mod takes;
 
 type Outcome<T> = Result<T, String>;
@@ -93,11 +94,12 @@ fn is_name(s: &str) -> bool {
 fn is_bridge_name(s: &str) -> bool { crate::bridge::is_bridge_name(s) }
 
 // ---------------------------------------------------------------- input: the password is asked without echo in the terminal; piped input is read line by line
-struct Input { lines_: Option<Vec<String>>, terminal: bool }
+/// `quiet`: whoever reads the answers wants data only, no questions
+struct Input { lines_: Option<Vec<String>>, terminal: bool, quiet: bool }
 impl Input {
     fn ask(&mut self, question: &str, secret: bool) -> String {
         if self.lines_.is_some() || !std::io::stdin().is_terminal() {
-            println!("{}", question);
+            if !self.quiet { println!("{}", question); }
             if let Some(l) = &mut self.lines_ { return l.pop().unwrap_or_default(); }
             let mut s = String::new();
             let _ = std::io::stdin().read_line(&mut s);
@@ -481,17 +483,20 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
     // options: --name value; the rest in order. With JJ_INPUT=json everything (password included) is piped in as one record (the desktop app calls it this way)
     let (mut pick, mut remaining): (HashMap<String, String>, Vec<String>) = (HashMap::new(), Vec::new());
     let mut words: Option<String> = None;          // the 24 words of `create`, from the piped record only: never an option on the command line
-    let mut input = Input { lines_: None, terminal: std::io::stdin().is_terminal() && std::io::stdout().is_terminal() };
+    let mut input = Input { lines_: None, terminal: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), quiet: false };
     if std::env::var("JJ_INPUT").as_deref() == Ok("json") {
+        // `swap-room` goes on talking after the record, which is its first line; for everything else the record is all there is
         let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        std::io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
+        let more = |g: &Value| g["kalan"][0] == "swap-room";
+        if !serde_json::from_str(&s).map_or(false, |g| more(&g)) { std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?; }
         let g: Value = serde_json::from_str(&s).map_err(|_| "input is not JSON".to_string())?;
         let text_ = |v: &Value| v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
         remaining = g["kalan"].as_array().map(|l| l.iter().map(text_).collect()).unwrap_or_default();
         if let Some(o) = g["sec"].as_object() { for (k, v) in o { pick.insert(k.clone(), text_(v)); } }
         let password = g["parola"].as_str().unwrap_or("").to_string();
         words = g["words"].as_str().map(String::from);
-        input = Input { lines_: Some(vec![password.clone(), password]), terminal: false };
+        input = Input { lines_: Some(vec![password.clone(), password]), terminal: false, quiet: more(&g) };
     } else {
         let mut i = 0;
         while i < a.len() { if let Some(name) = a[i].strip_prefix("--") { pick.insert(name.to_string(), a.get(i + 1).cloned().unwrap_or_default()); i += 1; } else { remaining.push(a[i].clone()); } i += 1; }
@@ -695,6 +700,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             println!("Put the {} there before you pay. Send this text to the seller (valid until {}):\n\n{}", coin.coin, date_text(kept.ask.until), kept.ask.text(&keys.jj));
         }
         // ---- the offer board (`offers`)
+        "offers" if pick.contains_key("data") => println!("{}", json!({ "type": "offers", "offers": room::board(&node_)?.iter().map(|p| room::offer_data(&p.offer)).collect::<Outcome<Vec<_>>>()? })),
         "offers" => {
             let v = get_json(&format!("{}/offers", node_)).ok_or_else(&unreachable_)?;
             if v["hata"] == "swaps" { return Err("this JJ network has no swaps yet, so there are no offers.".into()); }
@@ -756,7 +762,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let (t, h) = unlock(&mut input)?;
             if h.address == maker { return Err("this is your own offer.".into()); }
             let keys = swap_run::Keys::from_seed(&t, h);
-            let desk = takes::Desk { keystore: &keystore_path, node_: &node_, pick: &pick, seed: &t, no, keys: &keys };
+            let desk = takes::Desk { keystore: &keystore_path, node_: &node_, pick: &pick, seed: &t, no, keys: &keys, data: false };
             desk.take(&mut input, p.clone(), amount)?;
             desk.watch(&mut input, true)?;
         }
@@ -785,6 +791,16 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             swap_run::pay(&mut kept, d, &keys, &World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) })?;
             println!("The coins are being locked. Now leave this running until the swap is complete: swaps --watch 1");
         }
+        "swaps" if pick.contains_key("data") => println!("{}", room::open_swaps(&keystore_path, &node_, &pick)?),
+        // the swaps for a program with a window: PROTOCOL.md, "Swaps for a program"
+        "swap-room" => {
+            if input.lines_.is_none() { return Err("swap-room: only for a program that talks to it through a pipe (JJ_INPUT=json); in a terminal use swaps --watch 1".into()); }
+            let (t, h) = unlock(&mut input)?;
+            let keys = swap_run::Keys::from_seed(&t, h);
+            input.lines_ = None;
+            let lines = input.lines().ok_or("no input")?;
+            room::run(takes::Desk { keystore: &keystore_path, node_: &node_, pick: &pick, seed: &t, no, keys: &keys, data: true }, lines)?;
+        }
         "swaps" => {
             let watch = pick.contains_key("watch");
             // before the password is asked: what is open, and until when. Whoever does not have the password at hand learns here what that means
@@ -797,7 +813,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             }
             let (t, h) = unlock(&mut input)?;
             let keys = swap_run::Keys::from_seed(&t, h);
-            takes::Desk { keystore: &keystore_path, node_: &node_, pick: &pick, seed: &t, no, keys: &keys }.watch(&mut input, watch)?;
+            takes::Desk { keystore: &keystore_path, node_: &node_, pick: &pick, seed: &t, no, keys: &keys, data: false }.watch(&mut input, watch)?;
         }
         "name-register" => {
             let raw_ = remaining.get(1).map(|x| x.trim().to_lowercase()).unwrap_or_default();
@@ -1151,7 +1167,7 @@ mod tests {
         for (text, minimum) in [("0.001", MIN_FEE + 1), ("0", 1), ("0.00", MIN_FEE)] { assert!(agreed_fee(text, minimum).unwrap_err().starts_with("the fee changed: "), "{text}"); }
         for text in ["", ".", "-1", "1e3", "0.000000001", "x"] { assert!(agreed_fee(text, 0).unwrap_err().starts_with("--fee-exact must be"), "{text}"); }
         let pick = HashMap::from([("fee".to_string(), "5".to_string()), ("fee-exact".to_string(), "0.001".to_string())]);
-        assert!(network_fee(&mut Input { lines_: Some(vec!["yes".into()]), terminal: true }, &pick, FEE_CAP).is_err(), "no question, no higher --fee");
+        assert!(network_fee(&mut Input { lines_: Some(vec!["yes".into()]), terminal: true, quiet: false }, &pick, FEE_CAP).is_err(), "no question, no higher --fee");
     }
     #[test]
     fn the_amount_in_the_refusal_can_be_used_as_the_option() {
