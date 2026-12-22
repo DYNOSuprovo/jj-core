@@ -89,7 +89,7 @@ pub fn decide(known: &[Known], input: &mut dyn BufRead, out: &mut dyn Write, fet
 
 /// What the window says about a running node, from its /status, so that nobody has to guess whether it works
 pub fn running(status: &Value) -> String {
-    let (h, test) = (status["yukseklik"].as_i64().unwrap_or(0), status["testNetwork"].is_string());
+    let (h, test) = (crate::chain::height_of(status).unwrap_or(0), status["testNetwork"].is_string());
     format!("\nYour node runs, block {}.{} To stop it, close this window.\nDüğümün çalışıyor, blok {}.{} Durdurmak için bu pencereyi kapat.\n", h, if test { " Test network, coins have no value." } else { "" }, h, if test { " Deneme ağı, paraların değeri yok." } else { "" })
 }
 /// Says so when the node in `dir` answers, and again with each new height, at most once a minute (the node's own log runs in between)
@@ -98,7 +98,7 @@ pub fn announce(dir: &Path) {
     std::thread::spawn(move || {
         let mut said = None;
         loop {
-            let height = |s: &Value| s["yukseklik"].as_i64();
+            let height = crate::chain::height_of;
             match crate::client::get_json(&format!("http://127.0.0.1:{}/status", port)) {
                 Some(s) if said != height(&s) => { println!("{}", running(&s)); said = height(&s); std::thread::sleep(std::time::Duration::from_secs(60)); }
                 _ => std::thread::sleep(std::time::Duration::from_secs(1)),
