@@ -23,6 +23,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import net from 'node:net';
 import http from 'node:http';
 import { wallet, transferTx, findStamp, hash, ReferenceChain, UNIT, MIN_FEE, MAILBOX_BITS } from './lib/protocol.mjs';
+import { waitUntil } from './lib/wait.mjs';
 import { siteManifest, deriveMailbox, mailboxManifest } from './lib/mailbox.mjs';
 import { writeAddress } from './lib/address.mjs';
 import { joinArgs } from './lib/rules.mjs';
@@ -227,7 +228,7 @@ try {
   check(`an idle connection is closed after the read timeout without a reply (${ri.ms} ms)`, ri.bytes === 0 && !ri.timedOut && ri.ms >= 8000 && ri.ms < 15000, JSON.stringify(ri));
   check(`a connection that never completes its body is closed after the read timeout without a reply (${rs.ms} ms)`, rs.bytes === 0 && !rs.timedOut && rs.ms >= 8000 && rs.ms < 15000, JSON.stringify(rs));
   const alive = await timedGet(u(N1) + '/tip');
-  check(`after all of it the node answers at once (${alive.ms} ms) and keeps mining`, !!alive.j && alive.ms < 1000 && procs.get(N1).exitCode === null && (await until(async () => (await tip(N1))?.yukseklik > alive.j.yukseklik, 10000)) >= 0);
+  check(`after all of it the node answers at once (${alive.ms} ms) and keeps mining`, !!alive.j && alive.ms < 1000 && procs.get(N1).exitCode === null && await waitUntil(async () => (await tip(N1))?.yukseklik > alive.j.yukseklik, { most: 120 }));
   await stop(N1);
 
   // ---------------------------------------------------------------- 2) 503 while opening

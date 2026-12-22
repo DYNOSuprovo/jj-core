@@ -12,6 +12,7 @@
 //! Options: --keystore <file> (default %USERPROFILE%\JJ\cuzdan.json, or under JJ_DATA) · --node <address> · --port <port> · --account <no>
 //!          --fee <JJ>: the fee of a command that pays one (send, raise, name-register with a commitment, name-transfer, bond, unbond, a gateway payment).
 //!          The node names the minimum. Above 0.01 JJ (FEE_CAP) the wallet asks first; without a terminal it refuses unless --fee covers it.
+//!          --fee-exact <JJ>: the same, but never raised. If the node asks for more, nothing is sent.
 //! Recipient: jj1... address, .jj name (alice or alice.jj) or another network's name bound to JJ (example.eth).
 //! SECRET RULE: the password and the words are never written on the command line; the password is asked (hidden in the terminal) or piped in.
 use crate::client::{get_json, request, send_to};
@@ -129,8 +130,15 @@ fn settle_fee(minimum: i64, chosen: Option<i64>, confirm: Option<&mut dyn FnMut(
 fn plain_jj(unit: i64) -> String {
     format!("{}.{:08}", unit / UNIT, unit % UNIT).trim_end_matches('0').trim_end_matches('.').to_string()
 }
+/// --fee-exact: the fee a user has already agreed to, in a window that showed it. It is paid as it is, never more: if the node now asks for more, nothing is sent.
+fn agreed_fee(text: &str, minimum: i64) -> Outcome<i64> {
+    let agreed = if text.trim().bytes().all(|c| b"0.,".contains(&c)) && text.contains('0') { 0 } else { units(text, UNIT).ok_or("--fee-exact must be a JJ amount (example: 0.005). Nothing was sent.")? };
+    if minimum > agreed { return Err(format!("the fee changed: the node now asks for {} JJ, you agreed to {} JJ. Nothing was sent.", jj(minimum), jj(agreed))); }
+    Ok(agreed)
+}
 /// The fee for a transaction, for every command that pays one. `minimum`: the node's answer (`rules_fee`).
 fn network_fee(input: &mut Input, pick: &HashMap<String, String>, minimum: i64) -> Outcome<i64> {
+    if let Some(x) = pick.get("fee-exact") { return agreed_fee(x, minimum); }
     let chosen = match pick.get("fee") {
         None => None,
         Some(x) => Some(x.replace(',', ".").parse::<f64>().ok().filter(|u| u.is_finite() && *u >= 0.0).map(|u| (u * UNIT as f64).round() as i64).ok_or("--fee must be a JJ amount (example: 0.005). Nothing was sent.")?),
@@ -554,6 +562,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let a = k["adresler"][n].as_str().ok_or("no such account in the keystore")?;
             println!("{}", if pick.contains_key("internal") { a.to_string() } else { write_address(a).unwrap_or_default() });
         }
+        // the address a payment to this recipient would go to, in full: a window shows it before the user agrees
+        "resolve" => println!("{}", write_address(&find_address(remaining.get(1).ok_or("usage: resolve <name or jj1... address>")?, &node_)?).ok_or("the node gave an address that is none. Nothing was sent.")?),
         "balance" => {
             let k = read_keystore()?;
             let addresses: Vec<&str> = k["adresler"].as_array().map(|l| l.iter().filter_map(|a| a.as_str()).collect()).unwrap_or_default();
@@ -1047,7 +1057,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             o.insert("data".into(), data_dir);
             crate::node::run(o);
         }
-        _ => return Err("commands: create · restore · mnemonic · address · balance · history · send · raise · swap-ask · swap-lock · swap-pay · swaps · name-register · names · name-transfer · bond · unbond · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
+        _ => return Err("commands: create · restore · mnemonic · address · resolve · balance · history · send · raise · swap-ask · swap-lock · swap-pay · swaps · name-register · names · name-transfer · bond · unbond · mailbox-open · msg-send · msg-read · mail-send · mail-read · site-publish · page-write · mine".into()),
     }
     Ok(())
 }
@@ -1099,6 +1109,14 @@ mod tests {
             assert_eq!(at_terminal(minimum, chosen, "no"), (Ok(fee), None));
             assert_eq!(settle_fee(minimum, chosen, None), Ok(fee));
         }
+    }
+    #[test]
+    fn an_agreed_fee_is_never_raised() {
+        for (text, minimum, fee) in [("0.001", MIN_FEE, MIN_FEE), ("0,001", 0, MIN_FEE), ("0", 0, 0), ("0.00", 0, 0), ("2", UNIT, 2 * UNIT)] { assert_eq!(agreed_fee(text, minimum), Ok(fee), "{text}"); }
+        for (text, minimum) in [("0.001", MIN_FEE + 1), ("0", 1), ("0.00", MIN_FEE)] { assert!(agreed_fee(text, minimum).unwrap_err().starts_with("the fee changed: "), "{text}"); }
+        for text in ["", ".", "-1", "1e3", "0.000000001", "x"] { assert!(agreed_fee(text, 0).unwrap_err().starts_with("--fee-exact must be"), "{text}"); }
+        let pick = HashMap::from([("fee".to_string(), "5".to_string()), ("fee-exact".to_string(), "0.001".to_string())]);
+        assert!(network_fee(&mut Input { lines_: Some(vec!["yes".into()]), terminal: true }, &pick, FEE_CAP).is_err(), "no question, no higher --fee");
     }
     #[test]
     fn the_amount_in_the_refusal_can_be_used_as_the_option() {
