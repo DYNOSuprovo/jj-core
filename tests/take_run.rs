@@ -282,9 +282,13 @@ fn only_data(v: &Value) {
     let fields = ["type", "swaps", "ended", "questions", "offers", "trouble", "id", "buysJJ", "jj", "other", "state", "until", "onAgain", "by", "withinMs", "elseLost", "coin", "units", "places", "text", "maker", "slot", "sellsJJ", "least",
         "step", "swap", "offer", "with", "give", "get", "getAt", "giveTo", "paysFrom", "coinsThere", "lockedForMs", "otherLockedForMs", "mustBeOnWithinMs", "answerWithinMs", "mayDecline", "claimFeeUpTo", "claimFeeAtMost", "terms", "to", "ok", "error"];
     match v {
-        Value::Object(o) => for (k, v) in o { assert!(fields.contains(&k.as_str()), "field {}", k); only_data(v); },
+        Value::Object(o) => for (k, v) in o {
+            assert!(fields.contains(&k.as_str()), "field {}", k);
+            // the written amount is the only text with a decimal mark
+            if k == "text" { let t = v.as_str().unwrap(); assert!(!t.is_empty() && t.len() < 40 && t.chars().all(|c| c.is_ascii_digit() || ".,".contains(c)), "no amount: {}", t); } else { only_data(v); }
+        },
         Value::Array(l) => l.iter().for_each(only_data),
-        Value::String(t) => assert!(t.len() < 100 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-.".contains(c)), "a sentence: {}", t),
+        Value::String(t) => assert!(t.len() < 100 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a sentence: {}", t),
         _ => {}
     }
 }

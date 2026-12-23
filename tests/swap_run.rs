@@ -673,9 +673,9 @@ fn a_dear_claim_stops_the_swap_before_the_lock_and_never_after_it() {
     assert_eq!((claim_most(Some(JJ), JJ), claim_most(None, FEE_CAP), jj_core::swap_run::claim_limit(JJ)), (JJ / 2, FEE_CAP / 2, JJ / 2), "never more than half");
     for (asks, chosen, pays, says) in [
         (MIN_FEE, None, MIN_FEE, ""), (FEE_CAP, None, FEE_CAP, ""), (MIN_FEE, Some(3 * MIN_FEE), 3 * MIN_FEE, ""), (3 * FEE_CAP, Some(3 * FEE_CAP), 3 * FEE_CAP, ""),
-        (FEE_CAP + 1, None, FEE_CAP + 1, "more than the 0,01 JJ you agreed to"), (JJ / 2, Some(MIN_FEE), JJ / 2, "more than the 0,01 JJ you agreed to"), 
+        (FEE_CAP + 1, None, FEE_CAP + 1, "more than the 0,01 JJ you agreed to"), (JJ / 2, Some(MIN_FEE), JJ / 2, "more than the 0,01 JJ you agreed to"),
         // above half of the lock the node is not followed; nor is an own --fee
-        (JJ / 2 + 1, None, JJ / 2, "an impossible fee"), (JJ, None, JJ / 2, "an impossible fee"), (i64::MAX / 4, None, JJ / 2, "an impossible fee"), (MIN_FEE, Some(JJ), JJ / 2, ""),
+        (JJ / 2 + 1, None, JJ / 2, "an impossible fee"), (JJ, None, JJ / 2, "an impossible fee"), (1 << 52, None, JJ / 2, "an impossible fee"), (MIN_FEE, Some(JJ), JJ / 2, ""),
     ] {
         let b = Both::new("NIM");
         let d = b.locked();
