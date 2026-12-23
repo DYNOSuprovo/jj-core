@@ -681,6 +681,7 @@ dependencies = [
  "snow",
  "unicode-normalization",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

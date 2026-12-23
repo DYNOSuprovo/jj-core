@@ -100,6 +100,7 @@ impl Desk<'_> {
 
     /// Where coins of the other chain arrive
     pub(super) fn own_address(&self, coin: &str) -> Outcome<String> { Ok(self.chain(coin)?.address()) }
+    pub(super) fn is_address(&self, coin: &str, text: &str) -> bool { self.chain(coin).map_or(false, |c| c.is_address(text)) }
 
     // ---- `offer-take`
     pub(super) fn can_take(&self, o: &Offer, amount: i64) -> Outcome<()> {
@@ -387,11 +388,19 @@ pub(super) fn money(n: i64, coin: &str) -> Outcome<Value> {
 pub(super) fn item(id: &str, buys: bool, jj_: i64, other: i64, coin: &str, state: &str, until: i64) -> Outcome<Value> {
     Ok(json!({ "id": id, "buysJJ": buys, "jj": money(jj_, "JJ")?, "other": money(other, coin)?, "state": state, "until": until }))
 }
+/// Until when the program has to be on again if it is closed now (`swap_run::back`)
+pub(super) fn on_again(k: &Kept) -> Value {
+    match swap_run::back(k) {
+        None => Value::Null,
+        Some(swap_run::Back::By { at, lost }) => json!({ "by": at, "withinMs": null, "elseLost": lost }),
+        Some(swap_run::Back::Within { ms, lost }) => json!({ "by": null, "withinMs": ms, "elseLost": lost }),
+    }
+}
 /// The end: of the own lock, if there is one, otherwise of the request
 fn of_swap(k: &Kept, state: &str) -> Outcome<Value> {
     let end = if k.salt.is_some() { full(k.notes.get("lockTx").and_then(|t| t.get("vakit"))) } else { full(k.notes.get("pay").and_then(|p| p.get("end"))) };
     let mut x = item(&k.ask.id(), k.salt.is_none(), k.ask.jj, k.ask.other, &k.ask.coin, state, end.unwrap_or(k.ask.until))?;
-    x["mustStayOn"] = json!(end.is_some() && !k.notes.contains_key("over"));
+    x["onAgain"] = on_again(k);
     Ok(x)
 }
 /// Waits, but not longer than until something is typed

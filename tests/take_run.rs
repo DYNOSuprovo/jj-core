@@ -277,6 +277,49 @@ impl Room {
     fn ended(&self, state: &str) { until(state, 200, || self.state()["ended"].as_array().map_or(false, |l| l.iter().any(|x| x["state"] == state))); }
     fn yes(&mut self, q: &Value, amount: &str) -> Value { self.say(json!({ "do": "yes", "terms": q["terms"], "amount": amount })) }
 }
+/// Fixed fields, and no sentence in any of them
+fn only_data(v: &Value) {
+    let fields = ["type", "swaps", "ended", "questions", "offers", "trouble", "id", "buysJJ", "jj", "other", "state", "until", "onAgain", "by", "withinMs", "elseLost", "coin", "units", "places", "text", "maker", "slot", "sellsJJ", "least",
+        "step", "swap", "offer", "with", "give", "get", "getAt", "giveTo", "paysFrom", "coinsThere", "lockedForMs", "otherLockedForMs", "mustBeOnWithinMs", "answerWithinMs", "mayDecline", "terms", "to", "ok", "error"];
+    match v {
+        Value::Object(o) => for (k, v) in o { assert!(fields.contains(&k.as_str()), "field {}", k); only_data(v); },
+        Value::Array(l) => l.iter().for_each(only_data),
+        Value::String(t) => assert!(t.len() < 100 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-.".contains(c)), "a sentence: {}", t),
+        _ => {}
+    }
+}
+/// The program that opens the room in `the_room_ends_with_whoever_opened_it`; does nothing as a test
+#[test]
+fn opens_a_room_and_is_killed() {
+    let Ok(dir) = std::env::var("JJ_TEST_ROOM") else { return };
+    let p = program(&PathBuf::from(dir)).env("JJ_INPUT", "json").stdin(Stdio::piped()).stdout(Stdio::inherit()).spawn().unwrap();
+    writeln!(p.stdin.as_ref().unwrap(), "{}", json!({ "kalan": ["swap-room"], "sec": { "node": std::env::var("JJ_TEST_NODE").unwrap() }, "parola": PASSWORD })).unwrap();
+    println!("opened");
+    std::thread::sleep(Duration::from_secs(150));
+}
+/// Killed, not closed, and the room just waits for a node that does not answer: it is gone within seconds all the same
+#[test]
+fn the_room_ends_with_whoever_opened_it() {
+    let s = setup("killed", "NIM-test", true);
+    // a node that takes connections and says nothing
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mute = format!("http://{}", silent.local_addr().unwrap());
+    let (asked, met) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let mut held = Vec::new(); while let Ok((c, _)) = silent.accept() { held.push(c); let _ = asked.send(()); } });
+    for node in [s.url(1), mute.clone()] {
+        let mut p = Command::new(std::env::current_exe().unwrap()).args(["--exact", "opens_a_room_and_is_killed", "--nocapture"]).env("JJ_TEST_ROOM", &s.taker.dir).env("JJ_TEST_NODE", &node).stdout(Stdio::piped()).spawn().unwrap();
+        // both write to this pipe: it ends when both are gone
+        let (tx, out) = (std::sync::mpsc::channel(), BufReader::new(p.stdout.take().unwrap()));
+        let (tx, rx) = tx;
+        std::thread::spawn(move || { for l in out.lines().map_while(Result::ok) { let _ = tx.send(l); } });
+        if node == mute { met.recv_timeout(Duration::from_secs(60)).expect("the room asks its node"); }
+        else { while !rx.recv_timeout(Duration::from_secs(60)).expect("a state").contains("\"type\":\"state\"") {} }
+        p.kill().unwrap();
+        p.wait().unwrap();
+        let t = Instant::now();
+        loop { match rx.recv_timeout(Duration::from_secs(10)) { Ok(_) => assert!(t.elapsed().as_secs() < 10), Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break, Err(_) => panic!("the room is still there") } }
+    }
+}
 fn error(a: &Value) -> &str { assert_eq!(a["ok"], false, "{}", a); a["error"].as_str().unwrap() }
 
 /// A whole swap by data alone. Nothing happens on other terms than those that were shown, or on another amount, and nothing secret goes out.
@@ -296,7 +339,12 @@ fn a_swap_by_data() {
     let take = |jj: &str, offer: &Value| json!({ "do": "take", "offer": offer["id"], "jj": jj });
     assert_eq!(error(&taker.say(take("1", &old))), "amount");
     assert_eq!(error(&taker.say(json!({ "do": "take", "offer": "x", "jj": "3" }))), "changed");
-    assert_eq!(error(&taker.say(json!({ "do": "dance" }))), "input");
+    // nothing else can be done through this pipe, whatever is asked for
+    let (to, before) = (&s.maker.address, s.jj(1, &s.taker.address));
+    for other in [json!({ "do": "send", "to": to, "amount": "1", "jj": "1" }), json!({ "do": "name", "name": "room" }), json!({ "do": "words" }), json!({ "kalan": ["send", to, "1"], "sec": {}, "parola": PASSWORD }), json!({ "do": ["yes"], "terms": 1 }), json!({ "do": "pay" }),
+        json!({ "do": "offer-post" }), json!({ "do": "yes ", "terms": "0".repeat(64) }), json!({ "do": null }), json!({})] { assert_eq!(error(&taker.say(other.clone())), "input", "{}", other); }
+    taker.w.type_("no json");
+    assert!(get_json(&format!("{}/pending", s.url(1))).unwrap().as_array().unwrap().is_empty() && s.jj(1, &s.taker.address) == before);
     assert!(taker.say(take("3", &old))["ok"] == true);
     let terms = |r: &Room| r.all().into_iter().rev().find(|v| v["type"] == "terms").unwrap()["terms"].clone();
     let first = terms(&taker);
@@ -341,15 +389,16 @@ fn a_swap_by_data() {
     assert_eq!((&q["give"]["text"], &q["get"]["text"], &q["mayDecline"]), (&json!("54"), &json!("3"), &json!(false)));
     assert_eq!(error(&taker.say(json!({ "do": "no", "terms": q["terms"] }))), "failed");
     let open = maker.state()["swaps"][0].clone();
-    assert!(open["mustStayOn"] == true && open["buysJJ"] == false && open["until"].as_i64().unwrap() > now() + 20 * 3_600_000, "{}", open);
+    assert!(open["onAgain"]["withinMs"].as_i64().unwrap() > 3_600_000 && open["onAgain"]["elseLost"] == false && open["buysJJ"] == false && open["until"].as_i64().unwrap() > now() + 20 * 3_600_000, "{}", open);
     assert!(taker.yes(&q, "54")["ok"] == true);
     // seen without the password: this swap needs the program
     let mut l = s.data(false, &["swaps"], false);
     assert!(l.ended());
-    assert!(serde_json::from_str::<Value>(&l.text()).unwrap()["swaps"].as_array().unwrap().iter().any(|x| x["state"] == "locked"), "{}", l.text());
+    assert!(serde_json::from_str::<Value>(&l.text()).unwrap()["swaps"].as_array().unwrap().iter().any(|x| x["state"] == "locked" && x["onAgain"]["elseLost"] == true && x["onAgain"]["by"].as_i64().unwrap() > now() + 20 * 3_600_000), "{}", l.text());
     taker.ended("complete");
     maker.ended("complete");
     assert!(s.jj(0, &s.taker.address) > 2 * UNIT);
+    for r in [&maker, &taker] { for v in r.all() { only_data(&v); } }
     for (r, p) in [(&maker, &s.maker), (&taker, &s.taker)] {
         let t = r.w.text();
         let keystore = std::fs::read_to_string(p.dir.join("cuzdan.json")).unwrap();
@@ -360,5 +409,5 @@ fn a_swap_by_data() {
     // the window is closed: the program ends
     maker.w.input = None;
     let t = Instant::now();
-    while maker.w.p.try_wait().unwrap().is_none() { assert!(t.elapsed().as_secs() < 60, "still there"); std::thread::sleep(Duration::from_millis(200)); }
+    while maker.w.p.try_wait().unwrap().is_none() { assert!(t.elapsed().as_secs() < 10, "still there"); std::thread::sleep(Duration::from_millis(200)); }
 }

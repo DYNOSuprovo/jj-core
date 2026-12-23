@@ -13,6 +13,7 @@ pub trait Jj { fn get(&self, path: &str) -> Option<Value>; fn send(&self, tx: &V
 pub struct World<'a> { pub jj: &'a dyn Jj, pub other: &'a dyn Other, pub now: i64, pub save: &'a dyn Fn(&Kept) -> Result<(), String> }
 /// `secrets`: what the secrets of the own offers are made from (`from_seed`)
 pub struct Keys { pub jj: Account, pub secrets: [u8; 32] }
+impl Drop for Keys { fn drop(&mut self) { zeroize::Zeroize::zeroize(&mut self.secrets); } }   // the signing key wipes itself
 impl Keys { pub fn from_seed(seed: &[u8; 64], jj: Account) -> Keys { Keys { jj, secrets: crate::wallet::swap_secrets_key(seed) } } }
 /// Where a swap stands: a name for programs, which does not change with the wording, and a sentence for people
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +169,24 @@ fn secret_of(kept: &Kept, k: &Keys) -> Outcome<[u8; 32]> {
     let s = kept.salt.as_deref().map(|x| secret(k, &kept.ask, x)).ok_or("The file of this swap is damaged: the number of the secret is missing.")?;
     if kept.deal.as_ref().map(|d| d.hash.as_str()) != Some(hex::encode(Sha256::digest(s)).as_str()) { return Err("This wallet did not make the secret of this swap (other words), or the file is damaged.".into()); }
     Ok(s)
+}
+/// Until when the program has to be on again if it is closed now. `lost`: whoever comes later can lose coins; otherwise only the swap does not happen
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back { By { at: i64, lost: bool }, Within { ms: i64, lost: bool } }
+/// So long before the JJ lock can end at the earliest the buyer should be back: the claim has to get into a block
+const CLAIM_MS: i64 = crate::deal::HOUR;
+/// From the file alone, so that no silent node can hide it. None: nothing of one's own is locked.
+pub fn back(kept: &Kept) -> Option<Back> {
+    if kept.notes.contains_key("over") { return None; }
+    if kept.salt.is_none() {
+        // the seller can take the coins until the end, and shows the secret with it; `may_pay` has made sure that the JJ stay locked for GAP_MS after that
+        return Some(Back::By { at: kept.notes.get("pay")?["end"].as_i64()? + GAP_MS - CLAIM_MS, lost: true });
+    }
+    // the secret has been shown: the coins have to be taken before their lock ends
+    if kept.notes.contains_key("claim") { return Some(Back::Within { ms: 0, lost: true }); }
+    // the buyer can lock at any moment from now on. Whoever is not there to take the coins gets the JJ back
+    let slack = crate::deal::counterpart(&kept.ask.coin)?.slack_ms;
+    Some(Back::Within { ms: OTHER_LOCK_MS - SHOW_MS - slack, lost: false })
 }
 /// What an open swap waits for while the wallet is locked, and until when; needs no key. None: nothing is open in this file.
 pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {

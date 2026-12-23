@@ -7,6 +7,7 @@
 //!   envelope : X25519 + HKDF-SHA256 ("jj-zarf") + AES-256-GCM; mail and messages go inside, with the sender's signature;
 //!              the plaintext is padded to size buckets (format 1, see seal_envelope); older unpadded envelopes still open
 //! SECRET RULE: the 24 words and the password are never written to the command line, to a file (unencrypted) or to a log.
+use zeroize::Zeroize;
 use crate::services::{is_address, file_hash, content_type, random32};
 use crate::chain::{sig_valid, work_ok, sha, name_commit_hash};
 use aes_gcm::aead::{Aead, KeyInit};
@@ -58,9 +59,10 @@ pub fn new_mnemonic() -> String {
     from_mnemonic(&random32()).unwrap()
 }
 pub fn seed(mnemonic: &str, extra_password: &str) -> [u8; 64] {
-    let (k, salt): (String, String) = (mnemonic.nfkd().collect(), format!("mnemonic{}", extra_password).nfkd().collect());
+    let (mut k, salt): (String, String) = (mnemonic.nfkd().collect(), format!("mnemonic{}", extra_password).nfkd().collect());
     let mut o = [0u8; 64];
     pbkdf2::pbkdf2::<Hmac<Sha512>>(k.as_bytes(), salt.as_bytes(), 2048, &mut o).expect("pbkdf2");
+    k.zeroize();
     o
 }
 
@@ -147,11 +149,11 @@ pub fn open_keystore(keystore: &Value, password: &str) -> Result<String, &'stati
     let k = &keystore["kdf"];
     let (n, r, p) = (k["N"].as_u64().ok_or("keystore is broken")?, k["r"].as_u64().ok_or("keystore is broken")?, k["p"].as_u64().ok_or("keystore is broken")?);
     if n > KEYSTORE_SCRYPT_N || r > KEYSTORE_SCRYPT_R || p > KEYSTORE_SCRYPT_P { return Err("keystore scrypt cost is above what the wallet writes (N 32768, r 8, p 1)"); }
-    let key = keystore_key(password, &b(&k["tuz"])?, n, r as u32, p as u32)?;
+    let key = zeroize::Zeroizing::new(keystore_key(password, &b(&k["tuz"])?, n, r as u32, p as u32)?);
     let (iv, mut data) = (b(&keystore["sifre"]["iv"])?, b(&keystore["sifre"]["veri"])?);
     data.extend(b(&keystore["sifre"]["etiket"])?);
     if iv.len() != 12 { return Err("keystore is broken"); }
-    let open_ = Aes256Gcm::new_from_slice(&key).map_err(|_| "keystore is broken")?.decrypt(Nonce::from_slice(&iv), data.as_ref()).map_err(|_| "wrong password")?;
+    let open_ = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| "keystore is broken")?.decrypt(Nonce::from_slice(&iv), data.as_ref()).map_err(|_| "wrong password")?;
     String::from_utf8(open_).map_err(|_| "wrong password")
 }
 

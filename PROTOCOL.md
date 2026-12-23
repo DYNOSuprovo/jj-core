@@ -861,7 +861,7 @@ day. That the coins are there when the maker says yes does not mean that they st
 ## Swaps for a program
 
 Between a program with a window and the wallet on the same computer (`src/wallet_cli/room.rs`); nothing of it goes over a network. The wallet runs as a child process with `JJ_INPUT=json`. The first line on its input is the record with command, options and password. Everything on its output is one JSON object in each line; an error that ends it goes to
-the error output. The sentences in `text` and `trouble` are for a log or a detail view: they may change, the names do not.
+the error output, which is for a log and not to be shown: it can quote a server. On the output itself there are only the fields named here, with numbers, addresses, hashes and fixed names; no sentence, and nothing that another side has worded.
 
 Without a password, the record is all that goes in:
 
@@ -874,11 +874,14 @@ An amount is `coin`, `units` (whole number of the smallest unit), `places` and `
 
 | Field | Meaning |
 |---|---|
-| `swaps` | what is open: `id`, `buysJJ`, `jj`, `other`, `state`, `until` (when the present lock or request ends), `mustStayOn` (something of one's own is locked) |
+| `swaps` | what is open: `id`, `buysJJ`, `jj`, `other`, `state`, `until` (when the present lock or request ends), `onAgain` |
 | `ended` | the same for what has ended since the start |
 | `questions` | the terms that wait for a yes |
 | `offers` | the own offers on the board |
-| `trouble` | `null`, or why this round is not complete; the next one tries again |
+| `trouble` | `null`, or why this round is not complete: `node` (the own JJ node does not answer), `round` (something else); the next one tries again |
+
+`onAgain` is `null` if nothing of one's own is locked. Otherwise it says until when the program has to be on again if it is closed now: at the time `by`, or `withinMs` after closing. `elseLost`: `true` if coins can be lost after that, `false` if only the swap does not happen and one's own coins return. It is in `swaps --data 1` too, and comes from the wallet's own file, so no
+silent node can hide it.
 
 States of a request: `waiting-for-answer`, `asked`, `asked-late`, `declined`, `lock-awaited`, `answered`, `answer-refused`, `answer-unseen`. Of a swap: `locking-jj`, `jj-locked`, `other-lock-wrong`, `taking-coins`, `coins-arriving`, `locking-coins`, `coins-locked`, `coins-taken`, `coins-returning`, `taking-jj`, `jj-unseen`, `leaked`, `trouble`. At
 the end: `complete`, `returned`, `not-sent`, `over`, `coins-gone`, `jj-missed`, `jj-gone`, `leaked-lost`.
@@ -895,9 +898,11 @@ Lines to it, each with a number `nr` of one's choice; it answers each with `{"ty
 **Terms** have `step` (`take-offer`, `ask-seller`, `lock-jj`, `lock-coins`), `give`, `get`, `with`, `until`, what else belongs to the step (such as `coinsThere`: whether the buyer's coins are there now, or `null` if that cannot be seen; and how long each side is locked), and `terms`, the sha256 of the JSON before this field was added. The program shows them and has the
 amount under `give` typed again. At the yes the wallet makes the terms anew: only if their hash is the one in the line, and the amount is the same, does it go on, with the same checks as in a terminal. `lock-jj` and `lock-coins` lock something, the others do not.
 
-Refused: `changed` (these terms do not stand any more), `amount`, `input` (no such line), `failed` (`text` says why).
+Refused: `changed` (these terms do not stand any more), `amount`, `input` (no such line), `not-ready` (the other chain does not answer, or this address has not what it takes there), `failed` (the step was refused; `swaps` says what is open).
 
 No password, key, secret, words or file name is in anything that goes out.
+
+These lines are all that `swap-room` does: it sends no payment, registers no name and posts no offer. It keeps the keys while it is on, because a swap goes on by itself, but not the password. When its input closes, also because the program that opened it was killed, it ends within a few seconds, whatever it waits for. A step that is cut off goes on at the next start.
 
 ## Web pages and the main port
 

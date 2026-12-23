@@ -3,8 +3,12 @@
 //!
 //! What locks or promises something needs two lines from outside: the terms go out with a hash over all of them, and nothing happens before a line comes back
 //! with this hash and the amount that is given, typed again. The terms are made anew at that moment; if anything in them is different, the answer is `changed`.
-//! No password, key, secret or file is in anything that goes out.
-use super::takes::{item, money, Desk, Question, Step, Talk};
+//! No password, key, secret or file is in anything that goes out. What goes out are fields with fixed names and numbers, addresses and names from this program;
+//! no sentence, and nothing that somebody else has written: a server's error message could otherwise stand on the screen as if the wallet had said it.
+//!
+//! The only lines that do anything are take, yes, no and leave, for a swap of this wallet. The seed and the keys stay in memory while the room is open, because a
+//! swap goes on by itself. That ends with the input: whoever opened the room closes it, or is gone, and so is this process (`listen`).
+use super::takes::{item, money, on_again, Desk, Question, Step, Talk};
 use super::*;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
@@ -13,10 +17,28 @@ use std::time::Duration;
 const ROUND: Duration = Duration::from_secs(15);
 const LOOKS: usize = 20;
 
-/// Why a line was refused: a name for the program, and a sentence
+/// How long a step that is under way may still take when the input has closed. A swap goes on from its file wherever it was cut off
+const LAST: Duration = Duration::from_secs(3);
+
+/// Why a line was refused: a name for the program. The sentence is for the error output only
 struct Not(&'static str, String);
 impl From<String> for Not { fn from(t: String) -> Not { Not("failed", t) } }
 impl From<&str> for Not { fn from(t: &str) -> Not { Not("failed", t.into()) } }
+/// For whoever looks for a fault. Quoted, because a server may have written it
+fn log(code: &str, t: &str) { eprintln!("swap-room: {}: {:?}", code, t.chars().take(400).collect::<String>()); }
+/// Hands on the lines that come in. When the input closes, because the room was closed or because the program that opened it is gone in whatever way, this
+/// process ends too, also if it waits for a node just then: no process with keys stays behind.
+pub(super) fn listen(input: impl std::io::Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut input = std::io::BufReader::new(input);
+        loop { let mut s = String::new(); match std::io::BufRead::read_line(&mut input, &mut s) { Ok(n) if n > 0 => { let _ = tx.send(s); } _ => break } }
+        drop(tx);
+        std::thread::sleep(LAST);
+        std::process::exit(0);
+    });
+    rx
+}
 type Answer = Result<(), Not>;
 
 fn say(v: &Value) { println!("{}", v); }
@@ -40,6 +62,7 @@ pub(super) fn open_swaps(keystore: &Path, node_: &str, pick: &HashMap<String, St
         let chain = other_chain(pick, &k.ask.coin, None)?;
         let waits = swap_run::waits_for(&k, &World { jj: &NodeAt(node_), other: &*chain, now: now_(), save: &|_| Ok(()) }).is_some();
         l.push(item(&k.ask.id(), k.salt.is_none(), k.ask.jj, k.ask.other, &k.ask.coin, if waits { "locked" } else { "asked" }, k.ask.until)?);
+        l.last_mut().unwrap()["onAgain"] = on_again(&k);
     }
     Ok(json!({ "type": "open", "swaps": l }))
 }
@@ -50,6 +73,9 @@ impl Room<'_> {
         let desk = &self.desk;
         // out of the list, because looking at the coins writes into `talk`
         let ask = match &self.talk.questions[q].step { Step::Lock(a) => Some(a.clone()), _ => None };
+        // an address in the terms is one, whoever wrote it
+        let foreign = match &self.talk.questions[q].step { Step::Lock(a) => Some((&a.coin, &a.pays_from)), Step::Pay(p) => Some((&p.0.ask.coin, &p.1.receives_at)), Step::Request => None };
+        if foreign.map_or(false, |(coin, a)| !desk.is_address(coin, a)) { return Err("the other side gave an address that is none".into()); }
         let there = match &ask { Some(a) => desk.coins_there(&mut self.talk, a, looks).flatten(), None => None };
         let Question { take, step, .. } = &self.talk.questions[q];
         let who = |a: &str| write_address(a).unwrap_or_default();
@@ -74,6 +100,8 @@ impl Room<'_> {
         let v = json!({ "step": "take-offer", "offer": id, "with": write_address(&o.maker).unwrap_or_default(), "give": if o.sells { &b } else { &a }, "get": if o.sells { &a } else { &b }, "until": o.until, "answerWithinMs": crate::takes::TAKE_MS, "mayDecline": false });
         Ok(Some((p, jj_, sealed(v))))
     }
+    /// Has this wallet what it takes, on the other chain?
+    fn ready(&self, p: &Posted, n: i64) -> Answer { self.desk.can_take(&p.offer, n).map_err(|e| Not("not-ready", e)) }
     /// One line from outside
     fn line(&mut self, v: &Value) -> Answer {
         let text = |k: &str| v[k].as_str().unwrap_or("");
@@ -81,7 +109,7 @@ impl Room<'_> {
             "take" => {
                 self.wanted = None;
                 self.wanted = Some((text("offer").into(), units(text("jj"), UNIT).ok_or_else(|| Not("amount", "that is no amount of JJ.".into()))?));
-                let r = self.wanted().and_then(|w| { let (p, n, terms) = w.ok_or("nothing to take")?; self.desk.can_take(&p.offer, n)?; Ok(terms) });
+                let r = self.wanted().and_then(|w| { let (p, n, terms) = w.ok_or("nothing to take")?; self.ready(&p, n)?; Ok(terms) });
                 match r { Ok(terms) => { say(&json!({ "type": "terms", "terms": terms })); Ok(()) } Err(e) => { self.wanted = None; Err(e) } }
             }
             "leave" => { self.wanted = None; Ok(()) }
@@ -99,7 +127,7 @@ impl Room<'_> {
                 if let Some((p, n, terms)) = if yes { self.wanted().unwrap_or(None) } else { None } {
                     if terms["terms"] == hash.as_str() {
                         typed(&terms)?;
-                        self.desk.can_take(&p.offer, n)?;
+                        self.ready(&p, n)?;
                         self.wanted = None;
                         self.desk.tell_maker(p, n)?;
                         return Ok(());
@@ -121,10 +149,10 @@ impl Room<'_> {
     }
     fn state(&mut self) -> Value {
         self.talk.open.clear();
-        let mut trouble = self.desk.go_round(&mut self.last, &mut self.talk, true).err();
+        let mut trouble = self.desk.go_round(&mut self.last, &mut self.talk, true).err().map(|e| { log("round", &e); "round" });
         let (mut questions, mut looks) = (Vec::new(), LOOKS);
-        for q in 0..self.talk.questions.len() { match self.terms(q, &mut looks) { Ok(t) => questions.push(t), Err(e) => trouble = Some(e) } }
-        let mine: Vec<Value> = match board(self.desk.node_) { Ok(l) => l.iter().filter(|p| p.offer.maker == self.desk.keys.jj.address).filter_map(|p| offer_data(&p.offer).ok()).collect(), Err(e) => { trouble = trouble.or(Some(e)); Vec::new() } };
+        for q in 0..self.talk.questions.len() { match self.terms(q, &mut looks) { Ok(t) => questions.push(t), Err(e) => log("terms", &e) } }
+        let mine: Vec<Value> = match board(self.desk.node_) { Ok(l) => l.iter().filter(|p| p.offer.maker == self.desk.keys.jj.address).filter_map(|p| offer_data(&p.offer).ok()).collect(), Err(e) => { log("node", &e); trouble = Some("node"); Vec::new() } };
         json!({ "type": "state", "swaps": self.talk.open, "ended": self.talk.ended, "questions": questions, "offers": mine, "trouble": trouble })
     }
 }
@@ -138,9 +166,8 @@ pub(super) fn run(desk: Desk, lines: Receiver<String>) -> Outcome<()> {
         let mut line = match lines.recv_timeout(ROUND) { Ok(l) => Some(l), Err(RecvTimeoutError::Timeout) => None, Err(RecvTimeoutError::Disconnected) => return Ok(()) };
         while let Some(l) = line {
             let v: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
-            let mut a = match room.line(&v) { Ok(()) => json!({ "type": "answer", "ok": true }), Err(Not(code, text)) => json!({ "type": "answer", "ok": false, "error": code, "text": text }) };
-            a["to"] = v["nr"].clone();
-            say(&a);
+            let code = match room.line(&v) { Ok(()) => Value::Null, Err(Not(code, text)) => { log(code, &text); json!(code) } };
+            say(&json!({ "type": "answer", "to": v["nr"].as_i64(), "ok": code.is_null(), "error": code }));
             line = match lines.try_recv() { Ok(l) => Some(l), Err(TryRecvError::Empty) => None, Err(TryRecvError::Disconnected) => return Ok(()) };
         }
     }
