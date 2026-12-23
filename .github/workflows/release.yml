@@ -69,7 +69,16 @@ jobs:
 
       # no cache: a release is built from the sources and Cargo.lock only
       - name: Build twice and compare
-        run: bash scripts/repro-build.sh --commit "$GITHUB_SHA" --work "$RUNNER_TEMP/repro" --out "$GITHUB_WORKSPACE/dist"
+        run: bash scripts/repro-build.sh --commit "$GITHUB_SHA" --work "$RUNNER_TEMP/repro" --out "$GITHUB_WORKSPACE/dist" --differ "$RUNNER_TEMP/differ"
+
+      # two builds that differ are kept: without them nobody can say afterwards what was different
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: differing-builds-${{ matrix.system }}
+          path: ${{ runner.temp }}/differ
+          if-no-files-found: ignore
+          retention-days: 30
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

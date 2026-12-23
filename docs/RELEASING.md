@@ -12,14 +12,21 @@ key exists (see "Signing"; it does not yet), there can be no release, only draft
 
 `scripts/repro-build.sh` builds an export of one commit twice, in two directories of different depth with two cargo homes, and
 compares the SHA-256. It pins the compiler (`rust-toolchain.toml`), the crates (`Cargo.lock`) and the flags (paths remapped, symbols
-stripped, no incremental build). On Windows the linker writes a content hash instead of the time (`/Brepro`), and the C runtime is
+stripped, no incremental build, one codegen unit). On Windows the linker writes a content hash instead of the time (`/Brepro`), and the C runtime is
 linked in, so the program needs no Visual C++ runtime. `jjnet --version` shows the commit, so another commit always gives other bytes.
 
 | Target | Two builds on one machine | Two different machines |
 |---|---|---|
-| Windows x86_64 | identical (checked 2026-12-15, Rust 1.94.1, MSVC 14.44.35207) | identical on two runners of GitHub (images of 2022 and 2025, both with MSVC 14.44.35207 and SDK 10.0.26100.0). With another MSVC the file is another one |
+| Windows x86_64 | identical (checked 2026-12-15, Rust 1.94.1, MSVC 14.44.35207) | identical on two runners of GitHub (images of 2022 and 2025, both with MSVC 14.44.35207 and SDK 10.0.26100.0). With another MSVC the file is another one; the folder 14.44.35207 can hold different builds of it, and `BUILD-INFO` names the ones used |
 | Linux x86_64 | identical (checked 2026-12-15) | identical on two runners of GitHub (hosts Ubuntu 22.04 and 24.04, both with the tools of an Ubuntu 24.04 container: gcc 13.3.0-6ubuntu2~24.04.2, binutils 2.42, glibc 2.39-0ubuntu8.13, OpenSSL 3.0.13). A change in the last digits of gcc and glibc gave another file |
 | Linux aarch64 | identical (checked 2026-12-17) | identical on two runners of GitHub (hosts Ubuntu 22.04 and 24.04 on ARM, both with the same tools as above) |
+
+**What went wrong before 2026-12-23:** now and then a Windows build differed from the others in 206 bytes, on the same machine and with the same tools
+(jobs 158460892368 and 158560060382 of "Checks by hand"). Both files of the second case were kept. The instructions are the same; one constant of 40 bytes, the type
+description of a Rust panic, lies in another place of the data, and the addresses that point there and the content hash follow. The compiler splits a crate into 16 parts
+and works on them at the same time. Several parts use this constant and one keeps it: not always the same one. The script builds with one part per crate now
+(`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`), so there is nothing to choose. When two builds differ all the same, the script names the sections and the libraries in which they
+do, and with `--differ <dir>` it keeps both files; the workflows upload them.
 
 So this is **not** yet a build that anyone can repeat anywhere, as Bitcoin Core has with Guix. RandomX is C and C++ code, and its
 compiler and the linker come from the system. Until they are pinned too (a container image by digest for Linux, a fixed tools version
