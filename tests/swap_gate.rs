@@ -111,6 +111,34 @@ fn open_swaps_are_named_before_the_password() {
     }
     assert!(s.dir.join("takas").join("x-seller.json").exists());
 }
+/// On a JJ network without a name nothing new begins, and that is said before the password. What is open there still goes on (the test above: `swaps` asks for it)
+#[test]
+fn no_offer_and_no_new_swap_on_a_network_without_a_name() {
+    let s = setup("unnamed");
+    let them = account_from_seed([7; 32]);
+    let node = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", node.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    std::thread::spawn(move || for mut c in node.incoming().flatten() {
+        let mut b = [0u8; 4096];
+        let n = std::io::Read::read(&mut c, &mut b).unwrap_or(0);
+        heard.lock().unwrap().push(String::from_utf8_lossy(&b[..n]).lines().next().unwrap_or("").to_string());
+        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    });
+    let (request, mine) = (ask(&them, "NIM-test"), ask(&s.me, "NIM-test"));
+    std::fs::write(s.dir.join("takas").join("x-buyer.json"), Kept { ask: mine.clone(), deal: None, salt: None, notes: Map::new() }.json().to_string()).unwrap();
+    let (request, answer, maker) = (request.text(&them), deal(&mine, &them).text(&them), them.address.clone());
+    let commands = [&["swap-ask", "5", "NIM-test", "70"][..], &["swap-lock", &request], &["swap-pay", &answer], &["offer-post", "sell", "5", "NIM-test", "70"], &["offer-post", "buy", "5", "NIM-test", "70"], &["offer-take", &maker]];
+    for c in commands {
+        for j in [false, true] {
+            let (ok, t) = s.run(&[c, &["--node", &at, "--nimiq", "http://127.0.0.1:1"]].concat(), j);
+            assert!(!ok && t.contains("has no name") && !t.contains("password"), "{c:?}: {t}");
+        }
+    }
+    assert!(asked.lock().unwrap().iter().all(|l| l.starts_with("GET /rules ")), "only the rules were asked for: {:?}", asked.lock().unwrap());
+    assert_eq!(std::fs::read_dir(s.dir.join("takas")).unwrap().count(), 1, "no file of a new swap");
+}
 #[test]
 fn a_file_that_cannot_be_read_stops_the_program() {
     let s = setup("broken");

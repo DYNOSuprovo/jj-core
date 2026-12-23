@@ -115,6 +115,7 @@ impl Desk<'_> {
         self.tell_maker(offer, amount)
     }
     pub(super) fn tell_maker(&self, offer: Posted, amount: i64) -> Outcome<()> {
+        self.net.for_swaps()?;
         let o = offer.offer.clone();
         let other = o.for_part(amount).ok_or("the offer does not allow this part")?;
         let chain = self.chain(&o.coin)?;
@@ -294,6 +295,7 @@ impl Desk<'_> {
     pub(super) fn claim_most(&self, jj: i64) -> Outcome<i64> { Ok(swap_run::claim_most(chosen_fee(self.pick)?, jj)) }
     /// After the yes: the next step of this swap. What it locks is checked here once more
     pub(super) fn accept(&self, q: &Question) -> Outcome<()> {
+        self.net.for_swaps()?;
         match (&q.step, &q.take) {
             (Step::Pay(p), _) => {
                 let (mut kept, d) = (*p).as_ref().clone();

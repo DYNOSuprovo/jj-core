@@ -724,6 +724,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let part = |i: usize, unit: i64| remaining.get(i).and_then(|x| units(x, unit)).ok_or(usage);
             let coin = open_coin(remaining.get(2).map(|x| x.as_str()).unwrap_or(""))?;
             let (amount, other) = (part(1, UNIT)?, part(3, coin.unit)?);
+            read_keystore()?;
+            net.for_swaps()?;
             let hours = pick.get("hours").and_then(|x| x.parse::<i64>().ok()).filter(|h| (1..=72).contains(h)).unwrap_or(6);
             let (t, h) = unlock(&mut input)?;
             let keys = swap_run::Keys::from_seed(&t, h);
@@ -769,6 +771,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 if o.least < crate::offers::LEAST || o.for_part(o.least).is_none() { return Err(format!("the smallest part has to be at least {} JJ and not more than the whole offer. Nothing was posted.", jj(crate::offers::LEAST))); }
                 let hours = match pick.get("hours") { None => 24, Some(x) => x.parse::<i64>().ok().filter(|h| (1..=24).contains(h)).ok_or("--hours must be a number from 1 to 24")? };
                 o.until = made + hours * 3_600_000;
+                read_keystore()?;
+                net.for_swaps()?;
             }
             let (_, h) = unlock(&mut input)?;
             o.maker = h.address.clone();
@@ -781,8 +785,9 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         }
         "offer-take" => {
             let usage = "usage: offer-take <address of the maker> [<JJ amount>] [--slot 0] [--account 0]   (what there is: offers)";
-            let maker = find_address(remaining.get(1).ok_or(usage)?, &node_)?;
-            let network = net.name()?.unwrap_or("");
+            let who = remaining.get(1).ok_or(usage)?;
+            let network = net.for_swaps()?;
+            let maker = find_address(who, &node_)?;
             let v = get_json(&format!("{}/offers", node_)).ok_or_else(&unreachable_)?;
             let l: Vec<Posted> = v["offers"].as_array().ok_or("the node's answer cannot be read")?.iter().filter_map(|x| Posted::read(x).ok()).filter(|p| p.offer.maker == maker && !p.offer.cancels() && p.offer.network == network && p.offer.until > now_()).collect();
             let slot = match pick.get("slot") { None if l.len() > 1 => return Err(format!("this address has several offers. Say which one: {}", l.iter().map(|p| format!("--slot {} ({} {} JJ for {})", p.offer.slot, if p.offer.sells { "sells" } else { "wants" }, jj(p.offer.jj), p.offer.coin)).collect::<Vec<_>>().join(", "))), None => l.first().map_or(0, |p| p.offer.slot), Some(x) => x.parse().map_err(|_| usage)? };
@@ -804,6 +809,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         "swap-lock" => {
             let a = Ask::from_text(&remaining[1..].concat()).ok_or("that is not a complete request of a buyer (it begins with jj-takas-istek). Nothing was done.")?;
             let coin = open_coin(&a.coin)?;
+            net.for_swaps()?;
             println!("You give:  {} JJ, to {}\nYou get:   {} {}", jj(a.jj), write_address(&a.buyer).unwrap_or_default(), amount_text(a.other, coin.unit), a.coin);
             println!("Your JJ are locked first, for about {} hours. If the other person does nothing, they return by themselves. Leave the program on (command: swaps --watch 1).", crate::deal::JJ_LOCK_MS / 3_600_000);
             let (t, h) = unlock(&mut input)?;
@@ -816,6 +822,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         "swap-pay" => {
             let d = Deal::from_text(&remaining[1..].concat()).ok_or("that is not a complete answer of a seller (it begins with jj-takas-soz). Nothing was done.")?;
             let coin = open_coin(&d.ask.coin)?;
+            net.for_swaps()?;
             let mut kept = read_swaps(&keystore_path)?.into_iter().find(|k| k.ask == d.ask && k.salt.is_none()).ok_or("this answer does not belong to a request of this wallet, or something in it was changed. Nothing was done.")?;
             let most = swap_run::claim_most(chosen_fee(&pick)?, d.ask.jj);
             println!("You give:  {} {}, to {}\nYou get:   {} JJ, less a network fee when you take them: normally up to {} JJ; if the network's fee has risen since, more, at most half of what you receive ({} JJ)", amount_text(d.ask.other, coin.unit), d.ask.coin, d.receives_at, jj(d.ask.jj), jj(most), jj(swap_run::claim_limit(d.ask.jj)));

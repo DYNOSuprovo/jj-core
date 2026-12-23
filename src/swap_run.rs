@@ -83,12 +83,18 @@ fn send(w: &World, tx: &Value) -> Outcome<()> {
 }
 
 // ---------------------------------------------------------------- before the swap
+/// Offers and new swaps are only for a JJ network with a name. What is locked already still ends: taking and taking back ask for no name.
+pub fn named(network: &str) -> Outcome<&str> {
+    if network.is_empty() { return Err("This JJ network has no name. Offers and swaps are only for networks with a name. Nothing was done.".into()); }
+    Ok(network)
+}
 /// The buyer's request, to be sent to the seller
 pub fn ask(k: &Keys, o: &dyn Other, network: &str, jj: i64, other: i64, until: i64) -> Kept {
     Kept { ask: Ask { network: network.into(), buyer: k.jj.address.clone(), jj, coin: o.about().coin.into(), other, pays_from: o.address(), until, nonce: hex::encode(crate::services::random32()) }, deal: None, salt: None, notes: Map::new() }
 }
 /// The seller locks the JJ for this request. The random number of the secret and the transaction are in the file before anything is sent.
 pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
+    named(w.network)?;
     let r = rules(w, fee)?;
     a.may_lock(w.network, &k.jj.address, w.now).map_err(refused)?;
     same_coin(a, w)?;
@@ -112,6 +118,7 @@ pub fn payable(mine: &Ask, d: &Deal, w: &World, most: i64) -> Outcome<Check> { c
 /// The buyer locks the other coin, after all checks of `Deal::may_pay`. The transaction is in the file before it is sent.
 /// `most`: what taking the JJ may cost later (`claim_most`). If the network asks for more already now, nothing is locked.
 pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World, most: i64) -> Outcome<()> {
+    named(w.network)?;
     if kept.notes.contains_key("pay") { return Err("You have already locked your coins for this swap.".into()); }
     // a closed file is not looked at again: coins that were locked for it would be forgotten
     if kept.notes.contains_key("over") { return Err("This request is over. Pay nothing, and make a new one.".into()); }

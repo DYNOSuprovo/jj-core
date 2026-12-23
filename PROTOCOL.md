@@ -745,7 +745,7 @@ Network: the HTTP API, on the main and the public port. Everything in the answer
 
 ## Agreeing on a swap
 
-Two people who do not trust each other give each other two texts. They can go through any channel: both are signed, and neither holds a secret. `src/deal.rs` has the texts and all checks.
+Two people who do not trust each other give each other two texts. They can go through any channel: both are signed, and neither holds a secret. `src/deal.rs` has the texts and all checks. The wallet begins a swap, and posts or takes an offer, only on a network with a name.
 
 1. The buyer of the JJ: `jj-takas-istek.<JSON in base64url>.<signature>`, with the network, the amounts, the coin, the buyer's two addresses and until when the offer holds. The signature (by the buyer's JJ address) covers `jj-takas-istek|{}` with the sha256 of the JSON.
 2. The seller locks the JJ for 24 hours and at least 720 blocks, and answers `jj-takas-soz.<JSON>.<signature>`: the request, the seller's two addresses, the id of the lock and its hash. The text signed is `jj-takas-soz|{}` with the sha256 of the JSON.

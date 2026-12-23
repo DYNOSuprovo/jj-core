@@ -77,7 +77,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   and an option on the command line still wins. An address that is not a JJ address stops the start.
 - `--mining-thread <n>` sets how many threads mine (1; a node made by the setup starts with half the cores), always at the lowest priority.
   `--mine-only-idle 1` mines only while nobody uses mouse or keyboard (Windows).
-- `jjnet folder --data <dir>` says what the node in a folder will do when it is started (network, whether it mines, for whom, with whom it speaks, and how many blocks of a chain it brings along), as one line of JSON. It starts nothing. A node that is started in a folder of somebody else belongs started with `--check-entry 1`: then the rules and the checkpoint are checked as at a first start.
+- `jjnet folder --data <dir>` says what the node in a folder will do when it is started (network, whether it mines, for whom, with whom it speaks, and how many blocks of a chain it brings along), as one line of JSON. It starts nothing. A node that is started in a folder of somebody else belongs started with `--check-entry 1`: then the rules and the checkpoint are checked as at a first start, and a checkpoint or `fromGenesis` in the folder's own `join.json` counts for nothing.
 - `jjnet stop --data <dir>` ends a node. One that `jjnet supervisor` keeps running is ended with `jjnet supervisor stop`.
 - More nodes join with `--peers http://127.0.0.1:7801`, the same `--network`, and the network's rules: either a copy of
   `rules.json` in the new data directory, or `--rules-hash <hash>`, which takes exactly that file from a peer. The first node

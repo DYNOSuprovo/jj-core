@@ -186,6 +186,9 @@ impl Record {
         for (k, v) in options { r.node.retain(|x| x.0 != *k); r.node.push((k.to_string(), v.to_string())); }
         r.save(dir)
     }
+    /// The record of a folder that somebody else made: its options, and nothing about where the chain begins. Neither a checkpoint nor the decision to
+    /// start without one counts from there: nobody signed them, and whoever made the folder can have written anything
+    pub fn of_somebody_else(self) -> Record { Record { node: self.node, ..Record::default() } }
     /// fills in the options the command line does not give
     pub fn fill(&self, o: &mut HashMap<String, String>) {
         for (k, v) in &self.node { if !o.contains_key(k) { o.insert(k.clone(), v.clone()); } }
@@ -197,7 +200,8 @@ pub fn mines(o: &HashMap<String, String>) -> bool { o.get("mine").map(|k| k != "
 /// What the node in this folder will do when it is started from the folder alone (`jjnet folder --data <dir>`), for somebody who did not make the folder. Reads only.
 /// `rewardKey`: `named` (an address stands in join.json) · `folder` (the key of the address lies in the folder: whoever made the folder has it too) · `new` (made at the first start)
 /// `seeds` and `peers`: whom it calls · `checkpoint`, `fromGenesis`: where its chain begins, or whether it believes those peers from the first block on
-/// `chainBlocks`: how many blocks the folder brings along; `null`: none. A node that is started with `--check-entry 1` puts such a folder through the checks of a first start
+/// `chainBlocks`: how many blocks the folder brings along; `null`: none. A node that is started with `--check-entry 1` puts such a folder through the checks of a first start,
+/// and `checkpoint` and `fromGenesis` of the folder count for nothing there
 /// `otherRules`: it carries the name of a network of the catalogue, with rules that are not that network's
 pub fn describe(dir: &Path, trust: &Trust) -> Result<Value, String> {
     let mut o = HashMap::from([("data".to_string(), dir.to_string_lossy().into_owned())]);
