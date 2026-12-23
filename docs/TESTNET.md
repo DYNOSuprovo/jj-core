@@ -156,7 +156,7 @@ ahead and refuses while finality does not work normally. Install as in phase 2. 
 reward, so a member earns that soon if its rewards go to its own identity (`setup.sh` leaves it so). Each operator, on the server:
 
 ```
-sudo -u jj-testnet /opt/jj-testnet/current/jjnet bond --identity /var/lib/jj-testnet/node/kimlik.json
+sudo -u jj-testnet /opt/jj-testnet/current/jjnet bond --identity /var/lib/jj-testnet/node/kimlik.json --expect-network <the name in rules.json>
 ```
 
 Scores alone still decide for two epochs (a day) after `bondHeight`. After that the bond is needed as soon as three candidates have one, and after 8 epochs

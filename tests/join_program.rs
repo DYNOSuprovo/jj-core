@@ -220,3 +220,22 @@ fn the_explicit_option_starts_without_a_checkpoint() {
         assert!(n.log().contains("NO CHECKPOINT") && n.get("/status").unwrap().get("entryCheckpoint").is_none(), "{}", n.log());
     }
 }
+/// A folder of somebody else brings a chain, and a chain means "not a first start". Whoever starts it with `--check-entry 1` gets the checks of a first start all the same
+#[test]
+fn a_chain_in_a_foreign_folder_does_not_skip_the_first_checks() {
+    let d = Dir::new("foreign");
+    let (port, dir, k) = (free_port(), d.0.join("n"), Key::throwaway());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+    // a chain with one block, made by a node that was told to trust its peers; then the folder forgets that
+    let n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "1"), ("rate", "20000"), ("trust-peers-from-genesis", "1")]);
+    until("a block", 60, || n.height() > 0);
+    drop(n);
+    std::fs::remove_file(dir.join("join.json")).unwrap();
+    let mut n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0"), ("check-entry", "1")]);
+    assert!(n.exit() == Some(3) && n.log().contains("CHECKPOINT MISSING"), "{}", n.log());
+    drop(n);
+    // its own user starts it as before
+    let n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0")]);
+    until("running", 20, || n.height() > 0);
+}

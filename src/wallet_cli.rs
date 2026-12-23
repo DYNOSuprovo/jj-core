@@ -88,25 +88,31 @@ fn is_bridge_name(s: &str) -> bool { crate::bridge::is_bridge_name(s) }
 
 // ---------------------------------------------------------------- input: the password is asked without echo in the terminal; piped input is read line by line
 /// `quiet`: whoever reads the answers wants data only, no questions. `room`: what comes in after the record (`swap-room`)
-struct Input { lines_: Option<Vec<String>>, terminal: bool, quiet: bool, room: Option<std::sync::mpsc::Receiver<String>> }
+fn typed_line() -> zeroize::Zeroizing<String> {
+    // room enough that a line of secrets is not moved while it is read: what is left behind by a move is not wiped
+    let mut s = zeroize::Zeroizing::new(String::with_capacity(1024));
+    let _ = std::io::stdin().read_line(&mut s);
+    let end = s.trim_end_matches(['\r', '\n']).len();
+    s.truncate(end);
+    s
+}
+struct Input { lines_: Option<Vec<zeroize::Zeroizing<String>>>, terminal: bool, quiet: bool, room: Option<std::sync::mpsc::Receiver<String>> }
 impl Input {
-    fn ask(&mut self, question: &str, secret: bool) -> String {
+    /// The answer wipes itself: it may be a password or the 24 words
+    fn ask(&mut self, question: &str, secret: bool) -> zeroize::Zeroizing<String> {
         if self.lines_.is_some() || !std::io::stdin().is_terminal() {
             if !self.quiet { println!("{}", question); }
             if let Some(l) = &mut self.lines_ { return l.pop().unwrap_or_default(); }
-            let mut s = String::new();
-            let _ = std::io::stdin().read_line(&mut s);
-            return s.trim_end_matches(['\r', '\n']).to_string();
+            return typed_line();
         }
         // typed at a terminal: the echo is off before the question is shown, and on again when `hidden` is dropped
         let hidden = if secret { HiddenInput::start() } else { None };
         if secret && hidden.is_none() { eprintln!("WARNING: this terminal cannot hide what you type; it will be visible on the screen."); }
         if self.terminal { print!("{}", question); } else { println!("{}", question); eprint!("{}", question); }      // stdout goes elsewhere: the question is shown on stderr too
         let _ = std::io::stdout().flush();
-        let mut s = String::new();
-        let _ = std::io::stdin().read_line(&mut s);
+        let s = typed_line();
         if hidden.is_some() { if self.terminal { println!(); } else { eprintln!(); } }
-        s.trim_end_matches(['\r', '\n']).to_string()
+        s
     }
     /// What is typed from now on, without waiting for it. `ask` must not be used after this. None: everything was piped in as one record
     fn lines(&self) -> Option<std::sync::mpsc::Receiver<String>> {
@@ -182,7 +188,7 @@ fn network_fee(input: &mut Input, pick: &HashMap<String, String>, minimum: i64) 
         None => None,
         Some(x) => Some(units(x, UNIT).or_else(|| x.trim().bytes().all(|c| c == b'0').then_some(0).filter(|_| !x.trim().is_empty())).ok_or("--fee must be a JJ amount (example: 0.005). Nothing was sent.")?),
     };
-    if input.terminal { settle_fee(minimum, chosen, Some(&mut |question| input.ask(question, false))) } else { settle_fee(minimum, chosen, None) }
+    if input.terminal { settle_fee(minimum, chosen, Some(&mut |question| input.ask(question, false).to_string())) } else { settle_fee(minimum, chosen, None) }
 }
 /// the minimum fee the node announces
 fn rules_fee(rules: &Value) -> i64 { rules["minFee"].as_i64().unwrap_or(MIN_FEE) }
@@ -248,9 +254,15 @@ fn show_mnemonic(k24: &[&str]) {
     println!("\n  Your 24 words (write them on paper; do not photograph them, do not save them to a file):\n");
     for line_ in 0..6 { println!("  {}", (0..4).map(|column| { let n = column * 6 + line_; format!("{:>2}. {:<12}", n + 1, k24[n]) }).collect::<Vec<_>>().join("")); }
 }
+/// The words in small letters with one space between them
+fn plain_words(text: &str) -> zeroize::Zeroizing<String> {
+    let mut k = zeroize::Zeroizing::new(String::with_capacity(4 * text.len() + 1));
+    for w in text.split_whitespace() { if !k.is_empty() { k.push(' '); } k.extend(w.chars().flat_map(char::to_lowercase)); }
+    k
+}
 /// Finds the 24 words in a file: numbered ("1. word"), in written order, or in four columns as shown on screen.
 fn mnemonic_from_file(text: &str) -> Option<String> {
-    let (text, l) = (text.to_lowercase(), word_list());
+    let (text, l) = (zeroize::Zeroizing::new(text.to_lowercase()), word_list());
     let valid = |k: &str| to_bytes_(k).is_ok();
     // 1) numbered: by number order
     let b = text.as_bytes();
@@ -502,15 +514,16 @@ fn html_escape(m: &str) -> String {
 pub fn run(a: Vec<String>) -> Outcome<()> {
     // options: --name value; the rest in order. With JJ_INPUT=json everything (password included) is piped in as one record (the desktop app calls it this way)
     let (mut pick, mut remaining): (HashMap<String, String>, Vec<String>) = (HashMap::new(), Vec::new());
-    let mut words: Option<String> = None;          // the 24 words of `create`, from the piped record only: never an option on the command line
+    let mut words: Option<zeroize::Zeroizing<String>> = None;          // the 24 words of `create`, from the piped record only: never an option on the command line
     let mut input = Input { lines_: None, terminal: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(), quiet: false, room: None };
     if std::env::var("JJ_INPUT").as_deref() == Ok("json") {
         let (mut g, room) = record()?;
         let text_ = |v: &Value| v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
         remaining = g["kalan"].as_array().map(|l| l.iter().map(text_).collect()).unwrap_or_default();
         if let Some(o) = g["sec"].as_object() { for (k, v) in o { pick.insert(k.clone(), text_(v)); } }
-        let password = match g["parola"].take() { Value::String(s) => s, _ => String::new() };
-        words = g["words"].as_str().map(String::from);
+        let mut secret = |k: &str| match g.get_mut(k).map(Value::take) { Some(Value::String(s)) => Some(zeroize::Zeroizing::new(s)), _ => None };
+        let password = secret("parola").unwrap_or_default();
+        words = secret("words");
         input = Input { lines_: Some(vec![password.clone(), password]), terminal: false, quiet: room.is_some(), room };
     } else {
         let mut i = 0;
@@ -537,7 +550,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
     // opens the keystore with the password: (seed, account). The derived address must match the one in the keystore.
     let unlock = |input: &mut Input| -> Outcome<([u8; 64], Account)> {
         let k = read_keystore()?;
-        let password = zeroize::Zeroizing::new(input.ask("Keystore password: ", true));
+        let password = input.ask("Keystore password: ", true);
         let mnemonic = zeroize::Zeroizing::new(open_keystore(&k, &password).map_err(String::from)?);
         let t = seed(&mnemonic, "");
         let h = account(&t, no);
@@ -548,6 +561,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
     let node_identity = || -> Outcome<Account> {
         let p = pick.get("identity").filter(|p| !p.is_empty()).map(PathBuf::from).ok_or("--identity <the node's kimlik.json> is needed: the bond belongs to the identity that votes")?;
         if !p.exists() { return Err(format!("no identity file: {}", p.display())); }
+        if !pick.contains_key("expect-network") { return Err("--identity needs --expect-network <the network's name>: an identity key names no network, and the node alone must not say what is signed. Nothing was sent.".into()); }
         net.identity()?;
         Ok(account_from_seed(crate::services::Identity::from_file(&p)?.seed()))
     };
@@ -567,18 +581,18 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         // keystore yet; the words of an existing one are never given out this way (see `mnemonic`)
         "words" => {
             if input.lines_.is_none() || std::io::stdout().is_terminal() { return Err("words: only for a program that reads them through a pipe (JJ_INPUT=json); in a terminal use create".into()); }
-            println!("{}", new_mnemonic());
+            println!("{}", *zeroize::Zeroizing::new(new_mnemonic()));
         }
         "create" | "restore" => {
             let network = pick.get("network").filter(|n| !n.is_empty());
             if let Some(n) = network { if !crate::join::name_ok(n) { return Err(format!("--network {}: not a network name (a-z, 0-9 and -, at most 32)", n)); } }
             if keystore_path.exists() { return Err(format!("this computer already has a JJ keystore: {}  (it is never overwritten)", keystore_path.display())); }
-            let mut ready: Option<String> = None;
+            let mut ready: Option<zeroize::Zeroizing<String>> = None;
             if command == "restore" {
                 let mnemonic = match pick.get("file") {
                     // the words are read from a file: never written to the screen, the command line or a log
-                    Some(d) => mnemonic_from_file(&std::fs::read_to_string(d).map_err(|_| format!("file not found: {}", d))?).ok_or("no valid 24 words found in the file (the words must be complete and in order)")?,
-                    None => { let k = input.ask("Type your 24 words separated by spaces (hidden on screen): ", true).trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "); to_bytes_(&k).map_err(String::from)?; k }
+                    Some(d) => mnemonic_from_file(&zeroize::Zeroizing::new(std::fs::read_to_string(d).map_err(|_| format!("file not found: {}", d))?)).map(zeroize::Zeroizing::new).ok_or("no valid 24 words found in the file (the words must be complete and in order)")?,
+                    None => { let k = plain_words(&input.ask("Type your 24 words separated by spaces (hidden on screen): ", true)); to_bytes_(&k).map_err(String::from)?; k }
                 };
                 // if an old keystore with a forgotten password was set aside: no new keystore is created unless the words give its address
                 let old = pick.get("compare").map(PathBuf::from).unwrap_or_else(|| keystore_path.parent().map(|p| p.join("cuzdan-parola-unutuldu.json")).unwrap_or_default());
@@ -589,14 +603,14 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 }
                 ready = Some(mnemonic);
             } else if let Some(k) = &words {
-                let k = k.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+                let k = plain_words(k);
                 if to_bytes_(&k).map_err(String::from)?.len() != 32 { return Err("wrong number of words".into()); }
                 ready = Some(k);
             }
             let p1 = input.ask("Keystore password (at least 8 characters; hidden on screen): ", true);
             if p1.chars().count() < 8 { return Err("the password must be at least 8 characters".into()); }
             if input.ask("Type the password again: ", true) != p1 { return Err("the two passwords do not match".into()); }
-            let mnemonic = ready.unwrap_or_else(new_mnemonic);
+            let mnemonic = ready.unwrap_or_else(|| zeroize::Zeroizing::new(new_mnemonic()));
             let mut k = write_keystore(&mnemonic, &p1, 5).map_err(String::from)?;
             if let Some(n) = network { k["network"] = json!(n); }
             if let Some(parent_) = keystore_path.parent() { std::fs::create_dir_all(parent_).map_err(|e| e.to_string())?; }
@@ -803,8 +817,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let d = Deal::from_text(&remaining[1..].concat()).ok_or("that is not a complete answer of a seller (it begins with jj-takas-soz). Nothing was done.")?;
             let coin = open_coin(&d.ask.coin)?;
             let mut kept = read_swaps(&keystore_path)?.into_iter().find(|k| k.ask == d.ask && k.salt.is_none()).ok_or("this answer does not belong to a request of this wallet, or something in it was changed. Nothing was done.")?;
-            let most = swap_run::claim_most(chosen_fee(&pick)?);
-            println!("You give:  {} {}, to {}\nYou get:   {} JJ, less a network fee of up to {} JJ when you take them", amount_text(d.ask.other, coin.unit), d.ask.coin, d.receives_at, jj(d.ask.jj), jj(most));
+            let most = swap_run::claim_most(chosen_fee(&pick)?, d.ask.jj);
+            println!("You give:  {} {}, to {}\nYou get:   {} JJ, less a network fee when you take them: normally up to {} JJ; if the network's fee has risen since, more, at most half of what you receive ({} JJ)", amount_text(d.ask.other, coin.unit), d.ask.coin, d.receives_at, jj(d.ask.jj), jj(most), jj(swap_run::claim_limit(d.ask.jj)));
             println!("Your {} are locked for about {} hours. If the seller does nothing, this program takes them back. After the seller has taken them, this program has to be on once within the next {} hours to take your JJ.", d.ask.coin, crate::deal::OTHER_LOCK_MS / 3_600_000, crate::deal::GAP_MS / 3_600_000);
             let (t, h) = unlock(&mut input)?;
             let keys = swap_run::Keys::from_seed(&t, h);
@@ -938,6 +952,8 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             if remaining.get(1).is_none() || text.is_empty() { return Err(if mail { "usage: mail-send <name or jj1... address> \"<subject>\" \"<text>\"".into() } else { "usage: msg-send <name or jj1... address> \"<message>\"".into() }); }
             read_keystore()?;
             let recipient = find_address(&remaining[1], &node_)?;
+            // a name is only what the node says it is: the address is shown in full before the password
+            if !input.quiet && !remaining[1].trim().to_lowercase().starts_with("jj1") { println!("{} is {}", remaining[1].trim().to_lowercase(), write_address(&recipient).ok_or("the node gave an address that is none. Nothing was sent.")?); }
             let to = recipient_mailbox(&node_, &recipient)?;
             let mailbox = to.mailbox.clone();
             let (_, h) = unlock(&mut input)?;
@@ -1042,7 +1058,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
         "mnemonic" => {
             read_keystore()?;
             if !input.terminal { return Err("the words are shown only in a real terminal".into()); }
-            let mnemonic = open_keystore(&read_keystore()?, &input.ask("Keystore password: ", true)).map_err(String::from)?;
+            let mnemonic = zeroize::Zeroizing::new(open_keystore(&read_keystore()?, &input.ask("Keystore password: ", true)).map_err(String::from)?);
             show_mnemonic(&mnemonic.split(' ').collect::<Vec<_>>());
             input.ask("\n  When done, press Enter (the screen will be cleared): ", false);
             print!("\x1b[2J\x1b[3J\x1b[H");
@@ -1193,7 +1209,7 @@ mod tests {
         for (text, minimum) in [("0.001", MIN_FEE + 1), ("0", 1), ("0.00", MIN_FEE)] { assert!(agreed_fee(text, minimum).unwrap_err().starts_with("the fee changed: "), "{text}"); }
         for text in ["", ".", "-1", "1e3", "0.000000001", "x"] { assert!(agreed_fee(text, 0).unwrap_err().starts_with("--fee-exact must be"), "{text}"); }
         let pick = HashMap::from([("fee".to_string(), "5".to_string()), ("fee-exact".to_string(), "0.001".to_string())]);
-        assert!(network_fee(&mut Input { lines_: Some(vec!["yes".into()]), terminal: true, quiet: false, room: None }, &pick, FEE_CAP).is_err(), "no question, no higher --fee");
+        assert!(network_fee(&mut Input { lines_: Some(vec![String::from("yes").into()]), terminal: true, quiet: false, room: None }, &pick, FEE_CAP).is_err(), "no question, no higher --fee");
     }
     #[test]
     fn the_amount_in_the_refusal_can_be_used_as_the_option() {

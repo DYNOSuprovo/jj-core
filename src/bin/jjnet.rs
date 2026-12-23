@@ -51,6 +51,12 @@ fn main() {
         }
         return;
     }
+    if a.first().map(|x| x == "folder").unwrap_or(false) {                 // what the node in a folder will do, as one line of JSON; starts nothing
+        let o = jj_core::node::options(a[1..].to_vec());
+        let Some(d) = o.get("data") else { eprintln!("usage: jjnet folder --data <folder of a node>"); std::process::exit(2) };
+        match jj_core::join::describe(std::path::Path::new(d), &jj_core::join::Trust::shipped()) { Ok(v) => println!("{}", v), Err(e) => { eprintln!("ERROR: {}", e); std::process::exit(1) } }
+        return;
+    }
     if !from_pipe && a.is_empty() && jj_core::setup::first_run() { jj_core::setup::run(&jj_core::join::Trust::shipped(), &[]); return; }
     if !from_pipe && (a.is_empty() || a[0] == "help" || a[0] == "--help") {
         println!("JJ network\n  jjnet setup                     asks which network and folder, and starts a node (--terminal: without a browser)\n  jjnet node [options]            runs the node\n  jjnet stop --data <dir>         ends the node that runs in this folder\n  jjnet mine                      starts a mining node paying the keystore's address\n  jjnet repair-chain --data <dir> repairs a damaged chain file (stop the node first)\n  jjnet create                    new keystore: asks for a password, shows the 24 words once\n  jjnet restore [--file path]     rebuilds the keystore from the 24 words\n  jjnet address [account]         prints the JJ address (no password needed)\n  jjnet mnemonic                  shows the 24 words again (asks for the password)\n  jjnet balance                   balances of the accounts\n  jjnet send <to> <JJ>            sends JJ (to: jj1 address, .jj name or a bound .eth name)\n  jjnet name-register <name>      registers a .jj name · names · name-transfer <name> <to>\n  jjnet bond --identity <kimlik.json>     locks the finality bond of a node's identity · unbond --identity <kimlik.json>\n  jjnet msg-send <to> \"message\" · msg-read\n  jjnet mail-send <to> \"subject\" \"text\" · mail-read · mailbox-open\n  jjnet site-publish <folder> · page-write \"title\" \"text\"\n  options: --keystore <file> --node <address> --port <port> --account <no>\n  jjnet --version                 program version and the commit it was built from");

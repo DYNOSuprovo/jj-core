@@ -902,7 +902,7 @@ Lines to it, each with a number `nr` of one's choice; it answers each with `{"ty
 | `{"do":"no","terms":"<hash>"}` | declines it, if `mayDecline` |
 | `{"do":"leave"}` | forgets the last `take` |
 
-**Terms** have `step` (`take-offer`, `ask-seller`, `lock-jj`, `lock-coins`), `give`, `get`, `with`, `until`, what else belongs to the step (such as `coinsThere`: whether the buyer's coins are there now, or `null` if that cannot be seen; and how long each side is locked), and `terms`, the sha256 of the JSON before this field was added. The program shows them and has the
+**Terms** have `step` (`take-offer`, `ask-seller`, `lock-jj`, `lock-coins`), `give`, `get`, `with`, `until`, what else belongs to the step (such as `coinsThere`: whether the buyer's coins are there now, or `null` if that cannot be seen; and how long each side is locked; for `lock-coins` also `claimFeeUpTo`, the most that taking the JJ normally costs later, and `claimFeeAtMost`, half of the JJ: if the network's fee has risen since, the claim pays more than the first, never more than the second, and says so), and `terms`, the sha256 of the JSON before this field was added. The program shows them and has the
 amount under `give` typed again. At the yes the wallet makes the terms anew: only if their hash is the one in the line, and the amount is the same, does it go on, with the same checks as in a terminal. `lock-jj` and `lock-coins` lock something, the others do not.
 
 Refused: `changed` (these terms do not stand any more), `amount`, `input` (no such line), `not-ready` (the other chain does not answer, or this address has not what it takes there), `failed` (the step was refused; `swaps` says what is open).

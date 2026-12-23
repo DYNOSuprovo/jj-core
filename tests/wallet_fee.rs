@@ -84,7 +84,7 @@ impl Setup {
     fn run(&self, args: &[&str]) -> Out {
         let mut c = self.program();
         c.args(args).arg("--keystore").arg(self.dir.join("keystore.json")).args(["--node", &self.node]);
-        if args.contains(&"bond") || args.contains(&"unbond") { c.arg("--identity").arg(self.dir.join("identity.json")); }
+        if args.contains(&"bond") || args.contains(&"unbond") { c.arg("--identity").arg(self.dir.join("identity.json")).args(["--expect-network", "UNNAMED"]); }
         self.finish(c, &format!("{PASSWORD}\nyes\nyes\n"))
     }
     /// the way the desktop window calls the program: one JSON record on stdin
@@ -437,4 +437,30 @@ fn an_amount_is_exact() {
     for fee in ["1e-3", "0.000000015", "-1", "", "inf"] { assert!(!s.run_json(&["send", &recipient(), "1"], &[("fee", fee)]).ok, "{fee}"); }
     assert_eq!(s.fees(), Vec::<i64>::new());
     assert!(s.run_json(&["send", &recipient(), "1"], &[("fee", "0")]).ok, "the least fee");
+}
+/// An identity key names no network, so whoever signs with it says which one is meant
+#[test]
+fn an_identity_signs_only_for_a_network_that_was_named() {
+    let s = setup(MIN_FEE);
+    let (to, key) = (recipient(), s.dir.join("identity.json"));
+    for words in [vec!["bond"], vec!["unbond"], vec!["send", &to, "1"]] {
+        let with = |more: &[(&str, &str)]| s.run_json(&words, &[&[("identity", key.to_str().unwrap())][..], more].concat());
+        for (more, says) in [(&[][..], "--identity needs --expect-network"), (&[("expect-network", "jj-x")][..], "OTHER NETWORK")] {
+            let (before, o) = (s.fees().len(), with(more));
+            assert!(!o.ok && o.stderr.contains(says) && s.fees().len() == before, "{words:?}: {} {}", o.stdout, o.stderr);
+        }
+        let (before, o) = (s.fees().len(), with(&[("expect-network", "UNNAMED")]));
+        assert!(s.fees().len() == before + 1, "{words:?}: {} {}", o.stdout, o.stderr);
+    }
+}
+/// Whose name it is, the node says. The address goes on the screen in full, before the password is asked
+#[test]
+fn a_message_to_a_name_shows_the_whole_address_first() {
+    let s = setup(MIN_FEE);
+    let me = s.run(&["address"]).stdout.trim().to_string();
+    for words in [vec!["msg-send", "Mine", "hi"], vec!["mail-send", "mine", "hi", "text"]] {
+        let o = s.run(&words);
+        assert!(o.stdout.contains(&format!("mine is {me}")), "{words:?}: {} {}", o.stdout, o.stderr);
+        assert!(!o.stdout.contains("password"), "{}", o.stdout);
+    }
 }

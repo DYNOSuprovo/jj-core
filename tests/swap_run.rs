@@ -98,7 +98,7 @@ impl Both {
         self.minute();
         Deal::from_text(&k.deal.unwrap().text(&self.seller.keys.jj)).unwrap()
     }
-    fn pay(&self, d: Deal) -> Result<(), String> { let mut k = self.file(&self.buyer); self.with(&self.buyer, |w| pay(&mut k, d, &self.buyer.keys, w, jj_core::swap_run::claim_most(None))) }
+    fn pay(&self, d: Deal) -> Result<(), String> { let mut k = self.file(&self.buyer); self.with(&self.buyer, |w| pay(&mut k, d, &self.buyer.keys, w, jj_core::swap_run::claim_most(None, JJ))) }
     /// both programs run, or one of them; until both say Done or the time is up
     fn run(&self, seller: bool, buyer: bool, minutes: i64) -> (Option<String>, Option<String>) {
         let mut done = (None, None);
@@ -204,7 +204,7 @@ fn nothing_is_paid_for_a_request_that_is_over() {
     let d = b.locked();
     let mut k = b.file(&b.buyer);
     k.notes.insert("over".into(), json!("The request is over."));
-    let e = b.with(&b.buyer, |w| pay(&mut k, d, &b.buyer.keys, w, jj_core::swap_run::claim_most(None))).unwrap_err();
+    let e = b.with(&b.buyer, |w| pay(&mut k, d, &b.buyer.keys, w, jj_core::swap_run::claim_most(None, JJ))).unwrap_err();
     assert!(e.contains("over") && b.nim.borrow().waiting.is_empty(), "{}", e);
 }
 #[test]
@@ -669,18 +669,21 @@ fn an_address_with_something_waiting_is_refused() {
 fn a_dear_claim_stops_the_swap_before_the_lock_and_never_after_it() {
     use jj_core::swap_run::claim_most;
     use jj_core::wallet_cli::FEE_CAP;
-    assert_eq!((claim_most(None), claim_most(Some(MIN_FEE)), claim_most(Some(9 * FEE_CAP))), (FEE_CAP, FEE_CAP, 9 * FEE_CAP));
+    assert_eq!((claim_most(None, JJ), claim_most(Some(MIN_FEE), JJ), claim_most(Some(9 * FEE_CAP), JJ)), (FEE_CAP, FEE_CAP, 9 * FEE_CAP));
+    assert_eq!((claim_most(Some(JJ), JJ), claim_most(None, FEE_CAP), jj_core::swap_run::claim_limit(JJ)), (JJ / 2, FEE_CAP / 2, JJ / 2), "never more than half");
     for (asks, chosen, pays, says) in [
         (MIN_FEE, None, MIN_FEE, ""), (FEE_CAP, None, FEE_CAP, ""), (MIN_FEE, Some(3 * MIN_FEE), 3 * MIN_FEE, ""), (3 * FEE_CAP, Some(3 * FEE_CAP), 3 * FEE_CAP, ""),
-        (FEE_CAP + 1, None, FEE_CAP + 1, "more than the 0,01 JJ you agreed to"), (JJ / 2, Some(MIN_FEE), JJ / 2, "more than the 0,01 JJ you agreed to"), (JJ, None, JJ, "more than the 0,01 JJ you agreed to"),
-        // no network can ask for more than a whole lock
-        (JJ + 1, None, FEE_CAP, "no network can do that"),
+        (FEE_CAP + 1, None, FEE_CAP + 1, "more than the 0,01 JJ you agreed to"), (JJ / 2, Some(MIN_FEE), JJ / 2, "more than the 0,01 JJ you agreed to"),
+        // above half of the lock the node is not followed; nor is an own --fee
+        (JJ / 2 + 1, None, JJ / 2, "an impossible fee"), (JJ, None, JJ / 2, "an impossible fee"), (1 << 52, None, JJ / 2, "an impossible fee"), (MIN_FEE, Some(JJ), JJ / 2, ""),
     ] {
         let b = Both::new("NIM");
         let d = b.locked();
         let ask_of = |least: i64, f: &mut dyn FnMut(&World)| { let node = Costly(&b.jj, least); b.with(&b.buyer, |w| f(&World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save })) };
         let mut k = b.file(&b.buyer);
         ask_of(FEE_CAP + 1, &mut |w| assert!(pay(&mut k, d.clone(), &b.buyer.keys, w, FEE_CAP).unwrap_err().contains("unusually high fee")));
+        // agreed to or not: a fee above half of the JJ stops it here
+        ask_of(JJ / 2 + 1, &mut |w| { assert!(pay(&mut k, d.clone(), &b.buyer.keys, w, JJ).unwrap_err().contains("more than half")); assert!(jj_core::swap_run::payable(&k.ask, &d, w, JJ).is_err()); });
         assert!(!b.file(&b.buyer).notes.contains_key("pay"), "nothing was locked");
         b.pay(d).unwrap();
         assert_eq!(b.file(&b.buyer).notes["claimFee"], FEE_CAP);
@@ -693,7 +696,7 @@ fn a_dear_claim_stops_the_swap_before_the_lock_and_never_after_it() {
             b.minute();
         }
         let Some(Ok(Said::Did(t))) = &said else { panic!("{asks}: {said:?}") };
-        assert!(t.contains(says) && (says.is_empty() == !t.contains("agreed") || asks > JJ), "{asks}: {}", t.1);
+        assert!(t.contains(says) && (says.is_empty() == !t.contains("agreed") || asks > JJ / 2), "{asks}: {}", t.1);
         assert_eq!(b.file(&b.buyer).notes["take"]["ucret"], pays, "{asks} {chosen:?}");
         b.minute();
         // the chain takes it, and the end says it once more
@@ -723,7 +726,7 @@ fn a_node_that_changes_its_name_gets_no_lock_and_no_claim_for_another_network() 
         let d = b.locked();
         let node = Renamed(&b.jj, name);
         let mut k = b.file(&b.buyer);
-        b.with(&b.buyer, |w| assert!(pay(&mut k, d.clone(), &b.buyer.keys, &World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save }, jj_core::swap_run::claim_most(None)).unwrap_err().contains("another network")));
+        b.with(&b.buyer, |w| assert!(pay(&mut k, d.clone(), &b.buyer.keys, &World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save }, jj_core::swap_run::claim_most(None, JJ)).unwrap_err().contains("another network")));
         b.pay(d).unwrap();
         for _ in 0..60 {
             let mut k = b.file(&b.buyer);
