@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/by-hand.yml
+      - scripts/repro-build.sh
       - tests/node_memory.rs
       - tests/e2e/two-versions-test.mjs
 
@@ -55,7 +56,7 @@ jobs:
 
       - name: Build
         if: runner.os == 'Linux'
-        run: bash scripts/repro-build.sh --commit HEAD --work "$RUNNER_TEMP/repro" --out "$RUNNER_TEMP/dist"
+        run: bash scripts/repro-build.sh --commit HEAD --work "$RUNNER_TEMP/repro" --out "$RUNNER_TEMP/dist" --differ "$RUNNER_TEMP/differ"
 
       # the two images have different Visual Studio versions; these tools and this SDK are on both. The bash of usr\bin leaves PATH alone: the linker must
       # be found before the program "link" of Git
@@ -65,7 +66,16 @@ jobs:
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
-          "C:\Program Files\Git\usr\bin\bash.exe" scripts/repro-build.sh --commit HEAD --work "%RUNNER_TEMP%\repro" --out "%RUNNER_TEMP%\dist"
+          "C:\Program Files\Git\usr\bin\bash.exe" scripts/repro-build.sh --commit HEAD --work "%RUNNER_TEMP%\repro" --out "%RUNNER_TEMP%\dist" --differ "%RUNNER_TEMP%\differ"
+
+      # two builds that differ are kept: without them nobody can say afterwards what was different
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: differing-builds-${{ matrix.name }}
+          path: ${{ runner.temp }}/differ
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: What was built, with what
         run: mkdir info && cp "$RUNNER_TEMP"/dist/BUILD-INFO-* "info/${{ matrix.name }}.txt"
@@ -76,6 +86,14 @@ jobs:
           path: info/*
           if-no-files-found: error
           retention-days: 30
+
+      # two machines can differ although each repeats its own file: then the programs themselves are needed. Not a release: kept for three days only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: program-of-check-${{ matrix.name }}
+          path: ${{ runner.temp }}/dist/jjnet-*
+          if-no-files-found: error
+          retention-days: 3
 
   compare:
     needs: build
