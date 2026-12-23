@@ -21,6 +21,10 @@ linked in, so the program needs no Visual C++ runtime. `jjnet --version` shows t
 | Linux x86_64 | identical (checked 2026-12-15) | identical on two runners of GitHub (hosts Ubuntu 22.04 and 24.04, both with the tools of an Ubuntu 24.04 container: gcc 13.3.0-6ubuntu2~24.04.2, binutils 2.42, glibc 2.39-0ubuntu8.13, OpenSSL 3.0.13). A change in the last digits of gcc and glibc gave another file |
 | Linux aarch64 | identical (checked 2026-12-17) | identical on two runners of GitHub (hosts Ubuntu 22.04 and 24.04 on ARM, both with the same tools as above) |
 
+**Open:** on 2026-12-23 one Windows build of four differed from the other three in 206 bytes, on the same machine and with the same tools
+(job 158460892368 of "Checks by hand"). The cause is not known, and no release is published before it is settled. When two builds differ, the
+script names the sections and the libraries in which they do, and with `--differ <dir>` it keeps both files; the workflows upload them.
+
 So this is **not** yet a build that anyone can repeat anywhere, as Bitcoin Core has with Guix. RandomX is C and C++ code, and its
 compiler and the linker come from the system. Until they are pinned too (a container image by digest for Linux, a fixed tools version
 for Windows), a different hash on another machine proves nothing; compare the `BUILD-INFO` files first.

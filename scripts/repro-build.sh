@@ -4,17 +4,19 @@
 #   scripts/repro-build.sh [--commit <ref>] [--out <dir>] [--work <dir>] [--jobs <n>]
 #     --commit   what to build (default HEAD). An export of that commit is built; local changes are not in it
 #     --out      copy the binary and a description of the tools there, if both builds are identical
+#     --differ   if the builds are not identical: copy both files, the libraries that differ and a list of the places there
 #     --work     where to build (default: a new temporary directory, removed at the end)
 #     --working-tree   builds the files as they are here instead (a test of the method; says "no git metadata", cannot be used with --out)
 # Exit code 0: identical. 1: different, or a build failed. 2: usage, or not the pinned compiler.
 # Windows: started from a Visual Studio command prompt (vcvars64.bat), it takes the tools of that prompt; otherwise cc and rustc choose the newest ones.
 # JJ_ANY_COMPILER=1 compares with another compiler than the pinned one (a test of the method; not with --out).
 set -euo pipefail
-commit=HEAD out="" work="" jobs="" tree=0
+commit=HEAD out="" differ="" work="" jobs="" tree=0
 need() { [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }; }
 while [ $# -gt 0 ]; do case $1 in
   --commit) need "$@"; commit=$2; shift 2;;
   --out) need "$@"; out=$2; shift 2;;
+  --differ) need "$@"; differ=$2; shift 2;;
   --work) need "$@"; work=$2; shift 2;;
   --jobs) need "$@"; jobs=$2; shift 2;;
   --working-tree) tree=1; shift;;
@@ -38,6 +40,7 @@ else
 fi
 
 [ -z "$out" ] || { mkdir -p "$out"; out=$(cd "$out" && pwd); }
+[ -z "$differ" ] || { mkdir -p "$differ"; differ=$(cd "$differ" && pwd); }
 if [ -n "$work" ]; then mkdir -p "$work"; work=$(cd "$work" && pwd); else work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; fi
 a=$work/a b=$work/second-build/with-a-longer-path
 rm -rf "$a" "$work/second-build"
@@ -79,7 +82,41 @@ echo "build 1  $h1"; echo "build 2  $h2"
 "$one" --version
 leaks=0                 # a build directory or user name in the binary: it would differ on the next machine
 for s in "$work" "$(native "$work")" "$HOME" "$(native "$HOME")"; do if [ "$s" != / ] && grep -aqF -- "$s" "$one"; then echo "the binary contains the path $s"; leaks=1; fi; done
-if [ "$h1" != "$h2" ]; then echo "NOT IDENTICAL: the two builds differ in $( { cmp -l "$one" "$two" || true; } 2>/dev/null | wc -l) bytes"; exit 1; fi
+# the sections of a program file: name, first and last byte (counted from 1, as cmp does)
+sections() {
+  if [ "$system" = linux ]; then readelf -SW "$1" | sed -n 's/^ *\[ *[0-9]*\] *\(\.[^ ]*\) *\([A-Z0-9_]*\) *[0-9a-f]* *\([0-9a-f]*\) *\([0-9a-f]*\) .*/\1 \2 \3 \4/p' | while read -r name type at size; do [ "$type" = NOBITS ] || [ $((16#$size)) = 0 ] || echo "$name $((16#$at + 1)) $((16#$at + 16#$size))"; done
+  else
+    number() { od -An -v -tu"$3" -j"$2" -N"$3" "$1" | tr -d ' \r\n'; }
+    local pe count table i s
+    pe=$(number "$1" 60 4); count=$(number "$1" $((pe + 6)) 2); table=$((pe + 24 + $(number "$1" $((pe + 20)) 2)))
+    echo "headers 1 $((table + 40 * count))"
+    for ((i = 0; i < count; i++)); do s=$((table + 40 * i)); echo "$(dd if="$1" bs=1 skip=$s count=8 2>/dev/null | tr -d '\0') $(($(number "$1" $((s + 20)) 4) + 1)) $(($(number "$1" $((s + 20)) 4) + $(number "$1" $((s + 16)) 4)))"; done
+  fi
+}
+places() {              # where two files differ: how many bytes in which section, and the first of them
+  awk 'NR == FNR { name[NR] = $1; from[NR] = $2; to[NR] = $3; n = NR; next }
+    { s = "outside every section"; for (i = 1; i <= n; i++) if ($1 >= from[i] && $1 <= to[i]) { s = name[i]; break }
+      if (!(s in count)) order[++m] = s; if (count[s]++ < 12) first[s] = first[s] sprintf(" %x", $1 - 1) }
+    END { for (i = 1; i <= m; i++) printf "  %s: %d bytes, at (hex):%s%s\n", order[i], count[order[i]], first[order[i]], (count[order[i]] > 12 ? " ..." : "") }' <(sections "$1") <( { cmp -l "$1" "$2" || true; } 2>/dev/null)
+}
+if [ "$h1" != "$h2" ]; then
+  echo "NOT IDENTICAL: the two builds differ in $( { cmp -l "$one" "$two" || true; } 2>/dev/null | wc -l) bytes ($(stat -c %s "$one") and $(stat -c %s "$two") long)"
+  places "$one" "$two"
+  # which library was already different before the linker ran
+  libraries() { (cd "$1/src/target/release" && find deps build -type f \( -name '*.rlib' -o -name '*.lib' -o -name '*.a' -o -name '*.o' -o -name '*.obj' \) | sort); }
+  while read -r f; do
+    [ -f "$b/src/target/release/$f" ] || { echo "  only in build 1: $f"; continue; }
+    cmp -s "$a/src/target/release/$f" "$b/src/target/release/$f" && continue
+    echo "  differs: $f"
+    [ -z "$differ" ] || for n in 1 2; do mkdir -p "$differ/build-$n/$(dirname "$f")"; cp "$([ $n = 1 ] && echo "$a" || echo "$b")/src/target/release/$f" "$differ/build-$n/$f"; done
+  done < <(libraries "$a") | tee "$work/libraries.txt"
+  [ "$system" = linux ] || echo "  (on Windows the C and C++ objects, and the libraries made of them, always differ: the compiler writes the time and the folder into them, and the linker leaves both out)" | tee -a "$work/libraries.txt"
+  if [ -n "$differ" ]; then
+    mkdir -p "$differ/build-1" "$differ/build-2"; cp "$one" "$differ/build-1/"; cp "$two" "$differ/build-2/"
+    { echo "commit: $commit"; echo "build 1  $h1"; echo "build 2  $h2"; places "$one" "$two"; cat "$work/libraries.txt"; } > "$differ/PLACES.txt"
+  fi
+  exit 1
+fi
 [ "$leaks" = 0 ] || exit 1
 echo "IDENTICAL on this machine ($system $arch)"
 
