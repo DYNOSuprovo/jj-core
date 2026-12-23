@@ -92,9 +92,10 @@ impl PeerSet {
     pub fn all(&self) -> Vec<String> { self.entries.iter().map(|e| e.url.clone()).collect() }
     pub fn outgoing(&self) -> Vec<&Entry> { self.entries.iter().filter(|e| e.origin == Origin::Outgoing).collect() }
     pub fn incoming(&self) -> Vec<&Entry> { self.entries.iter().filter(|e| e.origin == Origin::Incoming).collect() }
-    /// Could `url` (in `group`) be admitted with this origin? Err names the reason.
+    /// Could `url` (in `group`) be admitted with this origin? Err names the reason. One that announced itself can still become a chosen one, by the
+    /// same rules as any other address: else whoever is announced to first would never remember that peer (`Known`), nor count it as outgoing.
     pub fn check(&self, url: &str, origin: Origin, group: &str) -> Result<(), &'static str> {
-        if self.contains(url) { return Err("known"); }
+        if self.entries.iter().any(|e| e.url == url && (e.origin == Origin::Outgoing || origin == Origin::Incoming)) { return Err("known"); }
         if self.refused.iter().any(|u| u == url) { return Err("refused"); }
         match origin {
             Origin::Incoming => if self.incoming().len() >= self.settings.max_incoming { return Err("incoming-full") },
@@ -108,6 +109,7 @@ impl PeerSet {
     }
     pub fn admit(&mut self, url: &str, origin: Origin, group: String, now_ms: i64) -> Result<(), &'static str> {
         self.check(url, origin, &group)?;
+        self.entries.retain(|e| e.url != url);          // it was incoming until now
         self.entries.push(Entry { url: url.to_string(), origin, group, added_ms: now_ms, last_ok_ms: Some(now_ms) });
         Ok(())
     }

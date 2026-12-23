@@ -647,7 +647,8 @@ Node settings only; no consensus effect (`src/peers.rs`).
   from distinct network groups: /16 for IPv4, /32 for IPv6. A loopback, private or link-local address is its own group
   (per address). `--peer-groups 0` turns the group rule off. `--peers` entries are always kept and are exempt from the group rule.
 - **Incoming** peers announced themselves (`kimden` in a POST). They are polled and sent blocks like any peer, but have their
-  own slots (`--max-incoming`, 16) and never fill or block an outgoing slot.
+  own slots (`--max-incoming`, 16) and never fill or block an outgoing slot. One whose address the node also learns in a way named above
+  becomes an outgoing peer, under the same limits.
 - **Anchors.** `anchors.json` in the data directory holds the 2 outgoing peers that answered most recently; on restart they
   are tried first.
 - **Seeds.** The rules key `seeds` (an array of `http://host:port`), the network's entry in the list built into the program

@@ -87,6 +87,28 @@ fn incoming_peers_cannot_fill_outgoing_slots() {
     assert!(t.all().contains(&"http://40.1.1.1:7803".to_string()));
 }
 
+// two nodes that find each other at the same moment: the announcement of the other one can come before its address does
+#[test]
+fn one_that_announced_itself_first_can_still_be_chosen_and_remembered() {
+    let mut s = set();
+    let u = "http://20.1.1.1:7803";
+    add(&mut s, u, Origin::Incoming).unwrap();
+    assert_eq!(add(&mut s, u, Origin::Incoming), Err("known"));
+    assert!(s.outgoing().is_empty() && s.anchors(2).is_empty());
+    add(&mut s, u, Origin::Outgoing).unwrap();
+    assert_eq!((s.all(), s.outgoing().len(), s.incoming().len(), s.anchors(2)), (vec![u.to_string()], 1, 0, vec![u.to_string()]));
+    // and does not fall back
+    for o in [Origin::Incoming, Origin::Outgoing] { assert_eq!(add(&mut s, u, o), Err("known")); }
+    // the rules for chosen ones hold for it as for any other: one of a group, the slots, not one that was refused
+    let same = "http://20.1.9.9:7803";
+    add(&mut s, same, Origin::Incoming).unwrap();
+    assert_eq!(add(&mut s, same, Origin::Outgoing), Err("same-group"));
+    assert_eq!(s.incoming().len(), 1, "it stays what it was");
+    for i in 0..15 { add(&mut s, &format!("http://30.{}.1.1:7803", i), Origin::Outgoing).unwrap(); }
+    let late = "http://40.1.1.1:7803";
+    add(&mut s, late, Origin::Incoming).unwrap();
+    assert_eq!(add(&mut s, late, Origin::Outgoing), Err("outgoing-full"));
+}
 #[test]
 fn anchors_are_the_last_two_outgoing_peers_that_answered_and_survive_a_restart() {
     let mut s = set();
