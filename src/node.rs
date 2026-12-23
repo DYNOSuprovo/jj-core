@@ -19,6 +19,7 @@
 //!        be in the data directory; --block-time makes the rules of a NEW chain from the options)
 //!        [--join <name>] (join.rs: a network in the list built into the program: its rules hash and seeds; the first start needs a signed
 //!        checkpoint) [--checkpoint-file <file>] (a newer signed checkpoint) [--trust-peers-from-genesis] (start there without one)
+//!        [--check-entry 1] (a folder that somebody else made: the checks of a first start count although it brings a chain)
 //!        [--p2p-encryption off|prefer|require] (node-to-node Noise transport, p2p.rs; default from the rules, "require" on networks
 //!        created by this binary; "off" behaves like an old node) — a --peers entry may pin an identity: <identity>@http://host:port
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
@@ -2239,7 +2240,7 @@ fn verified_part(d: &Node, recheck: bool) -> std::io::Result<Option<crate::verif
 pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shipped()) }
 /// `run` with a given catalogue and keys. The program itself only ever passes `Trust::shipped()`.
 /// where block rewards go, as an option or a program gives it: jj1..., or the 88-hex form of the chain
-fn reward_address(a: &str) -> Option<String> { if is_address(a) { Some(a.to_string()) } else { read_address(a) } }
+pub(crate) fn reward_address(a: &str) -> Option<String> { if is_address(a) { Some(a.to_string()) } else { read_address(a) } }
 pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let refuse = |why: String| -> ! { println!("{} {} (node not starting)", clock_text(), why); crate::own_console::exit(3) };
     // join.json (join.rs): options kept by `jjnet setup`, and the entry checkpoint. Without the file nothing changes.
@@ -2291,7 +2292,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         None => identity.address.clone(),
         Some(a) => reward_address(a).unwrap_or_else(|| refuse(format!("--reward {}: not a JJ address (a character is wrong or missing)", a))),
     };
-    let mine = o.get("mine").map(|k| k != "0").unwrap_or(true);
+    let mine = crate::join::mines(&o);
     let rate = number("rate", 3000).max(1) as u64;
     let clock_offset = number("clock-offset", 0);
     if number("mail-envelope-max", 0) > 0 { MAIL_ENVELOPE_CHARS.store(2 * number("mail-envelope-max", 0) as usize, Ordering::Relaxed); }
@@ -2409,7 +2410,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         // a known network: its first start needs a signed checkpoint or the explicit option; nothing is written before that is settled
         let empty = chain_file.as_ref().and_then(|d| std::fs::metadata(d).ok()).map_or(true, |m| m.len() == 0);
-        entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty, now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
+        entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty && o.get("check-entry").map_or(true, |k| k == "0"), now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
         // a rules file of another network is not left behind: the name is checked before it is written
         if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); } } }
         println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);

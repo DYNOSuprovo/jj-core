@@ -77,6 +77,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   and an option on the command line still wins. An address that is not a JJ address stops the start.
 - `--mining-thread <n>` sets how many threads mine (1; a node made by the setup starts with half the cores), always at the lowest priority.
   `--mine-only-idle 1` mines only while nobody uses mouse or keyboard (Windows).
+- `jjnet folder --data <dir>` says what the node in a folder will do when it is started (network, whether it mines, for whom, with whom it speaks, and how many blocks of a chain it brings along), as one line of JSON. It starts nothing. A node that is started in a folder of somebody else belongs started with `--check-entry 1`: then the rules and the checkpoint are checked as at a first start.
 - `jjnet stop --data <dir>` ends a node. One that `jjnet supervisor` keeps running is ended with `jjnet supervisor stop`.
 - More nodes join with `--peers http://127.0.0.1:7801`, the same `--network`, and the network's rules: either a copy of
   `rules.json` in the new data directory, or `--rules-hash <hash>`, which takes exactly that file from a peer. The first node
@@ -143,7 +144,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 
   Before finality v2 a dead member of a small set holds up finality for that time. [`docs/PROBERS.md`](docs/PROBERS.md), "Interval", has the reasons.
 - Bonded membership (rules key `bondHeight`): a member also needs a bond. Send JJ to the node's own address (`adres` in `/status`), then
-  `jjnet bond --identity <data>/kimlik.json`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
+  `jjnet bond --identity <data>/kimlik.json --expect-network <name>`; `jjnet unbond --identity ...` asks for it back. `/status` shows the bond under
   `finalityV2.bonds`. Never run one identity in two nodes of a network: conflicting votes cost half the bond.
 - `--allow-deep-reorg` (off by default) lifts the finality v2 depth rule ([specification](docs/SPECIFICATION.md), 13.3), which keeps a node from leaving its highest
   final block or more than an epoch of its chain. Use the flag only as a deliberate operator decision, for example to follow a

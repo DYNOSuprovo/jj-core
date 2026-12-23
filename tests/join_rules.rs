@@ -470,3 +470,49 @@ fn the_blocks_of_a_branch_that_was_left_go_into_a_file_beside_the_chain_file() {
     assert!(set_aside(&d.0.join("none"), &out, "x").unwrap().is_none());
     assert!(jj_core::wire::DATA_FILES.iter().any(|f| f.0 == "zincir.jsonl.left-<height>"));
 }
+/// One rule for what a node will do and for what somebody is told about it beforehand
+#[test]
+fn a_folder_is_described_as_the_node_will_run_it() {
+    use jj_core::join::{describe, mines};
+    let (d, none) = (Dir::new("describe"), jj_core::join::Trust::default());
+    let about = |record: Value| { std::fs::write(d.0.join("join.json"), record.to_string()).unwrap(); describe(&d.0, &none).unwrap() };
+    std::fs::write(d.0.join("rules.json"), rules().to_string()).unwrap();
+    let v = describe(&d.0, &none).unwrap();
+    assert_eq!((&v["network"], &v["rulesHash"], &v["mines"], &v["rewardKey"], &v["reward"]), (&json!("join-1"), &json!(jj_core::rules::hash(&rules())), &json!(true), &json!("new"), &Value::Null));
+    // only "0" keeps a node from mining, and what is no text is no option
+    for (mine, does) in [(json!("0"), false), (json!("1"), true), (json!("false"), true), (json!(false), true), (json!(0), true)] {
+        let v = about(json!({ "node": { "mine": mine } }));
+        assert_eq!(v["mines"], json!(does), "{mine}");
+        let mut o = std::collections::HashMap::new();
+        Record::load(&d.0).unwrap().unwrap().fill(&mut o);
+        assert_eq!(mines(&o), does, "{mine}");
+    }
+    // a key that lies in the folder is known to whoever made it, also when join.json names its address
+    let own = jj_core::services::write_address(&jj_core::services::Identity::from_file(&d.0.join("kimlik.json")).unwrap().address).unwrap();
+    assert_eq!((&about(json!({ "node": {} }))["rewardKey"], &about(json!({ "node": {} }))["reward"]), (&json!("folder"), &json!(own)));
+    assert_eq!(about(json!({ "node": { "reward": own } }))["rewardKey"], json!("folder"));
+    let other = jj_core::services::write_address(&jj_core::wallet::account(&[7u8; 64], 0).address).unwrap();
+    let v = about(json!({ "node": { "reward": other } }));
+    assert_eq!((&v["rewardKey"], &v["reward"]), (&json!("named"), &json!(other)));
+    // whom it will call, where its chain begins, and whether it borrows the name of a network
+    let hash = "ab".repeat(32);
+    let v = about(json!({ "checkpoint": { "height": 7, "hash": hash }, "fromGenesis": true, "node": { "port": "7999", "peers": "http://127.0.0.1:1" } }));
+    assert_eq!((&v["checkpoint"], &v["fromGenesis"], &v["port"], &v["peers"], &v["seeds"]), (&json!({ "height": 7, "hash": hash }), &json!(true), &json!("7999"), &json!("http://127.0.0.1:1"), &json!([])));
+    let mut r = rules();
+    r["seeds"] = json!(["http://127.0.0.1:2"]);
+    std::fs::write(d.0.join("rules.json"), r.to_string()).unwrap();
+    assert_eq!(describe(&d.0, &none).unwrap()["seeds"], json!(["http://127.0.0.1:2"]));
+    std::fs::write(d.0.join("rules.json"), rules().to_string()).unwrap();
+    for (hash, other) in [(jj_core::rules::hash(&rules()), false), ("cd".repeat(32), true)] {
+        let entry = json!({ "networks": [{ "name": "join-1", "label": "x", "state": "open", "rulesHash": hash, "seeds": [], "test": true, "startWithoutCheckpoint": true }] });
+        let trust = jj_core::join::Trust::parse(&entry.to_string(), &[], &[]).unwrap();
+        assert_eq!(describe(&d.0, &trust).unwrap()["otherRules"], json!(other), "{hash}");
+    }
+    // a chain that the folder brings is counted, also one whose last line has no end
+    for (text, n) in [("", Value::Null), ("{}\n", json!(1)), ("{}\n{}\n{}", json!(3))] {
+        std::fs::write(d.0.join("zincir.jsonl"), text).unwrap();
+        assert_eq!(describe(&d.0, &none).unwrap()["chainBlocks"], n, "{text:?}");
+    }
+    std::fs::write(d.0.join("rules.json"), "[]").unwrap();
+    assert!(describe(&d.0, &none).is_err());
+}

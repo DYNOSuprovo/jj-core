@@ -84,7 +84,7 @@ impl Room<'_> {
             (Step::Request, Some(t)) => json!({ "step": "ask-seller", "swap": t.id(), "with": who(t.taker()), "give": money(t.other(), &t.offer.offer.coin)?, "get": money(t.jj(), "JJ")?, "until": t.until(), "mayDecline": true }),
             (Step::Lock(a), t) => json!({ "step": "lock-jj", "swap": a.id(), "with": who(&a.buyer), "give": money(a.jj, "JJ")?, "get": money(a.other, &a.coin)?, "getAt": desk.own_address(&a.coin)?, "paysFrom": a.pays_from,
                 "coinsThere": there, "until": a.until, "lockedForMs": crate::deal::JJ_LOCK_MS, "otherLockedForMs": crate::deal::OTHER_LOCK_MS, "mayDecline": t.as_ref().map_or(false, |t| t.maker() == desk.keys.jj.address) }),
-            (Step::Pay(p), _) => json!({ "step": "lock-coins", "swap": p.0.ask.id(), "with": who(&p.1.seller), "give": money(p.0.ask.other, &p.0.ask.coin)?, "giveTo": p.1.receives_at, "get": money(p.0.ask.jj, "JJ")?,
+            (Step::Pay(p), _) => json!({ "step": "lock-coins", "swap": p.0.ask.id(), "with": who(&p.1.seller), "give": money(p.0.ask.other, &p.0.ask.coin)?, "giveTo": p.1.receives_at, "get": money(p.0.ask.jj, "JJ")?, "claimFeeUpTo": money(desk.claim_most(p.0.ask.jj)?, "JJ")?, "claimFeeAtMost": money(swap_run::claim_limit(p.0.ask.jj), "JJ")?,
                 "until": p.0.ask.until + crate::deal::ANSWER_MS, "lockedForMs": crate::deal::OTHER_LOCK_MS, "mustBeOnWithinMs": crate::deal::GAP_MS, "mayDecline": false }),
             _ => return Err("nothing to answer".into()),
         }))

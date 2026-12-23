@@ -192,6 +192,35 @@ impl Record {
     }
 }
 
+/// Does a node with these options mine? One rule for the node and for whoever says beforehand what it will do: it mines unless it is told not to
+pub fn mines(o: &HashMap<String, String>) -> bool { o.get("mine").map(|k| k != "0").unwrap_or(true) }
+/// What the node in this folder will do when it is started from the folder alone (`jjnet folder --data <dir>`), for somebody who did not make the folder. Reads only.
+/// `rewardKey`: `named` (an address stands in join.json) · `folder` (the key of the address lies in the folder: whoever made the folder has it too) · `new` (made at the first start)
+/// `seeds` and `peers`: whom it calls · `checkpoint`, `fromGenesis`: where its chain begins, or whether it believes those peers from the first block on
+/// `chainBlocks`: how many blocks the folder brings along; `null`: none. A node that is started with `--check-entry 1` puts such a folder through the checks of a first start
+/// `otherRules`: it carries the name of a network of the catalogue, with rules that are not that network's
+pub fn describe(dir: &Path, trust: &Trust) -> Result<Value, String> {
+    let mut o = HashMap::from([("data".to_string(), dir.to_string_lossy().into_owned())]);
+    let record = Record::load(dir)?.unwrap_or_default();
+    record.fill(&mut o);
+    let rules = match std::fs::read(dir.join("rules.json")) {
+        Ok(t) => Some(serde_json::from_slice::<Value>(&t).ok().filter(|v| v.is_object()).ok_or("rules.json cannot be read")?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let key = dir.join("kimlik.json");
+    let own = if key.exists() { Some(crate::services::Identity::from_file(&key)?.address) } else { None };
+    let named = match o.get("reward") { None => None, Some(a) => Some(crate::node::reward_address(a).ok_or("the reward in join.json is no JJ address; the node does not start")?) };
+    let (reward, whose) = match (named, own) { (Some(a), own) if own.as_deref() != Some(a.as_str()) => (Some(a), "named"), (_, Some(a)) => (Some(a), "folder"), _ => (None, "new") };
+    let network = rules.as_ref().map(|r| r["network"].clone()).unwrap_or_else(|| json!(o.get("network")));
+    let hash = rules.as_ref().map(rules::hash);
+    let other_rules = hash.as_ref().map_or(false, |h| trust.networks.iter().any(|n| network == n.name.as_str() && !n.rules_hash.is_empty() && n.rules_hash != *h));
+    let seeds = rules.as_ref().map(|r| crate::peers::seed_list(r, None)).unwrap_or_default();
+    let chain = match crate::chain_file::blocks_in(&dir.join("zincir.jsonl")) { Ok(n) => (n > 0).then_some(n), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e.to_string()) };
+    Ok(json!({ "network": network, "rulesHash": hash, "otherRules": other_rules, "seeds": seeds, "checkpoint": record.checkpoint.as_ref().map(|(h, x)| json!({ "height": h, "hash": x })), "fromGenesis": record.from_genesis, "chainBlocks": chain, "mines": mines(&o),
+        "reward": reward.and_then(|a| crate::services::write_address(&a)), "rewardKey": whose, "peers": o.get("peers"), "port": o.get("port") }))
+}
+
 /// what a starting node knows, once it has its rules
 pub struct Given<'a> {
     pub rules: &'a Value,
@@ -200,7 +229,7 @@ pub struct Given<'a> {
     /// --trust-peers-from-genesis
     pub from_genesis: bool,
     pub record: Option<&'a Record>,
-    /// the data directory has a chain already: not a first start
+    /// the data directory has a chain already: not a first start. False also with `--check-entry 1`: whoever starts the node did not make the folder
     pub chain_exists: bool,
     pub now_ms: i64,
 }
