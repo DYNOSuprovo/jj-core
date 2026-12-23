@@ -62,6 +62,7 @@ impl Jj for Costly<'_> {
     fn send(&self, tx: &Value) -> Option<Value> { self.0.send(tx) }
 }
 struct Both { lie: RefCell<Option<Lie>>, jj: Node, nim: RefCell<Nim>, seller: Person, buyer: Person, coin: &'static str, nodes: Vec<String> }
+const NETWORK: &str = "jj-x";
 const JJ: i64 = 4 * UNIT;
 const PRICE: i64 = 70 * NIM as i64;
 impl Both {
@@ -76,7 +77,7 @@ impl Both {
         let ask = |u: &str, m: &str, v: Value| { let t = self.nim.borrow_mut().say(m, &v); match &*self.lie.borrow() { Some(l) if u == "b" => l(m, &v, t), _ => t } };
         let save = |k: &Kept| { *p.disk.borrow_mut() = Some(k.json()); if p.crash.replace(false) { Err("crash".to_string()) } else { Ok(()) } };
         let chain = Nimiq { key: p.nim.clone(), net: nimiq::net(self.coin).unwrap(), nodes: &self.nodes, ask: &ask };
-        f(&World { jj: &self.jj, other: &chain, now: self.jj.now.get(), save: &save })
+        f(&World { jj: &self.jj, network: NETWORK, other: &chain, now: self.jj.now.get(), save: &save })
     }
     fn file(&self, p: &Person) -> Kept { Kept::read(p.disk.borrow().as_ref().unwrap()).unwrap() }
     fn secret(&self) -> String { let k = self.file(&self.seller); hex::encode(secret(&self.seller.keys, &k.ask, k.salt.as_ref().unwrap())) }
@@ -677,7 +678,7 @@ fn a_dear_claim_stops_the_swap_before_the_lock_and_never_after_it() {
     ] {
         let b = Both::new("NIM");
         let d = b.locked();
-        let ask_of = |least: i64, f: &mut dyn FnMut(&World)| { let node = Costly(&b.jj, least); b.with(&b.buyer, |w| f(&World { jj: &node, other: w.other, now: w.now, save: w.save })) };
+        let ask_of = |least: i64, f: &mut dyn FnMut(&World)| { let node = Costly(&b.jj, least); b.with(&b.buyer, |w| f(&World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save })) };
         let mut k = b.file(&b.buyer);
         ask_of(FEE_CAP + 1, &mut |w| assert!(pay(&mut k, d.clone(), &b.buyer.keys, w, FEE_CAP).unwrap_err().contains("unusually high fee")));
         assert!(!b.file(&b.buyer).notes.contains_key("pay"), "nothing was locked");
@@ -698,5 +699,43 @@ fn a_dear_claim_stops_the_swap_before_the_lock_and_never_after_it() {
         // the chain takes it, and the end says it once more
         let Ok(Said::Done(t)) = b.go(&b.buyer) else { panic!("{asks}: the JJ did not come") };
         assert!(t.0 == "complete" && t.contains(says), "{}", t.1);
+    }
+}
+
+/// A JJ node that gives its network another name (None: no name)
+struct Renamed<'a>(&'a Node, Option<&'a str>);
+impl Jj for Renamed<'_> {
+    fn get(&self, path: &str) -> Option<Value> { let mut v = self.0.get(path)?; if path == "/rules" { match self.1 { Some(n) => v["network"] = json!(n), None => { v.as_object_mut().unwrap().shift_remove("network"); } } } Some(v) }
+    fn send(&self, tx: &Value) -> Option<Value> { self.0.send(tx) }
+}
+/// What is signed names the network of the wallet and of the swap, whatever the node calls itself by then
+#[test]
+fn a_node_that_changes_its_name_gets_no_lock_and_no_claim_for_another_network() {
+    for name in [None, Some("jj-y")] {
+        let b = Both::new("NIM");
+        // the request names the network that the node names: only the wallet's own name is left to stop it
+        let a = Ask { network: name.unwrap_or("").into(), ..b.asked() };
+        let node = Renamed(&b.jj, name);
+        b.with(&b.seller, |w| assert!(lock(&a, &b.seller.keys, &World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save }, None).unwrap_err().contains("another network")));
+        assert!(b.jj.z.borrow().pending.is_empty() && b.seller.disk.borrow().is_none(), "nothing was signed");
+
+        let b = Both::new("NIM");
+        let d = b.locked();
+        let node = Renamed(&b.jj, name);
+        let mut k = b.file(&b.buyer);
+        b.with(&b.buyer, |w| assert!(pay(&mut k, d.clone(), &b.buyer.keys, &World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save }, jj_core::swap_run::claim_most(None)).unwrap_err().contains("another network")));
+        b.pay(d).unwrap();
+        for _ in 0..60 {
+            let mut k = b.file(&b.buyer);
+            // a wallet of another network leaves this swap alone
+            b.with(&b.buyer, |w| { let _ = go_on(&mut k.clone(), &b.buyer.keys, &World { jj: &node, network: "jj-y", other: w.other, now: w.now, save: &|k| { assert!(!k.notes.contains_key("take")); Ok(()) } }, None); });
+            b.with(&b.buyer, |w| { let _ = go_on(&mut k, &b.buyer.keys, &World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save }, None); });
+            if b.file(&b.buyer).notes.contains_key("take") { break; }
+            let _ = b.go(&b.seller);
+            b.minute();
+        }
+        assert_eq!(b.file(&b.buyer).notes["take"]["ag"], NETWORK, "{name:?}");
+        b.minute();
+        assert!(matches!(b.go(&b.buyer), Ok(Said::Done(t)) if t.0 == "complete"), "the claim counts");
     }
 }

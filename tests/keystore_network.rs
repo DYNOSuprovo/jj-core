@@ -96,8 +96,15 @@ fn a_keystore_of_one_network_is_refused_on_another() {
     assert!(asked.lock().unwrap().len() > 1, "its own network: the command goes on");
     // needs no node: the address is the same everywhere
     assert!(run(&d, &["address", "0"], json!({ "node": "http://127.0.0.1:1" }), None).0);
-    // a keystore without a mark works as before
+    // a keystore without a mark is for a chain without a name; on a named network it is refused before the password is used, and told how to make one
     let e = Dir::new("plain");
     assert!(run(&e, &["create"], json!({}), Some(&new_mnemonic())).0);
-    assert!(!run(&e, &["balance"], json!({ "node": at }), None).1.contains("OTHER NETWORK"));
+    let before = asked.lock().unwrap().len();
+    for command in [vec!["balance"], vec!["send", &to, "1"], vec!["msg-send", &to, "x"]] {
+        let (ok, out) = run(&e, &command, json!({ "node": at }), None);
+        assert!(!ok && out.contains("OTHER NETWORK") && out.contains("create --network a-test-1"), "{command:?}: {out}");
+    }
+    assert!(!asked.lock().unwrap()[before..].iter().any(|p| p.starts_with("/tx") || p.starts_with("/envelope") || p.starts_with("/balance")));
+    for rules in [json!({ "network": "" }), json!({})] { assert!(!run(&e, &["balance"], json!({ "node": node(rules).0 }), None).1.contains("OTHER NETWORK")); }
+    assert!(run(&e, &["address", "0"], json!({ "node": at }), None).0, "needs no node");
 }

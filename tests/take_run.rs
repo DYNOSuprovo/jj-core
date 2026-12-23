@@ -71,7 +71,7 @@ fn until(what: &str, seconds: u64, f: impl Fn() -> bool) { let t = Instant::now(
 fn setup(name: &str, coin: &'static str, sells: bool) -> Setup {
     let dir = std::env::temp_dir().join(format!("jj-take-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let person = |n: &str| { let d = dir.join(n); std::fs::create_dir_all(&d).unwrap(); let w = new_mnemonic(); std::fs::write(d.join("cuzdan.json"), write_keystore(&w, PASSWORD, 1).unwrap().to_string()).unwrap(); let s = seed(&w, ""); Person { address: account(&s, 0).address, seed: s, dir: d } };
+    let person = |n: &str| { let d = dir.join(n); std::fs::create_dir_all(&d).unwrap(); let w = new_mnemonic(); let mut k = write_keystore(&w, PASSWORD, 1).unwrap(); k["network"] = json!("take-test"); std::fs::write(d.join("cuzdan.json"), k.to_string()).unwrap(); let s = seed(&w, ""); Person { address: account(&s, 0).address, seed: s, dir: d } };
     let (maker, taker) = (person("maker"), person("taker"));
     let model = Arc::new(Mutex::new(if coin == "NIM-test" { Model::Nim(nim::Nim { height: 1000, name: "TestAlbatross", ..Default::default() }) } else { Model::Xrp(ledger::Ledger { seq: 100, network: 1, ..Default::default() }) }));
     let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

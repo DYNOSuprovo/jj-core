@@ -35,7 +35,7 @@ Next time the same command in the same directory is enough. A start reads the wh
 ## Wallet
 
 ```
-JJ_DATA=./jj-test-wallet jjnet create
+JJ_DATA=./jj-test-wallet jjnet create --network jj-fable-test-1
 JJ_DATA=./jj-test-wallet jjnet balance
 ```
 

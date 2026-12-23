@@ -183,7 +183,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 ## Wallet
 
 ```
-jjnet create        # new keystore: asks for a password and shows the 24 words once
+jjnet create --network <name>   # new keystore for the network your node runs: asks for a password and shows the 24 words once
 jjnet address       # prints your jj1... address
 jjnet balance
 jjnet history       # what came in and went out
@@ -196,7 +196,10 @@ the 24 words are never accepted on the command line. They are not shown while yo
 them, the wallet says so first.
 
 `create --network <name>` (and `restore --network <name>`) makes a keystore for one network only. With a node of any other network the wallet
-refuses it before it asks for the password. A keystore without this works with every network, as before.
+refuses it before it asks for the password. A keystore without this is for the chain without a name; with a node of a named network, such as every
+test network, the wallet refuses it with `OTHER NETWORK`. Let every keystore have words of its own: the same 24 words give the same addresses on every network.
+A program that calls the wallet can add `--expect-network <name>` (`UNNAMED` for the chain without a name): then nothing is done if the node or the
+keystore is of another network. The wallet asks the node for its network once per run, and signs with the name in the keystore.
 
 **Fees.** `send`, `raise`, `name-register` (its commitment), `name-transfer`, `bond`, `unbond` and payments requested by a page pay a network
 fee. The wallet reads the minimum from its node, and a dishonest node could name any amount. So the wallet pays up to 0.01 JJ (10 times

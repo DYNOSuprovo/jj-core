@@ -167,7 +167,7 @@ impl Watch {
 #[test]
 fn killed_programs_and_people_who_walk_away() {
     let mut w = World::new();
-    for who in ["seller", "buyer"] { let (ok, t) = w.run(who, &["create"]); assert!(ok, "{}", t); }
+    for who in ["seller", "buyer"] { let (ok, t) = w.run(who, &["create", "--network", "swap-program"]); assert!(ok, "{}", t); }
     let (seller, nobody) = (w.address("seller"), jj_core::wallet::account_from_seed([9; 32]).address);
     w.restart_node(&seller, 0);
     until("the seller has JJ", 120, || w.jj("seller") > 40 * UNIT);
