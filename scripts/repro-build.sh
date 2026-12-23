@@ -82,16 +82,26 @@ echo "build 1  $h1"; echo "build 2  $h2"
 "$one" --version
 leaks=0                 # a build directory or user name in the binary: it would differ on the next machine
 for s in "$work" "$(native "$work")" "$HOME" "$(native "$HOME")"; do if [ "$s" != / ] && grep -aqF -- "$s" "$one"; then echo "the binary contains the path $s"; leaks=1; fi; done
+number() { od -An -v -tu"$3" -j"$2" -N"$3" "$1" | tr -d ' \r\n'; }     # file, place, length
 # the sections of a program file: name, first and last byte (counted from 1, as cmp does)
 sections() {
   if [ "$system" = linux ]; then readelf -SW "$1" | sed -n 's/^ *\[ *[0-9]*\] *\(\.[^ ]*\) *\([A-Z0-9_]*\) *[0-9a-f]* *\([0-9a-f]*\) *\([0-9a-f]*\) .*/\1 \2 \3 \4/p' | while read -r name type at size; do [ "$type" = NOBITS ] || [ $((16#$size)) = 0 ] || echo "$name $((16#$at + 1)) $((16#$at + 16#$size))"; done
   else
-    number() { od -An -v -tu"$3" -j"$2" -N"$3" "$1" | tr -d ' \r\n'; }
     local pe count table i s
     pe=$(number "$1" 60 4); count=$(number "$1" $((pe + 6)) 2); table=$((pe + 24 + $(number "$1" $((pe + 20)) 2)))
     echo "headers 1 $((table + 40 * count))"
     for ((i = 0; i < count; i++)); do s=$((table + 40 * i)); echo "$(dd if="$1" bs=1 skip=$s count=8 2>/dev/null | tr -d '\0') $(($(number "$1" $((s + 20)) 4) + 1)) $(($(number "$1" $((s + 20)) 4) + $(number "$1" $((s + 16)) 4)))"; done
   fi
+}
+# Windows: the builds of compiler, assembler and linker that a program was made with; the linker writes them before the PE header, masked
+tools_inside() {
+  local pe at key words=() i list=""
+  pe=$(number "$1" 60 4); read -r -a words <<< "$(od -An -v -tu4 -j128 -N$((pe - 128)) "$1" | tr -s ' \r\n' ' ')"
+  for ((at = 0; at < ${#words[@]}; at++)); do [ "${words[at]}" != 1751345490 ] || break; done      # "Rich"
+  [ $((at + 1)) -lt ${#words[@]} ] || { echo "?"; return; }
+  key=${words[at + 1]}
+  for ((i = 4; i < at; i += 2)); do list+="$(((words[i] ^ key) & 65535))"$'\n'; done
+  sort -nu <<< "$list" | grep -v '^0*$' | tr '\n' ' ' | sed 's/ $//'
 }
 places() {              # where two files differ: how many bytes in which section, and the first of them
   awk 'NR == FNR { name[NR] = $1; from[NR] = $2; to[NR] = $3; n = NR; next }
@@ -128,6 +138,7 @@ if [ -n "$out" ]; then
     echo "commit: $commit"; echo "sha256: $h1"; echo "$compiler"
     if [ "$system" = linux ]; then (. /etc/os-release; echo "system: $PRETTY_NAME"); for t in gcc ld ldd; do "$t" --version | sed -n 1p; done; echo "openssl: $(pkg-config --modversion openssl)"
     else
+      echo "msvc builds in the program: $(tools_inside "$one")"       # the folder 14.44.35207 can hold a newer compiler than its name says
       if [ -n "${VCToolsVersion:-}" ]; then echo "msvc tools used: $VCToolsVersion"; echo "windows sdk used: ${WindowsSDKVersion:-?}" | tr -d '\\'
       else
         # cc and rustc choose the newest Visual Studio tools by themselves; these are the ones that were there
