@@ -1,7 +1,7 @@
 // Peer selection against eclipse attacks (DESIGN-GAPS 3e): network groups, the outgoing / incoming split, anchors, the seed
 // fallback and the warnings. Tests the selection logic in src/peers.rs; the node uses exactly these calls (discovery thread,
 // tip polling, /status). Run: cargo test --release --test peer_selection
-use jj_core::peers::{group_of, group_of_ip, load_anchors, save_anchors, seed_list, Origin, PeerSet, PeerSettings, REFUSED_PEERS};
+use jj_core::peers::{group_of, group_of_ip, load_anchors, save_anchors, seed_list, GroupCache, Known, Origin, PeerSet, PeerSettings, KNOWN_FOR_MS, KNOWN_PEERS, KNOWN_PER_GROUP, KNOWN_PER_ROUND, REFUSED_PEERS};
 use serde_json::json;
 use std::net::IpAddr;
 
@@ -87,6 +87,28 @@ fn incoming_peers_cannot_fill_outgoing_slots() {
     assert!(t.all().contains(&"http://40.1.1.1:7803".to_string()));
 }
 
+// two nodes that find each other at the same moment: the announcement of the other one can come before its address does
+#[test]
+fn one_that_announced_itself_first_can_still_be_chosen_and_remembered() {
+    let mut s = set();
+    let u = "http://20.1.1.1:7803";
+    add(&mut s, u, Origin::Incoming).unwrap();
+    assert_eq!(add(&mut s, u, Origin::Incoming), Err("known"));
+    assert!(s.outgoing().is_empty() && s.anchors(2).is_empty());
+    add(&mut s, u, Origin::Outgoing).unwrap();
+    assert_eq!((s.all(), s.outgoing().len(), s.incoming().len(), s.anchors(2)), (vec![u.to_string()], 1, 0, vec![u.to_string()]));
+    // and does not fall back
+    for o in [Origin::Incoming, Origin::Outgoing] { assert_eq!(add(&mut s, u, o), Err("known")); }
+    // the rules for chosen ones hold for it as for any other: one of a group, the slots, not one that was refused
+    let same = "http://20.1.9.9:7803";
+    add(&mut s, same, Origin::Incoming).unwrap();
+    assert_eq!(add(&mut s, same, Origin::Outgoing), Err("same-group"));
+    assert_eq!(s.incoming().len(), 1, "it stays what it was");
+    for i in 0..15 { add(&mut s, &format!("http://30.{}.1.1:7803", i), Origin::Outgoing).unwrap(); }
+    let late = "http://40.1.1.1:7803";
+    add(&mut s, late, Origin::Incoming).unwrap();
+    assert_eq!(add(&mut s, late, Origin::Outgoing), Err("outgoing-full"));
+}
 #[test]
 fn anchors_are_the_last_two_outgoing_peers_that_answered_and_survive_a_restart() {
     let mut s = set();
@@ -115,6 +137,81 @@ fn anchors_are_the_last_two_outgoing_peers_that_answered_and_survive_a_restart()
     for a in ["http://21.1.1.1:7803", "http://23.1.1.1:7803"] { add(&mut r, a, Origin::Outgoing).unwrap(); }
     r.add_fixed("http://9.9.9.9:7803", group_of("http://9.9.9.9:7803"), T);
     assert_eq!(r.all()[..2], ["http://21.1.1.1:7803".to_string(), "http://23.1.1.1:7803".to_string()]);
+}
+
+// ---- known peers
+fn kp(i: usize, last: i64) -> (String, String, i64) { let u = format!("http://{}.{}.1.1:7803", 20 + i / 200, i % 200); (u.clone(), group_of(&u), last) }
+const DAY: i64 = 86_400_000;
+const PAUSE: i64 = 300_000;
+
+#[test]
+fn known_peers_are_capped_and_a_flood_pushes_out_nobody_who_is_there() {
+    let mut k = Known::default();
+    let all: Vec<_> = (0..KNOWN_PEERS).map(|i| kp(i, T)).collect();
+    assert!(k.learn(&all, T));
+    assert!(!k.learn(&all, T + 1000), "the same again is not worth a write");
+    assert!(!k.learn(&[kp(300, T + DAY)], T + DAY), "full, and all of them were there yesterday");
+    // one is silent for longer than three days: it makes room, the others stay
+    let there: Vec<_> = (1..KNOWN_PEERS).map(|i| kp(i, T + 4 * DAY)).collect();
+    assert!(k.learn(&there, T + 4 * DAY));
+    assert!(k.learn(&[kp(300, T + 4 * DAY), kp(301, T + 4 * DAY)], T + 4 * DAY));
+    let has = |k: &Known, i: usize| k.peers.iter().any(|p| p.url == kp(i, 0).0);
+    assert!(k.peers.len() == KNOWN_PEERS && !has(&k, 0) && has(&k, 1) && has(&k, 300) && !has(&k, 301));
+    // one network group gets a few places
+    let mut k = Known::default();
+    let same: Vec<_> = (0..50).map(|i| { let u = format!("http://8.8.{}.1:7803", i); (u.clone(), group_of(&u), T) }).collect();
+    k.learn(&same, T);
+    assert_eq!(k.peers.len(), KNOWN_PER_GROUP);
+}
+#[test]
+fn known_peers_are_forgotten_after_a_month_of_silence() {
+    let mut k = Known::default();
+    k.learn(&[kp(1, T), kp(2, T + DAY)], T + DAY);
+    assert!(!k.learn(&[], T + KNOWN_FOR_MS));
+    assert!(k.learn(&[], T + KNOWN_FOR_MS + 1));
+    assert_eq!(k.peers.iter().map(|p| p.url.clone()).collect::<Vec<_>>(), [kp(2, 0).0]);
+    assert!(k.forget(&kp(2, 0).0) && k.peers.is_empty());
+    // a time from the future does not live longer
+    k.learn(&[kp(3, T + 400 * DAY)], T);
+    assert_eq!(k.peers[0].last_ms, T);
+}
+#[test]
+fn known_peers_are_tried_in_turn_and_only_when_peers_are_few() {
+    let mut k = Known::default();
+    k.learn(&(0..12).map(|i| kp(i, T + i as i64)).collect::<Vec<_>>(), T + 20);
+    let mut s = set();
+    add(&mut s, &kp(11, 0).0, Origin::Outgoing).unwrap();
+    s.refuse(&kp(10, 0).0);
+    let first = k.to_try(&s, T + DAY, PAUSE);
+    assert_eq!(first, (5..10).rev().map(|i| kp(i, 0).0).collect::<Vec<_>>(), "the freshest first; not the one that is a peer already, nor a refused one");
+    assert_eq!(k.to_try(&s, T + DAY, PAUSE), (0..5).rev().map(|i| kp(i, 0).0).collect::<Vec<_>>(), "then the others");
+    assert!(k.to_try(&s, T + DAY, PAUSE).is_empty(), "a pause for those that did not answer");
+    assert_eq!(k.to_try(&s, T + DAY + PAUSE, PAUSE).len(), KNOWN_PER_ROUND);
+    for i in 1..=8 { add(&mut s, &format!("http://{}.1.1.1:7803", 100 + i), Origin::Outgoing).unwrap(); }
+    assert!(k.to_try(&s, T + 2 * DAY, PAUSE).is_empty(), "enough outgoing peers");
+}
+#[test]
+fn known_peers_survive_a_restart_and_a_broken_file() {
+    let f = std::env::temp_dir().join(format!("jj-known-{}.json", std::process::id()));
+    let mut k = Known::default();
+    k.learn(&[kp(1, T), kp(2, T + 5)], T + 5);
+    assert!(k.save(&f));
+    let read = |f: &std::path::Path| Known::load(f, &mut GroupCache::default(), T + 5).peers;
+    assert_eq!(read(&f), k.peers);
+    std::fs::write(&f, r#"{"peers":[{"url":"nonsense","last":1},{"url":"http://25.1.1.1:7803"},7,{"url":"http://26.1.1.1:7803","last":1800000000000}]}"#).unwrap();
+    assert!(read(&f).len() <= 1);
+    for bad in ["{", "[]", "", "null"] { std::fs::write(&f, bad).unwrap(); assert!(read(&f).is_empty()); }
+    std::fs::remove_file(&f).unwrap();
+    assert!(read(&f).is_empty());
+}
+/// An anchor of a dead peer must not look alive after each restart
+#[test]
+fn an_anchor_counts_only_when_it_has_answered() {
+    let mut s = set();
+    s.add_anchor("http://21.1.1.1:7803", group_of("http://21.1.1.1:7803"), T);
+    assert!(s.anchors(2).is_empty() && s.outgoing()[0].last_ok_ms.is_none());
+    s.mark_ok("http://21.1.1.1:7803", T + 1);
+    assert_eq!(s.anchors(2).len(), 1);
 }
 
 #[test]

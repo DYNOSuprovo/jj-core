@@ -9,8 +9,10 @@
 //!              floods announcements cannot take over the peers this node picked.
 //!   fixed    : the --peers given by the operator: always kept (never dropped for silence) and exempt from the group rule.
 //!   anchors  : the last 2 outgoing peers that answered are saved (anchors.json in the data directory) and tried first on restart.
-//!   seeds    : addresses from the rules (`seeds`) and/or the --seeds option, none built in. They are the fallback source
-//!              whenever the node has fewer outgoing peers than `min_outgoing`.
+//!   seeds    : addresses from the rules (`seeds`), the list built into the program (`join`) and/or the --seeds option; as many as wanted.
+//!              They are the fallback source whenever the node has fewer outgoing peers than `min_outgoing`.
+//!   known    : outgoing peers that ever answered under the same rules (known-peers.json in the data directory, `Known`): the other fallback
+//!              source, so that a network outlives its seeds. Announced addresses never get in, or a flood of them could.
 //!   warnings : no new block for a long time; all outgoing peers in one group (shown in /status `peerWarnings` and logged).
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, ToSocketAddrs};
@@ -82,13 +84,18 @@ impl PeerSet {
         self.fixed.insert(url.to_string());
         self.entries.push(Entry { url: url.to_string(), origin: Origin::Outgoing, group, added_ms: now_ms, last_ok_ms: None });
     }
+    /// a saved anchor: nobody has asked it yet, so it counts as silent until it answers
+    pub fn add_anchor(&mut self, url: &str, group: String, now_ms: i64) {
+        if self.admit(url, Origin::Outgoing, group, now_ms).is_ok() { if let Some(e) = self.entries.last_mut() { e.last_ok_ms = None; } }
+    }
     pub fn contains(&self, url: &str) -> bool { self.entries.iter().any(|e| e.url == url) }
     pub fn all(&self) -> Vec<String> { self.entries.iter().map(|e| e.url.clone()).collect() }
     pub fn outgoing(&self) -> Vec<&Entry> { self.entries.iter().filter(|e| e.origin == Origin::Outgoing).collect() }
     pub fn incoming(&self) -> Vec<&Entry> { self.entries.iter().filter(|e| e.origin == Origin::Incoming).collect() }
-    /// Could `url` (in `group`) be admitted with this origin? Err names the reason.
+    /// Could `url` (in `group`) be admitted with this origin? Err names the reason. One that announced itself can still become a chosen one, by the
+    /// same rules as any other address: else whoever is announced to first would never remember that peer (`Known`), nor count it as outgoing.
     pub fn check(&self, url: &str, origin: Origin, group: &str) -> Result<(), &'static str> {
-        if self.contains(url) { return Err("known"); }
+        if self.entries.iter().any(|e| e.url == url && (e.origin == Origin::Outgoing || origin == Origin::Incoming)) { return Err("known"); }
         if self.refused.iter().any(|u| u == url) { return Err("refused"); }
         match origin {
             Origin::Incoming => if self.incoming().len() >= self.settings.max_incoming { return Err("incoming-full") },
@@ -102,6 +109,7 @@ impl PeerSet {
     }
     pub fn admit(&mut self, url: &str, origin: Origin, group: String, now_ms: i64) -> Result<(), &'static str> {
         self.check(url, origin, &group)?;
+        self.entries.retain(|e| e.url != url);          // it was incoming until now
         self.entries.push(Entry { url: url.to_string(), origin, group, added_ms: now_ms, last_ok_ms: Some(now_ms) });
         Ok(())
     }
@@ -165,6 +173,70 @@ pub fn load_anchors(path: &Path) -> Vec<String> {
 }
 pub fn save_anchors(path: &Path, anchors: &[String]) -> bool {
     std::fs::write(path, serde_json::to_string(anchors).unwrap_or_else(|_| "[]".into())).is_ok()
+}
+
+/// At most this many addresses are remembered, and this many of one network group
+pub const KNOWN_PEERS: usize = 256;
+pub const KNOWN_PER_GROUP: usize = 4;
+/// Forgotten when it has not answered for this long
+pub const KNOWN_FOR_MS: i64 = 30 * 86_400_000;
+/// Only one that has been silent for this long makes room for a new one: whoever finds many addresses pushes out nobody who is there
+pub const KNOWN_FIRM_MS: i64 = 3 * 86_400_000;
+/// How many are asked in one round of the discovery, and for how many rounds one that did not answer is left alone (10 rounds: 5 minutes)
+pub const KNOWN_PER_ROUND: usize = 5;
+pub const KNOWN_PAUSE_ROUNDS: i64 = 10;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownPeer { pub url: String, pub group: String, pub last_ms: i64, tried_ms: i64 }
+/// The peers this node remembers. Only addresses; what they say is checked again each time, like everything a peer says.
+#[derive(Clone, Debug, Default)]
+pub struct Known { pub peers: Vec<KnownPeer> }
+impl Known {
+    /// `peers`: address, group and time of the last answer of the outgoing peers. True: worth writing down
+    pub fn learn(&mut self, peers: &[(String, String, i64)], now_ms: i64) -> bool {
+        let before = self.peers.len();
+        // a time from the future (the clock was set back) counts as now
+        for k in &mut self.peers { k.last_ms = k.last_ms.min(now_ms); k.tried_ms = k.tried_ms.min(now_ms); }
+        self.peers.retain(|k| now_ms - k.last_ms <= KNOWN_FOR_MS);
+        let mut changed = self.peers.len() != before;
+        for (url, group, last) in peers {
+            let last = (*last).min(now_ms);
+            if now_ms - last > KNOWN_FOR_MS { continue; }
+            if let Some(k) = self.peers.iter_mut().find(|k| k.url == *url) {
+                // not at every answer: the file would be written all the time
+                if last - k.last_ms >= 3_600_000 { changed = true; k.last_ms = last; }
+                continue;
+            }
+            let same = |k: &KnownPeer| k.group == *group;
+            let full = if self.peers.iter().filter(|k| same(k)).count() >= KNOWN_PER_GROUP { Some(true) } else if self.peers.len() >= KNOWN_PEERS { Some(false) } else { None };
+            if let Some(in_group) = full {
+                let old = self.peers.iter().enumerate().filter(|(_, k)| (!in_group || same(k)) && now_ms - k.last_ms > KNOWN_FIRM_MS).min_by_key(|(_, k)| k.last_ms).map(|(i, _)| i);
+                match old { Some(i) => { self.peers.remove(i); } None => continue }
+            }
+            self.peers.push(KnownPeer { url: url.clone(), group: group.clone(), last_ms: last, tried_ms: 0 });
+            changed = true;
+        }
+        changed
+    }
+    /// Those to ask now, while there are too few outgoing peers: not in the set, the one longest left alone first
+    pub fn to_try(&mut self, set: &PeerSet, now_ms: i64, pause_ms: i64) -> Vec<String> {
+        if !set.needs_outgoing() { return Vec::new(); }
+        let mut l: Vec<&mut KnownPeer> = self.peers.iter_mut().filter(|k| now_ms - k.tried_ms >= pause_ms && set.check(&k.url, Origin::Outgoing, &k.group).is_ok()).collect();
+        l.sort_by_key(|k| (k.tried_ms, std::cmp::Reverse(k.last_ms)));
+        l.into_iter().take(KNOWN_PER_ROUND).map(|k| { k.tried_ms = now_ms; k.url.clone() }).collect()
+    }
+    pub fn forget(&mut self, url: &str) -> bool { let n = self.peers.len(); self.peers.retain(|k| k.url != url); self.peers.len() != n }
+    /// A file that cannot be read is an empty one: the seeds are there too
+    pub fn load(path: &Path, groups: &mut GroupCache, now_ms: i64) -> Known {
+        let v: serde_json::Value = std::fs::read(path).ok().filter(|b| b.len() < 1_000_000).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let l: Vec<(String, String, i64)> = v["peers"].as_array().into_iter().flatten().take(KNOWN_PEERS).filter_map(|p| { let u = p["url"].as_str().filter(|u| host_port(u).is_some())?; Some((u.to_string(), groups.get(u), crate::chain::full(p.get("last"))?)) }).collect();
+        let mut k = Known::default();
+        k.learn(&l, now_ms);
+        k
+    }
+    pub fn save(&self, path: &Path) -> bool {
+        let v = serde_json::json!({ "version": 1, "peers": self.peers.iter().map(|k| serde_json::json!({ "url": k.url, "last": k.last_ms })).collect::<Vec<_>>() });
+        crate::chain_file::replace_private(path, v.to_string().as_bytes()).is_ok()
+    }
 }
 
 /// Groups by peer, computed once per address (a name is resolved only the first time).
