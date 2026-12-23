@@ -197,7 +197,10 @@ pub fn plan(trust: &Trust, c: &Choice, fetch: &dyn Fn(&str) -> Option<Value>) ->
     line("w_mining", if c.mine { "c_mining_on" } else { "c_mining_off" }, &[], false);
     line("w_folder", "c_folder", &[&dir.display().to_string()], false);
     let record = Record { checkpoint: entry.pin.as_ref().map(|p| (p.height, p.hash.clone())), from_genesis: entry.from_genesis && entry.network.is_some(),
-        left: None, node: [("port", port.to_string()), ("mine", (c.mine as u8).to_string()), ("mining-thread", crate::node::half_the_cores().to_string())].into_iter().chain((!peers.is_empty()).then(|| ("peers", peers.join(",")))).map(|(k, v)| (k.to_string(), v)).collect() };
+        left: None, node: [("port", port.to_string()), ("mine", (c.mine as u8).to_string()), ("mining-thread", crate::node::half_the_cores().to_string())].into_iter()
+            // a new network has no rules file before its node has run once: whoever starts it from the folder alone has to make the same network
+            .chain(["network", "block-time"].into_iter().filter_map(|k| Some((k, options.get(k).filter(|_| c.kind == Kind::New)?.clone()))))
+            .chain((!peers.is_empty()).then(|| ("peers", peers.join(",")))).map(|(k, v)| (k.to_string(), v)).collect() };
     options.insert("data".into(), dir.to_string_lossy().into_owned());
     record.fill(&mut options);
     Ok(Plan { dir, port, rules, record, options, checks })
