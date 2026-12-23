@@ -13,7 +13,8 @@ const EXE = process.env.JJNET || join(dirname(fileURLToPath(import.meta.url)), '
 const temp = mkdtempSync(join(tmpdir(), 'jj-seed-gone-')), SEED = 8260, A = 8261, B = 8262, LINE_A = 8263, LINE_B = 8264, OPEN = 8265, u = (p) => 'http://127.0.0.1:' + p, NOWHERE = u(9);
 let ok = 0, failed = 0, part = 'a';
 const check = (name, cond, extra = '') => { if (cond) { ok++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (extra ? '  -> ' + extra : '')); } };
-const get = async (p, path) => { try { return await (await fetch(u(p) + path)).json(); } catch { return null; } };
+/** null also while the node is still opening: then it answers with 503 and a reason, not with what was asked for */
+const get = async (p, path) => { try { const r = await fetch(u(p) + path); return r.ok ? await r.json() : null; } catch { return null; } };
 const height = async (p) => (await get(p, '/tip'))?.yukseklik ?? -1;
 const same = async () => { const [a, b] = [await get(A, '/tip'), await get(B, '/tip')]; return !!a?.tepe && a.tepe === b?.tepe; };
 /** both have found `n` more blocks than A has now, and are on one tip */
