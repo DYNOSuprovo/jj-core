@@ -108,6 +108,7 @@ pub const DATA_FIELDS: &[(&str, &str)] = &[
     ("bozuk", "broken"),
     ("damga", "work stamp"),
     ("deneme", "probe"),
+    ("denetlenmedi", "unchecked"),
     ("denemeIslemi", "probe tx count"),
     ("depozito", "deposit (locked by a name commitment)"),
     ("ekSureSonu", "last height of a name's grace period"),

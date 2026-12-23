@@ -372,7 +372,7 @@ enum Event {
     /// entry checkpoint (pin.rs): what the peer's blocks say about it: the checkpoint block and its ancestors, or None if its chain has another block there
     Path { peer: String, path: Option<Vec<String>> },
     /// name bridge: verified bind record (signature and name owner checked in the calling thread)
-    Bind { log: Value, owner: String, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
+    Bind { log: Value, sender: Option<String>, response: mpsc::Sender<Result<(), &'static str>> },
     /// name bridge: the name's owner changed (or it expired, or it is gone), the bind is dropped
     Unbind { name_: String, owner: String },
     /// name bridge: result of a periodic re-check that did not drop the bind. ok: the owner was read and matched · !ok: the network could not be read
@@ -420,9 +420,8 @@ fn apply_bind(main_: &mpsc::Sender<Event>, bridge: &BridgeConfig, log: &Value, s
         Err("unreadable") => return j(503, json!({ "hata": "unreadable" })), Err(n) => return error(n),
         Ok(Verdict::NoName) => return error("no-name"), Ok(Verdict::Expired) => return error("expired"), Ok(Verdict::NotOwner) => return error("not-owner"), Ok(Verdict::Owner) => {}
     }
-    let owner = binding.signer.clone();
     let (g, a) = mpsc::channel();
-    if main_.send(Event::Bind { log: log.clone(), owner, sender, response: g }).is_err() { return error("closed"); }
+    if main_.send(Event::Bind { log: log.clone(), sender, response: g }).is_err() { return error("closed"); }
     match a.recv() { Ok(Ok(())) | Ok(Err("old-version")) => ok_(), Ok(Err(n)) => error(n), Err(_) => error("closed") }
 }
 /// NAME BRIDGE: verifies a signed tombstone and hands it to the node (see bridge.rs, "signed tombstones", for who may sign one).
@@ -528,8 +527,8 @@ fn serve_block(main_: &mpsc::Sender<Event>, block: Value, sender: Option<String>
 // ---------------------------------------------------------------- node
 struct SiteRecord { manifest: Value, version: i64, files: Vec<SiteFile>, height: usize }
 struct MailboxRecord { manifest: Value, version: i64, stamp: Option<Value> }
-/// a name on another network bound to a JJ address (name bridge). checked: time of the last successful verification (None: not verified since this start,
-/// e.g. reloaded from disk) · failures: consecutive re-checks that could not read the network (at bind_fail_limit the binding is suspended)
+/// a name on another network bound to a JJ address (name bridge). checked: time of the last successful verification (None: reloaded from disk and not
+/// verified since this start; such a name does not resolve) · failures: consecutive re-checks that could not read the network (at bind_fail_limit the binding is suspended)
 struct BindRecord { log: Value, address: String, time_: i64, owner: String, checked: Option<i64>, failures: u32 }
 /// who: reconciliation id (short_id); nodes find each other's missing records by this number
 struct EnvelopeRecord { envelope: Value, time_: i64, stamp: Option<Value>, who: u64 }
@@ -1401,7 +1400,7 @@ impl Node {
             match k["t"].as_str() {
                 Some("site") => { if let Some(inner) = k["icerik"].as_str() { let inner = base64_decode(inner); self.put_file(&inner); } let r = self.put_site(&k["beyan"], None, true); cleaning.newest(n, "site", &field(&k["beyan"], "sahip"), r.map(|_| ())); }
                 Some("kutu") => { let r = self.put_mailbox(&k["beyan"], None, true, k.get("d").cloned()); cleaning.newest(n, "kutu", &field(&k["beyan"], "sahip"), r); }
-                Some("bag") => { let r = self.bind_put(&k["kayit"], k["sahip"].as_str().unwrap_or(""), None, true); cleaning.newest(n, "bag", k["kayit"]["isim"].as_str().unwrap_or(""), r); }
+                Some("bag") => { let r = self.bind_put(&k["kayit"], None, true); cleaning.newest(n, "bag", k["kayit"]["isim"].as_str().unwrap_or(""), r); }
                 Some("bag-sil") if k.get("kayit").is_some() => {           // signed (shared) tombstone
                     let (name_, by) = (k["kayit"]["isim"].as_str().unwrap_or(""), k["kayit"]["adres"].as_str().and_then(crate::services::read_address));
                     let r = self.tomb_put(&k["kayit"], None, true);
@@ -1455,14 +1454,15 @@ impl Node {
         }
     }
     /// Name bridge: stores and spreads a verified bind. A newer record for the same name replaces the old one.
-    fn bind_put(&mut self, log: &Value, owner: &str, sender: Option<&str>, from_disk: bool) -> Result<(), &'static str> {
+    fn bind_put(&mut self, log: &Value, sender: Option<&str>, from_disk: bool) -> Result<(), &'static str> {
         let b = bind_decode(log)?;
         // newer than the binding held and than the name's last removal (tombstone: an older public record cannot be replayed after an unbind);
         // for records arriving now also: not dated in the future, not older than bind_max_age
         bind_fresh(b.time_, self.binds.get(&b.name_).map(|o| o.time_), self.tomb_time(&b.name_, &b.address), if from_disk { None } else { Some((self.now_(), self.bind_max_age)) })?;
-        if !from_disk { self.add("hizmet.jsonl", &json!({ "t": "bag", "kayit": log, "sahip": owner })); self.broadcast("/bind", json!({ "bag": log }), sender); self.write_(&format!("name bound {}", b.name_)); }
+        if !from_disk { self.add("hizmet.jsonl", &json!({ "t": "bag", "kayit": log, "sahip": b.signer })); self.broadcast("/bind", json!({ "bag": log }), sender); self.write_(&format!("name bound {}", b.name_)); }
         let checked = if from_disk { None } else { Some(self.now_()) };           // a record arriving now was verified just before (apply_bind)
-        self.binds.insert(b.name_, BindRecord { log: log.clone(), address: b.address, time_: b.time_, owner: owner.to_string(), checked, failures: 0 });
+        // the owner is who signed the record, not what the file says beside it: the re-check asks whether this one holds the name
+        self.binds.insert(b.name_, BindRecord { log: log.clone(), address: b.address, time_: b.time_, owner: b.signer, checked, failures: 0 });
         Ok(())
     }
     /// latest tombstone covering a binding of `name_` pointing to `address`: local automatic drop, signed owner tombstone, signed JJ tombstone
@@ -1483,14 +1483,13 @@ impl Node {
         }
         Ok(())
     }
-    /// state of a held binding: Verified, Unverified (re-check failing, or not checked since this start) or Suspended
+    /// state of a held binding: Verified, Unverified (re-check failing), Unchecked (from the disk, no successful check since this start) or Suspended
     fn bind_state_of(&self, b: &BindRecord) -> BindState {
-        if b.failures == 0 && b.checked.is_none() { BindState::Unverified } else { bind_state(b.failures, self.bind_fail_limit) }
+        match bind_state(b.failures, self.bind_fail_limit) { BindState::Verified | BindState::Unverified if b.checked.is_none() => BindState::Unchecked, s => s }
     }
-    /// a binding that may be used (resolved, shown as a sender name): held and not suspended
-    fn bind_active(&self, name_: &str) -> Option<&BindRecord> {
-        self.binds.get(name_).filter(|b| self.bind_state_of(b) != BindState::Suspended)
-    }
+    /// a binding may be used (resolved, shown as a sender name): verified since this start, and not suspended
+    fn bind_usable(&self, b: &BindRecord) -> bool { matches!(self.bind_state_of(b), BindState::Verified | BindState::Unverified) }
+    fn bind_active(&self, name_: &str) -> Option<&BindRecord> { self.binds.get(name_).filter(|b| self.bind_usable(b)) }
     fn envelope_count(&self) -> usize { self.envelopes.values().map(|l| l.len()).sum() }
     fn mail_count(&self) -> usize { self.mails.values().map(|l| l.len()).sum() }
     /// reconciliation: ids of the mail or message records on this node
@@ -1514,7 +1513,7 @@ impl Node {
     fn site_owner(&self, name: &str) -> Option<String> {
         if name.len() == 62 && name.starts_with("jj1") && name.bytes().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()) { return read_address(name); }
         if lower_hex(name, 88) { return Some(name.to_string()); }
-        if is_bridge_name(name) { return self.bind_active(name).map(|b| b.address.clone()); }           // a name on another network: the JJ address it is bound to (not if suspended)
+        if is_bridge_name(name) { return self.bind_active(name).map(|b| b.address.clone()); }           // a name on another network: the JJ address it is bound to (not if suspended or unchecked)
         self.z.state().names.get(name.strip_suffix(".jj").unwrap_or(name)).filter(|k| name_taken(k, &self.z.config, self.height())).map(|k| k.owner.clone())
     }
     /// serves a site file to the browser. An empty path means index.html; an unknown path without an extension also goes to index.html (single-page sites)
@@ -1919,19 +1918,20 @@ impl Node {
                 let part = |pre: &str, height: usize| path_.strip_prefix(pre).filter(|x| lower_hex(x, height));
                 if let Some(a) = self.stored_blocks(path_) { return a.reply(); }
                 if let Some(name_) = path_.strip_prefix("/bind/").filter(|i| is_bridge_name(i)) {
-                    // durum: dogrulandi / dogrulanamiyor (re-check failing; still resolved) / askida (suspended: answered 503 without the address, sends are refused)
+                    // durum: dogrulandi / dogrulanamiyor (re-check failing; still resolved) / askida (suspended) / denetlenmedi (unchecked: from the
+                    // disk, not verified since the node started). The last two are answered 503 without the address, and sends are refused.
                     // dogrulama: time of the last successful verification (ms; null if not verified since the node started). Between two re-checks
                     // (--bind-renew, default 600 s) a transfer on the other network is not yet seen: an accepted window, see the re-check thread.
                     return match self.binds.get(name_) {
                         Some(b) => {
                             let state = self.bind_state_of(b);
                             let mut v = json!({ "isim": name_, "zaman": b.time_, "sahip": b.owner, "durum": state.code(), "dogrulama": b.checked, "basarisiz": b.failures });
-                            if state == BindState::Suspended { v["hata"] = json!("suspended"); j(503, v) } else { v["adres"] = json!(b.address); v["jj"] = json!(write_address(&b.address)); j(200, v) }
+                            if !self.bind_usable(b) { v["hata"] = json!(if state == BindState::Suspended { "suspended" } else { "unchecked" }); j(503, v) } else { v["adres"] = json!(b.address); v["jj"] = json!(write_address(&b.address)); j(200, v) }
                         }
                         None => none(),
                     };
                 }
-                if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a && self.bind_state_of(b) != BindState::Suspended).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
+                if let Some(a) = part("/binds-by-address/", 88) { return j(200, json!(self.binds.iter().filter(|(_, b)| b.address == a && self.bind_usable(b)).map(|(i, _)| i).collect::<Vec<_>>())); }       // names bound to this JJ address (to show the sender's name)
                 if let Some(a) = path_.strip_prefix("/balance/") { return self.balance_of(a); }
                 if let Some(x) = path_.strip_prefix("/swap/") { return self.lock_of(x); }
                 if let Some(a) = path_.strip_prefix("/swaps/") { return self.locks_of(a); }
@@ -2814,6 +2814,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     //  - a definite answer that the signer no longer holds the name (other owner, address record changed, expired, gone): the bind is dropped (tombstone kept)
     //  - the network could not be read, or the reply was malformed, or the endpoints disagree: the bind is kept but counted as a failure;
     //    after --bind-fail-limit (6) failures in a row it is suspended (not resolved, sends refused, record kept) until a read succeeds again
+    //  - a bind read from the disk does not resolve until a check has read its owner; without a bridge that is never
     // ACCEPTED WINDOW: between two rounds a transfer on the other network is not yet seen; messages, mail and payments sent to the name in that time
     // (at most one interval, 600 s by default) still go to the previous holder's JJ address. /bind/<name> shows the last successful verification time.
     if bridge.open_() {
@@ -2893,7 +2894,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             }); }
             Ok(Event::VoteSync { tips, votes }) => d.vote_sync(&tips, &votes),
             Ok(Event::FileEntry(inner)) => { d.put_file(&inner); }
-            Ok(Event::Bind { log, owner, sender, response }) => { let _ = response.send(d.bind_put(&log, &owner, sender.as_deref(), false)); }
+            Ok(Event::Bind { log, sender, response }) => { let _ = response.send(d.bind_put(&log, sender.as_deref(), false)); }
             Ok(Event::Unbind { name_, owner }) => {
                 if d.binds.get(&name_).map(|b| b.owner == owner).unwrap_or(false) {
                     // tombstone: the removal time (or the record's own time if that is later); a record not newer than it is refused from now on

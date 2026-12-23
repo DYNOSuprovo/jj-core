@@ -243,6 +243,7 @@ itself.
 | Lying endpoint | An answer counts when more than half of the configured endpoints agree. A single endpoint decides alone, and the node warns at start. Use several from different operators, over https. |
 | Transfer on the other network | Owners are checked again every 10 minutes by default. Mail and payments sent in between reach the previous owner. |
 | Endpoint not reachable | The binding is kept and shown as not verified. After 6 failed checks in a row (about an hour) it is suspended, and the wallet refuses to send to it. |
+| Binding read from the disk | After a start a name resolves only when its owner has been read again. A node without an endpoint for that network does not resolve it. |
 | Nodes disagree | Nodes with other endpoints, or none, can give other answers for the same name. |
 | The other network | Its bugs, its contract owners and its own name rules apply. |
 

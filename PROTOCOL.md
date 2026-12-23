@@ -365,6 +365,7 @@ These names are used in transaction and block bodies, data files, the keystore, 
 | `damga` | work stamp |
 | `deneme` | probe |
 | `denemeIslemi` | probe tx count |
+| `denetlenmedi` | unchecked |
 | `depozito` | deposit (locked by a name commitment) |
 | `ekSureSonu` | last height of a name's grace period |
 | `disIsim` | external name |
