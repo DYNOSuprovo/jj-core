@@ -881,7 +881,7 @@ An amount is `coin`, `units` (whole number of the smallest unit), `places` and `
 
 | Field | Meaning |
 |---|---|
-| `swaps` | what is open: `id`, `buysJJ`, `jj`, `other`, `state`, `until` (when the present lock or request ends), `onAgain` |
+| `swaps` | what is open: `id`, `buysJJ`, `jj`, `other`, `state`, `until` (when the present lock or request ends), `onAgain`; `claimFee` only if taking the JJ costs more than the terms said, because the network asks for more since |
 | `ended` | the same for what has ended since the start |
 | `questions` | the terms that wait for a yes |
 | `offers` | the own offers on the board |

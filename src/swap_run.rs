@@ -43,6 +43,9 @@ fn rules(w: &World, fee: Option<i64>) -> Outcome<Rules> {
     if least > crate::wallet_cli::FEE_CAP && fee == least { return Err("The node asks for an unusually high fee. Choose it yourself with --fee.".into()); }
     Ok(Rules { network: r["network"].as_str().unwrap_or("").into(), fee, on: full(r.get("swapHeight")).unwrap_or(0) })
 }
+/// The most that taking the JJ costs the buyer, as agreed to before the own coins are locked; it is kept with the swap. A network that asks for more by then stops the swap;
+/// after that nothing stops the claim (`take_jj`)
+pub fn claim_most(chosen: Option<i64>) -> i64 { chosen.unwrap_or(0).max(crate::wallet_cli::FEE_CAP) }
 fn view(w: &World, id: &str, network: &str) -> Outcome<JjView> { w.jj.get(&format!("/swap/{}", id)).and_then(|v| JjView::read(&v, network)).ok_or_else(|| OFF.into()) }
 /// The next sequence number, if nothing of this address waits: a step of a swap must not stand behind an older payment with a low fee
 fn free_sequence(w: &World, a: &str) -> Outcome<i64> {
@@ -95,21 +98,23 @@ pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
     Ok(kept)
 }
 /// Would `pay` find anything against this answer now? The outer error: a node is silent.
-pub fn payable(mine: &Ask, d: &Deal, w: &World) -> Outcome<Check> { Ok(d.may_pay(mine, &view(w, &d.lock, &rules(w, None)?.network)?, w.now)) }
+pub fn payable(mine: &Ask, d: &Deal, w: &World, most: i64) -> Outcome<Check> { Ok(d.may_pay(mine, &view(w, &d.lock, &rules(w, Some(most))?.network)?, w.now)) }
 /// The buyer locks the other coin, after all checks of `Deal::may_pay`. The transaction is in the file before it is sent.
-pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World) -> Outcome<()> {
+/// `most`: what taking the JJ may cost later (`claim_most`). If the network asks for more already now, nothing is locked.
+pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World, most: i64) -> Outcome<()> {
     if kept.notes.contains_key("pay") { return Err("You have already locked your coins for this swap.".into()); }
     // a closed file is not looked at again: coins that were locked for it would be forgotten
     if kept.notes.contains_key("over") { return Err("This request is over. Pay nothing, and make a new one.".into()); }
     same_coin(&kept.ask, w)?;
     if kept.ask.buyer != k.jj.address || kept.ask.pays_from != w.other.address() { return Err("This request was made with another account.".into()); }
     w.other.check()?;
-    d.may_pay(&kept.ask, &view(w, &d.lock, &rules(w, None)?.network)?, w.now).map_err(refused)?;
+    d.may_pay(&kept.ask, &view(w, &d.lock, &rules(w, Some(most))?.network)?, w.now).map_err(refused)?;
     if !w.other.is_address(&d.receives_at) { return Err(format!("The seller's {} address is not valid. Pay nothing.", d.ask.coin)); }
     let hash = hash32(&d.hash).ok_or("The hash is not valid. Pay nothing.")?;
     w.other.can_lock(kept.ask.other)?;
     let m = w.other.lock(&d.receives_at, kept.ask.other, &hash, w.now + OTHER_LOCK_MS, w.now)?;
     kept.deal = Some(d);
+    kept.notes.insert("claimFee".into(), json!(most));
     kept.notes.insert("pay".into(), json!({ "lock": m.id, "bytes": hex::encode(&m.bytes), "until": m.until, "end": w.now + OTHER_LOCK_MS }));
     (w.save)(kept)?;
     w.other.send(&m.bytes);
@@ -250,6 +255,13 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said
         Place::Open => wait("coins-locked", format!("Your {} are locked. Waiting for the seller. Leave the program on.", coin)),
     })
 }
+/// What is said when taking the JJ costs more than was agreed to
+fn dear(kept: &Kept) -> String {
+    let Some(d) = kept.notes.get("dear") else { return String::new() };
+    let of = |k: &str| crate::wallet_cli::jj(d[k].as_i64().unwrap_or(0));
+    if d["pays"] == d["asks"] { format!(" The network now asks for a fee of {} JJ, more than the {} JJ you agreed to. It is paid, because a claim that waits could lose all the JJ.", of("pays"), of("agreed")) }
+    else { format!(" Your JJ node asks for a fee of {} JJ, more than the whole amount; no network can do that, so look at the node. The claim was sent with {} JJ.", of("asks"), of("pays")) }
+}
 /// The secret is known: the JJ, as long as their lock is open
 fn take_jj(kept: &mut Kept, d: &Deal, k: &Keys, w: &World, secret: &str, fee: Option<i64>) -> Outcome<Said> {
     let v = view(w, &d.lock, &d.ask.network)?;
@@ -257,20 +269,26 @@ fn take_jj(kept: &mut Kept, d: &Deal, k: &Keys, w: &World, secret: &str, fee: Op
         // Any claim of this address counts, not only the last one in the file: a block can take in the first claim just when this program, started again, makes
         // the next one
         match taken(w, &d.lock, Some(&k.jj.address)) {
-            Some(true) => return Ok(done("complete", format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default()))),
+            Some(true) => return Ok(done("complete", format!("The swap is complete. The JJ are at {}.{}", crate::services::write_address(&k.jj.address).unwrap_or_default(), dear(kept)))),
             Some(false) => {}
             None => return Ok(wait("jj-unseen", UNKNOWN)),
         }
         return Ok(if kept.notes.contains_key("take") { done("jj-missed", "The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.") } else { done("jj-gone", "The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.") });
     };
-    let r = rules(w, fee)?;
     // one transaction as long as it waits; a new one if it was lost
     let waits = w.jj.get("/pending").and_then(|x| x.as_array().map(|x| x.iter().any(|t| t["tur"] == "takas-al" && t["kilit"] == d.lock.as_str()))).ok_or(OFF)?;
-    if waits { return Ok(wait("taking-jj", "Your JJ are being taken. Wait for the next block.")); }
+    if waits { return Ok(wait("taking-jj", format!("Your JJ are being taken. Wait for the next block.{}", dear(kept)))); }
     let seq = w.jj.get(&format!("/seq/{}", k.jj.address)).and_then(|s| full(s.get("sira"))).ok_or(OFF)?;
-    let tx = k.jj.signed(with_network(vec![("tur", json!("takas-al")), ("gon", json!(k.jj.address)), ("kilit", json!(d.lock)), ("acar", json!(secret)), ("ucret", json!(r.fee.min(l.amount))), ("sira", json!(seq))], &r.network));
+    // The own coins are gone, so a claim is never held up over its fee: one that is late or refused loses the JJ. It pays what the node asks for, also above what was agreed
+    // to, and says so. No network can ask for more than a whole lock (`swapMin` is never below `minFee`); a node that does is wrong, and the claim goes out as agreed.
+    let r = w.jj.get("/rules").ok_or(OFF)?;
+    let least = full(r.get("minFee")).unwrap_or(MIN_FEE);
+    let agreed = kept.notes.get("claimFee").and_then(|v| v.as_i64()).unwrap_or(0).max(claim_most(fee));
+    let fee = if least > l.amount { agreed } else { fee.unwrap_or(least).max(least) }.min(l.amount);
+    if least > agreed { kept.notes.insert("dear".into(), json!({ "asks": least, "pays": fee, "agreed": agreed })); } else { kept.notes.shift_remove("dear"); }
+    let tx = k.jj.signed(with_network(vec![("tur", json!("takas-al")), ("gon", json!(k.jj.address)), ("kilit", json!(d.lock)), ("acar", json!(secret)), ("ucret", json!(fee)), ("sira", json!(seq))], r["network"].as_str().unwrap_or("")));
     kept.notes.insert("take".into(), tx.clone());
     (w.save)(kept)?;
     send(w, &tx)?;
-    Ok(did("taking-jj", "The seller has taken the coins. Your JJ are being taken now. Leave the program on until they are there."))
+    Ok(did("taking-jj", format!("The seller has taken the coins. Your JJ are being taken now. Leave the program on until they are there.{}", dear(kept))))
 }
