@@ -18,12 +18,19 @@ use std::collections::BTreeMap;
 
 /// How long a word waits for the next one
 pub const TAKE_MS: i64 = 20 * 60_000;
-/// How far the clock of whoever wrote it may be ahead
-const AHEAD_MS: i64 = 10 * 60_000;
+/// How far the clock of whoever wrote it may be ahead. Whoever dates a take ahead holds its place for longer, so it is only what clocks differ by
+const AHEAD_MS: i64 = 60_000;
 /// Takes on a node, of one offer, and by one address
 pub const ROOM: usize = 2000;
 pub const PER_OFFER: usize = 20;
 pub const PER_TAKER: usize = 5;
+/// So many of each offer have a place also when the room is full, up to `MOST`: nobody closes the whole board with takes of offers of their own
+pub const FIRST: usize = 2;
+pub const MOST: usize = 8000;       // measured: at most 5071 bytes each, so 41 MB, and 8 MB for the declined
+/// So many declined takers are remembered; the oldest goes first
+pub const DECLINED: usize = 10_000;
+/// What is given to another node at once; it accepts 32 MB
+const SENT_MAX: usize = 24_000_000;
 /// A request has about 750 characters, an answer 1300
 const TEXT_MAX: usize = 2000;
 
@@ -42,6 +49,8 @@ pub struct Word {
     /// id of the word before; "" in the first
     pub before: String,
     pub text: String,
+    /// with a request: that the address it names as the paying one is the buyer's own (`other::proof`); otherwise ""
+    pub proof: String,
     /// ms
     pub made: i64,
     pub until: i64,
@@ -58,11 +67,11 @@ enum Brings { Nothing, Ask, Deal }
 fn brings(sells: bool, step: usize) -> Option<Brings> { match (sells, step) { (false, 0) => Some(Brings::Nothing), (true, 0) | (false, 1) => Some(Brings::Ask), (true, 1) | (false, 2) => Some(Brings::Deal), _ => None } }
 
 impl Word {
-    pub fn json(&self) -> Value { json!({ "network": self.network, "offer": self.offer, "maker": self.maker, "taker": self.taker, "jj": self.jj, "step": self.step, "before": self.before, "text": self.text, "made": self.made, "until": self.until }) }
+    pub fn json(&self) -> Value { json!({ "network": self.network, "offer": self.offer, "maker": self.maker, "taker": self.taker, "jj": self.jj, "step": self.step, "before": self.before, "text": self.text, "proof": self.proof, "made": self.made, "until": self.until }) }
     fn read(v: &Value) -> Option<Word> {
         let (s, n) = (|k: &str| v[k].as_str().map(String::from), |k: &str| full(v.get(k)));
-        let w = Word { network: s("network")?, offer: s("offer")?, maker: s("maker")?, taker: s("taker")?, jj: n("jj")?, step: n("step")?, before: s("before")?, text: s("text")?, made: n("made")?, until: n("until")? };
-        let good = (w.network.is_empty() || name_ok(&w.network)) && is_address(&w.maker) && is_address(&w.taker) && w.maker != w.taker && w.text.len() <= TEXT_MAX && w.made > 0 && w.until > w.made && w.until - w.made <= TAKE_MS;
+        let w = Word { network: s("network")?, offer: s("offer")?, maker: s("maker")?, taker: s("taker")?, jj: n("jj")?, step: n("step")?, before: s("before")?, text: s("text")?, proof: s("proof")?, made: n("made")?, until: n("until")? };
+        let good = (w.network.is_empty() || name_ok(&w.network)) && is_address(&w.maker) && is_address(&w.taker) && w.maker != w.taker && w.text.len() <= TEXT_MAX && w.proof.len() <= 200 && w.made > 0 && w.until > w.made && w.until - w.made <= TAKE_MS;
         (good && w.json() == *v).then_some(w)
     }
     pub fn id(&self) -> String { sha(&self.json().to_string()) }
@@ -87,17 +96,17 @@ pub enum Turn {
     Pay(Deal),
 }
 impl Take {
-    /// `text`: the request, if the offer is to sell JJ, otherwise "". None: the offer does not allow this part
-    pub fn new(offer: &Posted, jj: i64, text: String, taker: &Account, now: i64) -> Option<Take> {
+    /// `text`, `proof`: the request, if the offer is to sell JJ, otherwise "". None: the offer does not allow this part
+    pub fn new(offer: &Posted, jj: i64, text: String, proof: String, taker: &Account, now: i64) -> Option<Take> {
         let o = &offer.offer;
         o.for_part(jj)?;
-        let w = Word { network: o.network.clone(), offer: o.id(), maker: o.maker.clone(), taker: taker.address.clone(), jj, step: 0, before: String::new(), text, made: now, until: now + TAKE_MS };
+        let w = Word { network: o.network.clone(), offer: o.id(), maker: o.maker.clone(), taker: taker.address.clone(), jj, step: 0, before: String::new(), text, proof, made: now, until: now + TAKE_MS };
         Some(Take { offer: offer.clone(), words: vec![w.sign(taker)] })
     }
     /// The next word, by whoever's turn it is
-    pub fn answer(&self, text: String, who: &Account, now: i64) -> Take {
+    pub fn answer(&self, text: String, proof: String, who: &Account, now: i64) -> Take {
         let last = &self.last().word;
-        let w = Word { step: last.step + 1, before: last.id(), text, made: now, until: now + TAKE_MS, ..last.clone() };
+        let w = Word { step: last.step + 1, before: last.id(), text, proof, made: now, until: now + TAKE_MS, ..last.clone() };
         let mut t = self.clone();
         t.words.push(w.sign(who));
         t
@@ -115,6 +124,10 @@ impl Take {
     /// Everything has been said: the rest happens on the two chains
     pub fn finished(&self) -> bool { brings(self.offer.offer.sells, self.words.len() - 1) == Some(Brings::Deal) }
     pub fn answered(&self) -> bool { self.words.len() > 1 }
+    /// The maker does not want this one: its place is free at once. No work: a node looks at it only if it holds the take, and once
+    pub fn decline(&self, maker: &Account) -> Value { let id = self.id(); json!({ "signature": maker.sign_(decline_text(&id).as_bytes()), "decline": id }) }
+    /// The request in it, if there is one yet
+    pub fn ask(&self) -> Option<Ask> { (0..self.words.len()).find_map(|i| self.ask_in(i)) }
     /// What the part costs. From the offer: no word names a price
     pub fn other(&self) -> i64 { self.offer.offer.for_part(self.jj()).unwrap_or(0) }
     /// The address of the side that sells the JJ, and of the one that buys them
@@ -144,8 +157,9 @@ impl Take {
         for s in &self.words[from..] { if work(&format!("teklif-al|{}", s.word.id()), s.stamp) < OFFER_BITS { return Err("stamp"); } }
         for (i, s) in self.words.iter().enumerate().skip(from) {
             if !sig_valid(s.word.by(), &s.signature, format!("jj-teklif-al|{}", s.word.id()).as_bytes()) { return Err("signature"); }
-            let good = match brings(self.offer.offer.sells, i) { Some(Brings::Nothing) => s.word.text.is_empty(), Some(Brings::Ask) => self.ask_in(i).is_some(), Some(Brings::Deal) => self.deal_in(i).is_some(), None => false };
+            let good = match brings(self.offer.offer.sells, i) { Some(Brings::Nothing) => s.word.text.is_empty() && s.word.proof.is_empty(), Some(Brings::Ask) => self.ask_in(i).is_some(), Some(Brings::Deal) => self.deal_in(i).is_some() && s.word.proof.is_empty(), None => false };
             if !good { return Err("text"); }
+            if let (Some(Brings::Ask), Some(a)) = (brings(self.offer.offer.sells, i), self.ask_in(i)) { if !crate::other::proves(&a.coin, &a.pays_from, &a.id(), &s.word.proof) { return Err("proof"); } }
         }
         Ok(())
     }
@@ -173,12 +187,41 @@ impl Take {
     }
 }
 
+fn decline_text(take: &str) -> String { format!("jj-teklif-ret|{}", take) }
+/// For a wallet: did this maker decline this take?
+pub fn declined(v: &Value, take: &str, maker: &str) -> bool { v["decline"] == take && v["signature"].as_str().map_or(false, |s| sig_valid(maker, s, decline_text(take).as_bytes())) }
+
+/// Whom a maker has declined, for one offer
+struct Declined { take: String, signature: String, maker: String, slot: i64, made: i64, until: i64, count: u64 }
+impl Declined { fn json(&self) -> Value { json!({ "decline": self.take, "signature": self.signature }) } }
+
 /// What a node holds
 #[derive(Default)]
-pub struct Takes { takes: BTreeMap<String, Take> }
+pub struct Takes { takes: BTreeMap<String, Take>, declined: BTreeMap<(String, String), Declined>, count: u64 }
 impl Takes {
+    /// The maker declines a take that is here and not answered. All that this address has said to this offer goes, and it can take the offer again only after
+    /// a change (another `made`). Its next address costs it another stamp, and coins there.
+    fn put_decline(&mut self, v: &Value, board: &Board, now: i64) -> Result<Option<Value>, &'static str> {
+        let id = v["decline"].as_str().ok_or("invalid")?;
+        self.sweep(board, now);
+        if self.declined.values().any(|d| d.take == id) { return Ok(None); }
+        let t = self.takes.get(id).ok_or("unknown")?;
+        if t.answered() { return Err("answered"); }
+        if !declined(v, id, t.maker()) { return Err("signature"); }
+        let (key, o) = ((t.first().offer.clone(), t.taker().to_string()), &t.offer.offer);
+        // until its time is over also when the offer is gone: otherwise it could be sent again
+        let until = self.takes.values().filter(|k| k.first().offer == key.0 && k.taker() == key.1).map(|k| k.until()).max().unwrap_or(now);
+        let d = Declined { take: id.into(), signature: v["signature"].as_str().unwrap_or("").into(), maker: o.maker.clone(), slot: o.slot, made: o.made, until, count: self.count };
+        self.count += 1;
+        if self.declined.len() >= DECLINED { if let Some(k) = self.declined.iter().min_by_key(|(_, d)| d.count).map(|(k, _)| k.clone()) { self.declined.remove(&k); } }
+        self.takes.retain(|_, k| k.answered() || k.first().offer != key.0 || k.taker() != key.1);
+        let new = d.json();
+        self.declined.insert(key, d);
+        Ok(Some(new))
+    }
     /// `balance`: of an address, at the tip. Ok(Some): new, and what to pass on; Ok(None): known already
     pub fn put(&mut self, v: &Value, board: &Board, network: &str, now: i64, balance: impl Fn(&str) -> i64) -> Result<Option<Value>, &'static str> {
+        if v.get("decline").is_some() { return self.put_decline(v, board, now); }
         let posted = Posted::form(&v["offer"]).ok_or("invalid")?;
         let mut t = Take::form(posted, v).ok_or("invalid")?;
         if t.first().network != network { return Err("network"); }
@@ -196,8 +239,10 @@ impl Takes {
             // A take is for the offer that stands here, word for word. One that the maker has answered stays good when the offer is changed afterwards
             let stands = board.standing(&t.offer.offer, now).cloned();
             if stands.is_none() && !t.answered() { return Err("offer"); }
+            if self.declined.contains_key(&(t.first().offer.clone(), t.taker().to_string())) { return Err("declined"); }
             let count = |f: &dyn Fn(&Take) -> bool| self.takes.values().filter(|k| f(k)).count();
-            if self.takes.len() >= ROOM || count(&|k| k.first().offer == t.first().offer) >= PER_OFFER || count(&|k| k.taker() == t.taker()) >= PER_TAKER { return Err("full"); }
+            let same = count(&|k| k.first().offer == t.first().offer);
+            if self.takes.len() >= if same < FIRST { MOST } else { ROOM } || same >= PER_OFFER || count(&|k| k.taker() == t.taker()) >= PER_TAKER { return Err("full"); }
             if !t.answered() && !t.offer.offer.sells {
                 let all = self.takes.values().filter(|k| k.taker() == t.taker() && !k.offer.offer.sells).fold(t.jj(), |n, k| n.saturating_add(k.jj()));
                 if all > balance(t.taker()) { return Err("balance"); }
@@ -214,12 +259,19 @@ impl Takes {
         Ok(Some(new))
     }
     /// Gone at its end; and as long as the maker has not answered, together with its offer
-    fn sweep(&mut self, board: &Board, now: i64) { self.takes.retain(|_, t| t.until() > now && (t.answered() || board.standing(&t.offer.offer, now).is_some())); }
-    pub fn all(&mut self, board: &Board, now: i64) -> Vec<Value> { self.sweep(board, now); self.takes.values().map(|t| t.json()).collect() }
+    fn sweep(&mut self, board: &Board, now: i64) { self.takes.retain(|_, t| t.until() > now && (t.answered() || board.standing(&t.offer.offer, now).is_some())); self.declined.retain(|_, d| d.until > now || board.made(&d.maker, d.slot, now) == Some(d.made)); }
+    /// For another node: first who was declined, because it may still hold the take
+    pub fn all(&mut self, board: &Board, now: i64) -> Vec<Value> {
+        self.sweep(board, now);
+        let mut size = 0;
+        self.declined.values().filter(|d| d.until > now).map(|d| d.json()).chain(self.takes.values().map(|t| t.json())).take_while(|v| { size += v.to_string().len(); size < SENT_MAX }).collect()
+    }
+    /// The takes by or to this address that were declined not long ago
+    pub fn declined_of(&self, address: &str, now: i64) -> Vec<Value> { self.declined.iter().filter(|((_, taker), d)| d.until > now && (taker == address || d.maker == address)).map(|(_, d)| d.json()).collect() }
     /// Those that this address has made or received
     pub fn of(&mut self, address: &str, board: &Board, now: i64) -> Vec<Value> { self.sweep(board, now); self.takes.values().filter(|t| t.maker() == address || t.taker() == address).map(|t| t.json()).collect() }
-    /// The same for two nodes that hold the same
-    pub fn trace(&mut self, board: &Board, now: i64) -> String { self.sweep(board, now); sha(&self.takes.values().map(|t| t.last().word.id()).collect::<String>()) }
+    /// The same for two nodes that hold the same. A declined take is not the same as one that waits
+    pub fn trace(&mut self, board: &Board, now: i64) -> String { self.sweep(board, now); sha(&self.takes.values().map(|t| t.last().word.id()).chain(self.declined.values().filter(|d| d.until > now).map(|d| format!("-{}", d.take))).collect::<String>()) }
 }
 
 #[cfg(test)]
@@ -233,10 +285,14 @@ mod tests {
     fn offer(maker: u8, sells: bool) -> Posted { Offer { network: "t".into(), maker: who(maker).address, slot: 0, sells, jj: 5 * UNIT, least: 2 * UNIT, coin: "NIM-test".into(), other: 70, made: NOW, until: NOW + 3_600_000 }.post(&who(maker), OFFER_BITS) }
     fn rich(_: &str) -> i64 { 100 * UNIT }
     fn board(p: &Posted) -> Board { let mut b = Board::default(); b.put(&p.json(), "t", NOW, rich).unwrap(); b }
-    fn ask(p: &Posted, buyer: u8, jj: i64, until: i64) -> Ask { Ask { network: "t".into(), buyer: who(buyer).address, jj, coin: "NIM-test".into(), other: p.offer.for_part(jj).unwrap(), pays_from: "NQ77".into(), until, nonce: sha("n") } }
+    fn ask(p: &Posted, buyer: u8, jj: i64, until: i64) -> Ask { Ask { network: "t".into(), buyer: who(buyer).address, jj, coin: "NIM-test".into(), other: p.offer.for_part(jj).unwrap(), pays_from: crate::nimiq::write_address(&crate::nimiq::address_of(key(buyer).verifying_key().as_bytes())), until, nonce: sha("n") } }
+    fn key(n: u8) -> ed25519_dalek::SigningKey { ed25519_dalek::SigningKey::from_bytes(&[n; 32]) }
+    fn proof(a: &Ask, n: u8) -> String { crate::other::proof(&key(n), &a.id()) }
+    /// somebody asks for 3 JJ
+    fn wants(p: &Posted, buyer: u8, now: i64) -> Take { let a = ask(p, buyer, 3 * UNIT, now + TAKE_MS); Take::new(p, 3 * UNIT, a.text(&who(buyer)), proof(&a, buyer), &who(buyer), now).unwrap() }
     fn deal(a: &Ask, seller: u8) -> String { Deal { ask: a.clone(), seller: who(seller).address, receives_at: "NQ78".into(), lock: sha("l"), hash: sha("h") }.text(&who(seller)) }
     /// somebody (2) buys 3 JJ of what 1 offers
-    fn bought(p: &Posted) -> Take { Take::new(p, 3 * UNIT, ask(p, 2, 3 * UNIT, NOW + TAKE_MS).text(&who(2)), &who(2), NOW).unwrap() }
+    fn bought(p: &Posted) -> Take { wants(p, 2, NOW) }
     /// fills the room without the work
     fn fill(t: &mut Takes, like: &Take, n: usize, offer: Option<&str>, taker: Option<&str>) { for i in 0..n { let mut x = like.clone(); let w = &mut x.words[0].word; w.offer = offer.map_or(sha(&format!("o{i}")), String::from); w.taker = taker.map_or(format!("{:088x}", i), String::from); w.made += i as i64; x.words.push(x.words[0].clone()); t.takes.insert(x.id(), x); } }
 
@@ -246,16 +302,16 @@ mod tests {
             let p = offer(1, sells);
             let (b, mut t) = (board(&p), Takes::default());
             let (buyer, seller) = if sells { (2, 1) } else { (1, 2) };
-            let first = if sells { bought(&p) } else { Take::new(&p, 3 * UNIT, String::new(), &who(2), NOW).unwrap() };
+            let first = if sells { bought(&p) } else { Take::new(&p, 3 * UNIT, String::new(), String::new(), &who(2), NOW).unwrap() };
             assert_eq!((first.buyer(), first.seller()), (&who(buyer).address[..], &who(seller).address[..]));
             // rounded in favour of the maker: 70 for 5 is 42 for 3
             assert_eq!(first.other(), 42);
             assert!(t.put(&first.json(), &b, "t", NOW, rich).unwrap().is_some());
             assert_eq!(t.put(&first.json(), &b, "t", NOW, rich), Ok(None), "known");
             let a = ask(&p, buyer, 3 * UNIT, NOW + TAKE_MS);
-            let asked = if sells { first.clone() } else { assert_eq!((first.turn(&who(1).address), first.turn(&who(2).address)), (Some(Turn::Request), None)); first.answer(a.text(&who(1)), &who(1), NOW) };
+            let asked = if sells { first.clone() } else { assert_eq!((first.turn(&who(1).address), first.turn(&who(2).address)), (Some(Turn::Request), None)); first.answer(a.text(&who(1)), proof(&a, 1), &who(1), NOW) };
             assert_eq!((asked.turn(&who(seller).address), asked.turn(&who(buyer).address)), (Some(Turn::Lock(a.clone())), None), "the JJ are locked first");
-            let done = asked.answer(deal(&a, seller), &who(seller), NOW + 5);
+            let done = asked.answer(deal(&a, seller), String::new(), &who(seller), NOW + 5);
             assert!(matches!(done.turn(&who(buyer).address), Some(Turn::Pay(d)) if d.ask == a) && done.finished() && done.turn(&who(seller).address).is_none());
             // the whole at once, on a node that missed the beginning, and on the one that has it
             for x in [&mut t, &mut Takes::default()] {
@@ -281,7 +337,7 @@ mod tests {
             b.put(&o.post(&who(1), OFFER_BITS).json(), "t", NOW + 1, rich).unwrap();
             assert!(t.all(&b, NOW + 1).is_empty());
             assert_eq!(t.put(&take.json(), &b, "t", NOW + 1, rich), Err("offer"), "not even again");
-            let done = take.answer(deal(&ask(&p, 2, 3 * UNIT, NOW + TAKE_MS), 1), &who(1), NOW + 1);
+            let done = take.answer(deal(&ask(&p, 2, 3 * UNIT, NOW + TAKE_MS), 1), String::new(), &who(1), NOW + 1);
             assert!(t.put(&done.json(), &b, "t", NOW + 1, rich).unwrap().is_some());
             // but not with an offer that its maker never signed
             let mut v = done.json();
@@ -309,17 +365,21 @@ mod tests {
         // a request with anything else than what follows from the offer
         let a = ask(&p, 2, 3 * UNIT, NOW + TAKE_MS);
         let bad: [(&str, Ask); 6] = [("price", Ask { other: a.other - 1, ..a.clone() }), ("amount", Ask { jj: a.jj + 1, ..a.clone() }), ("coin", Ask { coin: "XRP-test".into(), ..a.clone() }), ("end", Ask { until: a.until + 1, ..a.clone() }), ("network", Ask { network: "x".into(), ..a.clone() }), ("buyer", Ask { buyer: who(3).address, ..a.clone() })];
-        for (what, x) in bad { let t = to(&|w| w.text = x.text(&who(if what == "buyer" { 3 } else { 2 })), 2); assert_eq!((no(&t.json(), NOW), Take::read(&t.json())), ("text", Err("text")), "{}", what); }
+        for (what, x) in bad { let t = to(&|w| { w.text = x.text(&who(if what == "buyer" { 3 } else { 2 })); w.proof = proof(&x, 2); }, 2); assert_eq!((no(&t.json(), NOW), Take::read(&t.json())), ("text", Err("text")), "{}", what); }
         for (k, x, e) in [("stamp", json!(1), "stamp"), ("signature", json!("ab"), "signature")] { let mut v = good.json(); v["words"][0][k] = x; assert_eq!(no(&v, NOW), e); }
+        // the paying address: nothing shown, somebody else's key, a proof for another request, and somebody else's address
+        for bad in [String::new(), "ab.cd".into(), proof(&a, 3), proof(&Ask { nonce: sha("m"), ..a.clone() }, 2)] { let t = to(&|w| w.proof = bad.clone(), 2); assert_eq!((no(&t.json(), NOW), Take::read(&t.json())), ("proof", Err("proof")), "{}", bad); }
+        let theirs = Ask { pays_from: ask(&p, 3, 3 * UNIT, 1).pays_from, ..a.clone() };
+        assert_eq!(no(&to(&|w| { w.text = theirs.text(&who(2)); w.proof = proof(&theirs, 2); }, 2).json(), NOW), "proof");
         // an answer by somebody else, to another request, or a second one
         let mut t = Takes::default();
         t.put(&good.json(), &b, "t", NOW, rich).unwrap();
-        assert_eq!(t.put(&good.answer(deal(&a, 1), &who(3), NOW).json(), &b, "t", NOW, rich), Err("signature"));
-        assert_eq!(t.put(&good.answer(deal(&Ask { nonce: sha("m"), ..a.clone() }, 1), &who(1), NOW).json(), &b, "t", NOW, rich), Err("text"));
-        assert_eq!(t.put(&good.answer(deal(&a, 3), &who(1), NOW).json(), &b, "t", NOW, rich), Err("text"));
-        t.put(&good.answer(deal(&a, 1), &who(1), NOW).json(), &b, "t", NOW, rich).unwrap();
-        assert_eq!(t.put(&good.answer(deal(&a, 1), &who(1), NOW + 1).json(), &b, "t", NOW + 1, rich), Err("other-answer"));
-        assert_eq!(t.put(&good.answer(deal(&a, 1), &who(1), NOW).answer(String::new(), &who(2), NOW).json(), &b, "t", NOW, rich), Err("invalid"), "nothing after the last word");
+        assert_eq!(t.put(&good.answer(deal(&a, 1), String::new(), &who(3), NOW).json(), &b, "t", NOW, rich), Err("signature"));
+        assert_eq!(t.put(&good.answer(deal(&Ask { nonce: sha("m"), ..a.clone() }, 1), String::new(), &who(1), NOW).json(), &b, "t", NOW, rich), Err("text"));
+        assert_eq!(t.put(&good.answer(deal(&a, 3), String::new(), &who(1), NOW).json(), &b, "t", NOW, rich), Err("text"));
+        t.put(&good.answer(deal(&a, 1), String::new(), &who(1), NOW).json(), &b, "t", NOW, rich).unwrap();
+        assert_eq!(t.put(&good.answer(deal(&a, 1), String::new(), &who(1), NOW + 1).json(), &b, "t", NOW + 1, rich), Err("other-answer"));
+        assert_eq!(t.put(&good.answer(deal(&a, 1), String::new(), &who(1), NOW).answer(String::new(), String::new(), &who(2), NOW).json(), &b, "t", NOW, rich), Err("invalid"), "nothing after the last word");
     }
     /// Whoever wants to sell to a buyer has the JJ, over all of his takes
     #[test]
@@ -327,7 +387,7 @@ mod tests {
         let (p, q) = (offer(1, false), offer(4, false));
         let mut b = board(&p);
         b.put(&q.json(), "t", NOW, rich).unwrap();
-        let sell = |p: &Posted| Take::new(p, 3 * UNIT, String::new(), &who(2), NOW).unwrap().json();
+        let sell = |p: &Posted| Take::new(p, 3 * UNIT, String::new(), String::new(), &who(2), NOW).unwrap().json();
         let mut t = Takes::default();
         assert_eq!(t.put(&sell(&p), &b, "t", NOW, |_| 3 * UNIT - 1), Err("balance"));
         assert!(t.put(&sell(&p), &b, "t", NOW, |_| 5 * UNIT).is_ok());
@@ -344,24 +404,80 @@ mod tests {
         let mut t = Takes::default();
         t.put(&honest.json(), &b, "t", NOW, rich).unwrap();
         fill(&mut t, &honest, PER_OFFER - 1, Some(&p.offer.id()), None);
-        let late = Take::new(&p, 3 * UNIT, ask(&p, 3, 3 * UNIT, NOW + TAKE_MS).text(&who(3)), &who(3), NOW).unwrap();
+        let late = wants(&p, 3, NOW);
         assert_eq!(t.put(&late.json(), &b, "t", NOW, rich), Err("full"));
         assert!(t.takes.contains_key(&honest.id()) && t.takes.len() == PER_OFFER);
         // the maker can still answer the honest one, and another maker is not touched
-        assert!(t.put(&honest.answer(deal(&ask(&p, 2, 3 * UNIT, NOW + TAKE_MS), 1), &who(1), NOW).json(), &b, "t", NOW, rich).is_ok());
-        let there = Take::new(&q, 3 * UNIT, ask(&q, 3, 3 * UNIT, NOW + TAKE_MS).text(&who(3)), &who(3), NOW).unwrap();
+        assert!(t.put(&honest.answer(deal(&ask(&p, 2, 3 * UNIT, NOW + TAKE_MS), 1), String::new(), &who(1), NOW).json(), &b, "t", NOW, rich).is_ok());
+        let there = wants(&q, 3, NOW);
         assert!(t.put(&there.json(), &b, "t", NOW, rich).is_ok());
         let later = NOW + TAKE_MS + 1000;
-        let again = Take::new(&p, 3 * UNIT, ask(&p, 3, 3 * UNIT, later + TAKE_MS).text(&who(3)), &who(3), later).unwrap();
+        let again = wants(&p, 3, later);
         assert!(t.put(&again.json(), &b, "t", later, rich).is_ok(), "the places are free again");
         // one address
         let mut t = Takes::default();
         fill(&mut t, &honest, PER_TAKER, None, Some(&who(3).address));
         assert_eq!((t.put(&late.json(), &b, "t", NOW, rich), t.put(&honest.json(), &b, "t", NOW, rich).is_ok()), (Err("full"), true));
-        // the whole room
+        // the whole room: the first of each offer have a place all the same, up to a last limit
         let mut t = Takes::default();
         fill(&mut t, &honest, ROOM, None, None);
-        assert_eq!((t.put(&honest.json(), &b, "t", NOW, rich), t.takes.len()), (Err("full"), ROOM));
+        for n in [2, 3, 5] { assert_eq!(t.put(&wants(&p, n, NOW).json(), &b, "t", NOW, rich).is_ok(), n < 5, "{}", n); }
+        assert_eq!(t.takes.len(), ROOM + FIRST);
+        fill(&mut t, &honest, MOST, None, None);
+        assert_eq!(t.put(&wants(&q, 2, NOW).json(), &b, "t", NOW, rich), Err("full"));
+    }
+    /// The maker frees a place at once; whom it has declined comes back only after the offer has changed
+    #[test]
+    fn a_declined_take_frees_its_place() {
+        let p = offer(1, true);
+        let (mut b, mut t) = (board(&p), Takes::default());
+        let (one, two) = (bought(&p), { let a = Ask { nonce: sha("2"), ..ask(&p, 2, 3 * UNIT, NOW + 5 + TAKE_MS) }; Take::new(&p, 3 * UNIT, a.text(&who(2)), proof(&a, 2), &who(2), NOW + 5).unwrap() });
+        for x in [&one, &two] { t.put(&x.json(), &b, "t", NOW, rich).unwrap(); }
+        fill(&mut t, &one, PER_OFFER - 2, Some(&p.offer.id()), None);
+        assert_eq!(t.put(&wants(&p, 3, NOW).json(), &b, "t", NOW, rich), Err("full"));
+        let no = one.decline(&who(1));
+        assert_eq!(t.put(&one.decline(&who(3)), &b, "t", NOW, rich), Err("signature"), "only the maker");
+        assert_eq!(Takes::default().put(&no, &b, "t", NOW, rich), Err("unknown"), "a node that has no such take keeps and passes on nothing");
+        assert_eq!(t.put(&no, &b, "t", NOW, rich), Ok(Some(no.clone())));
+        assert_eq!(t.put(&no, &b, "t", NOW, rich), Ok(None), "once");
+        assert_eq!(t.takes.len(), PER_OFFER - 2, "both of this address");
+        assert!(t.put(&wants(&p, 3, NOW).json(), &b, "t", NOW, rich).is_ok(), "the place is free");
+        for x in [&one, &two] { assert_eq!(t.put(&x.json(), &b, "t", NOW, rich), Err("declined")); }
+        assert_eq!((t.declined_of(&who(2).address, NOW), t.declined_of(&who(3).address, NOW).len()), (vec![no.clone()], 0));
+        assert!(declined(&no, &one.id(), &who(1).address) && !declined(&no, &two.id(), &who(1).address) && !declined(&no, &one.id(), &who(3).address));
+        // another node that still holds it learns of it with the list
+        let mut other = Takes::default();
+        other.put(&one.json(), &b, "t", NOW, rich).unwrap();
+        assert_ne!(other.trace(&b, NOW), t.trace(&b, NOW));
+        assert_eq!(t.all(&b, NOW)[0], no);
+        let (mut open, mut closed) = (Takes::default(), Takes::default());
+        for x in [&mut open, &mut closed] { x.put(&one.json(), &b, "t", NOW, rich).unwrap(); }
+        closed.put(&no, &b, "t", NOW, rich).unwrap();
+        assert_ne!(open.trace(&b, NOW), closed.trace(&b, NOW), "also when this is the only one");
+        assert!(other.put(&no, &b, "t", NOW, rich).is_ok() && other.takes.is_empty());
+        // as long as the offer stands, also after the take's time
+        let later = NOW + 2 * TAKE_MS;
+        assert_eq!(t.put(&wants(&p, 2, later).json(), &b, "t", later, rich), Err("declined"));
+        let mut o = p.offer.clone(); o.made += 1; o.other = 75;
+        let q = o.post(&who(1), OFFER_BITS);
+        b.put(&q.json(), "t", later, rich).unwrap();
+        assert!(t.put(&wants(&q, 2, later).json(), &b, "t", later, rich).is_ok() && t.declined.is_empty(), "the offer has changed");
+        // an answered one can not be declined any more
+        let x = wants(&q, 2, later);
+        let done = x.answer(deal(&x.ask().unwrap(), 1), String::new(), &who(1), later);
+        t.put(&done.json(), &b, "t", later, rich).unwrap();
+        assert_eq!(t.put(&x.decline(&who(1)), &b, "t", later, rich), Err("answered"));
+    }
+    #[test]
+    fn the_declined_are_capped_and_the_oldest_goes_first() {
+        let p = offer(1, true);
+        let (b, mut t) = (board(&p), Takes::default());
+        for i in 0..DECLINED as u64 { t.declined.insert((p.offer.id(), format!("{:088x}", i)), Declined { take: format!("{:064x}", i), signature: String::new(), maker: who(1).address, slot: 0, made: NOW, until: NOW + 1, count: i }); }
+        t.count = DECLINED as u64;
+        let one = bought(&p);
+        t.put(&one.json(), &b, "t", NOW, rich).unwrap();
+        t.put(&one.decline(&who(1)), &b, "t", NOW, rich).unwrap();
+        assert!(t.declined.len() == DECLINED && !t.declined.contains_key(&(p.offer.id(), format!("{:088x}", 0))) && t.declined.contains_key(&(p.offer.id(), who(2).address)));
     }
     #[test]
     fn what_is_left_of_an_offer() {

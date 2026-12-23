@@ -312,6 +312,7 @@ impl Other for Nimiq<'_> {
     fn about(&self) -> &'static Counterpart { self.net.about() }
     fn check(&self) -> Outcome<()> { right_network(self.nodes, self.net, self.ask).map_err(|u| u.to_string()) }
     fn address(&self) -> String { write_address(&address_of(self.key.verifying_key().as_bytes())) }
+    fn prove(&self, request: &str) -> String { other::proof(&self.key, request) }
     fn is_address(&self, text: &str) -> bool { read_address(text).is_some() }
     fn can_lock(&self, amount: i64) -> Outcome<()> {
         let have = (self.ask)(self.nodes.first().ok_or(NO_TIME)?, "getAccountByAddress", json!([self.address()])).and_then(|a| a["balance"].as_u64()).ok_or(NO_TIME)?;
