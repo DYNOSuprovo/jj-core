@@ -60,6 +60,8 @@ pub const SIGNED_TEXTS: &[(&str, &str)] = &[
     ("jj-takas-soz|{}", "answer to it after the JJ are locked, signed by the seller (sha256 of its JSON)"),
     ("jj-teklif|{}", "offer to sell or buy JJ against another coin, signed by its maker (sha256 of its JSON)"),
     ("jj-teklif-al|{}", "word about an offer that somebody takes, signed by the taker or the maker (sha256 of its JSON)"),
+    ("jj-teklif-ret|{}", "a take that the maker of the offer declines, signed by the maker (sha256 of the take's first word)"),
+    ("jj-takas-odeyen|{}", "the address of the other chain that a swap is paid from, signed with that address's key (sha256 of the request's JSON)"),
     ("jj-noise/1|{}", "node-to-node transport: Noise prologue (network root); also the HTTP Upgrade token jj-noise/1"),
 ];
 

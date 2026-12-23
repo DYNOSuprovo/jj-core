@@ -201,3 +201,38 @@ fn a_yes_to_changed_terms_does_nothing() {
     taker.see("The request is over", 30);
     assert!(taker.ended());
 }
+
+/// The buyer's coins are gone: the maker's program declines by itself, asks its owner nothing, and the buyer is told and cannot come back to this offer.
+/// After a change it can, and then the maker says no by hand.
+#[test]
+fn a_buyer_without_coins_is_declined() {
+    let s = setup("declined", "NIM-test", true);
+    let post = |other: &str| { assert!(s.wallet(true, &["offer-post", "sell", "5", "NIM-test", other, "--least", "2"]).ended()); until("the offer at the other node", 30, || s.offers(1).first().map_or(false, |v| v["offer"]["other"].as_u64() == Some(other.parse::<u64>().unwrap() * s.unit()))); };
+    let address = jj_core::services::write_address(&s.maker.address).unwrap();
+    let take = |coins: u64| {
+        s.model.lock().unwrap().give(&s.at(&s.taker), 100 * s.unit());
+        let mut t = s.wallet(false, &["offer-take", &address, "3"]);
+        t.see("Type yes to take the offer", 30);
+        s.model.lock().unwrap().give(&s.at(&s.taker), coins * s.unit());
+        t.type_("yes");
+        t
+    };
+    post("70");
+    let mut maker = s.wallet(true, &["swaps", "--watch", "1"]);
+    let taker = take(1);
+    maker.see("Your program declines people", 60);
+    // node 0 names no peer: node 1 learns of it with its next look at the list, once a minute
+    taker.see("The maker of the offer has declined", 120);
+    assert!(!maker.text().contains("takes your offer"), "{}", maker.text());
+    until("no place is held, at both nodes", 30, || (0..2).all(|i| get_json(&format!("{}/takes/{}", s.url(i), s.maker.address)).map_or(false, |v| v["takes"].as_array().unwrap().is_empty())));
+    drop(taker);
+    let mut again = take(100);
+    assert!(!again.ended(), "{}", again.text());
+    post("80");
+    let taker = take(100);
+    maker.see("type: no 1", 90);
+    maker.type_("no 1");
+    maker.see("Declined. The place is free", 30);
+    taker.see("The maker of the offer has declined", 120);
+    assert!(get_json(&format!("{}/swaps/{}", s.url(0), s.maker.address)).unwrap()["locks"].as_array().unwrap().is_empty(), "nothing is locked");
+}

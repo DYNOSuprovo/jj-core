@@ -39,7 +39,7 @@ impl Node {
         if path_ == "/takes-all" { return j(200, Value::Array(self.takes.all(&self.offers, now))); }
         let address = path_.strip_prefix("/takes/").unwrap_or("");
         if !crate::services::is_address(address) { return error("invalid"); }
-        j(200, json!({ "time": now, "takes": self.takes.of(address, &self.offers, now) }))
+        j(200, json!({ "time": now, "takes": self.takes.of(address, &self.offers, now), "declined": self.takes.declined_of(address, now) }))
     }
 }
 /// Asks one peer for the takes that this node missed, after its offers. They live for minutes and travel by themselves, so a difference is usual: once a
@@ -53,7 +53,7 @@ pub(super) fn catch_up_takes(peer: &str, last: &mut HashMap<String, Instant>, ow
     if last.len() > 1000 { last.clear(); }
     last.insert(peer.into(), Instant::now());
     let Some(Value::Array(l)) = peer_json(&format!("{}/takes-all", peer), 8000) else { return };
-    for mut x in l.into_iter().take(crate::takes::ROOM).filter(|x| x.is_object()) { x["kimden"] = json!(peer); own("POST", "/take", x.to_string().into_bytes()); }
+    for mut x in l.into_iter().take(crate::takes::MOST + crate::takes::DECLINED).filter(|x| x.is_object()) { x["kimden"] = json!(peer); own("POST", "/take", x.to_string().into_bytes()); }
 }
 /// Asks one peer for the offers that this node missed. `seen`: the peer's board the last time, so that a lasting difference is not fetched again and again;
 /// and when to ask again all the same: a node that is still reading the chain does not see the makers' JJ yet

@@ -844,20 +844,25 @@ Node behaviour, no consensus effect. The texts of "Agreeing on a swap" travel th
 | `jj` | how much of the offer |
 | `step`, `before` | 0, 1, 2; and the sha256 of the word before, `""` in the first |
 | `text` | the request, the answer, or `""` if a taker only says that it sells; at most 2000 characters |
-| `made`, `until` | ms; at most 20 minutes apart |
+| `proof` | with a request: public key and signature (hex, a point between them) of the paying address over `jj-takas-odeyen\|{}` with the sha256 of the request's JSON; otherwise `""` |
+| `made`, `until` | ms; at most 20 minutes apart. `made` at most 1 minute ahead of the node's clock |
 
 - **Signature**: over `jj-teklif-al|{}` with the sha256 of the word's JSON, by the taker for the steps 0 and 2, by the maker for step 1. **Stamp**: 22 bits over `teklif-al|{}`, as for an offer.
 - **Bound to one offer.** A take enters a node only while exactly this offer stands there (`offer`). A later offer in its place, another price or a cancellation ends it at once, unless the maker has answered it already.
-- **Only what follows from the offer.** Network, buyer, amount, coin, price and end in a request are compared with the offer and the word, those in an answer with the request; anything else is refused (`text`), by nodes and by wallets. The hash and the times of the lock are not taken from the answer: the buyer's program reads the lock on
+- **Only what follows from the offer.** Network, buyer, amount, coin, price and end in a request are compared with the offer and the word, those in an answer with the request; anything else is refused (`text`), by nodes and by wallets. So is a request without the proof that the address it pays from is the buyer's own (`proof`). The hash and the times of the lock are not taken from the answer: the buyer's program reads the lock on
   the chain and compares ("Agreeing on a swap").
-- **Room**: 2000 takes, 20 of one offer, 5 by one address. Then new ones are refused (`full`); nobody's take is pushed out by another. Whoever wants to sell to a buyer needs the JJ for all of his takes (`balance`). Also refused: `expired`, `time`, `network`, `coin`, `other-answer` (a second answer to the same word).
-- `GET /takes/<address>` (88 hex digits): `time` and `takes`, those that this address has made or received. `GET /takes-all` and `GET /takes-trace` are for nodes, as with offers.
+- **Declining.** `POST /take` with `decline`, the sha256 of the take's first word, and `signature`, the maker's over `jj-teklif-ret|{}` with it. Only for a take that the node holds (`unknown`) and that is not answered (`answered`). All that this address has said to this offer goes, its places are free
+  at once, and it is refused (`declined`) until the offer changes. A node remembers 10,000 of them, the oldest goes first.
+- **Room**: 2000 takes, 20 of one offer, 5 by one address. The first 2 of each offer have a place also when the 2000 are full, up to 8000 in all. Then new ones are refused (`full`); nobody's take is pushed out by another. Whoever wants to sell to a buyer needs the JJ for all of his takes (`balance`). Also refused: `expired`, `time`, `network`, `coin`, `other-answer` (a second answer to the same word).
+- `GET /takes/<address>` (88 hex digits): `time`, `takes`, those that this address has made or received, and `declined`, those of them that were declined not long ago. `GET /takes-all` and `GET /takes-trace` are for nodes, as with offers.
 
 **The wallet** checks everything again and believes no node. It asks at every step that commits its owner, with the full terms and a number that has to be typed with the yes. So a take that appears while somebody is typing cannot get that yes. It writes down when its own offers were made and how much of them is agreed: a node that still shows an old
 one gets nothing for the old price, and nothing is sold twice. After a yes it posts what is left of the offer, or takes it off the board.
 
-**What this does not prevent.** Twenty takes with work of 22 bits fill the places of one offer for twenty minutes, and 2000 the whole room; new addresses cost nothing. Then people agree by hand, as before. A taker may also never pay: the JJ of the maker are then locked for a day. The wallet shows whether the address that the buyer names has enough
-coins, but anybody can name such an address. A maker who does not watch loses nothing; a taker whose take runs out has lost the work of the stamp.
+While it watches, the maker's wallet declines by itself whoever takes an offer to sell and has not enough at the address they pay from, or names an address that another open swap or take of this maker counts on. It looks again every minute. Other takes the maker declines with `no` and the number.
+
+**What this does not prevent.** Holding places costs work and, against a maker who watches, coins at an address for each place; new addresses cost nothing. The offer of a maker who does not watch can be filled for twenty minutes at a time. Then people agree by hand, as before. A taker may also never pay: the JJ of the maker are then locked for a
+day. That the coins are there when the maker says yes does not mean that they still are later.
 
 ## Web pages and the main port
 

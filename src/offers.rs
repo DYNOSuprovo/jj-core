@@ -140,6 +140,8 @@ impl Board {
     fn offered(&self, maker: &str, but: i64) -> i64 { (0..SLOTS).filter(|s| *s != but).filter_map(|s| self.offers.get(&(maker.to_string(), s))).filter(|(p, _)| p.offer.sells).fold(0, |n, (p, _)| n.saturating_add(p.offer.jj)) }
     /// Exactly this offer, if it stands here now. A later one in its place, a cancellation or its end: None
     pub fn standing(&self, o: &Offer, now: i64) -> Option<&Posted> { self.offers.get(&(o.maker.clone(), o.slot)).map(|(p, _)| p).filter(|p| p.offer == *o && !o.cancels() && o.until > now) }
+    /// When the offer that stands in this place now was made
+    pub fn made(&self, maker: &str, slot: i64, now: i64) -> Option<i64> { self.offers.get(&(maker.to_string(), slot)).map(|(p, _)| &p.offer).filter(|o| !o.cancels() && o.until > now).map(|o| o.made) }
     fn sweep(&mut self, now: i64) { self.offers.retain(|_, (p, _)| p.offer.until > now); }
     /// All of them, with the cancellations, for another node
     pub fn all(&mut self, now: i64) -> Vec<Value> { self.sweep(now); self.offers.values().map(|(p, _)| p.json()).collect() }
