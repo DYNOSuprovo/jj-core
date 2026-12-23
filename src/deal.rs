@@ -15,7 +15,7 @@ use crate::wallet::Account;
 use serde_json::{json, Map, Value};
 
 const MINUTE: i64 = 60_000;
-const HOUR: i64 = 60 * MINUTE;
+pub const HOUR: i64 = 60 * MINUTE;
 /// How long the seller locks the JJ: this time, and at least this many blocks
 pub const JJ_LOCK_MS: i64 = 24 * HOUR;
 pub const JJ_LOCK_BLOCKS: i64 = 720;

@@ -52,3 +52,12 @@ needed, and what is known about its review status. Versions are pinned in `Cargo
 - **Crates this brings into the build:** none. It was already in Cargo.lock through other crates. It is not pinned with `=`, because
   those crates share the same version.
 - **Review status:** declarations of the system's C library, maintained by the Rust project. We know of no formal audit.
+
+## zeroize `=1.9.1`
+
+- **License:** Apache-2.0 OR MIT.
+- **Repository:** https://github.com/RustCrypto/utils (RustCrypto).
+- **Why:** wipes the wallet's password, the 24 words, the seed and derived keys from memory once they are not needed (`src/wallet.rs`, `src/wallet_cli.rs`). A plain
+  write of zeros can be left out by the compiler.
+- **New in the build:** nothing. It was compiled already, as a dependency of `ed25519-dalek`, `x25519-dalek` and `aes-gcm`; the version is the one in `Cargo.lock`.
+- **What it does not do:** copies that the compiler, a library or the operating system (swap file, crash dump) made are not reached.

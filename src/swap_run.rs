@@ -13,10 +13,19 @@ pub trait Jj { fn get(&self, path: &str) -> Option<Value>; fn send(&self, tx: &V
 pub struct World<'a> { pub jj: &'a dyn Jj, pub other: &'a dyn Other, pub now: i64, pub save: &'a dyn Fn(&Kept) -> Result<(), String> }
 /// `secrets`: what the secrets of the own offers are made from (`from_seed`)
 pub struct Keys { pub jj: Account, pub secrets: [u8; 32] }
+impl Drop for Keys { fn drop(&mut self) { zeroize::Zeroize::zeroize(&mut self.secrets); } }   // the signing key wipes itself
 impl Keys { pub fn from_seed(seed: &[u8; 64], jj: Account) -> Keys { Keys { jj, secrets: crate::wallet::swap_secrets_key(seed) } } }
+/// Where a swap stands: a name for programs, which does not change with the wording, and a sentence for people
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Told(pub &'static str, pub String);
+impl std::ops::Deref for Told { type Target = str; fn deref(&self) -> &str { &self.1 } }
+impl std::fmt::Display for Told { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.1) } }
 /// What to tell the user. `Done`: nothing is open any more.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Said { Wait(String), Did(String), Done(String) }
+pub enum Said { Wait(Told), Did(Told), Done(Told) }
+fn wait(code: &'static str, t: impl Into<String>) -> Said { Said::Wait(Told(code, t.into())) }
+fn did(code: &'static str, t: impl Into<String>) -> Said { Said::Did(Told(code, t.into())) }
+fn done(code: &'static str, t: impl Into<String>) -> Said { Said::Done(Told(code, t.into())) }
 
 const OFF: &str = "Your JJ node does not answer. Nothing was done.";
 fn refused(n: No) -> String { n.1 }
@@ -120,22 +129,22 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World) -> Outcome<Said> {
     if let Some(id) = kept.notes.get("claim").map(|c| c["lock"].as_str().unwrap_or("").to_string()) {
         return match w.other.place(&id) {
             // only what is final cannot turn into a refund any more
-            Ok(Place::Taken(true)) => Ok(Said::Done(format!("The swap is complete. The coins are at {}.", d.receives_at))),
-            Ok(Place::Taken(false)) => Ok(Said::Wait("The coins have arrived. Waiting until that is final.".into())),
-            Ok(Place::Returned(true)) => Ok(Said::Done("The coins were gone before they could be taken: the other person got them back, and may know the secret. If the other person does not take your JJ, they return by themselves.".into())),
+            Ok(Place::Taken(true)) => Ok(done("complete", format!("The swap is complete. The coins are at {}.", d.receives_at))),
+            Ok(Place::Taken(false)) => Ok(wait("coins-arriving", "The coins have arrived. Waiting until that is final.")),
+            Ok(Place::Returned(true)) => Ok(done("coins-gone", "The coins were gone before they could be taken: the other person got them back, and may know the secret. If the other person does not take your JJ, they return by themselves.")),
             // signed anew each time, so that it never runs out: the secret is known anyway, and every second counts
-            Ok(Place::Open | Place::Nowhere | Place::Returned(false)) | Err(_) => { w.other.take(&id, &hash, &secret_of(kept, k)?)?; Ok(Said::Wait("The coins are being taken. Leave the program on.".into())) }
+            Ok(Place::Open | Place::Nowhere | Place::Returned(false)) | Err(_) => { w.other.take(&id, &hash, &secret_of(kept, k)?)?; Ok(wait("taking-coins", "The coins are being taken. Leave the program on.")) }
         };
     }
     w.other.check()?;
     let v = view(w, &d.lock, &d.ask.network)?;
     if v.lock.is_some() && kept.notes.get("seen").is_none() { kept.notes.insert("seen".into(), json!(true)); (w.save)(kept)?; }
     // The JJ are gone although this program never showed the secret: somebody else knows it. Then there is nothing left to protect, only to take
-    let leaked = v.lock.is_none() && kept.notes.contains_key("seen") && match taken(w, &d.lock, None) { Some(t) => t, None => return Ok(Said::Wait(UNKNOWN.into())) };
+    let leaked = v.lock.is_none() && kept.notes.contains_key("seen") && match taken(w, &d.lock, None) { Some(t) => t, None => return Ok(wait("jj-unseen", UNKNOWN)) };
     if v.lock.is_none() && !leaked {
-        if kept.notes.contains_key("seen") { return Ok(Said::Done("The swap did not happen. Your JJ are back.".into())); }
+        if kept.notes.contains_key("seen") { return Ok(done("returned", "The swap did not happen. Your JJ are back.")); }
         let tx = kept.notes.get("lockTx").cloned().ok_or("The file of this swap is damaged: the lock is missing.")?;
-        return match send(w, &tx) { Ok(()) => Ok(Said::Wait("Your JJ are being locked. Wait for the next block.".into())), Err(e) => Err(e) };
+        return match send(w, &tx) { Ok(()) => Ok(wait("locking-jj", "Your JJ are being locked. Wait for the next block.")), Err(e) => Err(e) };
     }
     let (found, mut why) = w.other.find(&d.ask.pays_from, &d.hash)?;
     for (id, other) in found {
@@ -145,14 +154,14 @@ fn seller(kept: &mut Kept, k: &Keys, w: &World) -> Outcome<Said> {
         kept.notes.insert("claim".into(), json!({ "lock": id }));
         (w.save)(kept)?;
         w.other.take(&id, &hash, &s)?;
-        return Ok(Said::Did("The other person's coins are locked for you, and everything is as agreed. They are being taken now.".into()));
+        return Ok(did("taking-coins", "The other person's coins are locked for you, and everything is as agreed. They are being taken now."));
     }
     if leaked {
         let t = "Your JJ were taken with the secret, but this program never showed it: somebody has read the file of this swap.";
         let over = kept.notes.get("lockTx").and_then(|t| full(t.get("vakit"))).map_or(true, |end| w.now > end);
-        return Ok(if over { Said::Done(format!("{} No coins were locked for you, so the JJ are lost.", t)) } else { Said::Wait(format!("{} If the other person has locked coins for you, they are being taken. Leave the program on.", t)) });
+        return Ok(if over { done("leaked-lost", format!("{} No coins were locked for you, so the JJ are lost.", t)) } else { wait("leaked", format!("{} If the other person has locked coins for you, they are being taken. Leave the program on.", t)) });
     }
-    Ok(Said::Wait(why.unwrap_or_else(|| "Your JJ are locked. The other person has not locked anything yet. If nothing comes, your JJ return by themselves.".into())))
+    Ok(match why { Some(t) => wait("other-lock-wrong", t), None => wait("jj-locked", "Your JJ are locked. The other person has not locked anything yet. If nothing comes, your JJ return by themselves.") })
 }
 fn hash32(h: &str) -> Option<[u8; 32]> { hex::decode(h).ok()?.try_into().ok() }
 /// Never shows a secret that does not open the lock: with the words of another wallet, or a damaged file, it would be another one
@@ -160,6 +169,24 @@ fn secret_of(kept: &Kept, k: &Keys) -> Outcome<[u8; 32]> {
     let s = kept.salt.as_deref().map(|x| secret(k, &kept.ask, x)).ok_or("The file of this swap is damaged: the number of the secret is missing.")?;
     if kept.deal.as_ref().map(|d| d.hash.as_str()) != Some(hex::encode(Sha256::digest(s)).as_str()) { return Err("This wallet did not make the secret of this swap (other words), or the file is damaged.".into()); }
     Ok(s)
+}
+/// Until when the program has to be on again if it is closed now. `lost`: whoever comes later can lose coins; otherwise only the swap does not happen
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back { By { at: i64, lost: bool }, Within { ms: i64, lost: bool } }
+/// So long before the JJ lock can end at the earliest the buyer should be back: the claim has to get into a block
+const CLAIM_MS: i64 = crate::deal::HOUR;
+/// From the file alone, so that no silent node can hide it. None: nothing of one's own is locked.
+pub fn back(kept: &Kept) -> Option<Back> {
+    if kept.notes.contains_key("over") { return None; }
+    if kept.salt.is_none() {
+        // the seller can take the coins until the end, and shows the secret with it; `may_pay` has made sure that the JJ stay locked for GAP_MS after that
+        return Some(Back::By { at: kept.notes.get("pay")?["end"].as_i64()? + GAP_MS - CLAIM_MS, lost: true });
+    }
+    // the secret has been shown: the coins have to be taken before their lock ends
+    if kept.notes.contains_key("claim") { return Some(Back::Within { ms: 0, lost: true }); }
+    // the buyer can lock at any moment from now on. Whoever is not there to take the coins gets the JJ back
+    let slack = crate::deal::counterpart(&kept.ask.coin)?.slack_ms;
+    Some(Back::Within { ms: OTHER_LOCK_MS - SHOW_MS - slack, lost: false })
 }
 /// What an open swap waits for while the wallet is locked, and until when; needs no key. None: nothing is open in this file.
 pub fn waits_for(kept: &Kept, w: &World) -> Option<String> {
@@ -195,9 +222,9 @@ fn time_text(ms: i64) -> String { crate::wallet_cli::date_text(ms) }
 /// A request for which this wallet has not paid. It ends by itself, but only when `Deal::may_pay` has refused every answer for a while (`CLOSE_MS`).
 pub fn unanswered(a: &Ask, now: i64) -> Said {
     let last = a.until + ANSWER_MS;
-    if now <= a.until { Said::Wait("You have not locked anything yet. Wait for the seller's answer.".into()) }
-    else if now <= last + CLOSE_MS { Said::Wait(format!("The time of your request is over, and you have not locked anything. An answer that was made in time can still be used until {}. Then the request ends by itself.", time_text(last))) }
-    else { Said::Done("The request is over. It was not used in time, and you have not locked anything.".into()) }
+    if now <= a.until { wait("asked", "You have not locked anything yet. Wait for the seller's answer.") }
+    else if now <= last + CLOSE_MS { wait("asked-late", format!("The time of your request is over, and you have not locked anything. An answer that was made in time can still be used until {}. Then the request ends by itself.", time_text(last))) }
+    else { done("over", "The request is over. It was not used in time, and you have not locked anything.") }
 }
 fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said> {
     let coin = kept.ask.coin.clone();
@@ -212,15 +239,15 @@ fn buyer(kept: &mut Kept, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Said
     w.other.check()?;
     Ok(match w.other.place(id)? {
         // what is final cannot turn into a claim any more: only then is it over
-        Place::Returned(true) => Said::Done(format!("The swap did not happen. Your {} are back.", coin)),
-        Place::Returned(false) => Said::Wait(format!("Your {} are coming back. Waiting until that is final.", coin)),
+        Place::Returned(true) => done("returned", format!("The swap did not happen. Your {} are back.", coin)),
+        Place::Returned(false) => wait("coins-returning", format!("Your {} are coming back. Waiting until that is final.", coin)),
         // the claim is there, so the secret is too; no node has shown it yet
-        Place::Taken(_) => Said::Wait(format!("The seller has taken your {}. Looking for the secret that opens the JJ. Leave the program on.", coin)),
-        Place::Nowhere if w.now > until => Said::Done(format!("The swap did not happen. Your lock never reached the other chain and cannot any more, so your {} are still at your address.", coin)),
-        Place::Nowhere => { if w.now < end { w.other.send(&bytes); } Said::Wait(format!("Your {} are being locked.", coin)) }
+        Place::Taken(_) => wait("coins-taken", format!("The seller has taken your {}. Looking for the secret that opens the JJ. Leave the program on.", coin)),
+        Place::Nowhere if w.now > until => done("not-sent", format!("The swap did not happen. Your lock never reached the other chain and cannot any more, so your {} are still at your address.", coin)),
+        Place::Nowhere => { if w.now < end { w.other.send(&bytes); } wait("locking-coins", format!("Your {} are being locked.", coin)) }
         // 3. over: take them back at once. Until that is final the secret is still looked for (step 1)
-        Place::Open if w.now > end + 5_000 => { w.other.refund(id)?; Said::Did(format!("The seller did not take your {} in time. They are being taken back.", coin)) }
-        Place::Open => Said::Wait(format!("Your {} are locked. Waiting for the seller. Leave the program on.", coin)),
+        Place::Open if w.now > end + 5_000 => { w.other.refund(id)?; did("coins-returning", format!("The seller did not take your {} in time. They are being taken back.", coin)) }
+        Place::Open => wait("coins-locked", format!("Your {} are locked. Waiting for the seller. Leave the program on.", coin)),
     })
 }
 /// The secret is known: the JJ, as long as their lock is open
@@ -230,20 +257,20 @@ fn take_jj(kept: &mut Kept, d: &Deal, k: &Keys, w: &World, secret: &str, fee: Op
         // Any claim of this address counts, not only the last one in the file: a block can take in the first claim just when this program, started again, makes
         // the next one
         match taken(w, &d.lock, Some(&k.jj.address)) {
-            Some(true) => return Ok(Said::Done(format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default()))),
+            Some(true) => return Ok(done("complete", format!("The swap is complete. The JJ are at {}.", crate::services::write_address(&k.jj.address).unwrap_or_default()))),
             Some(false) => {}
-            None => return Ok(Said::Wait(UNKNOWN.into())),
+            None => return Ok(wait("jj-unseen", UNKNOWN)),
         }
-        return Ok(Said::Done(if kept.notes.contains_key("take") { "The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.".into() } else { "The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.".into() }));
+        return Ok(if kept.notes.contains_key("take") { done("jj-missed", "The JJ could not be taken in time: the lock was over before the claim was in a block. They have returned to the seller.") } else { done("jj-gone", "The lock on the JJ is gone, and this program did not take them. If you did not take them yourself, they have returned to the seller.") });
     };
     let r = rules(w, fee)?;
     // one transaction as long as it waits; a new one if it was lost
     let waits = w.jj.get("/pending").and_then(|x| x.as_array().map(|x| x.iter().any(|t| t["tur"] == "takas-al" && t["kilit"] == d.lock.as_str()))).ok_or(OFF)?;
-    if waits { return Ok(Said::Wait("Your JJ are being taken. Wait for the next block.".into())); }
+    if waits { return Ok(wait("taking-jj", "Your JJ are being taken. Wait for the next block.")); }
     let seq = w.jj.get(&format!("/seq/{}", k.jj.address)).and_then(|s| full(s.get("sira"))).ok_or(OFF)?;
     let tx = k.jj.signed(with_network(vec![("tur", json!("takas-al")), ("gon", json!(k.jj.address)), ("kilit", json!(d.lock)), ("acar", json!(secret)), ("ucret", json!(r.fee.min(l.amount))), ("sira", json!(seq))], &r.network));
     kept.notes.insert("take".into(), tx.clone());
     (w.save)(kept)?;
     send(w, &tx)?;
-    Ok(Said::Did("The seller has taken the coins. Your JJ are being taken now. Leave the program on until they are there.".into()))
+    Ok(did("taking-jj", "The seller has taken the coins. Your JJ are being taken now. Leave the program on until they are there."))
 }
