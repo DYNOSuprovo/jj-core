@@ -69,7 +69,7 @@ fn address_text(a: &str) -> String { write_address(a).unwrap_or_default() }
 macro_rules! out { ($desk:expr, $($x:tt)*) => { if !$desk.data { println!($($x)*) } } }
 
 /// Everything that a swap of this wallet needs. `data`: what is said goes to a program (`room`)
-pub(super) struct Desk<'a> { pub keystore: &'a Path, pub node_: &'a str, pub pick: &'a HashMap<String, String>, pub seed: &'a [u8; 64], pub no: u32, pub keys: &'a Keys, pub data: bool }
+pub(super) struct Desk<'a> { pub keystore: &'a Path, pub node_: &'a str, pub net: &'a Net, pub pick: &'a HashMap<String, String>, pub seed: &'a [u8; 64], pub no: u32, pub keys: &'a Keys, pub data: bool }
 pub(super) enum Step { Request, Lock(Ask), Pay(Box<(Kept, Deal)>) }
 pub(super) struct Question { number: usize, pub key: String, pub take: Option<Take>, pub step: Step }
 /// What was said already, and what waits for a yes
@@ -95,7 +95,7 @@ impl Talk {
 impl Desk<'_> {
     fn me(&self) -> &str { &self.keys.jj.address }
     fn chain(&self, coin: &str) -> Outcome<Box<dyn crate::other::Other>> { other_chain(self.pick, coin, Some((self.seed, self.no))) }
-    fn with<T>(&self, other: &dyn crate::other::Other, f: impl FnOnce(&World) -> T) -> T { f(&World { jj: &NodeAt(self.node_), other, now: now_(), save: &|k| keep_swap(self.keystore, k) }) }
+    fn with<T>(&self, other: &dyn crate::other::Other, f: impl FnOnce(&World) -> Outcome<T>) -> Outcome<T> { f(&World { jj: &NodeAt(self.node_), network: self.net.signs()?.unwrap_or(""), other, now: now_(), save: &|k| keep_swap(self.keystore, k) }) }
     fn amounts(&self, jj_: i64, other: i64, coin: &str) -> Outcome<(String, String)> { Ok((format!("{} JJ", jj(jj_)), format!("{} {}", amount_text(other, open_coin(coin)?.unit), coin))) }
 
     /// Where coins of the other chain arrive
@@ -160,7 +160,7 @@ impl Desk<'_> {
     /// Ok: how many things are still open
     pub(super) fn round(&self, talk: &mut Talk, watch: bool) -> Outcome<usize> {
         let (me, now) = (self.me(), now_());
-        let network = network_name(self.node_)?.unwrap_or_default();
+        let network = self.net.signs()?.unwrap_or("");
         let (mut open, mut fresh, mut alive) = (0, 0, HashSet::new());
         let kept = read_swaps(self.keystore)?;
         let answer = get_json(&format!("{}/takes/{}", self.node_, me)).unwrap_or_default();

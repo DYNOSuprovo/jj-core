@@ -22,7 +22,7 @@ In the examples, write the name of the file you downloaded instead of `jjnet`.
 
 The page is served by the program, for this computer only, and closes once the node runs. Its address works once. If somebody else used it
 before you, the page says so: close the program and start again. **Neither the page nor the questions ask for a password or the 24 words.**
-Whatever does is not ours. The wallet is separate: `jjnet create`.
+Whatever does is not ours. The wallet is separate: `jjnet create --network <name of the network>`.
 
 The node runs while its window is open. Ctrl+C stops it. To start it again, double-click the file (Windows), or:
 

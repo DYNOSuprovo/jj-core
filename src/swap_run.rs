@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 
 /// The own JJ node
 pub trait Jj { fn get(&self, path: &str) -> Option<Value>; fn send(&self, tx: &Value) -> Option<Value>; }
-pub struct World<'a> { pub jj: &'a dyn Jj, pub other: &'a dyn Other, pub now: i64, pub save: &'a dyn Fn(&Kept) -> Result<(), String> }
+/// `network`: the network of the wallet that signs. The node may only agree with it (`rules`), never name another
+pub struct World<'a> { pub jj: &'a dyn Jj, pub network: &'a str, pub other: &'a dyn Other, pub now: i64, pub save: &'a dyn Fn(&Kept) -> Result<(), String> }
 /// `secrets`: what the secrets of the own offers are made from (`from_seed`)
 pub struct Keys { pub jj: Account, pub secrets: [u8; 32] }
 impl Drop for Keys { fn drop(&mut self) { zeroize::Zeroize::zeroize(&mut self.secrets); } }   // the signing key wipes itself
@@ -35,13 +36,14 @@ pub fn secret(k: &Keys, ask: &Ask, salt: &str) -> [u8; 32] { crate::wallet::hmac
 fn id_of(tx: &Value) -> String { let mut b = tx.as_object().cloned().unwrap_or_default(); b.shift_remove("imza"); sha(&Value::Object(b).to_string()) }
 fn note<'a>(k: &'a Kept, n: &str) -> Option<&'a str> { k.notes.get(n).and_then(|v| v.as_str()) }
 
-struct Rules { network: String, fee: i64, on: i64 }
+struct Rules { fee: i64, on: i64 }
 fn rules(w: &World, fee: Option<i64>) -> Outcome<Rules> {
     let r = w.jj.get("/rules").ok_or(OFF)?;
     let least = full(r.get("minFee")).unwrap_or(MIN_FEE);
     let fee = fee.unwrap_or(least).max(least);
     if least > crate::wallet_cli::FEE_CAP && fee == least { return Err("The node asks for an unusually high fee. Choose it yourself with --fee.".into()); }
-    Ok(Rules { network: r["network"].as_str().unwrap_or("").into(), fee, on: full(r.get("swapHeight")).unwrap_or(0) })
+    if r.get("network").map_or("", |n| if n.is_null() { "" } else { n.as_str().unwrap_or("?") }) != w.network { return Err("Your JJ node runs another network than this wallet. Nothing was done.".into()); }
+    Ok(Rules { fee, on: full(r.get("swapHeight")).unwrap_or(0) })
 }
 /// The most that taking the JJ costs the buyer, as agreed to before the own coins are locked; it is kept with the swap. A network that asks for more by then stops the swap;
 /// after that nothing stops the claim (`take_jj`)
@@ -80,17 +82,17 @@ pub fn ask(k: &Keys, o: &dyn Other, network: &str, jj: i64, other: i64, until: i
 /// The seller locks the JJ for this request. The random number of the secret and the transaction are in the file before anything is sent.
 pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
     let r = rules(w, fee)?;
-    a.may_lock(&r.network, &k.jj.address, w.now).map_err(refused)?;
+    a.may_lock(w.network, &k.jj.address, w.now).map_err(refused)?;
     same_coin(a, w)?;
     if !w.other.is_address(&a.pays_from) { return Err(format!("The buyer's {} address is not valid. Nothing was done.", a.coin)); }
     w.other.can_take()?;
-    let tip = view(w, &"0".repeat(64), &r.network)?;
+    let tip = view(w, &"0".repeat(64), w.network)?;
     if r.on == 0 || tip.tip + 1 < r.on { return Err("This JJ network has no swaps (yet).".into()); }
     if w.now - tip.tip_time > TIP_AGE_MS { return Err("Your JJ node has not seen a new block for more than an hour. Wait until it has caught up.".into()); }
     let salt = hex::encode(crate::services::random32());
     let hash = hex::encode(Sha256::digest(secret(k, a, &salt)));
     let tx = k.jj.signed(with_network(vec![("tur", json!("takas-kilit")), ("gon", json!(k.jj.address)), ("al", json!(a.buyer)), ("miktar", json!(a.jj)), ("ozet", json!(hash)), ("son", json!(tip.tip + 1 + JJ_LOCK_BLOCKS)),
-        ("vakit", json!(w.now.max(tip.tip_time) + JJ_LOCK_MS)), ("ucret", json!(r.fee)), ("sira", json!(free_sequence(w, &k.jj.address)?))], &r.network));
+        ("vakit", json!(w.now.max(tip.tip_time) + JJ_LOCK_MS)), ("ucret", json!(r.fee)), ("sira", json!(free_sequence(w, &k.jj.address)?))], w.network));
     let deal = Deal { ask: a.clone(), seller: k.jj.address.clone(), receives_at: w.other.address(), lock: id_of(&tx), hash };
     let kept = Kept { ask: a.clone(), deal: Some(deal), salt: Some(salt), notes: json!({ "lockTx": tx }).as_object().unwrap().clone() };
     (w.save)(&kept)?;
@@ -98,7 +100,7 @@ pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
     Ok(kept)
 }
 /// Would `pay` find anything against this answer now? The outer error: a node is silent.
-pub fn payable(mine: &Ask, d: &Deal, w: &World, most: i64) -> Outcome<Check> { Ok(d.may_pay(mine, &view(w, &d.lock, &rules(w, Some(most))?.network)?, w.now)) }
+pub fn payable(mine: &Ask, d: &Deal, w: &World, most: i64) -> Outcome<Check> { rules(w, Some(most))?; Ok(d.may_pay(mine, &view(w, &d.lock, w.network)?, w.now)) }
 /// The buyer locks the other coin, after all checks of `Deal::may_pay`. The transaction is in the file before it is sent.
 /// `most`: what taking the JJ may cost later (`claim_most`). If the network asks for more already now, nothing is locked.
 pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World, most: i64) -> Outcome<()> {
@@ -108,7 +110,8 @@ pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World, most: i64) -> Outcome<
     same_coin(&kept.ask, w)?;
     if kept.ask.buyer != k.jj.address || kept.ask.pays_from != w.other.address() { return Err("This request was made with another account.".into()); }
     w.other.check()?;
-    d.may_pay(&kept.ask, &view(w, &d.lock, &rules(w, Some(most))?.network)?, w.now).map_err(refused)?;
+    rules(w, Some(most))?;
+    d.may_pay(&kept.ask, &view(w, &d.lock, w.network)?, w.now).map_err(refused)?;
     if !w.other.is_address(&d.receives_at) { return Err(format!("The seller's {} address is not valid. Pay nothing.", d.ask.coin)); }
     let hash = hash32(&d.hash).ok_or("The hash is not valid. Pay nothing.")?;
     w.other.can_lock(kept.ask.other)?;
@@ -264,6 +267,7 @@ fn dear(kept: &Kept) -> String {
 }
 /// The secret is known: the JJ, as long as their lock is open
 fn take_jj(kept: &mut Kept, d: &Deal, k: &Keys, w: &World, secret: &str, fee: Option<i64>) -> Outcome<Said> {
+    if d.ask.network != w.network { return Err("This swap belongs to another JJ network than this wallet. Open the wallet that made it.".into()); }
     let v = view(w, &d.lock, &d.ask.network)?;
     let Some(l) = v.lock else {
         // Any claim of this address counts, not only the last one in the file: a block can take in the first claim just when this program, started again, makes
@@ -286,7 +290,7 @@ fn take_jj(kept: &mut Kept, d: &Deal, k: &Keys, w: &World, secret: &str, fee: Op
     let agreed = kept.notes.get("claimFee").and_then(|v| v.as_i64()).unwrap_or(0).max(claim_most(fee));
     let fee = if least > l.amount { agreed } else { fee.unwrap_or(least).max(least) }.min(l.amount);
     if least > agreed { kept.notes.insert("dear".into(), json!({ "asks": least, "pays": fee, "agreed": agreed })); } else { kept.notes.shift_remove("dear"); }
-    let tx = k.jj.signed(with_network(vec![("tur", json!("takas-al")), ("gon", json!(k.jj.address)), ("kilit", json!(d.lock)), ("acar", json!(secret)), ("ucret", json!(fee)), ("sira", json!(seq))], r["network"].as_str().unwrap_or("")));
+    let tx = k.jj.signed(with_network(vec![("tur", json!("takas-al")), ("gon", json!(k.jj.address)), ("kilit", json!(d.lock)), ("acar", json!(secret)), ("ucret", json!(fee)), ("sira", json!(seq))], &d.ask.network));
     kept.notes.insert("take".into(), tx.clone());
     (w.save)(kept)?;
     send(w, &tx)?;

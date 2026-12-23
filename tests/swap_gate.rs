@@ -93,14 +93,22 @@ fn open_swaps_are_named_before_the_password() {
     let them = account_from_seed([7; 32]);
     let a = ask(&them, "NIM-test");
     std::fs::write(s.dir.join("takas").join("x-seller.json"), Kept { ask: a.clone(), deal: Some(deal(&a, &s.me)), salt: Some(sha("s")), notes: Map::new() }.json().to_string()).unwrap();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
-    // nobody listens at port 1
-    c.args(["swaps", "--node", "http://127.0.0.1:1", "--nimiq", "http://127.0.0.1:1"]).env("JJ_DATA", &s.dir).env_remove("JJ_INPUT").stdin(Stdio::null());
-    let o = c.output().unwrap();
-    let t = String::from_utf8_lossy(&o.stdout);
-    let (named, asked) = (t.find("Open swaps that wait for your password"), t.find("Keystore password"));
-    assert!(!o.status.success() && named.is_some() && named < asked, "{}", t);
-    assert!(t.contains("5,00 JJ against 1 NIM-test") && t.contains("cannot be seen now"), "{}", t);
+    // the JJ node says its rules, without them no keystore is opened; nobody listens at port 1
+    let node = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", node.local_addr().unwrap());
+    std::thread::spawn(move || for mut c in node.incoming().flatten() {
+        let _ = std::io::Read::read(&mut c, &mut [0u8; 4096]);
+        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    });
+    for (node, asks) in [(at.as_str(), true), ("http://127.0.0.1:1", false)] {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+        c.args(["swaps", "--node", node, "--nimiq", "http://127.0.0.1:1"]).env("JJ_DATA", &s.dir).env_remove("JJ_INPUT").stdin(Stdio::null());
+        let o = c.output().unwrap();
+        let t = String::from_utf8_lossy(&o.stdout);
+        let (named, asked) = (t.find("Open swaps that wait for your password"), t.find("Keystore password"));
+        assert!(!o.status.success() && named.is_some() && asked.is_some() == asks && asked.map_or(true, |a| named.unwrap() < a), "{node}: {}", t);
+        assert!(t.contains("5,00 JJ against 1 NIM-test") && t.contains("cannot be seen now"), "{}", t);
+    }
     assert!(s.dir.join("takas").join("x-seller.json").exists());
 }
 #[test]

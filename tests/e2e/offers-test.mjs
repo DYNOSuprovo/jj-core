@@ -25,7 +25,7 @@ const node = (i, reward) => {
 };
 const count = async (i) => (await get(i, '/offers'))?.offers?.length;
 try {
-  for (const w of ['seller', 'buyer']) wallet(w, -1, 'create');
+  for (const w of ['seller', 'buyer']) wallet(w, -1, 'create', '--network', 'offers-test');
   const seller = JSON.parse(readFileSync(join(temp, 'seller', 'cuzdan.json'))).adresler[0];
   const rich = async (i) => ((await get(i, '/balance/' + seller))?.bakiye ?? 0) > 20e8;
   node(0, seller); node(1);

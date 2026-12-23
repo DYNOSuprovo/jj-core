@@ -49,10 +49,10 @@ pub(super) fn offer_data(o: &Offer) -> Outcome<Value> {
     Ok(json!({ "id": o.id(), "maker": write_address(&o.maker).unwrap_or_default(), "slot": o.slot, "sellsJJ": o.sells, "jj": money(o.jj, "JJ")?, "least": money(o.least, "JJ")?, "other": money(o.other, &o.coin)?, "until": o.until }))
 }
 /// What stands on the board of this network now, checked here again: signature, work, end
-pub(super) fn board(node_: &str) -> Outcome<Vec<Posted>> {
+pub(super) fn board(node_: &str, net: &Net) -> Outcome<Vec<Posted>> {
     let v = get_json(&format!("{}/offers", node_)).ok_or_else(|| format!("cannot reach node: {}", node_))?;
     if v["hata"] == "swaps" { return Err("this JJ network has no swaps yet, so there are no offers.".into()); }
-    let network = network_name(node_)?.unwrap_or_default();
+    let network = net.name()?.unwrap_or("");
     Ok(v["offers"].as_array().ok_or("the node's answer cannot be read")?.iter().filter_map(|x| Posted::read(x).ok()).filter(|p| !p.offer.cancels() && p.offer.network == network && p.offer.until > now_()).collect())
 }
 /// Without the password: which swaps are open, and whether one of them needs the program now
@@ -60,7 +60,7 @@ pub(super) fn open_swaps(keystore: &Path, node_: &str, pick: &HashMap<String, St
     let mut l = Vec::new();
     for k in read_swaps(keystore)?.into_iter().filter(|k| !k.notes.contains_key("over")) {
         let chain = other_chain(pick, &k.ask.coin, None)?;
-        let waits = swap_run::waits_for(&k, &World { jj: &NodeAt(node_), other: &*chain, now: now_(), save: &|_| Ok(()) }).is_some();
+        let waits = swap_run::waits_for(&k, &World { jj: &NodeAt(node_), network: &k.ask.network, other: &*chain, now: now_(), save: &|_| Ok(()) }).is_some();
         l.push(item(&k.ask.id(), k.salt.is_none(), k.ask.jj, k.ask.other, &k.ask.coin, if waits { "locked" } else { "asked" }, k.ask.until)?);
         l.last_mut().unwrap()["onAgain"] = on_again(&k);
     }
@@ -92,7 +92,7 @@ impl Room<'_> {
     /// The terms of taking an offer that stands on the board now: the offer itself, and what this part of it means
     fn wanted(&self) -> Result<Option<(Posted, i64, Value)>, Not> {
         let Some((id, jj_)) = self.wanted.clone() else { return Ok(None) };
-        let p = board(self.desk.node_)?.into_iter().find(|p| p.offer.id() == id).ok_or_else(|| Not("changed", "this offer does not stand any more.".into()))?;
+        let p = board(self.desk.node_, self.desk.net)?.into_iter().find(|p| p.offer.id() == id).ok_or_else(|| Not("changed", "this offer does not stand any more.".into()))?;
         let o = &p.offer;
         if o.maker == self.desk.keys.jj.address { return Err("this is your own offer.".into()); }
         let other = o.for_part(jj_).ok_or_else(|| Not("amount", format!("this offer is for {} to {} JJ.", jj(o.least), jj(o.jj))))?;
@@ -152,7 +152,7 @@ impl Room<'_> {
         let mut trouble = self.desk.go_round(&mut self.last, &mut self.talk, true).err().map(|e| { log("round", &e); "round" });
         let (mut questions, mut looks) = (Vec::new(), LOOKS);
         for q in 0..self.talk.questions.len() { match self.terms(q, &mut looks) { Ok(t) => questions.push(t), Err(e) => log("terms", &e) } }
-        let mine: Vec<Value> = match board(self.desk.node_) { Ok(l) => l.iter().filter(|p| p.offer.maker == self.desk.keys.jj.address).filter_map(|p| offer_data(&p.offer).ok()).collect(), Err(e) => { log("node", &e); trouble = Some("node"); Vec::new() } };
+        let mine: Vec<Value> = match board(self.desk.node_, self.desk.net) { Ok(l) => l.iter().filter(|p| p.offer.maker == self.desk.keys.jj.address).filter_map(|p| offer_data(&p.offer).ok()).collect(), Err(e) => { log("node", &e); trouble = Some("node"); Vec::new() } };
         json!({ "type": "state", "swaps": self.talk.open, "ended": self.talk.ended, "questions": questions, "offers": mine, "trouble": trouble })
     }
 }
