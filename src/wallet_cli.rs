@@ -813,7 +813,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             swap_run::pay(&mut kept, d, &keys, &World { jj: &NodeAt(&node_), network: net.signs()?.unwrap_or(""), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, most)?;
             println!("The coins are being locked. Now leave this running until the swap is complete: swaps --watch 1");
         }
-        "swaps" if pick.contains_key("data") => println!("{}", room::open_swaps(&keystore_path, &node_, &net, &pick)?),
+        "swaps" if pick.contains_key("data") => println!("{}", room::open_swaps(&keystore_path, &node_, &pick)?),
         // the swaps for a program with a window: PROTOCOL.md, "Swaps for a program"
         "swap-room" => {
             let Some(lines) = input.room.take() else { return Err("swap-room: only for a program that talks to it through a pipe (JJ_INPUT=json); in a terminal use swaps --watch 1".into()); };
@@ -834,7 +834,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             for k in read_swaps(&keystore_path)? {
                 let unit = open_coin(&k.ask.coin)?.unit;
                 let chain = other_chain(&pick, &k.ask.coin, None)?;
-                let w = World { jj: &NodeAt(&node_), network: net.name()?.unwrap_or(""), other: &*chain, now: now_(), save: &|_| Ok(()) };
+                let w = World { jj: &NodeAt(&node_), network: &k.ask.network, other: &*chain, now: now_(), save: &|_| Ok(()) };
                 if let Some(text) = swap_run::waits_for(&k, &w) { if !locked { println!("Open swaps that wait for your password:"); } locked = true; println!("  {} JJ against {} {}: {}", jj(k.ask.jj), amount_text(k.ask.other, unit), k.ask.coin, text); }
             }
             let (t, h) = unlock(&mut input)?;

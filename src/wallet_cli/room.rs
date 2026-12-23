@@ -56,11 +56,11 @@ pub(super) fn board(node_: &str, net: &Net) -> Outcome<Vec<Posted>> {
     Ok(v["offers"].as_array().ok_or("the node's answer cannot be read")?.iter().filter_map(|x| Posted::read(x).ok()).filter(|p| !p.offer.cancels() && p.offer.network == network && p.offer.until > now_()).collect())
 }
 /// Without the password: which swaps are open, and whether one of them needs the program now
-pub(super) fn open_swaps(keystore: &Path, node_: &str, net: &Net, pick: &HashMap<String, String>) -> Outcome<Value> {
+pub(super) fn open_swaps(keystore: &Path, node_: &str, pick: &HashMap<String, String>) -> Outcome<Value> {
     let mut l = Vec::new();
     for k in read_swaps(keystore)?.into_iter().filter(|k| !k.notes.contains_key("over")) {
         let chain = other_chain(pick, &k.ask.coin, None)?;
-        let waits = swap_run::waits_for(&k, &World { jj: &NodeAt(node_), network: net.name()?.unwrap_or(""), other: &*chain, now: now_(), save: &|_| Ok(()) }).is_some();
+        let waits = swap_run::waits_for(&k, &World { jj: &NodeAt(node_), network: &k.ask.network, other: &*chain, now: now_(), save: &|_| Ok(()) }).is_some();
         l.push(item(&k.ask.id(), k.salt.is_none(), k.ask.jj, k.ask.other, &k.ask.coin, if waits { "locked" } else { "asked" }, k.ask.until)?);
         l.last_mut().unwrap()["onAgain"] = on_again(&k);
     }
