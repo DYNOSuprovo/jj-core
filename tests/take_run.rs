@@ -335,6 +335,11 @@ fn a_swap_by_data() {
     let l: Value = serde_json::from_str(&l.text()).unwrap();
     let old = l["offers"][0].clone();
     assert_eq!((&old["jj"]["text"], &old["other"]["units"], &old["other"]["places"], &old["sellsJJ"]), (&json!("5"), &json!(70 * s.unit()), &json!(5), &json!(true)));
+    // a password that is not the one: the program ends by itself, while whoever opened it still holds the pipe
+    let mut wrong = s.data(false, &["swap-room"], false);
+    let t = Instant::now();
+    while wrong.p.try_wait().unwrap().is_none() { assert!(t.elapsed().as_secs() < 30, "the room does not end"); std::thread::sleep(Duration::from_millis(100)); }
+    assert!(!wrong.ended());
     let (mut maker, mut taker) = (s.room(true), s.room(false));
     let take = |jj: &str, offer: &Value| json!({ "do": "take", "offer": offer["id"], "jj": jj });
     assert_eq!(error(&taker.say(take("1", &old))), "amount");
@@ -374,6 +379,7 @@ fn a_swap_by_data() {
     assert!(get_json(&format!("{}/swaps/{}", s.url(0), s.maker.address)).unwrap()["locks"].as_array().unwrap().is_empty(), "nothing is locked");
     // and the program declines that buyer, who is told so and can take the offer again once it has changed
     until("declined", 150, || taker.state()["swaps"].as_array().map_or(false, |l| l.iter().any(|x| x["state"] == "declined")));
+    for v in taker.all() { assert!(v["swaps"].as_array().map_or(true, |l| l.len() < 2), "one request, one line: {}", v); }
     post("90");
     until("the third price at the other node", 60, || s.offers(1)[0]["offer"]["other"].as_u64() == Some(90 * s.unit()));
     let mut l = s.data(false, &["offers"], false);

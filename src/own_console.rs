@@ -17,7 +17,11 @@ mod sys { pub fn users() -> u32 { 0 } pub fn key() {} }
 /// The rule: a person can read and press a key (both ends are the console), and nobody else uses the console
 pub fn waits(input: bool, output: bool, users: u32) -> bool { input && output && users == 1 }
 /// Was the program started by double-click?
-pub fn double_clicked() -> bool { waits(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), sys::users()) }
+pub fn double_clicked() -> bool {
+    // the input is looked at last: Windows lets nobody look at a pipe while another thread reads from it, and in `swap-room` one always does
+    let (output, users) = (std::io::stdout().is_terminal(), sys::users());
+    waits(true, output, users) && std::io::stdin().is_terminal()
+}
 /// Waits for a key if the window would close with the program
 pub fn wait() {
     if !double_clicked() { return; }

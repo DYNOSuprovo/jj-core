@@ -179,7 +179,9 @@ impl Desk<'_> {
                 None => {
                     open += 1;
                     let (a, b) = self.amounts(t.jj(), t.other(), &t.offer.offer.coin)?;
-                    if self.data { talk.open.push(item(&id, t.buyer() == me, t.jj(), t.other(), &t.offer.offer.coin, "waiting-for-answer", t.until())?); }
+                    // a request of one's own that has its file already is listed from there, below
+                    let filed = kept.iter().any(|k| self.before_payment(k) && (t.ask().as_ref() == Some(&k.ask) || k.notes.get("take") == Some(&json!(id))));
+                    if self.data && !filed { talk.open.push(item(&id, t.buyer() == me, t.jj(), t.other(), &t.offer.offer.coin, "waiting-for-answer", t.until())?); }
                     talk.say(&id, &format!("{} against {}", a, b), &format!("waiting for the answer of {} until {}. Nothing of yours is locked for this yet.", address_text(if t.maker() == me { t.taker() } else { t.maker() }), date_text(t.until())));
                 }
                 // the answer comes into the swap's file: from here on the lock on the chain counts, not the board
