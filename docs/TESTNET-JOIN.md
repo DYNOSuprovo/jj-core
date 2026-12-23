@@ -64,5 +64,5 @@ it. Attacks on your own nodes are welcome. Do not flood other people's machines;
 
 ## Leave
 
-Stop the program and delete the directory. If your node was a finality member, say so before: it is one less that votes. If it has a bond, run `jjnet unbond --identity <directory>/kimlik.json` first and
+Stop the program and delete the directory. If your node was a finality member, say so before: it is one less that votes. If it has a bond, run `jjnet unbond --identity <directory>/kimlik.json --expect-network <network>` first and
 keep the node running until the bond is back, two days later.

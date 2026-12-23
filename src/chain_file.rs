@@ -99,6 +99,11 @@ impl Lines {
     }
 }
 
+/// How many blocks a chain file holds, by its line ends; nothing in it is read as a block
+pub fn blocks_in(path: &Path) -> io::Result<u64> {
+    let (mut f, mut part, mut n, mut last) = (File::open(path)?, vec![0u8; 1 << 18], 0u64, b'\n');
+    loop { let k = f.read(&mut part)?; if k == 0 { return Ok(n + u64::from(last != b'\n')); } n += part[..k].iter().filter(|c| **c == b'\n').count() as u64; last = part[k - 1]; }
+}
 /// how many cut-off ends are kept beside the chain file (the oldest go first)
 pub const TORN_KEPT: usize = 5;
 /// What `check` found, and did, when the node may start

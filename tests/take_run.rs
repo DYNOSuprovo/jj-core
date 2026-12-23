@@ -280,11 +280,15 @@ impl Room {
 /// Fixed fields, and no sentence in any of them
 fn only_data(v: &Value) {
     let fields = ["type", "swaps", "ended", "questions", "offers", "trouble", "id", "buysJJ", "jj", "other", "state", "until", "onAgain", "by", "withinMs", "elseLost", "coin", "units", "places", "text", "maker", "slot", "sellsJJ", "least",
-        "step", "swap", "offer", "with", "give", "get", "getAt", "giveTo", "paysFrom", "coinsThere", "lockedForMs", "otherLockedForMs", "mustBeOnWithinMs", "answerWithinMs", "mayDecline", "terms", "to", "ok", "error"];
+        "step", "swap", "offer", "with", "give", "get", "getAt", "giveTo", "paysFrom", "coinsThere", "lockedForMs", "otherLockedForMs", "mustBeOnWithinMs", "answerWithinMs", "mayDecline", "claimFeeUpTo", "claimFeeAtMost", "terms", "to", "ok", "error"];
     match v {
-        Value::Object(o) => for (k, v) in o { assert!(fields.contains(&k.as_str()), "field {}", k); only_data(v); },
+        Value::Object(o) => for (k, v) in o {
+            assert!(fields.contains(&k.as_str()), "field {}", k);
+            // the written amount is the only text with a decimal mark
+            if k == "text" { let t = v.as_str().unwrap(); assert!(!t.is_empty() && t.len() < 40 && t.chars().all(|c| c.is_ascii_digit() || ".,".contains(c)), "no amount: {}", t); } else { only_data(v); }
+        },
         Value::Array(l) => l.iter().for_each(only_data),
-        Value::String(t) => assert!(t.len() < 100 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-.".contains(c)), "a sentence: {}", t),
+        Value::String(t) => assert!(t.len() < 100 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'), "a sentence: {}", t),
         _ => {}
     }
 }
@@ -392,6 +396,8 @@ fn a_swap_by_data() {
     assert_eq!(maker.yes(&q, "3")["ok"], true);
     assert_eq!(error(&maker.yes(&q, "3")), "changed", "once");
     let q = taker.question("lock-coins");
+    // both sides of the promise about the fee stand in what is agreed to
+    assert_eq!((q["claimFeeUpTo"]["units"].as_i64(), q["claimFeeAtMost"]["units"].as_i64()), (Some(UNIT / 100), q["get"]["units"].as_i64().map(|n| n / 2)), "{q}");
     assert_eq!((&q["give"]["text"], &q["get"]["text"], &q["mayDecline"]), (&json!("54"), &json!("3"), &json!(false)));
     assert_eq!(error(&taker.say(json!({ "do": "no", "terms": q["terms"] }))), "failed");
     let open = maker.state()["swaps"][0].clone();

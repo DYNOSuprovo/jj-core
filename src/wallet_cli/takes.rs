@@ -223,7 +223,7 @@ impl Desk<'_> {
                 continue;
             };
             let chain = self.chain(&k.ask.coin)?;
-            let most = self.claim_most()?;
+            let most = self.claim_most(d.ask.jj)?;
             let text = match self.with(&*chain, |w| swap_run::payable(&k.ask, &d, w, most)) {
                 Ok(Ok(())) => { stands(talk, "answered"); waiting.push((k.ask.id(), None, Step::Pay(Box::new((k, d))))); continue; }
                 // the lock may still wait for its block
@@ -269,8 +269,8 @@ impl Desk<'_> {
             }
             (Step::Pay(p), _) => {
                 let (get, give) = self.amounts(p.0.ask.jj, p.0.ask.other, &p.0.ask.coin)?;
-                format!("({}) {} has locked the JJ for you: seen on the chain, with the agreed amount.\n    You give:  {}, to {}\n    You get:   {}, less a network fee of up to {} JJ when you take them\n    Your {} are locked for about {} hours. If the seller does nothing, this program takes them back. After the seller has taken them, this program has to be on once within the next {} hours to take your JJ.\n    To lock the {}, type: yes {}",
-                    n, address_text(&p.1.seller), give, p.1.receives_at, get, jj(self.claim_most()?), p.0.ask.coin, crate::deal::OTHER_LOCK_MS / HOUR, crate::deal::GAP_MS / HOUR, p.0.ask.coin, n)
+                format!("({}) {} has locked the JJ for you: seen on the chain, with the agreed amount.\n    You give:  {}, to {}\n    You get:   {}, less a network fee when you take them: normally up to {} JJ; if the network's fee has risen since, more, at most half of what you receive ({} JJ)\n    Your {} are locked for about {} hours. If the seller does nothing, this program takes them back. After the seller has taken them, this program has to be on once within the next {} hours to take your JJ.\n    To lock the {}, type: yes {}",
+                    n, address_text(&p.1.seller), give, p.1.receives_at, get, jj(self.claim_most(p.0.ask.jj)?), jj(swap_run::claim_limit(p.0.ask.jj)), p.0.ask.coin, crate::deal::OTHER_LOCK_MS / HOUR, crate::deal::GAP_MS / HOUR, p.0.ask.coin, n)
             }
             _ => return Err("nothing to answer".into()),
         })
@@ -291,13 +291,13 @@ impl Desk<'_> {
         self.accept(q)
     }
     /// The most that taking the JJ costs, as the terms say
-    fn claim_most(&self) -> Outcome<i64> { Ok(swap_run::claim_most(chosen_fee(self.pick)?)) }
+    pub(super) fn claim_most(&self, jj: i64) -> Outcome<i64> { Ok(swap_run::claim_most(chosen_fee(self.pick)?, jj)) }
     /// After the yes: the next step of this swap. What it locks is checked here once more
     pub(super) fn accept(&self, q: &Question) -> Outcome<()> {
         match (&q.step, &q.take) {
             (Step::Pay(p), _) => {
                 let (mut kept, d) = (*p).as_ref().clone();
-                let most = self.claim_most()?;
+                let most = self.claim_most(d.ask.jj)?;
                 let chain = self.chain(&kept.ask.coin)?;
                 self.with(&*chain, |w| swap_run::pay(&mut kept, d, self.keys, w, most))?;
                 out!(self, "The coins are being locked. Leave the program on until the swap is complete.");
