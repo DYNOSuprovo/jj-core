@@ -258,3 +258,21 @@ fn a_chain_in_a_foreign_folder_does_not_skip_the_first_checks() {
     let n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0")]);
     until("running", 20, || n.height() > 0);
 }
+/// `finality-halt.json` can hold a decision, and the block in it limits the chain like a checkpoint. In a folder of somebody else it is not our decision
+#[test]
+fn a_decided_halt_in_a_foreign_folder_decides_nothing() {
+    let d = Dir::new("halt");
+    let (port, dir, k) = (free_port(), d.0.join("n"), Key::throwaway());
+    let mut r = rules();
+    for (n, v) in [("probers", json!([])), ("stateDepth", json!(7)), ("strictBlockHeight", json!(8)), ("finalityV2Height", json!(8)), ("finalityV2Start", json!({ "height": 2, "hash": "0".repeat(64) }))] { r[n] = v; }
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rules.json"), r.to_string()).unwrap();
+    std::fs::write(dir.join("finality-halt.json"), json!({ "reason": "conflicting finals", "fork": 3, "time": 5, "resolved": "c".repeat(64) }).to_string()).unwrap();
+    let file = k.file(&checkpoint("join-1", &r, 1_000_000, &"a".repeat(64), "2026-12-01"));
+    let follows = format!("following only chains with block {}", "c".repeat(12));
+    for (foreign, more) in [(true, vec![("mine", "0"), ("check-entry", "1")]), (false, vec![("mine", "0")])] {
+        let n = Node::known(&d, port, &dir, &k, &[], Some(&file), &more);
+        until("started", 20, || n.log().contains("stored halt, not decided") || n.log().contains(&follows));
+        assert_eq!((n.log().contains(&follows), n.log().contains("does not count (--check-entry)")), (!foreign, foreign), "{}", n.log());
+    }
+}

@@ -19,7 +19,7 @@
 //!        be in the data directory; --block-time makes the rules of a NEW chain from the options)
 //!        [--join <name>] (join.rs: a network in the list built into the program: its rules hash and seeds; the first start needs a signed
 //!        checkpoint) [--checkpoint-file <file>] (a newer signed checkpoint) [--trust-peers-from-genesis] (start there without one)
-//!        [--check-entry 1] (a folder that somebody else made: the checks of a first start count although it brings a chain, and what its join.json says about a checkpoint or about starting without one does not)
+//!        [--check-entry 1] (a folder that somebody else made: the checks of a first start count although it brings a chain, and what its files decide about where it begins does not: checkpoint and fromGenesis in join.json, the decision in finality-halt.json)
 //!        [--p2p-encryption off|prefer|require] (node-to-node Noise transport, p2p.rs; default from the rules, "require" on networks
 //!        created by this binary; "off" behaves like an old node) — a --peers entry may pin an identity: <identity>@http://host:port
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
@@ -2246,7 +2246,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     // join.json (join.rs): options kept by `jjnet setup`, and the entry checkpoint. Without the file nothing changes.
     let mut record = match o.get("data").map(|v| crate::join::Record::load(std::path::Path::new(v))) { Some(Ok(r)) => r, Some(Err(e)) => refuse(e), None => None };
     if let Some(r) = &record { r.fill(&mut o); }
-    if o.get("check-entry").map_or(false, |k| k != "0") { record = record.map(|r| r.of_somebody_else()); }
+    let foreign = o.get("check-entry").map_or(false, |k| k != "0");
+    if foreign { record = record.map(|r| r.of_somebody_else()); }
     // --join <name>: the catalogue gives the rules hash, and its seeds can serve the rules
     let mut rule_seeds: Vec<String> = Vec::new();
     if let Some(n) = o.get("join").cloned() {
@@ -2411,7 +2412,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         // a known network: its first start needs a signed checkpoint or the explicit option; nothing is written before that is settled
         let empty = chain_file.as_ref().and_then(|d| std::fs::metadata(d).ok()).map_or(true, |m| m.len() == 0);
-        entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty && o.get("check-entry").map_or(true, |k| k == "0"), now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
+        entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty && !foreign, now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
         // a rules file of another network is not left behind: the name is checked before it is written
         if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); } } }
         println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);
@@ -2485,7 +2486,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     if d.z.config.finality_v2_height.is_some() {
         if let Some(f) = d.file_(HALT_FILE) {
             match crate::chain_file::Halt::load(&f) {
-                Ok(h) => { if d.z.checkpoint.is_none() { d.z.checkpoint = h.as_ref().and_then(|h| h.resolved.clone()); } d.stored_halt = h; }
+                Ok(mut h) => {
+                    // whoever made the folder can have written the decision: the halt stands, and the operator decides with --finality-checkpoint
+                    if let Some(h) = h.as_mut().filter(|h| foreign && h.resolved.is_some()) { h.resolved = None; d.write_("the decision about a halt in this folder does not count (--check-entry)"); }
+                    if d.z.checkpoint.is_none() { d.z.checkpoint = h.as_ref().and_then(|h| h.resolved.clone()); }
+                    d.stored_halt = h;
+                }
                 Err(e) => halt_unreadable = Some(e),
             }
         }
