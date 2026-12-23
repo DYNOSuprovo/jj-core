@@ -203,7 +203,7 @@ fee. The wallet reads the minimum from its node, and a dishonest node could name
 the standard minimum) without asking. Above that it shows the fee and pays only if you type `yes`. Without a terminal it refuses and
 sends nothing, unless `--fee <JJ>` covers the amount. `--fee` works with all these commands. A `--fee` below the minimum is raised to
 the minimum with a note, and above 0.01 JJ only after the same question. `--fee-exact <JJ>` is never raised: if the node asks for more, nothing
-is sent. `jjnet resolve <name>` prints the full address a payment to that name would go to.
+is sent. One thing is never held up over its fee: the claim of the JJ in a swap, once your own coins are locked (below). `jjnet resolve <name>` prints the full address a payment to that name would go to.
 
 **A payment that waits too long.** `raise` gives the first waiting transaction of the account a higher fee (`raise <sequence number>` another one); nothing else in it
 changes. The least is a quarter more and at least the minimum fee more; `--fee <JJ>` pays more. Only one of the two versions can ever enter a block.

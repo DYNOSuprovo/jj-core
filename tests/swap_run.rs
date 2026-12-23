@@ -55,6 +55,12 @@ struct Person { keys: Keys, nim: SigningKey, disk: RefCell<Option<Value>>, crash
 impl Person { fn nim_address(&self) -> String { write_address(&nimiq::address_of(self.nim.verifying_key().as_bytes())) } fn new(n: u8) -> Person { Person { keys: Keys { jj: account_from_seed([n; 32]), secrets: [n + 50; 32] }, nim: SigningKey::from_bytes(&[n + 100; 32]), disk: RefCell::new(None), crash: Cell::new(false) } } }
 /// what the node "b" says instead of the truth: method, parameters, the true answer
 type Lie = Box<dyn Fn(&str, &Value, Option<Value>) -> Option<Value>>;
+/// A JJ node that asks for another fee
+struct Costly<'a>(&'a Node, i64);
+impl Jj for Costly<'_> {
+    fn get(&self, path: &str) -> Option<Value> { let mut v = self.0.get(path)?; if path == "/rules" { v["minFee"] = json!(self.1); } Some(v) }
+    fn send(&self, tx: &Value) -> Option<Value> { self.0.send(tx) }
+}
 struct Both { lie: RefCell<Option<Lie>>, jj: Node, nim: RefCell<Nim>, seller: Person, buyer: Person, coin: &'static str, nodes: Vec<String> }
 const JJ: i64 = 4 * UNIT;
 const PRICE: i64 = 70 * NIM as i64;
@@ -91,7 +97,7 @@ impl Both {
         self.minute();
         Deal::from_text(&k.deal.unwrap().text(&self.seller.keys.jj)).unwrap()
     }
-    fn pay(&self, d: Deal) -> Result<(), String> { let mut k = self.file(&self.buyer); self.with(&self.buyer, |w| pay(&mut k, d, &self.buyer.keys, w)) }
+    fn pay(&self, d: Deal) -> Result<(), String> { let mut k = self.file(&self.buyer); self.with(&self.buyer, |w| pay(&mut k, d, &self.buyer.keys, w, jj_core::swap_run::claim_most(None))) }
     /// both programs run, or one of them; until both say Done or the time is up
     fn run(&self, seller: bool, buyer: bool, minutes: i64) -> (Option<String>, Option<String>) {
         let mut done = (None, None);
@@ -197,7 +203,7 @@ fn nothing_is_paid_for_a_request_that_is_over() {
     let d = b.locked();
     let mut k = b.file(&b.buyer);
     k.notes.insert("over".into(), json!("The request is over."));
-    let e = b.with(&b.buyer, |w| pay(&mut k, d, &b.buyer.keys, w)).unwrap_err();
+    let e = b.with(&b.buyer, |w| pay(&mut k, d, &b.buyer.keys, w, jj_core::swap_run::claim_most(None))).unwrap_err();
     assert!(e.contains("over") && b.nim.borrow().waiting.is_empty(), "{}", e);
 }
 #[test]
@@ -654,4 +660,43 @@ fn an_address_with_something_waiting_is_refused() {
     let t = jj_core::wallet::transfer_tx_(&b.seller.keys.jj, &b.buyer.keys.jj.address, 5, MIN_FEE, 0, Some("jj-x"));
     assert_eq!(b.jj.send(&t).unwrap()["sonuc"], json!(null));
     assert!(b.with(&b.seller, |w| lock(&a, &b.seller.keys, w, None)).unwrap_err().contains("waiting"));
+}
+
+/// Before the buyer locks, a network that asks for more than was agreed to stops the swap. Afterwards nothing does: the claim goes out with the fee the node asks for, and the
+/// program says that it is more. A claim that is not sent loses all the JJ.
+#[test]
+fn a_dear_claim_stops_the_swap_before_the_lock_and_never_after_it() {
+    use jj_core::swap_run::claim_most;
+    use jj_core::wallet_cli::FEE_CAP;
+    assert_eq!((claim_most(None), claim_most(Some(MIN_FEE)), claim_most(Some(9 * FEE_CAP))), (FEE_CAP, FEE_CAP, 9 * FEE_CAP));
+    for (asks, chosen, pays, says) in [
+        (MIN_FEE, None, MIN_FEE, ""), (FEE_CAP, None, FEE_CAP, ""), (MIN_FEE, Some(3 * MIN_FEE), 3 * MIN_FEE, ""), (3 * FEE_CAP, Some(3 * FEE_CAP), 3 * FEE_CAP, ""),
+        (FEE_CAP + 1, None, FEE_CAP + 1, "more than the 0,01 JJ you agreed to"), (JJ / 2, Some(MIN_FEE), JJ / 2, "more than the 0,01 JJ you agreed to"), (JJ, None, JJ, "more than the 0,01 JJ you agreed to"),
+        // no network can ask for more than a whole lock
+        (JJ + 1, None, FEE_CAP, "no network can do that"),
+    ] {
+        let b = Both::new("NIM");
+        let d = b.locked();
+        let ask_of = |least: i64, f: &mut dyn FnMut(&World)| { let node = Costly(&b.jj, least); b.with(&b.buyer, |w| f(&World { jj: &node, other: w.other, now: w.now, save: w.save })) };
+        let mut k = b.file(&b.buyer);
+        ask_of(FEE_CAP + 1, &mut |w| assert!(pay(&mut k, d.clone(), &b.buyer.keys, w, FEE_CAP).unwrap_err().contains("unusually high fee")));
+        assert!(!b.file(&b.buyer).notes.contains_key("pay"), "nothing was locked");
+        b.pay(d).unwrap();
+        assert_eq!(b.file(&b.buyer).notes["claimFee"], FEE_CAP);
+        let mut said = None;
+        for _ in 0..60 {
+            let mut k = b.file(&b.buyer);
+            ask_of(asks, &mut |w| said = Some(go_on(&mut k, &b.buyer.keys, w, chosen)));
+            if b.file(&b.buyer).notes.contains_key("take") { break; }
+            let _ = b.go(&b.seller);
+            b.minute();
+        }
+        let Some(Ok(Said::Did(t))) = &said else { panic!("{asks}: {said:?}") };
+        assert!(t.contains(says) && (says.is_empty() == !t.contains("agreed") || asks > JJ), "{asks}: {}", t.1);
+        assert_eq!(b.file(&b.buyer).notes["take"]["ucret"], pays, "{asks} {chosen:?}");
+        b.minute();
+        // the chain takes it, and the end says it once more
+        let Ok(Said::Done(t)) = b.go(&b.buyer) else { panic!("{asks}: the JJ did not come") };
+        assert!(t.0 == "complete" && t.contains(says), "{}", t.1);
+    }
 }

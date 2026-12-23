@@ -47,7 +47,7 @@ fn other_network(own: &str, node_network: Option<&str>) -> Outcome<()> {
 fn now_() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 fn today() -> i64 { now_() / 86_400_000 }
 /// JJ amount in Turkish notation: 1.234,50
-fn jj(unit: i64) -> String {
+pub(crate) fn jj(unit: i64) -> String {
     let (full, fraction) = (unit.abs() / UNIT, unit.abs() % UNIT);
     let mut k = format!("{:08}", fraction);
     while k.len() > 2 && k.ends_with('0') { k.pop(); }
@@ -805,13 +805,14 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             let d = Deal::from_text(&remaining[1..].concat()).ok_or("that is not a complete answer of a seller (it begins with jj-takas-soz). Nothing was done.")?;
             let coin = open_coin(&d.ask.coin)?;
             let mut kept = read_swaps(&keystore_path)?.into_iter().find(|k| k.ask == d.ask && k.salt.is_none()).ok_or("this answer does not belong to a request of this wallet, or something in it was changed. Nothing was done.")?;
-            println!("You give:  {} {}, to {}\nYou get:   {} JJ", amount_text(d.ask.other, coin.unit), d.ask.coin, d.receives_at, jj(d.ask.jj));
+            let most = swap_run::claim_most(chosen_fee(&pick)?);
+            println!("You give:  {} {}, to {}\nYou get:   {} JJ, less a network fee of up to {} JJ when you take them", amount_text(d.ask.other, coin.unit), d.ask.coin, d.receives_at, jj(d.ask.jj), jj(most));
             println!("Your {} are locked for about {} hours. If the seller does nothing, this program takes them back. After the seller has taken them, this program has to be on once within the next {} hours to take your JJ.", d.ask.coin, crate::deal::OTHER_LOCK_MS / 3_600_000, crate::deal::GAP_MS / 3_600_000);
             let (t, h) = unlock(&mut input)?;
             let keys = swap_run::Keys::from_seed(&t, h);
             if !input.ask(&format!("Type yes to lock the {}: ", d.ask.coin), false).trim().eq_ignore_ascii_case("yes") { return Err("nothing was paid.".into()); }
             let chain = other_chain(&pick, &d.ask.coin, Some((&t, no)))?;
-            swap_run::pay(&mut kept, d, &keys, &World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) })?;
+            swap_run::pay(&mut kept, d, &keys, &World { jj: &NodeAt(&node_), other: &*chain, now: now_(), save: &|k| keep_swap(&keystore_path, k) }, most)?;
             println!("The coins are being locked. Now leave this running until the swap is complete: swaps --watch 1");
         }
         "swaps" if pick.contains_key("data") => println!("{}", room::open_swaps(&keystore_path, &node_, &pick)?),
