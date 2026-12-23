@@ -231,11 +231,30 @@ fn a_chain_in_a_foreign_folder_does_not_skip_the_first_checks() {
     let n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "1"), ("rate", "20000"), ("trust-peers-from-genesis", "1")]);
     until("a block", 60, || n.height() > 0);
     drop(n);
-    std::fs::remove_file(dir.join("join.json")).unwrap();
-    let mut n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0"), ("check-entry", "1")]);
-    assert!(n.exit() == Some(3) && n.log().contains("CHECKPOINT MISSING"), "{}", n.log());
+    let join = dir.join("join.json");
+    let trusts = std::fs::read(&join).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&trusts).unwrap()["fromGenesis"], true);
+    let mut refused = |say: &str| {
+        let mut n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0"), ("check-entry", "1")]);
+        assert!(n.exit() == Some(3) && n.log().contains("CHECKPOINT MISSING"), "{say}: {}", n.log());
+    };
+    // whoever made the folder can write into its join.json what they like: that it was decided to start without a checkpoint, or a checkpoint of their own
+    refused("the folder says that peers are trusted");
+    let invented = |h: i64| json!({ "checkpoint": { "height": h, "hash": "b".repeat(64) }, "fromGenesis": true, "node": { "port": port.to_string() } }).to_string();
+    for h in [1, 2_000_000] { std::fs::write(&join, invented(h)).unwrap(); refused("the folder names a checkpoint"); }
+    std::fs::remove_file(&join).unwrap();
+    refused("the folder says nothing");
+    // next to a signed one the invented one does not count either, although it is higher; and it is not kept
+    std::fs::write(&join, invented(2_000_000)).unwrap();
+    let file = k.file(&checkpoint("join-1", &rules(), 1_000_000, &"a".repeat(64), "2026-12-01"));
+    let n = Node::known(&d, port, &dir, &k, &[], Some(&file), &[("mine", "0"), ("check-entry", "1")]);
+    until("running", 20, || n.height() > 0);
+    assert!(n.log().contains("entry checkpoint 1000000 ") && !n.log().contains("2000000"), "{}", n.log());
     drop(n);
+    let kept: Value = serde_json::from_slice(&std::fs::read(&join).unwrap()).unwrap();
+    assert!(kept["checkpoint"]["height"] == 1_000_000 && kept["fromGenesis"] == false && kept["node"]["port"] == port.to_string(), "{kept}");
     // its own user starts it as before
+    std::fs::write(&join, &trusts).unwrap();
     let n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0")]);
     until("running", 20, || n.height() > 0);
 }

@@ -711,6 +711,20 @@ impl Jj for Renamed<'_> {
     fn get(&self, path: &str) -> Option<Value> { let mut v = self.0.get(path)?; if path == "/rules" { match self.1 { Some(n) => v["network"] = json!(n), None => { v.as_object_mut().unwrap().shift_remove("network"); } } } Some(v) }
     fn send(&self, tx: &Value) -> Option<Value> { self.0.send(tx) }
 }
+/// The steps that lock coins refuse a JJ network without a name themselves, whoever calls them
+#[test]
+fn nothing_is_locked_on_a_network_without_a_name() {
+    let b = Both::new("NIM");
+    let a = Ask { network: "".into(), ..b.asked() };
+    let node = Renamed(&b.jj, None);
+    b.with(&b.seller, |w| assert!(lock(&a, &b.seller.keys, &World { jj: &node, network: "", other: w.other, now: w.now, save: w.save }, None).unwrap_err().contains("has no name")));
+    assert!(b.jj.z.borrow().pending.is_empty() && b.seller.disk.borrow().is_none(), "nothing was signed");
+    let b = Both::new("NIM");
+    let d = b.locked();
+    let (node, mut k) = (Renamed(&b.jj, None), b.file(&b.buyer));
+    b.with(&b.buyer, |w| assert!(pay(&mut k, d, &b.buyer.keys, &World { jj: &node, network: "", other: w.other, now: w.now, save: w.save }, jj_core::swap_run::claim_most(None, JJ)).unwrap_err().contains("has no name")));
+    assert!(!k.notes.contains_key("pay"));
+}
 /// What is signed names the network of the wallet and of the swap, whatever the node calls itself by then
 #[test]
 fn a_node_that_changes_its_name_gets_no_lock_and_no_claim_for_another_network() {

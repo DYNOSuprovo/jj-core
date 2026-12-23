@@ -60,6 +60,8 @@ impl Net {
     }
     /// A node's identity key names no network. What it signs is for the network that this run has read
     pub fn identity(&self) -> Outcome<()> { let n = self.name()?.map(String::from); let _ = self.signs.set(n); Ok(()) }
+    /// For offers and new swaps: the name of the network, which has to have one (`swap_run::named`). Asked before the password.
+    pub fn for_swaps(&self) -> Outcome<&str> { crate::swap_run::named(self.name()?.unwrap_or("")) }
     /// The name that goes into what is signed. An error if no key was checked against the network before.
     pub fn signs(&self) -> Outcome<Option<&str>> { self.signs.get().map(|n| n.as_deref()).ok_or_else(|| "no key was checked for this network. Nothing was sent".into()) }
 }

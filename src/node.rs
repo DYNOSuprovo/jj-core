@@ -19,7 +19,7 @@
 //!        be in the data directory; --block-time makes the rules of a NEW chain from the options)
 //!        [--join <name>] (join.rs: a network in the list built into the program: its rules hash and seeds; the first start needs a signed
 //!        checkpoint) [--checkpoint-file <file>] (a newer signed checkpoint) [--trust-peers-from-genesis] (start there without one)
-//!        [--check-entry 1] (a folder that somebody else made: the checks of a first start count although it brings a chain)
+//!        [--check-entry 1] (a folder that somebody else made: the checks of a first start count although it brings a chain, and what its join.json says about a checkpoint or about starting without one does not)
 //!        [--p2p-encryption off|prefer|require] (node-to-node Noise transport, p2p.rs; default from the rules, "require" on networks
 //!        created by this binary; "off" behaves like an old node) — a --peers entry may pin an identity: <identity>@http://host:port
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
@@ -2246,6 +2246,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     // join.json (join.rs): options kept by `jjnet setup`, and the entry checkpoint. Without the file nothing changes.
     let mut record = match o.get("data").map(|v| crate::join::Record::load(std::path::Path::new(v))) { Some(Ok(r)) => r, Some(Err(e)) => refuse(e), None => None };
     if let Some(r) = &record { r.fill(&mut o); }
+    if o.get("check-entry").map_or(false, |k| k != "0") { record = record.map(|r| r.of_somebody_else()); }
     // --join <name>: the catalogue gives the rules hash, and its seeds can serve the rules
     let mut rule_seeds: Vec<String> = Vec::new();
     if let Some(n) = o.get("join").cloned() {
