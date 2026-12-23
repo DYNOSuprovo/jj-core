@@ -170,6 +170,10 @@ fn a_new_network_and_the_folder() {
     assert_eq!((o("mining-thread"), p.options.len()), ((cores / 2).max(1).to_string().as_str(), 6), "half the cores");
     assert_eq!(Record::load(&d.0.join("node")), Ok(Some(p.record.clone())));
     assert!(!d.0.join("node/rules.json").exists(), "the node makes the rules from the options");
+    // started from the folder alone (a double-click after a setup that was cut short) the first run makes the same network, not one without a name
+    let mut alone = std::collections::HashMap::from([("data".to_string(), c.dir.clone())]);
+    Record::load(&d.0.join("node")).unwrap().unwrap().fill(&mut alone);
+    assert_eq!(alone, p.options);
     // the folder is not empty now; a wallet or another node in it is never touched
     assert_eq!(field(&t, &c), "dir");
     for dir in ["", "node", "./node"] { assert_eq!(field(&t, &Choice { dir: dir.into(), ..c.clone() }), "dir", "{dir}"); }
