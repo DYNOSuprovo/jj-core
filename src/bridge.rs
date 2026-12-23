@@ -488,8 +488,10 @@ pub fn bind_fresh(time_: i64, current: Option<i64>, tombstone: Option<i64>, cloc
 pub enum BindState {
     /// the last check read the owner and it matched
     Verified,
-    /// the last check(s) could not read the network; still resolved and shown
+    /// the last check(s) could not read the network, an earlier one since the node's start did; still resolved and shown
     Unverified,
+    /// read from this node's disk and not verified since its start: not resolved, sends refused, record kept; Verified when a read succeeds
+    Unchecked,
     /// `limit` checks in a row failed: not resolved, sends refused, record kept; back to Verified when a read succeeds
     Suspended,
 }
@@ -498,7 +500,7 @@ pub fn bind_state(failures: u32, limit: u32) -> BindState {
 }
 impl BindState {
     /// code used in the node's JSON answers
-    pub fn code(&self) -> &'static str { match self { BindState::Verified => "dogrulandi", BindState::Unverified => "dogrulanamiyor", BindState::Suspended => "askida" } }
+    pub fn code(&self) -> &'static str { match self { BindState::Verified => "dogrulandi", BindState::Unverified => "dogrulanamiyor", BindState::Unchecked => "denetlenmedi", BindState::Suspended => "askida" } }
 }
 
 // ---------------------------------------------------------------- signed tombstones (removal of a binding; node service data, not consensus)

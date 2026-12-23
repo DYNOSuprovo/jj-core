@@ -212,8 +212,10 @@ fn find_address(text: &str, node_: &str) -> Outcome<String> {
         let b: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         // suspended: the node kept the binding but could not verify the name's owner on its network for several checks in a row; nothing is sent
         if b["durum"] == "askida" { return Err(format!("{} is bound to JJ but the binding is suspended: this node could not verify the name's owner on its own network {} times in a row. Nothing was sent; try again later.", m, b["basarisiz"].as_u64().unwrap_or(0))); }
+        // unchecked: the node has it from its disk and has not read the owner since it started. An earlier version of the node answers "dogrulanamiyor" without a time
+        if b["durum"] == "denetlenmedi" || b["durum"] == "dogrulanamiyor" && b["dogrulama"].as_i64().is_none() { return Err(format!("this name's binding could not be checked now: the node has not read the owner of {} on its own network since it started (a node just started does so within a minute, one without an endpoint for that network never does). Nothing was sent.", m)); }
         if code_ == 200 && b["durum"] == "dogrulanamiyor" {
-            let last = b["dogrulama"].as_i64().map(|t| format!("last verified {} min ago", (now_() - t).max(0) / 60_000)).unwrap_or_else(|| "not verified since the node started".into());
+            let last = b["dogrulama"].as_i64().map(|t| format!("last verified {} min ago", (now_() - t).max(0) / 60_000)).unwrap_or_default();
             println!("note: {} could not be re-verified on its network just now ({}); sending to the JJ address it is bound to.", m, last);
         }
         return match b["adres"].as_str().filter(|a| code_ == 200 && is_address(a)) { Some(a) => Ok(a.to_string()), None => Err(format!("{} is not bound to JJ (its owner has not bound it to a JJ address, or the bridge is off on this node). Nothing was sent.", m)) };

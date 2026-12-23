@@ -240,6 +240,7 @@ try {
   console.log('persistence');
   procs.get(A).kill(); await sleep(800);
   start(A, ['--eth-rpc', RPC, '--bind-renew', '2']); await ready(A);
+  await until(async () => (await get(u(A) + '/bind/second.eth'))?.durum === 'dogrulandi', 20000);       // a name from the disk resolves once its owner was read again
   const d = await get(u(A) + '/status');
   check('after the node restarted, bindings came back from disk (the dropped ones did not)', d?.bagSayisi === 7 && d?.kopru === true && (await get(u(A) + '/bind/test.eth'))?.sahip === a2 && (await get(u(A) + '/bind/second.eth'))?.adres === w1.address && (await get(u(A) + '/bind/xfer.eth')) === null, `binding count ${d?.bagSayisi}`);
   setOwner('xfer.eth', a1);                                                            // xfer.eth comes back to a1; its old record (dropped before the restart) must not bind

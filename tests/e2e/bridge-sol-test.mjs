@@ -84,7 +84,7 @@ try {
   console.log('restart, owner change and outage');
   procs.get(B).kill(); await sleep(1200);
   start(B, ['--peers', u(A), '--sol-rpc', SRPC, '--bind-renew', '2']); await ready(B);
-  check('the restarted node loaded the .sol binding from disk', (await until(async () => (await get(u(B) + '/bind/example.sol'))?.sahip === a1, 15000)) >= 0);
+  check('the restarted node loaded the .sol binding from disk and it resolves once its owner was read again', (await until(async () => { const b = await get(u(B) + '/bind/example.sol'); return b?.sahip === a1 && b.durum === 'dogrulandi'; }, 15000)) >= 0);
   online = false;
   await sleep(6000);
   check('while Solana cannot be read the existing binding did not drop', (await get(u(A) + '/bind/example.sol'))?.adres === w1.address && (await get(u(B) + '/bind/example.sol'))?.adres === w1.address);
