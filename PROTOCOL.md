@@ -268,7 +268,7 @@ Node.
 |---|---|
 | `zincir.jsonl` | chain: one block per line, in the order they were accepted, side branches included. A running node reads old blocks from it (`src/blocks.rs`), so it must not be edited or replaced while the node runs |
 | `zincir.jsonl.left-<height>` | the blocks, from that height on, of a branch the node gave up because it does not contain the entry checkpoint |
-| `join.json` | the entry checkpoint, the decision to start without one, node options kept by `jjnet setup`, and the branch given up for the checkpoint (`{ checkpoint: { height, hash }, fromGenesis, node: { port, peers, mine }, left }`) |
+| `join.json` | the entry checkpoint, the decision to start without one, node options kept by `jjnet setup`, and the branch given up for the checkpoint (`{ checkpoint: { height, hash }, fromGenesis, node: { port, peers, mine, network, block-time }, left }`) |
 | `zincir.jsonl.torn-<offset>` | a half-written last line cut off the chain file after a crash (the newest 5) |
 | `zincir.jsonl.damaged` | a damaged chain file put aside by `jjnet repair-chain` |
 | `kilit.json` | latest finality proof |
