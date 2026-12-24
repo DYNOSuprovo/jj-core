@@ -10,6 +10,8 @@ static const struct { const wchar_t *tr, *en; } DIL_GENIS[] = {
   { L"JJ: yeni mesaj", L"JJ: new message" },
   { L"JJ: yeni mail", L"JJ: new mail" },
   { L"JJ: yeni mesaj ve mail", L"JJ: new message and mail" },
+  { L"Cüzdanın işi bitti", L"The wallet has finished its work" },
+  { L"Sonucu görmek için {1} odasını aç.", L"Open the room {1} to see the result." },
   { L"Açmak için tıkla.", L"Click to open." },
   { L" yeni mesaj", L" new messages" },
   { L" yeni mail", L" new mail" },

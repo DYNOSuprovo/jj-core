@@ -1433,6 +1433,7 @@ static bool odaListeIsi(const std::string& komut) { return komut == "balance" ||
 static std::wstring odaKalan;
 static bool odaGorulmedi = false; // the result below the button came while another program was in front
 static bool odaOnde();
+static void isHaberi(int renk);
 static void odaKalanGoster() {
   if (odaKalan.empty() || !ozPencere || odaSonuyor) return;
   odaDurum(odaKalan);
@@ -1466,14 +1467,17 @@ static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, 
       odaDurumYazi = sakla;
     }
     odaGorulmedi = !odaOnde();
+    if (odaGorulmedi) isHaberi(ozRenk);
   }
   odaYenile();
 }
+static int isRengi(const std::string& komut) { return komut == "send" ? 0 : komut == "msg-send" ? 1 : komut == "mail-send" ? 2 : 3; } // the room in which that work is done
 static void odaBitti(int no, const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer) { // no: the room in which the work began
   if (no == odaNo) odaSonuc(komut, c, kod, yer);
   else if (!odaListeIsi(komut)) {
     odaKalan = odaSozu(c, kod);
     odaKalanGoster();
+    if (!odaOnde()) isHaberi(ozPencere ? ozRenk : isRengi(komut)); // the room that is open says it, or the one that is opened next
   }
 }
 static void panoyaKoy(HWND h, const std::wstring& y);
@@ -2685,7 +2689,7 @@ static int ozellikDene(int renk, const std::wstring& png,
   return 0;
 }
 // A new message or mail is said by a notice of Windows: that there is one, and nothing about who wrote or what. A click opens its room
-static int haberOda = 0; // the room that a click on the notice opens; 0: the last notice was about something else
+static int haberOda = -1; // the room that a click on the notice opens; -1: the last notice was about something else
 static ULONGLONG haberAn = 0;
 static bool haberBekler = false; // it has not been shown yet
 static bool denemeHaberOnde = false; // check build: its rooms are never really in front
@@ -2695,30 +2699,40 @@ static bool kutuOnde(int n) {
   const HWND on = GetForegroundWindow();
   return on && GetAncestor(on, GA_ROOTOWNER) == GetAncestor(ozPencere, GA_ROOTOWNER);
 }
+static void haberVer(int oda, const wchar_t* ust, const std::wstring& y) {
+  haberOda = oda;
+  haberAn = GetTickCount64();
+  haberBekler = true;
+  if (!tepsiVar || denetim) return;
+  NOTIFYICONDATAW t = tepsi;
+  t.uFlags = NIF_INFO;
+  wcsncpy_s(t.szInfoTitle, ust, _TRUNCATE);
+  wcsncpy_s(t.szInfo, y.c_str(), _TRUNCATE);
+  t.dwInfoFlags = NIIF_USER;
+  Shell_NotifyIconW(NIM_MODIFY, &t);
+}
 static void kutuHaber(int ne) { // thread of the windows (WM_APP + 12)
   for (int n = 0; n < 2; n++)
     if (!yeniKutu[n] || kutuOnde(n)) ne &= ~(1 << n);
   if (!(ne & 3)) return;
-  haberOda = ne & 1 ? 1 : 2;
-  haberAn = GetTickCount64();
-  haberBekler = true;
   gunluk("haber: %d", ne);
-  if (!tepsiVar || denetim) return;
-  NOTIFYICONDATAW t = tepsi;
-  t.uFlags = NIF_INFO;
-  wcsncpy_s(t.szInfoTitle, ne == 3 ? D(L"JJ: yeni mesaj ve mail") : ne == 1 ? D(L"JJ: yeni mesaj") : D(L"JJ: yeni mail"), _TRUNCATE);
-  wcsncpy_s(t.szInfo, D(L"Açmak için tıkla."), _TRUNCATE);
-  t.dwInfoFlags = NIIF_USER;
-  Shell_NotifyIconW(NIM_MODIFY, &t);
+  haberVer(ne & 1 ? 1 : 2, ne == 3 ? D(L"JJ: yeni mesaj ve mail") : ne == 1 ? D(L"JJ: yeni mesaj") : D(L"JJ: yeni mail"), D(L"Açmak için tıkla."));
+}
+// A piece of work has ended and nobody looks at its room: that it has, and where the result stands; not what it was, no amount and no name
+static std::wstring isHaberYazi(int renk) { return yerKoy(D(L"Sonucu görmek için {1} odasını aç."), OZELLIK[renk].baslik); }
+static void isHaberi(int renk) {
+  if (odaAciliyor) return; // a room is just being entered: it says it
+  gunluk("is haberi: %d", renk);
+  haberVer(renk, D(L"Cüzdanın işi bitti"), isHaberYazi(renk));
 }
 static bool haberTiklandi(UINT ne) { // true: the room is open. Any other notice opens the window of the icon, as before
   if (ne == NIN_BALLOONSHOW) {
-    if (!haberBekler || GetTickCount64() - haberAn > 10000) haberOda = 0; // a notice is shown, and it is not that one
+    if (!haberBekler || GetTickCount64() - haberAn > 10000) haberOda = -1; // a notice is shown, and it is not that one
     haberBekler = false;
   }
-  if (ne != NIN_BALLOONUSERCLICK || !haberOda) return false;
+  if (ne != NIN_BALLOONUSERCLICK || haberOda < 0) return false;
   const int oda = haberOda;
-  haberOda = 0;
+  haberOda = -1;
   if (ozPencere && ozRenk == oda) { // open behind another program: what is written there stays
     if (!denemeKay) SetForegroundWindow(ozPencere);
   } else ozellikAc(oda);

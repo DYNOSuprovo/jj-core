@@ -239,15 +239,15 @@ static int kendiniDene(const std::wstring& yol) {
     say(3, 2);
     bak("news: not the first count", kutuArtan(true, 0, 0) == 0);
     bak("news: more than before", kutuArtan(false, 2, 2) == 1 && kutuArtan(false, 3, 1) == 2 && kutuArtan(false, 0, 0) == 3 && kutuArtan(false, 3, 2) == 0 && kutuArtan(false, 4, 5) == 0);
-    haberOda = 0;
+    haberOda = -1;
     ileti(WM_APP + 12, 1, 0);
     bak("news of a message: a click opens the messages", haberOda == 1);
     ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
-    bak("the room of the messages is open", ozPencere && ozRenk == 1 && !tepsiPencere && !haberOda);
+    bak("the room of the messages is open", ozPencere && ozRenk == 1 && !tepsiPencere && haberOda < 0);
     const HWND oda = ozPencere;
     denemeHaberOnde = true;
     ileti(WM_APP + 12, 1, 0);
-    bak("that room is in front: nothing is said", !haberOda);
+    bak("that room is in front: nothing is said", haberOda < 0);
     ileti(WM_APP + 12, 3, 0);
     bak("but the mail is", haberOda == 2);
     denemeHaberOnde = false;
@@ -257,13 +257,13 @@ static int kendiniDene(const std::wstring& yol) {
     bak("its room is open behind another program: it stays, with what is written there", ozPencere == oda && alanOku(ozAlan[1]) == "taslak");
     say(0, 1);
     ileti(WM_APP + 12, 1, 0);
-    bak("read meanwhile: nothing is said", !haberOda);
+    bak("read meanwhile: nothing is said", haberOda < 0);
     kapa();
     ileti(WM_APP + 12, 2, 0);
     ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
     bak("its own notice is shown", haberOda == 2);
     ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
-    bak("another notice right after it is not taken for it", !haberOda);
+    bak("another notice right after it is not taken for it", haberOda < 0);
     ileti(WM_APP + 12, 2, 0);
     haberAn -= 11000;
     ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
@@ -271,6 +271,35 @@ static int kendiniDene(const std::wstring& yol) {
     bak("a click on another notice opens the window of the icon", !ozPencere && tepsiPencere);
     kapa();
     say(0, 0);
+    // work that ends while nobody looks at its room
+    haberOda = -1;
+    ozellikAc(0);
+    MSG m;
+    odaBitti(odaNo - 1, "send", "v", 1, simdikiKasa());
+    bak("work ends while a room is being entered: that room says it, no notice", haberOda < 0 && odaDurumYazi == L"v");
+    for (const ULONGLONG son = GetTickCount64() + 20000; !(odaHazir && odaYaziBitti) && GetTickCount64() < son; Sleep(2))
+      while (GetTickCount64() < son && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    odaBitti(odaNo, "msg-send", "x", 1, simdikiKasa());
+    bak("work ends in the room in front: no notice", odaHazir && haberOda < 0);
+    denemeArkada = true;
+    odaBitti(odaNo, "history", "x", 0, simdikiKasa());
+    bak("a list that was read behind: no notice", haberOda < 0);
+    odaBitti(odaNo, "send", "HATA: 5 JJ ayse", 1, simdikiKasa());
+    bak("work ends behind another program: a notice, for that room", haberOda == 0);
+    haberOda = -1;
+    odaBitti(odaNo - 1, "mail-send", "y", 1, simdikiKasa());
+    bak("work of a room that was left: the room that is open says it", haberOda == 0 && odaDurumYazi == L"y");
+    denemeArkada = false;
+    kapa();
+    haberOda = -1;
+    odaBitti(odaNo - 1, "mail-send", "z", 1, simdikiKasa());
+    bak("no room is open: the room of that work is named", haberOda == 2 && odaKalan == L"z");
+    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
+    bak("a click opens it", ozPencere && ozRenk == 2);
+    kapa();
+    odaKalan.clear();
+    haberOda = -1;
+    for (int r = 0; r < 4; r++) bak("the notice names a room and nothing else", isHaberYazi(r).find(OZELLIK[r].baslik) != std::wstring::npos && isHaberYazi(r).find(L"{1}") == std::wstring::npos);
   }
   // the last check of a swap: Enter on the button that goes back does not lock
   {
