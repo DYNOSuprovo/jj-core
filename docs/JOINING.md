@@ -13,7 +13,8 @@ Put the `jjnet` file anywhere and start it. Check the download first, see [`RELE
   `JJ_DATA`). In a script, or once the folder exists, it prints the help text as always.
 - The page is in English or Turkish, as your browser is set. `TR` / `EN` at the top changes it.
 - On Windows you can also double-click the file. The first time it opens the setup. Once a node was set up, it starts that node, and asks which one
-  if there are several. If it runs already, it says so. The window tells you that
+  if there are several. Only nodes that the setup made on this computer count: a folder that you got from somebody else is not started this way.
+  If it runs already, it says so. The window tells you that
   the node runs, at which block it is, and how to stop it. If it ends with an error, its window waits for a key, so that you can read why.
 - `jjnet setup --terminal` asks the same questions in the terminal, in English. This also happens over SSH and on a Linux machine without a display.
   `--no-open` prints the address of the page and opens no browser.

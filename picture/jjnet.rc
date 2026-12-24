@@ -1,0 +1,4 @@
+// what jjnet.exe carries for the picture (build.rs)
+1 RCDATA "jj-logo.png"
+1 ICON "jj.ico"
+1 24 "jjnet.manifest"

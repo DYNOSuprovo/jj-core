@@ -17,7 +17,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ("src/bridge.rs", "zaman", 2, "the time of a binding"),
     ("src/wallet_cli.rs", "sira", 5, "the answer of /seq, written by a node"),
     ("src/wallet.rs", "zaman", 1, "the time in a mail"),
-    ("src/wallet_cli.rs", "miktar", 1, "the amount in JJ that a page asks for"),
     ("src/bin/wallet-tool.rs", "miktar", 1, "input of a test tool"),
     ("src/bin/wallet-tool.rs", "ucret", 1, "input of a test tool"),
     ("src/bin/wallet-tool.rs", "sira", 1, "input of a test tool"),

@@ -79,12 +79,13 @@ impl Room<'_> {
         let there = match &ask { Some(a) => desk.coins_there(&mut self.talk, a, looks).flatten(), None => None };
         let Question { take, step, .. } = &self.talk.questions[q];
         let who = |a: &str| write_address(a).unwrap_or_default();
+        let other_fee = |coin: &str| -> Outcome<Value> { let c = open_coin(coin)?; if c.fee > 0 { money(c.fee, coin) } else { Ok(Value::Null) } };
         Ok(sealed(match (step, take) {
             // an own offer to buy JJ was taken: the seller is asked to lock. Nothing of the own is locked by this
             (Step::Request, Some(t)) => json!({ "step": "ask-seller", "swap": t.id(), "with": who(t.taker()), "give": money(t.other(), &t.offer.offer.coin)?, "get": money(t.jj(), "JJ")?, "until": t.until(), "mayDecline": true }),
-            (Step::Lock(a), t) => json!({ "step": "lock-jj", "swap": a.id(), "with": who(&a.buyer), "give": money(a.jj, "JJ")?, "get": money(a.other, &a.coin)?, "getAt": desk.own_address(&a.coin)?, "paysFrom": a.pays_from,
+            (Step::Lock(a), t) => json!({ "step": "lock-jj", "swap": a.id(), "with": who(&a.buyer), "give": money(a.jj, "JJ")?, "fee": money(desk.lock_fee()?, "JJ")?, "otherFeeEach": other_fee(&a.coin)?, "get": money(a.other, &a.coin)?, "getAt": desk.own_address(&a.coin)?, "paysFrom": a.pays_from,
                 "coinsThere": there, "until": a.until, "lockedForMs": crate::deal::JJ_LOCK_MS, "otherLockedForMs": crate::deal::OTHER_LOCK_MS, "mayDecline": t.as_ref().map_or(false, |t| t.maker() == desk.keys.jj.address) }),
-            (Step::Pay(p), _) => json!({ "step": "lock-coins", "swap": p.0.ask.id(), "with": who(&p.1.seller), "give": money(p.0.ask.other, &p.0.ask.coin)?, "giveTo": p.1.receives_at, "get": money(p.0.ask.jj, "JJ")?, "claimFeeUpTo": money(desk.claim_most(p.0.ask.jj)?, "JJ")?, "claimFeeAtMost": money(swap_run::claim_limit(p.0.ask.jj), "JJ")?,
+            (Step::Pay(p), _) => json!({ "step": "lock-coins", "swap": p.0.ask.id(), "with": who(&p.1.seller), "give": money(p.0.ask.other, &p.0.ask.coin)?, "giveTo": p.1.receives_at, "get": money(p.0.ask.jj, "JJ")?, "claimFeeUpTo": money(desk.claim_most(p.0.ask.jj)?, "JJ")?, "claimFeeAtMost": money(swap_run::claim_limit(p.0.ask.jj), "JJ")?, "otherFeeEach": other_fee(&p.0.ask.coin)?,
                 "until": p.0.ask.until + crate::deal::ANSWER_MS, "lockedForMs": crate::deal::OTHER_LOCK_MS, "mustBeOnWithinMs": crate::deal::GAP_MS, "mayDecline": false }),
             _ => return Err("nothing to answer".into()),
         }))
@@ -138,7 +139,7 @@ impl Room<'_> {
                     if let Step::Lock(a) = &self.talk.questions[q].step { let id = a.id(); self.talk.look_again(&id); }
                     let terms = self.terms(q, &mut 1)?;
                     if terms["terms"] != hash.as_str() { continue; }
-                    if yes { typed(&terms)?; self.desk.accept(&self.talk.questions[q])?; } else { self.desk.decline(self.talk.questions[q].take.as_ref().ok_or("this cannot be declined; it ends by itself.")?)?; }
+                    if yes { typed(&terms)?; self.desk.accept(&self.talk.questions[q], terms["fee"]["units"].as_i64().or(terms["claimFeeUpTo"]["units"].as_i64()))?; } else { self.desk.decline(self.talk.questions[q].take.as_ref().ok_or("this cannot be declined; it ends by itself.")?)?; }
                     self.talk.questions.remove(q);
                     return Ok(());
                 }
@@ -165,7 +166,7 @@ pub(super) fn run(desk: Desk, lines: Receiver<String>) -> Outcome<()> {
         if state != shown { say(&state); shown = state; }
         let mut line = match lines.recv_timeout(ROUND) { Ok(l) => Some(l), Err(RecvTimeoutError::Timeout) => None, Err(RecvTimeoutError::Disconnected) => return Ok(()) };
         while let Some(l) = line {
-            let v: Value = serde_json::from_str(&l).unwrap_or(Value::Null);
+            let v: Value = crate::strict::json(l.trim().as_bytes()).unwrap_or(Value::Null);
             let code = match room.line(&v) { Ok(()) => Value::Null, Err(Not(code, text)) => { log(code, &text); json!(code) } };
             say(&json!({ "type": "answer", "to": v["nr"].as_i64(), "ok": code.is_null(), "error": code }));
             line = match lines.try_recv() { Ok(l) => Some(l), Err(TryRecvError::Empty) => None, Err(TryRecvError::Disconnected) => return Ok(()) };

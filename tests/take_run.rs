@@ -280,7 +280,7 @@ impl Room {
 /// Fixed fields, and no sentence in any of them
 fn only_data(v: &Value) {
     let fields = ["type", "swaps", "ended", "questions", "offers", "trouble", "id", "buysJJ", "jj", "other", "state", "until", "onAgain", "by", "withinMs", "elseLost", "coin", "units", "places", "text", "maker", "slot", "sellsJJ", "least",
-        "step", "swap", "offer", "with", "give", "get", "getAt", "giveTo", "paysFrom", "coinsThere", "lockedForMs", "otherLockedForMs", "mustBeOnWithinMs", "answerWithinMs", "mayDecline", "claimFeeUpTo", "claimFeeAtMost", "terms", "to", "ok", "error"];
+        "step", "swap", "offer", "with", "give", "get", "getAt", "giveTo", "paysFrom", "coinsThere", "lockedForMs", "otherLockedForMs", "mustBeOnWithinMs", "answerWithinMs", "mayDecline", "fee", "claimFeeUpTo", "claimFeeAtMost", "otherFeeEach", "terms", "to", "ok", "error"];
     match v {
         Value::Object(o) => for (k, v) in o {
             assert!(fields.contains(&k.as_str()), "field {}", k);
@@ -373,6 +373,9 @@ fn a_swap_by_data() {
     // the maker sees the terms, and locks only on exactly these
     let q = maker.question("lock-jj");
     assert_eq!((&q["give"]["text"], &q["get"]["text"], &q["coinsThere"], &q["paysFrom"]), (&json!("3"), &json!("48"), &json!(true), &json!(s.at(&s.taker))));
+    // what locking costs is part of the terms: a yes is a yes to this fee
+    assert_eq!((&q["fee"]["units"], &q["fee"]["coin"]), (&json!(jj_core::chain::MIN_FEE), &json!("JJ")));
+    assert!(first["fee"].is_null(), "this step pays none");
     assert_eq!(error(&maker.yes(&q, "48")), "amount");
     assert_eq!(error(&maker.yes(&first, "3")), "changed");
     assert_eq!(error(&maker.say(json!({ "do": "yes", "amount": "3" }))), "input");
@@ -396,6 +399,8 @@ fn a_swap_by_data() {
     assert_eq!(maker.yes(&q, "3")["ok"], true);
     assert_eq!(error(&maker.yes(&q, "3")), "changed", "once");
     let q = taker.question("lock-coins");
+    // the claim that follows costs something too, and that is said before the coins are locked
+    assert_eq!((&q["claimFeeUpTo"]["units"], &q["claimFeeUpTo"]["coin"], &q["otherFeeEach"]), (&json!(jj_core::wallet_cli::FEE_CAP), &json!("JJ"), &json!(null)));
     // both sides of the promise about the fee stand in what is agreed to
     assert_eq!((q["claimFeeUpTo"]["units"].as_i64(), q["claimFeeAtMost"]["units"].as_i64()), (Some(UNIT / 100), q["get"]["units"].as_i64().map(|n| n / 2)), "{q}");
     assert_eq!((&q["give"]["text"], &q["get"]["text"], &q["mayDecline"]), (&json!("54"), &json!("3"), &json!(false)));

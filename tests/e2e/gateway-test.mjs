@@ -36,12 +36,16 @@ const gateway = (method, path, body, host, origin) => new Promise((resolve) => {
 });
 const key = () => readFileSync(join(data, 'kapi-anahtari.txt'), 'utf8').trim();      // the node writes the gateway key here (data-dir file name)
 const pending = async () => (await post(D + '/wallet-requests', { anahtar: key() })).body || [];
+// The window writes the job anew from the fields it showed, as they came: a number stays a number and a field that is missing stays missing (only a mail may have no subject); the wallet takes no others, and a payment only with the fee that was agreed to
+const FIELDS = { kimlik: [], 'mail-oku': [], 'mail-gonder': ['kime', 'konu', 'metin'], ode: ['kime', 'miktar'], imzala: ['metin'] };
+const job = (is) => JSON.stringify(Object.fromEntries([['is', is.is], ...(FIELDS[is.is] || []).map((f) => [f, is[f] ?? (f === 'konu' ? '' : undefined)])]));
+const FEE = '0.001';
 // WALLET AGENT (what the desktop wallet window does): takes pending requests; if approved, runs the wallet with the password and leaves the result with the node
 async function agent(keystore, { password = PASSWORD, reject = false } = {}) {
   const l = await pending();
   for (const k of l) {
     if (reject) { await post(D + '/wallet-result', { anahtar: key(), no: k.no, red: REJECTED }); continue; }
-    const r = spawnSync(JJNET, [], { env: { ...process.env, JJ_INPUT: 'json' }, input: JSON.stringify({ parola: password, kalan: ['gateway-job', JSON.stringify(k.is), k.site], sec: { node: D, keystore: join(temp, keystore) } }), encoding: 'utf8', timeout: 90000 });
+    const r = spawnSync(JJNET, [], { env: { ...process.env, JJ_INPUT: 'json' }, input: JSON.stringify({ parola: password, kalan: ['gateway-job', job(k.is), k.site], sec: { node: D, ...(k.is.is === 'ode' ? { 'fee-exact': FEE } : {}), keystore: join(temp, keystore) } }), encoding: 'utf8', timeout: 90000 });
     const output = (r.stdout || '') + (r.stderr || ''), error = (output.match(/^ERROR: (.*)$/m) || [])[1];
     let result = null; try { result = JSON.parse((r.stdout || '').trim().split('\n').pop()); } catch {}
     await post(D + '/wallet-result', error || !result ? { anahtar: key(), no: k.no, red: error || 'the wallet did not answer' } : { anahtar: key(), no: k.no, sonuc: result });

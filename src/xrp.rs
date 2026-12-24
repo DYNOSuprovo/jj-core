@@ -140,6 +140,9 @@ fn unix_ms(t: u32) -> i64 { (i64::from(t) + EPOCH) * 1000 }
 const LOCK_FEE: u64 = 1_000;
 /// the ledger asks for 10 drops times 32 + (length of the fulfillment / 16), and 10 more: 350. More, so that it is not in vain when many want to get in
 const TAKE_FEE: u64 = 5_000;
+#[cfg(test)]
+#[test]
+fn the_terms_name_the_highest_fee() { for c in ["XRP", "XRP-test"] { assert_eq!(crate::deal::counterpart(c).unwrap().fee as u64, TAKE_FEE.max(LOCK_FEE)); } }
 
 // ---------------------------------------------------------------- what the servers say (JSON-RPC)
 pub type AskNode<'a> = &'a dyn Fn(&str, &str, Value) -> Option<Value>;

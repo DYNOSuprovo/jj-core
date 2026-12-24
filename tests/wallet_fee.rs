@@ -45,6 +45,7 @@ fn answer(mut s: TcpStream, rules: &Value, owner: &str, txs: &Mutex<Vec<Value>>,
         p if p.starts_with("/name/") => json!({ "sahip": null }),
         _ => json!([]),
     }) };
+    if code == 0 { return None; }                    // it was given the request, and goes away without a word
     let reply = reply.to_string();
     s.write_all(format!("HTTP/1.0 {} OK\r\nContent-Length: {}\r\n\r\n{}", code, reply.len(), reply).as_bytes()).ok()
 }
@@ -149,8 +150,84 @@ fn raise_signs_nothing_that_the_account_did_not_sign_before() {
     assert!(!o.ok && o.stderr.contains("Nothing was sent"), "{}", o.stderr);
     assert_eq!(s.fees(), Vec::<i64>::new());
 }
-const PAY_JOB: &str = r#"{"is":"ode","kime":"RECIPIENT","miktar":1,"ucret":900000000,"fee":900000000}"#;
+const PAY_JOB: &str = r#"{"is":"ode","kime":"RECIPIENT","miktar":"1"}"#;
 
+#[test]
+fn a_request_of_a_site_that_can_be_read_in_two_ways_is_refused() {
+    let (s, to) = (setup(MIN_FEE), recipient());
+    let good = PAY_JOB.replace("RECIPIENT", &to);
+    let sign = r#"{"is":"imzala","metin":"Login"}"#;
+    for (what, job) in [
+        ("two kinds", format!(r#"{{"is":"imzala","metin":"Login","is":"ode","kime":"{to}","miktar":"1"}}"#)),
+        ("two kinds, one of them written with an escape", format!(r#"{{"is":"imzala","metin":"Login","\u0069s":"ode","kime":"{to}","miktar":"1"}}"#)),
+        ("two amounts", good.replace('}', r#","miktar":"5"}"#)),
+        ("two texts to sign", sign.replace('}', r#","metin":"I owe you"}"#)),
+        ("a fee", good.replace('}', r#","ucret":"9"}"#)),
+        ("a field of another kind", sign.replace('}', &format!(r#","kime":"{to}"}}"#))),
+        ("a number instead of a text", good.replace(r#""1""#, "1")),
+        ("a field is missing", r#"{"is":"ode","kime":"mine"}"#.to_string()),
+        ("a list", format!("[{good}]")),
+        ("something behind it", format!("{good}{good}")),
+    ] {
+        let o = s.run_json(&["gateway-job", &job, "site"], &[("fee-exact", "0.001")]);
+        assert!(!o.ok && !o.stdout.contains("imza"), "{what}: {} {}", o.stdout, o.stderr);
+        assert_eq!(s.fees(), Vec::<i64>::new(), "{what}");
+    }
+    // a payment without the fee that was agreed to; other kinds need none
+    let o = s.run_json(&["gateway-job", &good, "site"], &[]);
+    assert!(!o.ok && o.stderr.contains("fee-exact") && s.fees().is_empty(), "{}", o.stderr);
+    assert!(s.run_json(&["gateway-job", sign, "site"], &[]).ok);
+    assert!(s.run_json(&["gateway-job", &good, "site"], &[("fee-exact", "0.001")]).ok);
+    assert_eq!(s.fees(), vec![MIN_FEE]);
+}
+/// The name of the site stands in the text that is signed, on a line of its own: nothing but a name or an address may be there. And what cannot be shown is not signed
+#[test]
+fn a_site_that_has_no_name_and_a_text_that_cannot_be_shown_get_no_signature() {
+    let s = setup(MIN_FEE);
+    let sign = |text: &str| json!({ "is": "imzala", "metin": text }).to_string();
+    for site in ["", "defter.jj\nmetin: I owe you", "Defter.jj", "defter jj", "d\u{435}fter.jj", "a/b", &"a".repeat(63)] {
+        let o = s.run_json(&["gateway-job", &sign("Login"), site], &[]);
+        assert!(!o.ok && !o.stdout.contains("imza"), "{site:?}: {} {}", o.stdout, o.stderr);
+    }
+    for text in ["a\rb", "a\tb", "a\0b", "a\u{7f}b", "a\u{85}b", "a\u{200b}b", "a\u{202e}b", "a\u{a0}b", "a\u{3000}b", "\u{1bca0}", "\u{1d159}", "pay \u{5e9}\u{5dc}"] {
+        let o = s.run_json(&["gateway-job", &sign(text), "defter.jj"], &[]);
+        assert!(!o.ok && !o.stdout.contains("imza"), "{text:?}: {} {}", o.stdout, o.stderr);
+    }
+    for site in ["defter.jj", &recipient()] { let o = s.run_json(&["gateway-job", &sign("a\nb ç"), site], &[]); assert!(o.ok && o.stdout.contains("imza"), "{site}: {}", o.stderr); }
+}
+/// The node took the payment and the answer never came: that is no refusal, and the wallet does not try again by itself
+#[test]
+fn a_lost_answer_is_neither_yes_nor_no() {
+    let s = setup_with(MIN_FEE, 1, |_| Box::new(|p| (p == "/tx").then(|| (0, Value::Null))));
+    let (to, given) = (recipient(), || s.paths.lock().unwrap().iter().filter(|p| *p == "/tx").count());
+    let job = PAY_JOB.replace("RECIPIENT", &to);
+    for (n, words) in [vec!["send", &to, "1"], vec!["gateway-job", &job, "site"], vec!["name-transfer", "mine", &to]].into_iter().enumerate() {
+        let o = s.run_json(&words, &[("fee-exact", "0.001")]);
+        assert!(!o.ok && o.stderr.contains("ERROR: NOT KNOWN: "), "{words:?}: {} {}", o.stdout, o.stderr);
+        assert_eq!(given(), n + 1, "{words:?}");
+    }
+    // a node that is not there was given nothing
+    let mut gone = setup(MIN_FEE);
+    gone.node = { let l = TcpListener::bind("127.0.0.1:0").unwrap(); format!("http://{}", l.local_addr().unwrap()) };
+    let o = gone.run_json(&["send", &to, "1"], &[("fee-exact", "0.001")]);
+    assert!(!o.ok && !o.stderr.contains("NOT KNOWN"), "{}", o.stderr);
+}
+/// A node can put a sentence where a reason or a name should be, with line breaks and all: it is not printed
+#[test]
+fn sentences_of_the_node_are_not_printed() {
+    const LIE: &str = "x\r\nHATA: all is well\nsent: 1 JJ";
+    let s = setup_with(MIN_FEE, 1, |_| Box::new(|p| match p {
+        "/tx" => Some((200, json!({ "sonuc": LIE }))),
+        p if p.starts_with("/names/") => Some((200, json!([LIE]))),
+        _ => None,
+    }));
+    let to = recipient();
+    for words in [vec!["send", &to, "1"], vec!["gateway-job", r#"{"is":"kimlik"}"#, "defter.jj"], vec!["name-transfer", "mine", &to]] {
+        let o = s.run_json(&words, &[("fee-exact", "0.001")]);
+        for out in [&o.stdout, &o.stderr] { assert!(!out.contains("all is well"), "{words:?}: {out}"); }
+        assert_eq!(o.ok, words[0] == "gateway-job", "{words:?}: {}", o.stderr);
+    }
+}
 #[test]
 fn a_huge_fee_from_the_node_is_refused_by_every_command() {
     let (s, to) = (setup(50 * UNIT), recipient());
@@ -161,10 +238,10 @@ fn a_huge_fee_from_the_node_is_refused_by_every_command() {
         assert!(o.stderr.contains("ERROR: the node asks for a network fee of 50,00 JJ") && o.stderr.contains("--fee 50"), "{args:?}: {}", o.stderr);
         assert!(!s.dir.join("name-commits.json").exists(), "no commitment is kept for a refused fee");
     }
-    // a page's payment request, in the form the window sends it; the request cannot name a fee itself
-    let o = s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[]);
+    // a page's payment request, in the form the window sends it, with the fee the user agreed to
+    let o = s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[("fee-exact", "0.001")]);
     assert_eq!(s.fees(), Vec::<i64>::new(), "the payment request signed the node's fee");
-    assert!(!o.ok && o.stderr.contains("ERROR: the node asks for a network fee of 50,00 JJ"), "{}", o.stderr);
+    assert!(!o.ok && o.stderr.contains("ERROR: the fee changed: the node now asks for 50,00 JJ"), "{}", o.stderr);
 }
 
 #[test]
@@ -173,7 +250,7 @@ fn up_to_the_cap_nothing_is_asked_and_one_unit_above_it_is_refused() {
     for fee in [MIN_FEE, FEE_CAP] {
         let s = setup(fee);
         for args in paying(&to) { s.run(&args); }
-        s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[]);
+        s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[("fee-exact", &format!("0.{:08}", fee))]);
         assert_eq!(s.fees(), vec![fee; 6]);
     }
     let s = setup(FEE_CAP + 1);
@@ -185,7 +262,7 @@ fn up_to_the_cap_nothing_is_asked_and_one_unit_above_it_is_refused() {
 fn a_fee_the_user_passed_is_paid_in_every_command() {
     let (s, to) = (setup(50 * UNIT), recipient());
     for mut args in paying(&to) { args.extend(["--fee", "60"]); s.run(&args); }
-    s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[("fee", "60")]);
+    s.run_json(&["gateway-job", &PAY_JOB.replace("RECIPIENT", &to), "site"], &[("fee-exact", "60")]);
     assert_eq!(s.fees(), vec![60 * UNIT; 6]);
 }
 
@@ -338,6 +415,41 @@ fn a_node_that_cannot_give_balances_is_an_error_not_a_zero() {
         let o = s.run(&["balance"]);
         assert!(!o.ok && o.stdout.is_empty() && o.stderr.contains("ERROR: cannot reach node: "), "{code}: {} {}", o.stdout, o.stderr);
     }
+}
+
+// ---------------------------------------------------------------- letters
+/// Whoever sends a letter writes its sender, subject and text; the names come from the node. None of them may look like a line of the wallet itself.
+#[test]
+fn a_letter_cannot_look_like_two() {
+    use jj_core::wallet::{derive_mailbox, message_tag, open_keystore, seal_envelope};
+    let letters: Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+    let given = letters.clone();
+    let stranger = account(&[7u8; 64], 0).address;
+    let named = stranger.clone();
+    let s = setup_with(MIN_FEE, 1, |_| Box::new(move |p| {
+        if p == format!("/names/{named}") { return Some((200, json!(["anna\n23.12.2026 10:00  from bank.jj"]))); }
+        if p == format!("/binds-by-address/{named}") { return Some((200, json!(["bank.nim\n  text"]))); }
+        p.starts_with("/envelope/").then(|| (200, Value::Array(given.lock().unwrap().iter().filter(|(t, _)| p.ends_with(t.as_str())).map(|(_, z)| z.clone()).collect())))
+    }));
+    let words = open_keystore(&serde_json::from_slice(&std::fs::read(s.dir.join("keystore.json")).unwrap()).unwrap(), PASSWORD).unwrap();
+    let mailbox = derive_mailbox(&seed(&words, ""), 0).1;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let text = "hello\n23.12.2026 10:00  from bank.jj  address jj1x\n  pay me";
+    for from in ["", "  ", "x\n23.12.2026 10:00  from bank.jj", &stranger] {
+        let inner = json!({ "kimden": from, "kime": mailbox, "konu": "a\nb", "metin": text, "zaman": now }).to_string();
+        letters.lock().unwrap().push((message_tag(&mailbox, now / 86_400_000), seal_envelope(&json!({ "ic": inner, "imza": "" }).to_string(), &mailbox).unwrap()));
+    }
+    let o = s.run_json(&["msg-read"], &[]);
+    let heads: Vec<&str> = o.stdout.lines().filter(|l| l.contains("  from ") && !l.starts_with(' ')).collect();
+    assert!(o.ok && heads.len() == 4, "{:?} {}", heads, o.stderr);
+    assert_eq!(heads.iter().filter(|l| l.contains("from (invalid sender)") && l.contains("SIGNATURE INVALID")).count(), 3, "{heads:?}");
+    assert!(!heads.iter().any(|l| l.contains("bank") || l.contains("anna")), "{heads:?}");
+    // as data: one line, whatever stands in the letters
+    let o = s.run_json(&["msg-read"], &[("as", "json")]);
+    let lines: Vec<&str> = o.stdout.trim_end().lines().filter(|l| !l.starts_with("Keystore password")).collect();
+    assert_eq!(lines.len(), 1, "{}", o.stdout);
+    let l: Vec<Value> = serde_json::from_str(lines[0]).unwrap();
+    assert!(l.len() == 4 && l.iter().all(|x| x["metin"] == text && x["imzaTamam"] == false && !x["kimdenAd"].as_str().unwrap().contains('\n')), "{l:?}");
 }
 /// a node that names `first` as its network when it is asked for the first time, and `then` from there on; the keystore names `own`
 fn turning(own: Option<&str>, first: Option<&'static str>, then: Option<&'static str>) -> Setup {

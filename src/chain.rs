@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 pub const UNIT: i64 = 100_000_000;
+/// a name a site can have in the gateway: a name, or an address in the form jj1...; nothing that could end the line it stands on
+pub fn is_site(s: &str) -> bool { (1..=62).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-') }
 /// text of a signature a site requests through the wallet gateway. Tx and manifest signatures start with JSON, so they cannot collide with this text; the signature is bound to the site.
 pub fn site_sig_message(site: &str, text: &str) -> String { format!("JJ site imzasi\nsite: {}\n{}", site, text) }
 /// per ten thousand; the remaining half goes to the miner

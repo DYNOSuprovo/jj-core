@@ -37,12 +37,16 @@ fn id_of(tx: &Value) -> String { let mut b = tx.as_object().cloned().unwrap_or_d
 fn note<'a>(k: &'a Kept, n: &str) -> Option<&'a str> { k.notes.get(n).and_then(|v| v.as_str()) }
 
 struct Rules { fee: i64, on: i64 }
-fn rules(w: &World, fee: Option<i64>) -> Outcome<Rules> {
-    let r = w.jj.get("/rules").ok_or(OFF)?;
+fn rules(w: &World, fee: Option<i64>) -> Outcome<Rules> { rules_of(w.jj, w.network, fee) }
+/// The fee that the next step on the JJ side pays now. What locks the own JJ is asked about with this number first, and `lock` then takes no other
+pub fn fee_now(jj: &dyn Jj, network: &str, chosen: Option<i64>) -> Outcome<i64> { Ok(rules_of(jj, network, chosen)?.fee) }
+fn rules_of(jj: &dyn Jj, network: &str, fee: Option<i64>) -> Outcome<Rules> {
+    let r = jj.get("/rules").ok_or(OFF)?;
     let least = full(r.get("minFee")).unwrap_or(MIN_FEE);
-    let fee = fee.unwrap_or(least).max(least);
-    if least > crate::wallet_cli::FEE_CAP && fee == least { return Err("The node asks for an unusually high fee. Choose it yourself with --fee.".into()); }
-    if r.get("network").map_or("", |n| if n.is_null() { "" } else { n.as_str().unwrap_or("?") }) != w.network { return Err("Your JJ node runs another network than this wallet. Nothing was done.".into()); }
+    let chosen = fee;
+    let fee = chosen.unwrap_or(least).max(least);
+    if least > crate::wallet_cli::FEE_CAP && chosen.map_or(true, |f| f < least) { return Err("The node asks for an unusually high fee. Choose it yourself with --fee.".into()); }
+    if r.get("network").map_or("", |n| if n.is_null() { "" } else { n.as_str().unwrap_or("?") }) != network { return Err("Your JJ node runs another network than this wallet. Nothing was done.".into()); }
     Ok(Rules { fee, on: full(r.get("swapHeight")).unwrap_or(0) })
 }
 /// What taking the JJ normally costs at most, as agreed to before the own coins are locked; it is kept with the swap. A network that asks for more by then stops the swap;
@@ -79,7 +83,7 @@ fn taken(w: &World, lock: &str, who: Option<&str>) -> Option<bool> {
 const UNKNOWN: &str = "The lock on the JJ is gone. Your JJ node does not show all blocks now, so it cannot be seen yet where the JJ went. Leave the program on.";
 fn send(w: &World, tx: &Value) -> Outcome<()> {
     let r = w.jj.send(tx).ok_or("Your JJ node does not answer. It is not known whether it took the transaction; start again to go on.")?;
-    match r["sonuc"].as_str() { None if r.get("sonuc").map_or(false, |x| x.is_null()) => Ok(()), Some("seq") => Ok(()), x => Err(format!("The node refused the transaction: {}.", x.unwrap_or("no reason given"))) }
+    match r["sonuc"].as_str() { None if r.get("sonuc").map_or(false, |x| x.is_null()) => Ok(()), Some("seq") => Ok(()), x => Err(format!("The node refused the transaction: {}.", x.filter(|s| s.len() <= 40 && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')).unwrap_or("no reason that can be read"))) }
 }
 
 // ---------------------------------------------------------------- before the swap
@@ -96,6 +100,7 @@ pub fn ask(k: &Keys, o: &dyn Other, network: &str, jj: i64, other: i64, until: i
 pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
     named(w.network)?;
     let r = rules(w, fee)?;
+    if fee.map_or(false, |f| f != r.fee) { return Err("the network fee has changed since the terms were shown. Nothing was locked; look at the new terms.".into()); }
     a.may_lock(w.network, &k.jj.address, w.now).map_err(refused)?;
     same_coin(a, w)?;
     if !w.other.is_address(&a.pays_from) { return Err(format!("The buyer's {} address is not valid. Nothing was done.", a.coin)); }
@@ -116,7 +121,7 @@ pub fn lock(a: &Ask, k: &Keys, w: &World, fee: Option<i64>) -> Outcome<Kept> {
 /// Would `pay` find anything against this answer now? The outer error: a node is silent.
 pub fn payable(mine: &Ask, d: &Deal, w: &World, most: i64) -> Outcome<Check> { claim_can_be_paid(w, d.ask.jj, most)?; Ok(d.may_pay(mine, &view(w, &d.lock, w.network)?, w.now)) }
 /// The buyer locks the other coin, after all checks of `Deal::may_pay`. The transaction is in the file before it is sent.
-/// `most`: what taking the JJ may cost later (`claim_most`). If the network asks for more already now, nothing is locked.
+/// `most`: what taking the JJ may cost later, as agreed to (`claim_most`). If the network asks for more already now, nothing is locked.
 pub fn pay(kept: &mut Kept, d: Deal, k: &Keys, w: &World, most: i64) -> Outcome<()> {
     named(w.network)?;
     if kept.notes.contains_key("pay") { return Err("You have already locked your coins for this swap.".into()); }

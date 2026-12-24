@@ -19,8 +19,23 @@ fn free_port() -> u16 {
         if [p, p + 10].iter().all(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()) { return p; }
     }
 }
+/// Runs a program that should end by itself. One that is still there after 60 seconds, such as a node that should have refused, is ended, and the test fails
+fn ends(c: &mut std::process::Command) -> std::process::Output {
+    use std::process::Stdio;
+    let mut p = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let t = std::time::Instant::now();
+    while p.try_wait().unwrap().is_none() {
+        if t.elapsed() > std::time::Duration::from_secs(60) {
+            let _ = p.kill();
+            let o = p.wait_with_output().unwrap();
+            panic!("still running after 60 s: {}", String::from_utf8_lossy(&o.stdout));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    p.wait_with_output().unwrap()
+}
 fn jjnet(a: &[&str], jj: &Path) -> (i32, String) {
-    let o = Command::new(env!("CARGO_BIN_EXE_jjnet")).args(a).env("JJ_DATA", jj).env_remove("JJ_INPUT").stdin(Stdio::null()).output().unwrap();
+    let o = ends(Command::new(env!("CARGO_BIN_EXE_jjnet")).args(a).env("JJ_DATA", jj).env_remove("JJ_INPUT"));
     (o.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
 
@@ -70,12 +85,15 @@ impl Node {
         let f = std::fs::File::create(&log).unwrap();
         Node { child: c.stdin(Stdio::null()).stdout(f.try_clone().unwrap()).stderr(f).spawn().unwrap(), port, log }
     }
-    /// with a catalogue of one network, join-1
+    /// with a catalogue of one network, join-1. With --check-entry its user has said yes to the folder as it is now
     fn known(d: &Dir, port: u16, data: &Path, key: &Key, seeds: &[&str], checkpoint: Option<&str>, options: &[(&str, &str)]) -> Node {
         let catalogue = json!({ "networks": [{ "name": "join-1", "label": "Test", "state": "open", "rulesHash": jj_core::rules::hash(&serde_json::from_str(&std::fs::read_to_string(data.join("rules.json")).unwrap_or(rules().to_string())).unwrap()), "seeds": seeds, "checkpoint": checkpoint }] });
         let mut o = json!({ "port": port.to_string(), "data": data.to_string_lossy(), "difficulty": "8", "discovery-interval": "1", "rate": "200" });
         for (k, v) in options { o[*k] = json!(v); }
+        let state = d.0.join("state");
+        if options.contains(&("check-entry", "1")) { jj_core::own_folders::yes(&state.join(if cfg!(windows) { "JJ" } else { "jj" }).join("folders.json"), data, &jj_core::join::Decides::read(data).unwrap().digest(), true).unwrap(); }
         let mut c = Command::new(std::env::current_exe().unwrap());
+        c.env("LOCALAPPDATA", &state).env("XDG_STATE_HOME", &state);
         c.args(["--exact", "child_node", "--nocapture"]).env("JJ_JOIN_TEST_CHILD", json!({ "catalogue": catalogue, "key": key.line(), "options": o }).to_string());
         Node::start(c, port, d)
     }
@@ -234,7 +252,7 @@ fn a_chain_in_a_foreign_folder_does_not_skip_the_first_checks() {
     let join = dir.join("join.json");
     let trusts = std::fs::read(&join).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&trusts).unwrap()["fromGenesis"], true);
-    let mut refused = |say: &str| {
+    let refused = |say: &str| {
         let mut n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0"), ("check-entry", "1")]);
         assert!(n.exit() == Some(3) && n.log().contains("CHECKPOINT MISSING"), "{say}: {}", n.log());
     };

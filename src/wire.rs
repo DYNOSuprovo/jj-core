@@ -267,7 +267,7 @@ pub const GATEWAY_API: &[(&str, &str)] = &[("istek", "ask the wallet for a job")
 pub const GATEWAY_VALUES: &[(&str, &str)] = &[
     ("bekliyor", "waiting"), ("tamam", "done"), ("red", "rejected"), ("yok", "unknown request"), ("reddedildi", "rejected by the user"),
     ("kaynak", "bad origin"), ("site-yok", "no site"), ("bozuk", "malformed"), ("is", "unknown job"), ("odeme", "bad payment"),
-    ("imza-metni", "bad text to sign"), ("cok-istek", "too many requests"), ("yol", "unknown path"), ("zaman-asimi", "timed out"), ("anahtar", "bad wallet key"),
+    ("imza-metni", "bad text to sign"), ("cok-istek", "too many requests"), ("yol", "unknown path"), ("zaman-asimi", "timed out"), ("bilinmiyor", "not known whether it was done"), ("anahtar", "bad wallet key"),
 ];
 
 /// File names inside an existing data directory (node, wallet and supervisor). Renaming them would orphan existing data.

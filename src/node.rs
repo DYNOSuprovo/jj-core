@@ -19,7 +19,7 @@
 //!        be in the data directory; --block-time makes the rules of a NEW chain from the options)
 //!        [--join <name>] (join.rs: a network in the list built into the program: its rules hash and seeds; the first start needs a signed
 //!        checkpoint) [--checkpoint-file <file>] (a newer signed checkpoint) [--trust-peers-from-genesis] (start there without one)
-//!        [--check-entry 1] (a folder that somebody else made: the checks of a first start count although it brings a chain, and what its files decide about where it begins does not: checkpoint and fromGenesis in join.json, the decision in finality-halt.json)
+//!        [--check-entry 1] (a folder that somebody else made: the checks of a first start count although it brings a chain, and what its files decide about where it begins does not: checkpoint and fromGenesis in join.json, the decision in finality-halt.json; it starts only if the folder is as its user was shown it, `jjnet folder-yes`)
 //!        [--p2p-encryption off|prefer|require] (node-to-node Noise transport, p2p.rs; default from the rules, "require" on networks
 //!        created by this binary; "off" behaves like an old node) — a --peers entry may pin an identity: <identity>@http://host:port
 //!        [--discovery 0] (tests only: keep the peer list exactly --peers; no discovery, no announcements, no anchors or seeds)
@@ -653,7 +653,7 @@ const RX_PUBLIC_BUDGET: u32 = 20;
 /// blocks written to the chain file in one go: a long backlog after a disk failure must not hold up the node
 const BLOCKS_AT_ONCE: usize = 500;
 /// a verified CONFLICTING FINALITY halt and the operator's decision about it (chain_file.rs)
-const HALT_FILE: &str = "finality-halt.json";
+pub(crate) const HALT_FILE: &str = "finality-halt.json";
 fn lock_text(l: crate::finality::Lock) -> &'static str { match l { crate::finality::Lock::Open => "open", crate::finality::Lock::Final => "kilit", crate::finality::Lock::Recovery => "recovery" } }
 /// { name: value } object; a field without a value (None) is not written (like undefined in JavaScript)
 fn object(fields: Vec<(&str, Option<Value>)>) -> Value {
@@ -1036,7 +1036,7 @@ impl Node {
         if self.halted.is_some() { return; }
         self.halted = Some(why.to_string());
         let h = crate::chain_file::Halt { reason: why.to_string(), fork, time: self.now_(), resolved: None };
-        if let Some(f) = self.file_(HALT_FILE) { if let Err(e) = h.save(&f) { self.write_(&format!("WARNING: the halt could not be written to {}: {}; a restart would forget it", f.display(), e)); } }
+        if let Some(f) = self.file_(HALT_FILE) { if let Err(e) = crate::own_folders::writes(f.parent().unwrap_or(&f), || h.save(&f)) { self.write_(&format!("WARNING: the halt could not be written to {}: {}; a restart would forget it", f.display(), e)); } }
         self.stored_halt = Some(h);
         self.write_(&format!("CONFLICTING FINALITY: {}. Mining and finality signing STOPPED; the node keeps serving. Operator decision needed: pick the chain to follow and restart with --finality-checkpoint <a block hash on it>", why));
     }
@@ -1089,7 +1089,7 @@ impl Node {
             }
             Stored::Resolved(c) => {
                 if h.resolved.as_deref() != Some(c.as_str()) {
-                    if let Some(f) = self.file_(HALT_FILE) { if let Err(e) = (crate::chain_file::Halt { resolved: Some(c.clone()), ..h }).save(&f) { self.write_(&format!("WARNING: the decision could not be written to {}: {}; keep --finality-checkpoint at the next start", f.display(), e)); } }
+                    if let Some(f) = self.file_(HALT_FILE) { if let Err(e) = crate::own_folders::writes(f.parent().unwrap_or(&f), || (crate::chain_file::Halt { resolved: Some(c.clone()), ..h }).save(&f)) { self.write_(&format!("WARNING: the decision could not be written to {}: {}; keep --finality-checkpoint at the next start", f.display(), e)); } }
                     self.write_(&format!("the stored halt is decided: following only chains with block {}", &c[..12.min(c.len())]));
                 }
                 self.halted = None;
@@ -1579,7 +1579,7 @@ impl Node {
             let threads = threads.map(|n| n.to_string());
             if let Some(n) = &threads { kept.push(("mining-thread", n)); }
             if let Some(x) = only_idle { kept.push(("mine-only-idle", if x { "1" } else { "0" })); }
-            if let Err(e) = crate::join::Record::keep(&dir, &kept) { self.write_(&e); return Err("not-kept"); }
+            if let Err(e) = crate::own_folders::writes(&dir, || crate::join::Record::keep(&dir, &kept)) { self.write_(&e); return Err("not-kept"); }
         }
         if let Some(a) = reward { self.reward = a; }
         miners::set(threads, only_idle);
@@ -2243,10 +2243,15 @@ pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shippe
 pub(crate) fn reward_address(a: &str) -> Option<String> { if is_address(a) { Some(a.to_string()) } else { read_address(a) } }
 pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let refuse = |why: String| -> ! { println!("{} {} (node not starting)", clock_text(), why); crate::own_console::exit(3) };
+    // is the folder in the program's own list? The start writes the key, the rules and the checkpoint into it, and it is still ours after that
+    let folder = o.get("data").and_then(|v| crate::join::Decides::read(std::path::Path::new(v)).ok());
+    let noted = match (&folder, o.get("data"), crate::own_folders::list()) { (Some(f), Some(v), Some(l)) => crate::own_folders::whose_as(&l, std::path::Path::new(v), &f.digest()), _ => None };
     // join.json (join.rs): options kept by `jjnet setup`, and the entry checkpoint. Without the file nothing changes.
     let mut record = match o.get("data").map(|v| crate::join::Record::load(std::path::Path::new(v))) { Some(Ok(r)) => r, Some(Err(e)) => refuse(e), None => None };
     if let Some(r) = &record { r.fill(&mut o); }
     let foreign = o.get("check-entry").map_or(false, |k| k != "0");
+    if foreign && noted.is_none() { refuse("FOLDER CHANGED: with --check-entry a node starts only in a folder as its user was shown it and said yes to (`jjnet folder`, `jjnet folder-yes`), and this one is not in the list like that. The picture asks again when you choose it".into()); }
+    let read_record = record.clone();
     if foreign { record = record.map(|r| r.of_somebody_else()); }
     // --join <name>: the catalogue gives the rules hash, and its seeds can serve the rules
     let mut rule_seeds: Vec<String> = Vec::new();
@@ -2375,6 +2380,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => { println!("{} {} RULES FILE BROKEN: cannot read rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); }
         _ => None,
     };
+    let read_rules = file_text.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok());
+    let mut own_rules = read_rules.clone();
     {
         use crate::rules::{Given, Start};
         let chain_exists = chain_file.as_ref().map(|d| d.exists()).unwrap_or(false);
@@ -2414,7 +2421,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         let empty = chain_file.as_ref().and_then(|d| std::fs::metadata(d).ok()).map_or(true, |m| m.len() == 0);
         entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty && !foreign, now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
         // a rules file of another network is not left behind: the name is checked before it is written
-        if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); } } }
+        if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); } own_rules = serde_json::from_str(&crate::rules::canonical(&rules)).ok(); } }
         println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);
     }
     let rules_network = rules.get("network").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2465,13 +2472,21 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     d.mining = mine;
     for n in &entry.notes { d.write_(n); }
     // the checkpoint (or the decision to start without one) is kept in join.json, so that later starts know it
+    let mut own_record = read_record.clone();
     if entry.pin.is_some() || (entry.from_genesis && entry.network.is_some()) {
         let mut r = record.take().unwrap_or_default();
         let before = r.clone();
         if let Some(p) = &entry.pin { r.checkpoint = Some((p.height, p.hash.clone())); } else { r.from_genesis = true; }
         d.left_branch = r.left.clone();
         if let Some(l) = &r.left { d.write_(&format!("note: this node gave up a branch at block {} {} for the checkpoint; see entryCheckpoint in /status", l["height"], l["tip"].as_str().unwrap_or(""))); }
-        if r != before { if let Some(Err(e)) = d.data.as_ref().map(|v| r.save(v)) { refuse(e); } }
+        if r != before { if let Some(Err(e)) = d.data.as_ref().map(|v| r.save(v)) { refuse(e); } own_record = Some(r); }
+    }
+    if let (Some(v), Some(f)) = (&d.data, folder) {
+        match f.started(&read_record, &read_rules, own_record, own_rules, &d.identity.address) {
+            Some(ours) => crate::own_folders::renew_as(v, noted, &ours.digest()),
+            None if foreign => refuse("FOLDER CHANGED: somebody wrote into this folder while the node started".into()),
+            None => {}
+        }
     }
     if let Some(f) = &chain_file {
         match crate::chain_file::check(f) {

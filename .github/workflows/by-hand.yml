@@ -77,6 +77,23 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      # the file itself, as it would be given to people: none of the trial paths may be in it (picture/README.md)
+      - name: No trial paths in the program
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python picture/options.py "$(ls "$RUNNER_TEMP"/dist/jjnet-*.exe)"
+
+      # another program from the same sources, with the trial paths, in a folder of its own: a node that means harm is tried against it
+      - name: The picture under attack
+        if: matrix.name == 'windows-a'
+        shell: bash
+        env:
+          JJ_PICTURE_CHECK: "1"
+          PYTHONUTF8: "1"
+        run: |
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/check"
+          python picture/attacks.py "$RUNNER_TEMP/check/release/jjnet.exe"
+
       - name: What was built, with what
         run: mkdir info && cp "$RUNNER_TEMP"/dist/BUILD-INFO-* "info/${{ matrix.name }}.txt"
 

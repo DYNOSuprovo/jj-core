@@ -1,0 +1,15 @@
+BasedOnStyle: LLVM
+ColumnLimit: 150
+IndentWidth: 2
+SortIncludes: Never
+SortUsingDeclarations: Never
+ReflowComments: false
+BreakStringLiterals: false
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Always
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortLambdasOnASingleLine: All
+PointerAlignment: Left
+InsertNewlineAtEOF: true

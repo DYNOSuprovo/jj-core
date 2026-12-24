@@ -158,7 +158,7 @@ fn sync_all(dir: &Path) -> std::io::Result<()> {
 /// kills the process and everything it started
 fn close_tree(pid: u32) {
     #[cfg(windows)]
-    { use std::os::windows::process::CommandExt; let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).status(); }
+    { use std::os::windows::process::CommandExt; let _ = Command::new(crate::services::system_folder().join("taskkill.exe")).args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).status(); }
     #[cfg(not(windows))]
     { let _ = Command::new("kill").args(["-9", &pid.to_string()]).status(); }
 }

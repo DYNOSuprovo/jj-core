@@ -1,0 +1,3 @@
+// the JJ logo (it turns in the middle) and the icon are inside the exe
+1 RCDATA "jj-logo.png"
+1 ICON "jj.ico"

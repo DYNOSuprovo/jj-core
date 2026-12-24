@@ -5,14 +5,18 @@ use std::io::{IsTerminal, Write};
 
 #[cfg(windows)]
 mod sys {
-    #[link(name = "kernel32")] extern "system" { fn GetConsoleProcessList(list: *mut u32, size: u32) -> u32; }
+    #[link(name = "kernel32")] extern "system" { fn GetConsoleProcessList(list: *mut u32, size: u32) -> u32; fn GetStdHandle(no: u32) -> *mut std::ffi::c_void; fn AllocConsole() -> i32; fn FreeConsole() -> i32; }
     extern "C" { fn _getch() -> i32; }
     /// how many programs use this console (0: no console)
     pub fn users() -> u32 { let mut l = [0u32; 4]; unsafe { GetConsoleProcessList(l.as_mut_ptr(), 4) } }
     pub fn key() { unsafe { _getch(); } }
+    /// neither input nor output nor errors go anywhere
+    pub fn nowhere() -> bool { (-12i32..=-10).all(|w| matches!(unsafe { GetStdHandle(w as u32) } as isize, 0 | -1)) }
+    pub fn open() { unsafe { AllocConsole(); } }
+    pub fn leave() { unsafe { FreeConsole(); } }
 }
 #[cfg(not(windows))]
-mod sys { pub fn users() -> u32 { 0 } pub fn key() {} }
+mod sys { pub fn users() -> u32 { 0 } pub fn key() {} pub fn nowhere() -> bool { false } pub fn open() {} pub fn leave() {} }
 
 /// The rule: a person can read and press a key (both ends are the console), and nobody else uses the console
 pub fn waits(input: bool, output: bool, users: u32) -> bool { input && output && users == 1 }
@@ -22,6 +26,12 @@ pub fn double_clicked() -> bool {
     let (output, users) = (std::io::stdout().is_terminal(), sys::users());
     waits(true, output, users) && std::io::stdin().is_terminal()
 }
+/// Started from the desktop, without any console: on Windows 11 a double-click opens none (`consoleAllocationPolicy` in picture/jjnet.manifest)
+pub fn without_console() -> bool { sys::users() == 0 && sys::nowhere() }
+/// A command started from the desktop (a shortcut with options, for example) gets the window it had before that setting: a node must not run unseen
+pub fn open_if_none() { if without_console() { sys::open(); } }
+/// The picture needs no console: one that was opened only for it goes away
+pub fn leave_if_own() { if sys::users() == 1 { sys::leave(); } }
 /// Waits for a key if the window would close with the program
 pub fn wait() {
     if !double_clicked() { return; }
