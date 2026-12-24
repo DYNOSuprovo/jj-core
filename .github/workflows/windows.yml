@@ -1,0 +1,112 @@
+# The Windows side of every pull request: the Rust tests, and the finished file as people get it, used with the mouse beside a real node.
+# What is slower stays in by-hand.yml: a second machine for the same file, and the picture under attack.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # the file that people get is linked by scripts/repro-build.sh, not by `cargo build`: a defect of the linking is only in that one
+  file:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Texts of the picture
+        shell: bash
+        run: python -X utf8 picture/texts.py
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      # as in by-hand.yml
+      - name: Build the finished file
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          "C:\Program Files\Git\usr\bin\bash.exe" scripts/repro-build.sh --commit HEAD --work "%RUNNER_TEMP%\repro" --out "%RUNNER_TEMP%\dist" --differ "%RUNNER_TEMP%\differ"
+
+      - name: No trial paths in the program
+        shell: bash
+        run: python picture/options.py "$(ls "$RUNNER_TEMP"/dist/jjnet-*.exe)"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: finished-file
+          path: ${{ runner.temp }}/dist/jjnet-*
+          if-no-files-found: error
+          retention-days: 3
+
+  suite:
+    needs: file
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      - uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'build.rs') }}
+
+      - name: Rust tests
+        shell: bash
+        run: cargo test --release --locked --no-fail-fast
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: finished-file
+          path: dist
+
+      - name: Libraries loaded at their first use, in the finished file
+        shell: bash
+        run: JJ_FINISHED_FILE="$(ls "$PWD"/dist/jjnet-*.exe)" cargo test --release --locked --test delay_load -- --nocapture
+
+  picture:
+    needs: file
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [tr, en]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: finished-file
+          path: dist
+
+      - name: Every click, every room and a real node
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: python tests/picture_trials.py "$(ls dist/jjnet-*.exe)" --mouse --windows ${{ matrix.language }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: screens-${{ matrix.language }}
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 7
