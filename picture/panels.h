@@ -14,6 +14,7 @@ struct Panel {
   HBRUSH desen = nullptr;
   HFONT yazi = nullptr, metin = nullptr;
   PanelCizim ciz = nullptr;
+  HWND odak = nullptr; // odakGeri
   std::wstring durum;
 };
 static int pw(const Panel& P, float v) { return (int)lroundf(v * P.s); }
@@ -287,6 +288,10 @@ static void panelDugmeCiz(
 }
 // messages common to the windows: show the image, fill behind the fields, draw the buttons, move by an empty place
 static bool panelOrtak(Panel& P, HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& s) {
+  if (odakGeri(h, m, w, P.odak)) {
+    s = 0;
+    return true;
+  }
   switch (m) {
   case WM_ERASEBKGND: s = 1; return true;
   case WM_PAINT: {
@@ -402,9 +407,11 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   }
   P.yazi = CreateFontW(-pw(P, 22), 0, 0, 0, FW_LIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Light");
   P.metin = CreateFontW(-pyazi(P, 16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-  // opened from a room: the room owns it, so that it stays above the room. It is let go before the room is destroyed (odaPanelBirak)
-  P.p = CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_LAYERED, sinif, baslik, WS_POPUP | WS_CLIPCHILDREN,
-                        x + denemeKay, y, P.g, P.y, odaOnde() ? ozPencere : nullptr, nullptr, ornek, nullptr);
+  // opened from a room: the room owns it, so that it stays above the room and goes back with it; without an owner it is above everything. It is let go before the room is destroyed (odaPanelBirak).
+  // The window of a site's request belongs to no room: it comes while the user is in the browser
+  const HWND sahip = wcscmp(sinif, L"JJKapi") && odaOnde() ? ozPencere : nullptr;
+  P.p = CreateWindowExW(WS_EX_CONTROLPARENT | (sahip ? 0 : WS_EX_TOPMOST) | WS_EX_APPWINDOW | WS_EX_LAYERED, sinif, baslik, WS_POPUP | WS_CLIPCHILDREN,
+                        x + denemeKay, y, P.g, P.y, sahip, nullptr, ornek, nullptr);
   if (P.p) SetLayeredWindowAttributes(P.p, 0, 255, LWA_ALPHA);
   if (!P.p) {
     panelKapat(P);

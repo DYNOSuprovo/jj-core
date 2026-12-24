@@ -1431,9 +1431,12 @@ static void odaListeKur(const std::string& komut, const std::string& c, const Ka
 static bool odaListeIsi(const std::string& komut) { return komut == "balance" || komut == "history" || komut == "names" || komut == "msg-read" || komut == "mail-read"; }
 // The room was left while the wallet worked: what became of the work is said in the room that is open, or in the next one
 static std::wstring odaKalan;
+static bool odaGorulmedi = false; // the result below the button came while another program was in front
+static bool odaOnde();
 static void odaKalanGoster() {
   if (odaKalan.empty() || !ozPencere || odaSonuyor) return;
   odaDurum(odaKalan);
+  odaGorulmedi = !odaOnde();
   odaKalan.clear();
 }
 static std::wstring odaSozu(const std::string& c, DWORD kod) {
@@ -1462,6 +1465,7 @@ static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, 
       }
       odaDurumYazi = sakla;
     }
+    odaGorulmedi = !odaOnde();
   }
   odaYenile();
 }
@@ -1816,6 +1820,8 @@ odaDugmeCiz(const DRAWITEMSTRUCT* di) { // tabs and "Dışarı çık" are plain 
   DeleteObject(bm);
 }
 static void yerineOtur();
+static void perdeAyarla();
+static HWND odaOdakTut = nullptr; // the field of the room that had the keyboard when another program came to the front
 // The stage and the room lie above everything only during the passage. Once inside the room is a window like any other, and another program can come to the front.
 // Each window by itself: with its owner and what it owns (SWP_NOOWNERZORDER left out) Windows now and then leaves the stage as it was and still answers that it was done
 static void odaKat(HWND h, bool ust) {
@@ -1846,6 +1852,49 @@ static void odaPanelBirak() { // before the room is destroyed: Windows would des
       },
       0);
 }
+static void odaPanelAl() { // arrived: the panels that are open belong to this room from now on. Not the window of a site's request: that one stays above every program
+  EnumThreadWindows(
+      GetCurrentThreadId(),
+      [](HWND h, LPARAM) -> BOOL {
+        wchar_t sinif[16] = L"";
+        GetClassNameW(h, sinif, 16);
+        for (const wchar_t* s : {L"JJOnay", L"JJUcret", L"JJDurum", L"JJTakas", L"JJKasa", L"JJKapanis"})
+          if (!wcscmp(sinif, s) && !GetWindow(h, GW_OWNER)) {
+            SetWindowLongPtrW(h, GWLP_HWNDPARENT, (LONG_PTR)ozPencere);
+            odaKat(h, false);
+          }
+        return TRUE;
+      },
+      0);
+}
+static void odaArkayaKoy(HWND on) { // the user has gone to another program during the passage: the room goes below it, its panels between the two
+  static HWND ust;
+  ust = on;
+  auto koy = [](HWND h) {
+    SetWindowPos(h, ust, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    ust = h;
+  };
+  std::vector<HWND> panel;
+  EnumThreadWindows(
+      GetCurrentThreadId(),
+      [](HWND h, LPARAM l) -> BOOL {
+        if (GetWindow(h, GW_OWNER) == ozPencere) ((std::vector<HWND>*)l)->push_back(h);
+        return TRUE;
+      },
+      (LPARAM)&panel);
+  for (HWND h : panel) koy(h);
+  koy(ozPencere);
+  koy(sahne);
+}
+static HWND odaBaskasi() { // the window of another program that is in front; not one that is above everything anyway, and not the desktop, which has nothing below it
+  HWND on = GetForegroundWindow();
+  if (on) on = GetAncestor(on, GA_ROOT);
+  DWORD kim = 0;
+  if (!on || !GetWindowThreadProcessId(on, &kim) || kim == GetCurrentProcessId() || (GetWindowLongPtrW(on, GWL_EXSTYLE) & WS_EX_TOPMOST)) return nullptr;
+  wchar_t sinif[16] = L"";
+  GetClassNameW(on, sinif, 16);
+  return on == GetShellWindow() || !wcscmp(sinif, L"WorkerW") || !wcscmp(sinif, L"Progman") ? nullptr : on;
+}
 static void odaVar() { // arrived inside: the fields appear
   gunluk("oda acildi: %.0f ms, %d kare", simdiMs() - odaBas, odaKareSayisi);
   sahneCizgiYalniz = true;
@@ -1875,6 +1924,11 @@ static void odaVar() { // arrived inside: the fields appear
     }
   }
   odaUstte(false); // after the room has come to the front, so that the taskbar does not show in between
+  odaPanelAl();
+  if (const HWND on = denemeKay ? nullptr : odaBaskasi()) {
+    odaArkayaKoy(on);
+    FlashWindow(ozPencere, TRUE);
+  }
 }
 static void odaKapat() { // leave: the fields vanish, the view draws back
   if (!sahne || odaKapaniyor || odaSonuyor) return;
@@ -1884,6 +1938,7 @@ static void odaKapat() { // leave: the fields vanish, the view draws back
   if (!geride) odaUstte(true); // before the panels are let go: they come to lie above it
   odaPanelBirak();
   if (geride) { // closed from the taskbar while another program is in front: no passage over that program
+    if (odaGorulmedi && !odaDurumYazi.empty()) odaKalan = odaDurumYazi; // the next room says it
     gunluk("oda kapandi: onde degildi");
     DestroyWindow(sahne);
     return;
@@ -1926,6 +1981,7 @@ static void odaSaat() {
     if (!resimGizli && ana) {
       ShowWindow(ana, SW_HIDE);
       resimGizli = true;
+      perdeAyarla();
     }
     return;
   }
@@ -2023,7 +2079,9 @@ static LRESULT CALLBACK sahneIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       sahneBmp = nullptr;
     }
     if (resimGizli && ana) {
+      resimGizli = false; // first: the curtain comes back with the picture
       ShowWindow(ana, SW_SHOWNOACTIVATE);
+      perdeAyarla();
       yerineOtur();
     }
     resimGizli = false;
@@ -2031,7 +2089,29 @@ static LRESULT CALLBACK sahneIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   return DefWindowProcW(h, m, w, l);
 }
+// Back from another program the keyboard is in the field where it was, or in the first open one. Left to Windows it would be in the window itself: letters go nowhere, and Enter presses the main button
+static bool odakGeri(HWND h, UINT m, WPARAM w, HWND& tut) { // tut: where it was; h: in the window itself. True: done
+  if (m != WM_ACTIVATE) return false;
+  if (LOWORD(w) == WA_INACTIVE) {
+    const HWND f = GetFocus();
+    if (f) tut = IsChild(h, f) ? f : h;
+    else if (!tut) tut = HWND_MESSAGE; // not known
+    return false;
+  }
+  if (!tut || tut == h) return false;
+  auto acik = [&](HWND c) { return IsChild(h, c) && IsWindowVisible(c) && IsWindowEnabled(c); };
+  HWND git = acik(tut) ? tut : nullptr;
+  for (HWND c = git ? nullptr : GetWindow(h, GW_CHILD); c && !git; c = GetWindow(c, GW_HWNDNEXT)) {
+    wchar_t sinif[8] = L"";
+    if (acik(c) && GetClassNameW(c, sinif, 8) && !_wcsicmp(sinif, L"EDIT") && !(GetWindowLongW(c, GWL_STYLE) & ES_READONLY)) git = c;
+  }
+  if (!git) return false;
+  SetFocus(git);
+  return true;
+}
 static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
+  if (m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE) odaGorulmedi = false;
+  if (odakGeri(h, m, w, odaOdakTut)) return 0;
   switch (m) {
   case WM_ERASEBKGND: return 1;
   case WM_PAINT: {
@@ -2208,6 +2288,8 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     odaListeBas = 0;
     odaAcikSatir = -1;
     odaDurumYazi.clear();
+    odaGorulmedi = false;
+    odaOdakTut = nullptr;
     odaIpucu.clear();
     odaIpucuUc = -1;
     return 0;

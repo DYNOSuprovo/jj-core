@@ -273,6 +273,13 @@ static Panel ucretPan;
 static HWND ucretPencere = nullptr, ucretKabul = nullptr;
 static bool ucretCevap = false;
 static std::wstring ucretMiktar, ucretNe, ucretTur;
+// a question ends: the room it has switched off is switched on before the window goes. Otherwise Windows brings some other program to the front, and that one would lie above the room
+static HWND ucretKapali = nullptr, onayKapali = nullptr;
+static void soruBitir(HWND h, HWND& kapali) {
+  if (kapali && IsWindow(kapali)) EnableWindow(kapali, TRUE);
+  kapali = nullptr;
+  DestroyWindow(h);
+}
 static void ucretCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::FontFamily aile(L"Segoe UI"), hafif(L"Segoe UI Light");
   Gdiplus::SolidBrush beyaz(Gdiplus::Color(255, 255, 255, 255)), soluk(Gdiplus::Color(168, 255, 255, 255));
@@ -305,8 +312,8 @@ static LRESULT CALLBACK ucretIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (LOWORD(w) == KU_KABUL) {
       if (!IsWindowEnabled(ucretKabul)) return 0;
       ucretCevap = true;
-      DestroyWindow(h);
-    } else if (LOWORD(w) == KU_VAZGEC || LOWORD(w) == IDCANCEL) DestroyWindow(h);
+      soruBitir(h, ucretKapali);
+    } else if (LOWORD(w) == KU_VAZGEC || LOWORD(w) == IDCANCEL) soruBitir(h, ucretKapali);
     return 0;
   case WM_TIMER:
     if (w == DUR_SAAT) {
@@ -315,7 +322,7 @@ static LRESULT CALLBACK ucretIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       InvalidateRect(ucretKabul, nullptr, FALSE);
     }
     return 0;
-  case WM_CLOSE: DestroyWindow(h); return 0;
+  case WM_CLOSE: soruBitir(h, ucretKapali); return 0;
   case WM_DESTROY:
     ucretPencere = nullptr;
     ucretKabul = nullptr;
@@ -354,6 +361,7 @@ static bool ucretSor(HWND sahip, int renk, const std::wstring& ucret, const std:
 #endif
   const bool kapat = sahip && IsWindowEnabled(sahip);
   if (kapat) EnableWindow(sahip, FALSE);
+  ucretKapali = kapat ? sahip : nullptr;
   HCURSOR imlec = SetCursor(LoadCursorW(nullptr, IDC_ARROW));
   if (!ana) denemeKay = 30000;
   if (ucretPenceresi(renk, ucret, ne)) {
@@ -687,9 +695,9 @@ static LRESULT CALLBACK onayIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     } else if (LOWORD(w) == KO_YAP) {
       if (onayTutuyor()) {
         onayCevap = true;
-        DestroyWindow(h);
+        soruBitir(h, onayKapali);
       }
-    } else if (LOWORD(w) == KO_VAZGEC || LOWORD(w) == IDCANCEL) DestroyWindow(h);
+    } else if (LOWORD(w) == KO_VAZGEC || LOWORD(w) == IDCANCEL) soruBitir(h, onayKapali);
     return 0;
   case WM_TIMER:
     if (w == DUR_SAAT && GetTickCount64() - onayAcildi >= DUR_SURE) {
@@ -698,7 +706,7 @@ static LRESULT CALLBACK onayIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       InvalidateRect(onayYap, nullptr, FALSE);
     }
     return 0;
-  case WM_CLOSE: DestroyWindow(h); return 0;
+  case WM_CLOSE: soruBitir(h, onayKapali); return 0;
   case WM_DESTROY:
     onayPencere = onayYap = onayAlan = nullptr;
     panelKapat(onayPan);
@@ -736,6 +744,7 @@ static bool onaySor(HWND sahip, int renk, const Onay& o) {
 #endif
   const bool kapat = sahip && IsWindowEnabled(sahip);
   if (kapat) EnableWindow(sahip, FALSE);
+  onayKapali = kapat ? sahip : nullptr;
   if (!ana) denemeKay = 30000;
   if (onayPenceresi(renk, o)) {
 #ifdef JJ_DENETIM

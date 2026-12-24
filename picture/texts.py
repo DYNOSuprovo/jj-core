@@ -149,6 +149,7 @@ ALLOW = {
     'kasaPan kasaPencere kasaAdimi kasaSonuc kasaKelime sinaNo kS kSec kVazgec kDosya kP1 kP2 kKur kGoster': 'likewise',
     'ozPencere ozParola ozAlan ozRenk odaNo OZELLIK odaSekme odaDurumYazi panelAlanEski tepsiUzerinde': 'likewise',
     'isimSuruyor isimKilit isimSonuc isimKod isimAdi paraYolda kapanIs kapanDevir kapanGec kapanAg kapanEvet': 'the name that is being bought, the money on its way, and the question before that is cut off',
+    'ucretKapali onayKapali': 'the room that a question has switched off, to be switched on when it ends',
     'ana ornek calisiyor ingilizce denetim denemeKay denemeEvet denemeSure': 'the program: its main window, its language, and the switches of the check build',
 }
 ALLOW = set(' '.join(ALLOW).split())
