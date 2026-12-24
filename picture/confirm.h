@@ -376,7 +376,7 @@ static bool ucretSor(HWND sahip, int renk, const std::wstring& ucret, const std:
         PostQuitMessage(0);
         break;
       }
-      if (!IsDialogMessageW(ucretPencere, &m)) {
+      if (!pencereIletisi(ucretPencere, m)) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
       }
@@ -391,7 +391,7 @@ static bool ucretSor(HWND sahip, int renk, const std::wstring& ucret, const std:
 }
 
 // ---- last check: before any work that sends out JJ or a name. The terms are read from the node; "yes" is typing the amount (for a name, the name) again. Empty, wrong, Esc and closing mean no.
-// onayTur (check build, --onay-dene): "dogru", "yanlis", "bos" open it outside the screen, type and press the button · "zorla" types something wrong and sends the request directly while the button is off
+// onayTur (check build, --onay-dene): "dogru", "yanlis", "bos" open it outside the screen, type and press the button · "zorla" types something wrong and sends the request directly while the button is off · "vazgec", "alan": the right text, then the key Enter on "Vazgeç", or in the field
 static long long miktarOku(const std::string& y) { // "12,5" -> 1250000000; not possible or not clear (1.000) -> -1
   size_t a = y.find_first_not_of(" \t"), b = y.find_last_not_of(" \t");
   if (a == std::string::npos) return -1;
@@ -741,11 +741,15 @@ static bool onaySor(HWND sahip, int renk, const Onay& o) {
 #ifdef JJ_DENETIM
     if (!onayTur.empty()) {
       const std::wstring dogru = o.komut == "send" ? genis(miktarYaz(o.birim, ondalik())) : genis(o.beklenen);
-      if (onayTur != L"bos") SetWindowTextW(onayAlan, (onayTur == L"dogru" ? dogru : dogru + L"1").c_str());
+      if (onayTur != L"bos") SetWindowTextW(onayAlan, (onayTur == L"dogru" || onayTur == L"vazgec" || onayTur == L"alan" ? dogru : dogru + L"1").c_str());
       if (!onayPng.empty()) panelGoruntu(onayPencere, onayPng);
       SetTimer(nullptr, 0, DUR_SURE + 300, [](HWND, UINT, UINT_PTR no, DWORD) {
         KillTimer(nullptr, no);
         if (!onayPencere) return;
+        if (onayTur == L"vazgec" || onayTur == L"alan") {
+          PostMessageW(onayTur == L"alan" ? onayAlan : GetDlgItem(onayPencere, KO_VAZGEC), WM_KEYDOWN, VK_RETURN, 0);
+          return;
+        }
         if (onayTur == L"zorla") PostMessageW(onayPencere, WM_COMMAND, KO_YAP, 0);
         else PostMessageW(onayYap, BM_CLICK, 0, 0);
         if (onayTur != L"dogru") PostMessageW(onayPencere, WM_CLOSE, 0, 0);
@@ -761,7 +765,7 @@ static bool onaySor(HWND sahip, int renk, const Onay& o) {
         PostQuitMessage(0);
         break;
       }
-      if (!IsDialogMessageW(onayPencere, &m)) {
+      if (!pencereIletisi(onayPencere, m)) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
       }

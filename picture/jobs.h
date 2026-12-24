@@ -91,7 +91,8 @@ static void dilKur() { // after a change of language: the texts of the colour wi
   }
 }
 static HWND ozPencere = nullptr, ozCikti = nullptr, ozAlan[3] = {nullptr, nullptr, nullptr}, ozParola = nullptr, ozHesap = nullptr, ozSerit = nullptr;
-static int ozRenk = 0, seciliHesap = 0;
+static int ozRenk = 0;
+static std::atomic<int> seciliHesap{0};
 static int odaNo = 0; // counts the rooms that were opened and left: whoever has waited for the wallet writes into the room only if it is still the same (while it waits, messages go on)
 static HBRUSH ozFirca = nullptr;
 enum {
@@ -379,6 +380,17 @@ static std::string cuzdanUcretli(std::string g, DWORD& kod, const std::function<
   }
   return c;
 }
+// Money that is on its way: a payment (1) or a name that is handed over (2). The purchase of a name has isimSuruyor
+static std::atomic<int> paraYolda{0};
+struct ParaYolda {
+  const bool var;
+  explicit ParaYolda(int ne) : var(ne != 0) {
+    if (var) paraYolda = ne;
+  }
+  ~ParaYolda() {
+    if (var) paraYolda = 0;
+  }
+};
 static std::wstring adresKisa(const std::string& a) {
   std::wstring w = genis(a);
   if (w.size() == 62 && w.rfind(L"jj1", 0) == 0) return w.substr(0, 12) + L"\u2026" + w.substr(56);
@@ -413,6 +425,7 @@ cuzdanKomutu(const std::vector<std::string>& kalan, const std::string& parola, D
       if (k >= 0 && !kod) kutuOkundu(k);
     }
   } son{kutu, kod};
+  const ParaYolda yolda(kalan[0] == "send" ? 1 : kalan[0] == "name-transfer" ? 2 : 0);
   std::string c = cuzdanUcretli(cuzdanGirdi(kalan, parola, okuma ? ek + ",\"as\":\"json\"" : ek, yer), kod,
                                 [&](const std::wstring& u) { return ek.empty() && ucretSor(ozPencere, ozRenk, u, ucretIsi(kalan)); });
   return turkceCikti(kalan[0], c, kod);
@@ -469,8 +482,8 @@ static std::string alanOku(HWND h) {
   return dar(w);
 }
 // which account: the number in the box while the window is open (0 = first account); after that the last one chosen
-static int hesapNo() {
-  if (ozHesap) {
+static int hesapNo() { // asked by every thread; the box answers only to its own. For another thread the question would wait for this one, which may be waiting for that thread
+  if (ozHesap && GetCurrentThreadId() == anaIs) {
     int n = atoi(alanOku(ozHesap).c_str());
     seciliHesap = std::clamp(n, 0, 99);
   }
@@ -536,6 +549,8 @@ static const wchar_t* anaDugmeYazisi();
 static bool kazmaSekmesi(const char* k) { return k && !strcmp(k, "#kazma"); }
 static void takasAc();
 static bool takasDurdurur();
+static bool isDurdurur(const AgSecenek* ag);
+static const wchar_t* kapanmaz();
 static std::wstring takasNotu();
 static bool takasSekmesi(const char* k) { return k && !strcmp(k, "#takas"); }
 static const wchar_t* kazmaDugme() { return agMaden == 1 ? D(L"Kazmayı durdur") : kazmaEvet ? D(L"Evet, başla") : D(L"Kazmaya başla"); }
@@ -722,7 +737,7 @@ static std::string sayfaYayinla(const std::string& baslik, const std::string& ya
 }
 static std::atomic<bool> isimSuruyor{false};
 static std::mutex isimKilit;
-static std::string isimSonuc;
+static std::string isimSonuc, isimAdi; // isimAdi: the name that is being bought
 static DWORD isimKod = 0;
 static std::wstring baskaKazan();
 // Whose name it is, the node says. So a message or mail to a name goes in two steps: the full address is shown and the password asked for only then; what goes out goes to the address shown.
@@ -899,6 +914,10 @@ static void ozCalistir(int i) {
     if (isimSuruyor.exchange(true)) {
       if (no == odaNo) odaDurum(D(L"Bir isim zaten alınıyor; bitince burada yazar."));
       return;
+    }
+    {
+      std::lock_guard<std::mutex> kl(isimKilit);
+      isimAdi = kalan[1];
     }
     if (no == odaNo) odaDurum(D(L"İsim alınıyor. Ağın kuralına göre birkaç saniye ya da birkaç dakika sürer; pencereyi kapatsan da iş arkada tamamlanır."));
     const auto g = std::make_shared<std::string>(cuzdanGirdi(kalan, parola, ek, yer)); // one copy, whoever holds the work

@@ -441,6 +441,7 @@ static void kendiSor() {
     arkada([&] { oldu = dugumBaslat(b, !baskaKazan().empty()); });
   }
   if (!oldu) kayit("kendi dugumu acilamadi");
+  if (!IsWindow(ana)) return; // the program was closed while the question stood there: no setup after that
   soruluyor = false; // after a no the folder stays in the menu, and at the next start it is asked about again
   if (!evet && (ilk || acilmaz)) kurulumAc();
 }
@@ -516,6 +517,7 @@ static void kurulumAc() {
 }
 static void agGec(const AgSecenek& a) {
   if (a.kapi == agKapi && a.acik) return;
+  if (isDurdurur(&a)) return;
   if (!a.acik && !klasorIzni(yolu(a.klasor))) return;
   if (takasDurdurur()) return;
   const std::wstring benim = baslattigim();
@@ -2379,7 +2381,7 @@ static int ozellikDene(int renk, const std::wstring& png,
   DWORD bit = GetTickCount() + (DWORD)bekle;
   while (GetTickCount() < bit) {
     while (GetTickCount() < bit && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
-      if (ozPencere && IsDialogMessageW(ozPencere, &m)) continue;
+      if (pencereIletisi(ozPencere, m)) continue;
       TranslateMessage(&m);
       DispatchMessageW(&m);
     }

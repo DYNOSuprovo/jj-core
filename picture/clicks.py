@@ -22,11 +22,12 @@ import tempfile
 import time
 
 IDLE = 0x40
-RIGHT, LEFT, LEFT_DOWN, ICON, AGAIN, CANCEL, COMMAND = 0x205, 0x202, 0x201, 0x8007, 0x8009, 0x1F, 0x111
+RIGHT, LEFT, LEFT_DOWN, ICON, AGAIN, CANCEL, COMMAND, KEY_DOWN, ENTER = 0x205, 0x202, 0x201, 0x8007, 0x8009, 0x1F, 0x111, 0x100, 0x0D
 user, kernel = ctypes.WinDLL('user32', use_last_error=True), ctypes.WinDLL('kernel32', use_last_error=True)
 user.CreateDesktopW.restype = w.HANDLE
 user.CreateDesktopW.argtypes = [w.LPCWSTR, w.LPCWSTR, ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.c_void_p]
 user.FindWindowW.argtypes, user.FindWindowW.restype = [w.LPCWSTR, w.LPCWSTR], w.HWND
+user.GetDlgItem.argtypes, user.GetDlgItem.restype = [w.HWND, ctypes.c_int], w.HWND
 user.SetThreadDesktop.argtypes = [w.HANDLE]
 user.PostMessageW.argtypes = user.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 user.WindowFromPoint.argtypes, user.WindowFromPoint.restype = [w.POINT], w.HWND
@@ -200,8 +201,9 @@ def start_with_windows(h):
         if t:
             break
         time.sleep(0.1)
-    for _ in range(2):
-        user.PostMessageW(t, COMMAND, line_of_start(), 0)
+    user.PostMessageW(t, COMMAND, line_of_start(), 0)
+    time.sleep(1)
+    user.PostMessageW(user.GetDlgItem(t, line_of_start()), KEY_DOWN, ENTER, 0)  # Enter on a line presses that line
 
 
 def line_of_start():

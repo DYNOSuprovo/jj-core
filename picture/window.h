@@ -525,6 +525,7 @@ static void menuYap(int c, POINT p) { // the right-click menu and the window of 
 }
 static void resimUcBak(int mx, int my);
 static bool perdeden = false; // perdeden: the press came from an empty place (the curtain) and does not count as a click
+static const wchar_t* kapanmaz();
 static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a line: drag · right click: menu · wheel: size
   if (tepsiYeniden && m == tepsiYeniden) {
     tepsiKoy();
@@ -639,6 +640,15 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
     resimUcBak(-1, -1);
     return 0;
   }
+  case WM_QUERYENDSESSION: // Windows is about to end: while something runs that must not be cut off it shows this sentence, and its user decides
+    if (const wchar_t* neden = kapanmaz()) {
+      ShutdownBlockReasonCreate(h, neden);
+      return FALSE;
+    }
+    return TRUE;
+  case WM_ENDSESSION:
+    if (!w) ShutdownBlockReasonDestroy(h);
+    return 0;
   case WM_DISPLAYCHANGE:
     if (gorusKirp && !denetim) {
       ekranOku();

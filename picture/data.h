@@ -39,6 +39,7 @@ static std::wstring sistemKlasoru() {
   return n && n < MAX_PATH ? y : L"C:\\Windows\\System32";
 }
 static DWORD anaIs = 0; // the thread of the windows
+static bool kapanisIletisi(MSG& m); // for the window that asks before closing: true: done, false: not for it
 // while the wallet works the window does not freeze: drawing and timers go on. Keyboard and mouse are not taken meanwhile (no second job on top of half a one).
 static bool beklerkenCiz() {
   MSG m;
@@ -47,6 +48,7 @@ static bool beklerkenCiz() {
       PostQuitMessage((int)m.wParam);
       return false;
     }
+    if (kapanisIletisi(m)) continue; // it can stand there while a job is waited for, and has to be answered
     if ((m.message >= WM_KEYFIRST && m.message <= WM_KEYLAST) || (m.message >= WM_MOUSEFIRST && m.message <= WM_MOUSELAST) ||
         (m.message >= WM_NCMOUSEMOVE && m.message <= WM_NCXBUTTONDBLCLK))
       continue;
@@ -55,7 +57,29 @@ static bool beklerkenCiz() {
   }
   return true;
 }
+// The end of the program, from wherever the window thread learns of it. Nothing is waited for: a job in another thread may need this thread for its own end.
+// A wallet program that has its record goes on by itself; what must not be cut off is asked about before (takasDurdurur, isDurdurur).
+static void cik() {
+  calisiyor = false;
+  kayit("kapandi");
+  ExitProcess(0);
+}
 static int beklenen = 0; // how many pieces of work the thread of the windows waits for; only this thread changes it
+// a key or anything else for a window p with fields and buttons; true: done. Enter on a button presses that button: ours are drawn by us, so Windows does not count them
+// as buttons that Enter can press and would press the one of DM_GETDEFID, which is the yes. A key held down since the window before presses nothing.
+static bool pencereIletisi(HWND p, MSG& m) {
+  if (!p) return false;
+  if (m.message == WM_KEYDOWN && m.wParam == VK_RETURN && m.hwnd != p && IsChild(p, m.hwnd)) {
+    wchar_t sinif[16] = L"";
+    GetClassNameW(m.hwnd, sinif, 16);
+    if (!_wcsicmp(sinif, L"Button")) {
+      if (!(m.lParam & (1 << 30)) && IsWindowEnabled(m.hwnd))
+        SendMessageW(GetParent(m.hwnd), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(m.hwnd), BN_CLICKED), (LPARAM)m.hwnd);
+      return true;
+    }
+  }
+  return IsDialogMessageW(p, &m) != 0;
+}
 // does the work in a thread of its own; if called from the thread of the windows, drawing goes on until it is done
 static void arkada(const std::function<void()>& is) {
   if (GetCurrentThreadId() != anaIs) {
@@ -71,7 +95,7 @@ static void arkada(const std::function<void()>& is) {
   HANDLE h = (HANDLE)t.native_handle();
   beklenen++;
   while (WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
-    if (!beklerkenCiz()) break;
+    if (!beklerkenCiz()) cik();
     MsgWaitForMultipleObjects(1, &h, FALSE, 15, QS_ALLINPUT);
   }
   t.join();
