@@ -706,25 +706,32 @@ def violet(p, node, mine, other):
     agree(p, o, name)
     step(p, 'the name has another owner', lambda: owner() not in (None, first), 90)
     tab(p, o, 3, 'open my site')
-    site, before = f'{mine}.localhost:{node.port + 10}', browsers()
+    site, before = f'{mine}.localhost:{node.port + 10}', programs()
     page = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{node.port + 10}/', headers={'Host': site}), timeout=10).read().decode()
     c.said('Deneme ığüşöç' in page and 'second line' in page, 'the page is what was typed', page[:300])
-    new = lambda: {k: v for k, v in browsers().items() if k not in before}  # noqa: E731
+    new = lambda: {k: v for k, v in programs().items() if k not in before}  # noqa: E731
     try:
         main_button(p, o, 'open my site')
-        step(p, 'a browser opens with its address', lambda: any(site in x for x in new().values()), 60)
+        try:
+            step(p, 'a browser opens with its address', lambda: any(site in x for x in new().values()), 60)
+        except Red:
+            c.said(False, '  what started instead', ' / '.join(x[:160] for x in new().values()))
+            raise
         time.sleep(3)
     finally:
-        for x in new():  # only what was opened here
+        for x in [k for k, v in new().items() if v.lower().startswith(BROWSERS)]:  # only what was opened here
             subprocess.run(['taskkill', '/f', '/t', '/pid', str(x)], capture_output=True)
     leave(p, o)
 
 
-def browsers():
-    """{number of the process: its command line}"""
-    r = subprocess.run(['powershell', '-NoProfile', '-Command', "ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | ? Name -in 'msedge.exe','chrome.exe','firefox.exe','iexplore.exe' | select ProcessId,CommandLine)"],
+BROWSERS = 'msedge.exe', 'chrome.exe', 'firefox.exe', 'iexplore.exe'
+
+
+def programs():
+    """{number of the process: its name and command line}"""
+    r = subprocess.run(['powershell', '-NoProfile', '-Command', "[Console]::OutputEncoding=[Text.Encoding]::UTF8;ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | select ProcessId,Name,CommandLine)"],
                        capture_output=True, timeout=60, creationflags=NO_WINDOW)
-    return {x['ProcessId']: x['CommandLine'] or '' for x in json.loads(r.stdout or b'[]')}
+    return {x['ProcessId']: f'{x["Name"]} {x["CommandLine"] or ""}' for x in json.loads(r.stdout or b'[]')}
 
 
 def setting(name, value, part='ag'):
