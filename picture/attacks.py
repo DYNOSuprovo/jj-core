@@ -330,6 +330,19 @@ def a_name_that_moves():
             sent = [json.loads(x) for x in (work / 'whole.txt').read_text().splitlines()] if (work / 'whole.txt').exists() else []
             sent = [x for x in sent if x[0] == command]
             check(f'{command} to a name, pressed {presses} times', here in log and (not sent if presses == 1 else [x[1] for x in sent] == [here]), f'{code} {sent} {log[-500:]}')
+    # what was sent leaves the form and nothing else does; when it has not gone the text stays
+    for command, colour, line, fields in [('msg-send', 1, 'message sent -> x', (here, 'hello')), ('mail-send', 2, 'mail delivered -> x', (here, 'a subject', 'hello'))]:
+        for sent in (True, False):
+            program = wallet_that_says(line if sent else 'ERROR: x')
+            if sent:
+                py.write_text(py.read_text().replace('    sys.exit(1)\n', "    sys.exit(0 if job[0] == 'mail-send' or job[0] == 'msg-send' else 1)\n"))
+            more = [x for i, f in enumerate(fields) for x in (f'--alan{i + 1}', f)]
+            code, log = picture(node.port, '--ozellik-dene', work / 'w.png', '--renk', colour, '--bekle', 1500, '--ana-bas', 1, '--parola-dene', 'attack-pass-1', '--sonuc', work / 'r.txt',
+                                '--kasa-yolu', work / 'k.json', '--cuzdan-programi', program, *more)
+            left = [len(fields[0]), *([0] * (len(fields) - 1) if sent else map(len, fields[1:])), 0][:3]
+            said = (work / 'r.txt').read_text(encoding='utf-8')
+            check(f"{command} {'has gone: its text leaves the form, and the time is said' if sent else 'has not gone: its text stays'}",
+                  code == 0 and f'oda alanlari: {left[0]}, {left[1]}, {left[2]} harf' in log and (said[2:3] == ':' and said[:2].isdigit()) == sent, f'{code} {left} {said} {log[-500:]}')
 
 
 NOT_COUNTED = ('klas\u00f6rde yazan say\u0131lmaz', 'what the folder says does not count')

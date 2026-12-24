@@ -501,7 +501,7 @@ static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
                        : takasG == TG_KAPAT   ? D(L"Açık takasın var")
                                               : D(L"Takas masası");
   panelBaslik(P, g, D(L"CÜZDAN · TAKAS"), bas);
-  yaz(agYazi(takasYerim) + L" · " + D(L"Hesap ") + std::to_wstring(takasYerim.hesap) + L" · " +
+  yaz(agYazi(takasYerim) + L" · " + hesapAdi(takasYerim.hesap) + L" · " +
           (takasYaz ? takasHazir ? D(L"masa açık") : D(L"masa açılıyor…") : D(L"masa kapalı")),
       fK, 54, 138, 780, 24, true, false);
   if (takasG == TG_ILANLAR || takasG == TG_TAKASLAR) {

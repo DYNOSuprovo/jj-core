@@ -489,6 +489,8 @@ static int hesapNo() { // asked by every thread; the box answers only to its own
   }
   return seciliHesap;
 }
+static std::wstring hesapAdi(int n) { return n ? D(L"Hesap ") + std::to_wstring(n) : std::wstring(D(L"Ana hesap")); } // the first account has no number for its user
+static std::wstring saatDakika(long long ms);
 static std::string agIstek(const wchar_t* yontem, const std::wstring& yol, const std::string& govde);
 static std::string kapiAnahtari(int kapi);
 static const wchar_t* odaAlanEtiketi(int i);
@@ -571,7 +573,7 @@ static const wchar_t* kazmaNotu() {
 }
 // what is said yes to: the account whose address it is, and the network
 static std::wstring kazmaSarti() {
-  return D(L"Bulunan her bloğun JJ'si Hesap ") + std::to_wstring(kazmaYer.hesap) + D(L" cüzdanına yazılır (") + genis(kazmaAdres.substr(0, 9)) + D(L"…") +
+  return D(L"Bulunan her bloğun JJ'si ") + hesapAdi(kazmaYer.hesap) + D(L" cüzdanına yazılır (") + genis(kazmaAdres.substr(0, 9)) + D(L"…") +
          genis(kazmaAdres.substr(kazmaAdres.size() - 6)) + D(L").\n") + agYazi(kazmaYer) +
          D(L"\nİşlemci çalışır: bilgisayar ısınır, daha çok elektrik harcar. Diğer işlerine öncelik verilir.\nSen durdurana kadar sürer; düğüm yeniden açılınca da devam eder.");
 }
@@ -813,6 +815,11 @@ static bool parolaYerDegisti() {
   odaDurum(D(L"HATA: Bu sırada ağ ya da hesap değişti. Hiçbir şey yapılmadı. Parolanın altındaki yeni haline bak, sonra yeniden dene."));
   return true;
 }
+// A message or mail has gone: its text leaves the fields, the recipient stays. Only what was sent goes: whatever was typed meanwhile is the next one
+static void gidenSil(const std::vector<std::string>& giden) { // command, recipient, the fields after it
+  for (size_t k = 1; k + 1 < giden.size() && k < 3; k++)
+    if (ozAlan[k] && alanOku(ozAlan[k]) == giden[k + 1]) SetWindowTextW(ozAlan[k], L"");
+}
 static void ozCalistir(int i) {
   if (kazmaSekmesi(OZELLIK[ozRenk].komut[i])) {
     kazmaBas();
@@ -945,5 +952,9 @@ static void ozCalistir(int i) {
   std::string c = komut == "#sayfa" ? sayfaYayinla(kalan[1], kalan[2], parola, kod, yer) : cuzdanKomutu(kalan, parola, kod, ek, yer);
   SetCursor(imlec);
   if (!parola.empty() && no == odaNo) SetWindowTextW(ozParola, L""); // after every piece of work the password is asked again
+  if (!kod && (komut == "msg-send" || komut == "mail-send")) {
+    c = dar(saatDakika(_time64(nullptr) * 1000)) + "   \u00B7   " + c;
+    if (no == odaNo) gidenSil(kalan);
+  }
   odaBitti(no, komut, c, kod, yer);
 }
