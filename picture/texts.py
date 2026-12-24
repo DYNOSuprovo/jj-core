@@ -78,7 +78,7 @@ for name in files:
 # `Ham` has three ways out (node.h), and the compiler sees to it that there is no other. The third, `yolu`, gives the letters as they came: these are its places
 PLACES = [r'(?:agIstek\(|kapiIstek\(o\.yer\.kapi, )L"GET", (?:L"/[a-z-]+/" \+ )?yolu\(ham\([\w +]+\)\), ""\)', r'yerelKlasor\(yolu\(ham\(klasor\)\)\)', r'\b(?:yol|k|cikti) = yolu\(a\.klasor\) \+ L"\\\\[a-z-]+\.txt"',
           r'birakilan = yolu\(x\.klasor\);', r'const std::wstring y = yolu\(ham\(jsonCoz\(x\)\)\); yerelKlasor\(y\)', r'L"\\\\cuzdanlar\\\\" \+ yolu\(ham\(y\.ag\)\)',
-          r'return k \+ yolu\(ham\(ad\)\);', r'L"node", L"--data", yolu\(a\.klasor\)\}', r'klasor(?:Kimin|Izni)\(yolu\([ab]\.klasor\)(?:, true)?\)', r'agAyarYaz\(L"baslattigim", yolu\(a\.klasor\)\)']
+          r'return k \+ yolu\(ham\(ad\)\);', r'L"node", L"--data", yolu\(a\.klasor\)\}', r'klasor(?:Kimin|Izni)\(yolu\([ab]\.klasor\)(?:, &acilmaz)?\)', r'agAyarYaz\(L"baslattigim", yolu\(a\.klasor\)\)']
 # A command line comes from `Komut` (program.h), which quotes each argument; nothing else puts one together, and nothing else starts a program
 START = {'wallet.h': [r'CreateProcessW\(nullptr, &komut\[0\]'], 'room.h': [r'CreateProcessW\(nullptr, &k\[0\]'], 'window.h': [r'ShellExecuteW\(nullptr, L"open", \(sistemKlasoru\(\) \+ L"\\\\notepad\.exe"\)\.c_str\(\), Komut\('], 'jobs.h': [r'ShellExecuteW\(nullptr, L"open", url\.c_str\(\), nullptr,']}
 for name in files:

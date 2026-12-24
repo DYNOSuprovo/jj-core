@@ -163,7 +163,7 @@ def requests():
                 return []
             if how.get('turns') and turn > 1:  # asked before the job whether the request still waits: takes its time, and is of another network by now
                 how['name'] = 'other-test-1'
-                time.sleep(4)
+                time.sleep(2.5)  # the picture waits 4 s for an answer
             return listed[turn % len(listed):] + listed[:turn % len(listed)] if listed else []
         if path == '/wallet-result':
             given.append(json.loads(body))
@@ -399,7 +399,7 @@ def folders():
     shutil.copytree(far, inside)
     subprocess.run(['cmd', '/c', 'mklink', '/J', str(link), str(far)], capture_output=True, check=True)
     list_ = work / 'nodes.json'
-    for what, d in [('in the JJ folder', inside), ('a link in the JJ folder', link), ('elsewhere', far)]:
+    for what, d in [('in the JJ folder', inside), ('elsewhere', far)]:
         def start(answer):
             started.unlink(missing_ok=True)
             list_.write_text(json.dumps([str(far)] if d == far else []))
@@ -417,6 +417,25 @@ def folders():
         check(f'a foreign folder, {what}: a yes, and it starts with the checks', code == 0 and s.startswith('node --data') and '--check-entry 1' in s and asked, f'{code} {s} {asked}')
         code, s, asked = start(0)
         check(f'a foreign folder, {what}: later without a question, still with the checks', code == 0 and '--check-entry 1' in s and not asked, f'{code} {s} {asked}')
+    # a link is not followed before a yes: not in the menu, so there is nothing to choose. A folder in the JJ folder, one in the list of places, one on the way there, and one of the three files
+    way, leads = work / 'way', work / 'zincir-7'
+    subprocess.run(['cmd', '/c', 'mklink', '/J', str(way), str(far.parent)], capture_output=True, check=True)
+    shutil.copytree(far, leads, ignore=shutil.ignore_patterns('rules.json', 'dugum.txt'))
+    subprocess.run(['cmd', '/c', 'mklink', '/J', str(leads / 'rules.json'), str(far)], capture_output=True, check=True)
+    for what, d, places in [('in the JJ folder', link, []), ('in the list of places', link, [str(link)]), ('on the way there', way / far.name, [str(way / far.name)]), ('one of its files', leads, [str(leads)])]:
+        ours(far, own=False)
+        started.unlink(missing_ok=True)
+        list_.write_text(json.dumps(places))
+        code, log = picture(1, '--klasor-dene', d, '--evet-dene', 1, '--sonuc', out, '--cuzdan-programi', program)
+        t = out.read_text(encoding='utf-8')
+        check(f'a link, {what}: not listed, not asked about, not started', code == 0 and str(d) not in t and 'klasor soruldu' not in log and 'klasor acilmaz' not in log and not started.exists(), f'{code} {t} {log[-300:]}')
+        list_.write_text('[]')
+        code, _ = picture(1, '--klasor-dene', d, '--sonuc', out)
+        t = out.read_text(encoding='utf-8')
+        check(f'nor can it be added, {what}', code == 0 and t.startswith('0 ') and list_.read_text() == '[]', f'{code} {t} {list_.read_text()}')
+    way.rmdir()
+    (leads / 'rules.json').rmdir()
+    shutil.rmtree(leads)
     # a yes, and the word of the setup, are for what was in the folder then. Whatever changes in it afterwards by another hand: the question again
     make_wallet()
     address = wallet('address', '0').stdout.decode().strip()
@@ -513,18 +532,33 @@ def folders():
         started.unlink(missing_ok=True)
         code, log = picture(9, *chosen, '--evet-dene', 1, '--cuzdan-programi', program)
         end = [x for x in log.splitlines() if 'klasor acilmaz: ' in x]
-        check(f'a foreign folder with {name}: not started and not asked about', code == 0 and not started.exists() and 'klasor soruldu' not in log and len(end) == 1 and name in end[0], f'{code} {end} {log[-600:]}')
+        check(f'a foreign folder with {name}: not started and not asked about', code == 0 and not started.exists() and 'klasor soruldu' not in log and len(end) == 1 and f'"{name}"' in log.splitlines(), f'{code} {end} {log[-600:]}')
         p = subprocess.run([str(exe), 'folder-yes', str(inside), about_folder(inside)['digest']], capture_output=True, creationflags=IDLE, timeout=120)
         check(f'nor does jjnet take a yes to it ({name})', p.returncode == 1 and name.encode() in p.stderr and about_folder(inside)['whose'] is None, f'{p}')
-    # a whole node of ours from before the list, the one that the picture starts: it is asked about, with the sentence that it is a whole node; a yes starts it with the checks
+    # a whole node that nobody noted, the one that the settings name or that the picture was opened with: refused with the names, whatever the answer would be, and the setup is offered
+    shutil.rmtree(inside)
+    shutil.copytree(far, inside)
     (inside / 'hizmet.jsonl').write_text('{}\n')
+    for by in ('settings', 'double-click'):
+        ours(inside, own=False)
+        ini.unlink(missing_ok=True)
+        if by == 'settings':
+            ini.write_text(f'[ag]\nbaslattigim={inside}\n', encoding='utf-16')
+        started.unlink(missing_ok=True)
+        code, log = picture(9, *launch, '--evet-dene', 1, '--cuzdan-programi', program, *(('--ilk-klasor', inside, '--ilk-kapi', 9) if by == 'double-click' else ()))
+        s = started.read_text() if started.exists() else ''
+        check(f'a whole node that nobody noted, by {by}: refused, and the setup', 'klasor soruldu' not in log and '"hizmet.jsonl"' in log.splitlines() and s.strip() == 'picture --setup' and about_folder(inside)['whose'] is None, f'{code} {s} {log[-900:]}')
+    # noted once, and changed since: it is asked about, with the sentence that it is a whole node; a yes starts it with the checks
+    ours(inside)
+    join.write_text(json.dumps({'node': {'port': '9', 'reward': address}}))
     whole = ('b\u00fct\u00fcn bir d\u00fc\u011f\u00fcm var', 'holds a whole node')
     ini.write_text(f'[ag]\nbaslattigim={inside}\n', encoding='utf-16')
     for answer in (0, 1):
         started.unlink(missing_ok=True)
         code, log = picture(9, *launch, '--evet-dene', answer, '--cuzdan-programi', program)
         s = started.read_text() if started.exists() else ''
-        check(f'a whole node from before the list, answer {answer}', log.count('klasor soruldu') == 1 and any(x in log for x in whole) and 'hizmet.jsonl' in log and (s.startswith('node --data') and '--check-entry 1' in s if answer else not s), f'{code} {s} {log[-900:]}')
+        check(f'a whole node in the list that has changed, answer {answer}', log.count('klasor soruldu') == 1 and any(x in log for x in whole) and '"hizmet.jsonl"' in log.splitlines() and (s.startswith('node --data') and '--check-entry 1' in s if answer else not s), f'{code} {s} {log[-900:]}')
+    (inside / 'hizmet.jsonl').unlink()
     # opened by double-click with a folder that nobody was asked about: nothing of it is written down before the yes, and after a no comes the setup
     for answer in (0, 1):
         ours(inside, own=False)
@@ -619,7 +653,7 @@ else:
             code, log = picture(node.port, '--cuzdan-programi', program, '--takas-dene', f'ilan;{typed};yazili:{field};resim:{turn};bekle:6000;{"zaman;bekle:1500;soz;" if timer else ""}yazili:{field};{press};yazili:0')
             lines = [x for x in log.splitlines() if 'alan ' in x]
             check(f"{job}: another network before the press{', and the timer first' if timer else ''}: nothing goes out, and the screen says why", went() == [] and f'yer: {other}' in log and f'alan {field}: 13 harf' in log
-                  and (code == 0 and ('Bu s\u0131rada a\u011f ya da hesap de\u011fi\u015fti' in log or 'network or the account has changed' in log))
+                  and (code == 0 and ('Bu s\u0131rada a\u011f ya da hesap de\u011fi\u015fti' in log or 'the network or the account changed' in log))
                   and ': 13 harf' not in lines[-1], f'{code} {went()} {log[-900:]}')
     # the offers of the first network are not shown under the name of the second, also if their list arrives late
     fresh()

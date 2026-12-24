@@ -282,6 +282,19 @@ static bool yerelKlasor(const std::wstring& y) {
   const UINT t = GetDriveTypeW(y.substr(0, 3).c_str());
   return t == DRIVE_FIXED || t == DRIVE_REMOVABLE || t == DRIVE_RAMDISK;
 }
+// Does a link (symbolic link, junction) stand on the way to this folder, or is it one itself? From the top down and by name only: what is behind a link is not looked at.
+// `ad`: only the last name
+static bool baglanti(const std::wstring& y, bool ad = false) {
+  for (size_t i = ad ? std::wstring::npos : y.find(L'\\', 3);; i = y.find(L'\\', i + 1)) {
+    WIN32_FIND_DATAW b;
+    const HANDLE h = FindFirstFileW(y.substr(0, i).c_str(), &b);
+    if (h != INVALID_HANDLE_VALUE) {
+      FindClose(h);
+      if ((b.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && (i == std::wstring::npos || IsReparseTagNameSurrogate(b.dwReserved0))) return true;
+    }
+    if (i == std::wstring::npos) return false;
+  }
+}
 static int kapiNo(const std::string& s) { // a port as jjnet reads it: the whole text is the number, or there is none
   if (s.empty() || s.size() > 5) return 0;
   for (char c : s)
@@ -303,19 +316,20 @@ static void agListeBak() {
     HANDLE h = FindFirstFileW((kok + L"\\*").c_str(), &b);
     if (h != INVALID_HANDLE_VALUE) {
       do
-        if ((b.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && b.cFileName[0] != L'.')
+        if ((b.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(b.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && b.cFileName[0] != L'.')
           if (const std::wstring y = kok + L"\\" + b.cFileName; yerelKlasor(y)) yerler.push_back(y);
       while (FindNextFileW(h, &b));
       FindClose(h);
     }
-    const std::string e = jsonDosya(kok + L"\\nodes.json");
+    const std::string e = baglanti(kok + L"\\nodes.json", true) ? "" : jsonDosya(kok + L"\\nodes.json");
     if (!e.empty())
       for (const std::string& x : jsonDizi(e))
-        if (const std::wstring y = yolu(ham(jsonCoz(x))); yerelKlasor(y) && std::none_of(yerler.begin(), yerler.end(), [&](const std::wstring& z) { return !_wcsicmp(z.c_str(), y.c_str()); }))
+        if (const std::wstring y = yolu(ham(jsonCoz(x))); yerelKlasor(y) && !baglanti(y) && std::none_of(yerler.begin(), yerler.end(), [&](const std::wstring& z) { return !_wcsicmp(z.c_str(), y.c_str()); }))
           yerler.push_back(y);
   }
   std::vector<std::pair<std::wstring, std::string>> kapisiz; // a node started by hand has no port in its join.json, or no join.json: folder + digest of the rules
   for (const std::wstring& y : yerler) {
+    if (baglanti(y + L"\\rules.json", true) || baglanti(y + L"\\join.json", true) || baglanti(y + L"\\zincir.jsonl", true)) continue; // it leads out of itself
     if (jsonDosya(y + L"\\rules.json").empty() && jsonDosya(y + L"\\join.json").empty()) continue;
     const std::string b = klasorBilgisi(y);
     if (b.empty()) continue;
@@ -361,7 +375,7 @@ static void agListeBak() {
 // Whose folder is it? `setup`: jjnet setup made it on this computer. `asked`: the user was shown what it will do and said yes. Empty: neither, and then its node is not started
 // without asking, wherever the folder lies. The answer comes from jjnet's own list, which is outside of the JJ folder (src/own_folders.rs); it is asked for anew each time
 static std::string klasorKimin(const std::wstring& y) { return harfRakam(klasorBilgisi(y, true), "whose"); }
-static bool klasorIzni(const std::wstring& y, bool acilis = false);
+static bool klasorIzni(const std::wstring& y, bool* acilmaz = nullptr);
 // The folder that jjnet opened the picture with (double-click), as long as its user has not said yes to it: until then nothing of it is written into the settings.
 // Set before the threads begin, taken away in the thread of the windows
 static std::wstring ilkKlasor;
@@ -416,8 +430,8 @@ static void kendiSor() {
   }
   if (!kendiBul(b)) return;
   soruluyor = true;
-  bool oldu = true;
-  const bool evet = klasorIzni(yolu(b.klasor), true), ilk = !ilkKlasor.empty();
+  bool oldu = true, acilmaz = false; // acilmaz: no question at all, the folder was refused
+  const bool evet = klasorIzni(yolu(b.klasor), &acilmaz), ilk = !ilkKlasor.empty();
   if (evet) {
     if (ilk) { // from now on it is the picture's own node: it starts with the picture, and the picture asks about it when it closes
       agAyarYaz(L"kapi", std::to_wstring(ilkKapi));
@@ -428,7 +442,7 @@ static void kendiSor() {
   }
   if (!oldu) kayit("kendi dugumu acilamadi");
   soruluyor = false; // after a no the folder stays in the menu, and at the next start it is asked about again
-  if (!evet && ilk) kurulumAc();
+  if (!evet && (ilk || acilmaz)) kurulumAc();
 }
 static void agListeDongu() {
   WSADATA w;

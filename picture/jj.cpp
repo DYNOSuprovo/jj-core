@@ -302,7 +302,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     WSAStartup(MAKEWORD(2, 2), &w);
     agListeBak();
     denetim = true;
-    const KlasorOzet o = klasorOzeti(klasorDene, bilinenAglar(), true);
+    const KlasorOzet o = baglanti(klasorDene) ? KlasorOzet{} : klasorOzeti(klasorDene, bilinenAglar(), true);
     const std::wstring ozet = o.yazi, soz = denemeEvet < 0 ? klasorEkle(klasorDene, o.ozet, oldu) : L"";
     agListeBak();
     FILE* f = _wfopen(sonucYolu.c_str(), L"w");

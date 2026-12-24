@@ -7,7 +7,7 @@ use jj_core::double_click::{decide, nodes, remember, running, waiting, Then, ELS
 use jj_core::own_folders::{list, whose, yes, Whose};
 use jj_core::{join::Record, rules};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn rules_of(network: &str) -> Value { json!({ "timedHeight": 1, "blockTime": 60000, "network": network }) }
 fn made(dir: &Path, network: &str, port: u16) {
@@ -193,7 +193,7 @@ fn a_foreign_folder_brings_nothing_that_a_node_writes_for_itself() {
         if *name == "dosya" { std::fs::create_dir(f.join(name)).unwrap() } else { std::fs::write(f.join(name), "{}").unwrap() }
         assert_eq!(more(&f), json!([name]));
         let e = yes(&l, &f, &digest(&f), false).unwrap_err().to_string();
-        assert!(e.contains("this folder holds a node's own files") && e.contains(name) && whose(&l, &f).is_none(), "{e}");
+        assert!(e.contains("this folder holds a node's own files") && e.lines().any(|x| x == format!("  \"{name}\"")) && whose(&l, &f).is_none(), "{e}");
         // its user was told, and says that it is their own node
         yes(&l, &f, &digest(&f), true).unwrap();
         assert_eq!(whose(&l, &f), Some(Whose::Asked));
@@ -201,6 +201,51 @@ fn a_foreign_folder_brings_nothing_that_a_node_writes_for_itself() {
         std::fs::write(f.join("peers-of-its-own.json"), "{}").unwrap();
         yes(&l, &f, &digest(&f), false).unwrap();
         assert_eq!(whose(&l, &f), Some(Whose::Asked));
+    }
+}
+/// A link leads out of the folder that somebody unpacked, to whatever its maker chose: none is followed before the yes
+#[test]
+fn no_link_is_followed_before_the_yes() {
+    // a junction needs no rights on Windows, and can carry the name of a file too
+    let link = |to: &Path, at: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap().status.success());
+    };
+    let d = Dir::new("dc-link");
+    let top = std::fs::canonicalize(&d.0).unwrap().to_str().unwrap().trim_start_matches(r"\\?\").to_string();
+    let top = Path::new(&top);
+    let (jj, l, far) = (top.join("JJ"), top.join("folders.json"), top.join("far").join("node"));
+    std::fs::create_dir_all(&jj).unwrap();
+    made(&far, "a", 7801);
+    let found = |places: &[PathBuf]| { std::fs::write(jj.join(ELSEWHERE), json!(places).to_string()).unwrap(); waiting(&jj, &l).iter().map(|k| k.dir.clone()).collect::<Vec<_>>() };
+    assert_eq!(found(&[far.clone()]), [far.clone()]);
+    assert!(found(&[jj.join(ELSEWHERE)]).is_empty(), "a file is no folder");
+    link(&far, &jj.join("zincir-9"));
+    assert!(jj.join("zincir-9").join("rules.json").exists() && found(&[]).is_empty(), "in the JJ folder");
+    assert!(found(&[jj.join("zincir-9")]).is_empty(), "in the list of places");
+    link(&top.join("far"), &top.join("way"));
+    assert!(found(&[top.join("way").join("node")]).is_empty(), "on the way");
+    // one of the three files
+    for name in ["rules.json", "join.json", "zincir.jsonl"] {
+        let f = jj.join(format!("with-{name}"));
+        made(&f, "a", 7801);
+        assert_eq!(found(&[]), [f.clone()]);
+        let _ = std::fs::remove_file(f.join(name));
+        link(&if cfg!(windows) { far.clone() } else { far.join("rules.json") }, &f.join(name));
+        assert!(found(&[]).is_empty(), "{name}");
+        assert_eq!(jj_core::join::more_than_brought(&f).unwrap(), [name]);
+        let read = jj_core::join::Decides::read(&f).map(|d| d.digest());
+        assert_eq!(read.is_ok(), name == "zincir.jsonl", "{name}");
+        assert!(yes(&l, &f, &read.unwrap_or_default(), false).is_err() && whose(&l, &f).is_none());
+        std::fs::remove_dir_all(&f).unwrap();
+    }
+    // a key or a decision that is a link is not read either
+    for name in ["kimlik.json", "finality-halt.json"] {
+        link(&if cfg!(windows) { far.clone() } else { far.join("rules.json") }, &far.join(name));
+        assert!(jj_core::join::Decides::read(&far).map(|d| d.digest()).unwrap_err().contains(name));
+        let _ = std::fs::remove_file(far.join(name)).or_else(|_| std::fs::remove_dir(far.join(name)));
     }
 }
 /// A path in a file that an archive can bring must not make this computer call another one, and to look at a share is such a call

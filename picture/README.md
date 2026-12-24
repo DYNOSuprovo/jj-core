@@ -21,8 +21,10 @@ on this computer. A click on a colour opens its room: amber wallet, mining and s
 A node's folder decides which network it joins, whom it calls and who is paid for what this computer mines. What is defended against, and what is not:
 
 - **A folder that somebody else made, until and at the user's yes.** Nothing starts its node without a question that says what it will do. It may bring `rules.json`,
-  `join.json` and `zincir.jsonl`; with any other file in it, one that a node writes for itself, there is no question and no start. Two folders are asked about all the same,
-  with the sentence that they hold a whole node: one whose place is in `jjnet`'s list already, and the one that the picture itself starts or was opened with.
+  `join.json` and `zincir.jsonl`; with any other file in it, one that a node writes for itself, there is no question and no start: the names are shown and the setup is offered.
+  Only a folder whose place is in `jjnet`'s own list already gets the question, with the sentence that it holds a whole node. A node of your own from before there was a list is noted
+  once by hand: `jjnet folder --data <dir>` gives the digest, then `jjnet folder-yes <dir> <digest> own`.
+- **Links.** Before the yes none is followed: a folder that is a link, or one of whose three files is, is not listed and not looked into.
 - **Files in the JJ folder that an archive can bring**, the list of places (`nodes.json`) and the settings. A path in them is no permission, it reaches `jjnet` as one argument, and it
   is refused before the first look at it if it does not lead to a disk of this computer: a look at a share would already be a connection.
 - **Not defended: the folder of a node after it is ours, against somebody who can write into it.** An archive unpacked over one's own node folder is outside of this, as with every

@@ -11,7 +11,7 @@
 //! can come from anybody and does not count, and neither does one that is not as it was noted (`waiting`): the picture asks about it. One whose user was only asked about it starts with `--check-entry 1`. The language of the person is not known here, so every line is
 //! said in English and in Turkish.
 use crate::join::Record;
-use crate::own_folders::{all, Whose};
+use crate::own_folders::{all, link, local, through_link, Whose};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -39,16 +39,18 @@ impl Known {
     }
 }
 fn elsewhere(jj: &Path) -> Vec<PathBuf> {
+    if link(&jj.join(ELSEWHERE)) { return vec![]; }
     let l = std::fs::read_to_string(jj.join(ELSEWHERE)).ok().and_then(|t| serde_json::from_str::<Vec<PathBuf>>(&t).ok()).unwrap_or_default();
-    l.into_iter().filter(|d| crate::own_folders::local(d)).collect() // the file can have come with an archive: no path of it is touched before this
+    l.into_iter().filter(|d| local(d)).collect() // the file can have come with an archive: no path of it is touched before this
 }
 /// The nodes of the list, by folder
 pub fn nodes(list: &Path) -> Vec<Known> { all(list).iter().filter_map(|(d, w)| Known::at(d, *w)).collect() }
-/// The nodes this program does not start without asking, by folder: made before there was a list, changed since they were noted, or brought by somebody else
+/// The nodes this program does not start without asking, by folder: made before there was a list, changed since they were noted, or brought by somebody else.
+/// No link is followed here: neither a folder nor one of its files may lead to another place before its user has said yes
 pub fn waiting(jj: &Path, list: &Path) -> Vec<Known> {
-    let mut l: Vec<PathBuf> = std::fs::read_dir(jj).map(|l| l.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-    l.extend(elsewhere(jj));
-    l.retain(|d| crate::own_folders::local(d));
+    let mut l: Vec<PathBuf> = std::fs::read_dir(jj).map(|l| l.flatten().map(|e| e.path()).filter(|d| !link(d)).collect()).unwrap_or_default();
+    l.extend(elsewhere(jj).into_iter().filter(|d| !through_link(d)));
+    l.retain(|d| local(d) && d.is_dir() && !crate::join::brings_link(d));
     l.sort();
     l.dedup();
     l.iter().filter(|d| crate::own_folders::whose(list, d).is_none()).filter_map(|d| Known::at(d, Whose::Asked)).collect()

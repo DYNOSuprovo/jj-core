@@ -134,7 +134,7 @@ static int kendiniDene(const std::wstring& yol) {
   {
     wchar_t w[MAX_PATH] = L"";
     GetSystemWindowsDirectoryW(w, MAX_PATH);
-    bak("a folder that is here", yerelKlasor(w));
+    bak("a folder that is here", yerelKlasor(w) && !baglanti(w));
   }
   bak("a port", kapiNo("7951") == 7951 && kapiNo("65535") == 65535);
   for (const char* x : {"7951x", "", " 7951", "65536", "7951 ", "-1", "0x1F", "99999999999"}) bak("no port", kapiNo(x) == 0);

@@ -71,6 +71,7 @@ static std::wstring klasorEkle(std::wstring y, const std::string& gosterilen, bo
   oldu = false;
   while (y.size() > 3 && y.back() == L'\\') y.pop_back();
   if (!yerelKlasor(y)) return D(L"Bu klasör bu bilgisayarın diskinde değil. Yalnız buradaki bir klasör eklenebilir.");
+  if (baglanti(y)) return D(L"Bu klasör başka bir yere giden bir bağlantı. Gösterdiği klasörün kendisini seç.");
   const std::string kural = jsonDosya(y + L"\\rules.json");
   if (kural.empty() || kural[0] != '{') return D(L"Bu klasörde bir JJ düğümü yok. Düğümün rules.json dosyasının durduğu klasörü seç.");
   std::wstring kok = agKlasor;
@@ -108,9 +109,9 @@ static std::wstring klasorEkle(std::wstring y, const std::string& gosterilen, bo
 // What the node of a folder will do when it is started, as the node itself reads the folder (`jjnet folder`). The folder can come from somebody else, and it decides who is paid for what
 // this computer mines: shown before it is added or started. Empty: the folder cannot be read, and then neither happens. bilinen: the networks known here, read once for this summary
 static std::wstring yerKoy(std::wstring s, const std::wstring& v);
-// ekle: it is to be put into the list · acilis: it is the node that belongs to the picture (kendiSor). A folder from somebody else brings rules, options and a chain, and nothing else:
-// with a node's own files in it, it is not started from here, unless its place is in jjnet's list already or it is the picture's own node, from before there was a list
-static KlasorOzet klasorOzeti(const std::wstring& y, const std::vector<AgSecenek>& bilinen, bool ekle, bool acilis = false) {
+// ekle: it is to be put into the list. A folder from somebody else brings rules, options and a chain, and nothing else:
+// with a node's own files in it, it is not started from here, unless its place is in jjnet's list already
+static KlasorOzet klasorOzeti(const std::wstring& y, const std::vector<AgSecenek>& bilinen, bool ekle) {
   const std::string b = klasorBilgisi(y, true);
   if (b.empty()) return {};
   auto al = [&](const char* a, size_t en) { return genis(jsonCoz(jsonAlan(b, 0, a)), en); };
@@ -128,11 +129,11 @@ static KlasorOzet klasorOzeti(const std::wstring& y, const std::vector<AgSecenek
   const bool bizim = harfRakam(b, "whose") == "setup"; // only then does its own word about where the chain begins count (dugumBaslat)
   std::wstring fazla;
   const std::vector<std::string> dosyalar = jsonDizi(jsonAlan(b, 0, "more"));
-  for (size_t i = 0; i < dosyalar.size() && i < 5; i++) fazla += (i ? L", " : L"") + genis(jsonCoz(dosyalar[i]), 40);
-  if (dosyalar.size() > 5) fazla += yerKoy(D(L" ve {1} tane daha"), std::to_wstring(dosyalar.size() - 5));
-  const bool butun = !dosyalar.empty() && harfRakam(b, "whose").empty(), tanidik = acilis || jsonAlan(b, 0, "known") == "true";
+  for (size_t i = 0; i < dosyalar.size() && i < 5; i++) fazla += std::wstring(L"\n") + L'"' + genis(jsonCoz(dosyalar[i]), 40) + L'"'; // each on a line of its own: a name can be any text, and must not read as part of the sentence
+  if (dosyalar.size() > 5) fazla += L"\n" + yerKoy(D(L"ve {1} tane daha"), std::to_wstring(dosyalar.size() - 5));
+  const bool butun = !dosyalar.empty() && harfRakam(b, "whose").empty(), tanidik = jsonAlan(b, 0, "known") == "true";
   const std::wstring acilmaz =
-      butun && !tanidik ? yerKoy(D(L"Bu klasörde bir düğümün kendi dosyaları var ({1}). Başkasından gelen bir klasörde bunlar olmamalı; bu yüzden düğümü buradan açılmaz."), fazla) : L"";
+      butun && !tanidik ? yerKoy(D(L"Bu klasörde bir düğümün kendi dosyaları var:{1}\n\nBaşkasından gelen bir klasörde bunlar olmamalı; bu yüzden düğümü buradan açılmaz. Kendi düğümünse bunu komut satırında bir kez söyle:\n\njjnet folder --data <klasör>\njjnet folder-yes <klasör> <digest> own"), fazla) : L"";
   if (!acilmaz.empty() && !ekle) return {acilmaz, "", true};
   const std::wstring yazi =
          D(L"Bu klasördeki düğüm açılırsa:\n\nAğ: ") + (ag.empty() ? std::wstring(D(L"adı yok")) : ag) + D(L"\nKuralların özeti: ") + (ozet.empty() ? yok : ozet) +
@@ -148,7 +149,7 @@ static KlasorOzet klasorOzeti(const std::wstring& y, const std::vector<AgSecenek
           : kim == "folder" ? D(L"\n\nDİKKAT: Bu adresin anahtarı klasörün içinde geldi. Klasörü hazırlayan kişide de vardır; bu bilgisayarın kazdığı JJ'leri o kişi harcayabilir.")
           : kim == "named"  ? D(L"\n\nDİKKAT: Bu adres senin değilse bu bilgisayarın kazdığı JJ'ler başkasına gider.")
                             : L"") +
-         (butun && tanidik ? yerKoy(D(L"\n\nDİKKAT: Bu klasörde bütün bir düğüm var, kendi dosyalarıyla ({1}). Yalnız bu senin kendi düğümünse evet de."), fazla) : L"") +
+         (butun && tanidik ? yerKoy(D(L"\n\nDİKKAT: Bu klasörde bütün bir düğüm var, kendi dosyalarıyla:{1}\n\nYalnız bu senin kendi düğümünse evet de."), fazla) : L"") +
          (!acilmaz.empty() ? L"\n\n" + acilmaz + D(L"\n\nKlasör senin kendi düğümünse listeye eklenebilir: onu elle açtığında buradan yönetirsin. Eklensin mi?")
           : ekle ? D(L"\n\nBu klasörü sen kurmadıysan ekleme. Listeye eklensin mi?") : D(L"\n\nBu klasörü bu program kurmadı. Sen de kurmadıysan açma. Düğümü açılsın mı?"));
   return {yazi, acilmaz.empty() ? harfRakam(b, "digest") : "", butun};
@@ -159,13 +160,13 @@ static std::vector<AgSecenek> bilinenAglar() {
 }
 static int denemeEvet = -1; // check build: the answer to the question below
 // May the node of this folder be started? If this program did not make it and nobody was asked yet: the summary and the question now
-static bool klasorIzni(const std::wstring& y, bool acilis) {
+static bool klasorIzni(const std::wstring& y, bool* acilmaz) {
   KlasorOzet o;
   const std::wstring& ozet = o.yazi;
   bool var = false;
   arkada([&] {
     var = !klasorKimin(y).empty();
-    if (!var) o = klasorOzeti(y, bilinenAglar(), false, acilis);
+    if (!var) o = klasorOzeti(y, bilinenAglar(), false);
   });
   if (var) return true;
   if (ozet.empty()) {
@@ -173,6 +174,7 @@ static bool klasorIzni(const std::wstring& y, bool acilis) {
     return false;
   }
   if (o.ozet.empty()) { // nothing to say yes to
+    if (acilmaz) *acilmaz = true;
     if (denetim) gunluk("klasor acilmaz: %s", dar(ozet).c_str());
     bilgi(ozet);
     return false;
@@ -224,6 +226,10 @@ static void agSecMenusu(HWND h, HWND dugme) {
   if (c == 900) {
     const std::wstring y = klasorSor(h);
     if (y.empty()) return;
+    if (yerelKlasor(y) && baglanti(y)) {
+      bilgi(D(L"Bu klasör başka bir yere giden bir bağlantı. Gösterdiği klasörün kendisini seç."));
+      return;
+    }
     bool oldu = false;
     KlasorOzet o;
     const std::wstring& ozet = o.yazi;

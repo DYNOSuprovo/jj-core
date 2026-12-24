@@ -201,6 +201,8 @@ pub fn mines(o: &HashMap<String, String>) -> bool { o.get("mine").map(|k| k != "
 pub struct Decides { record: Record, rules: Option<Value>, own: Option<String>, halt: Option<String> }
 impl Decides {
     pub fn read(dir: &Path) -> Result<Decides, String> {
+        // whoever made the folder may let a name in it lead to any other place
+        if let Some(f) = ["rules.json", FILE, "kimlik.json", crate::node::HALT_FILE].iter().find(|f| crate::own_folders::link(&dir.join(f))) { return Err(format!("{f} is a link to another place; a node's folder has the file itself")); }
         let record = Record::load(dir)?.unwrap_or_default();
         let rules = match std::fs::read(dir.join("rules.json")) {
             Ok(t) => Some(serde_json::from_slice::<Value>(&t).ok().filter(|v| v.is_object()).ok_or("rules.json cannot be read")?),
@@ -233,12 +235,14 @@ pub fn more_than_brought(dir: &Path) -> Result<Vec<String>, String> {
     let mut l = Vec::new();
     for e in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let e = e.map_err(|e| e.to_string())?;
-        let plain = e.file_type().map_or(false, |t| t.is_file());
+        let plain = e.file_type().map_or(false, |t| t.is_file()) && !crate::own_folders::link(&e.path());
         if !e.file_name().to_str().map_or(false, |n| plain && BROUGHT.contains(&n)) { l.push(e.file_name().to_string_lossy().into_owned()); }
     }
     l.sort();
     Ok(l)
 }
+/// Is one of these files a link? Then somebody else's folder leads out of itself, and is not looked into
+pub fn brings_link(dir: &Path) -> bool { BROUGHT.iter().any(|f| crate::own_folders::link(&dir.join(f))) }
 /// What the node in this folder will do when it is started from the folder alone (`jjnet folder --data <dir>`), for somebody who did not make the folder. Reads only.
 /// `rewardKey`: `named` (an address stands in join.json) · `folder` (the key of the address lies in the folder: whoever made the folder has it too) · `new` (made at the first start)
 /// `seeds` and `peers`: whom it calls · `checkpoint`, `fromGenesis`: where its chain begins, or whether it believes those peers from the first block on
@@ -259,7 +263,8 @@ pub fn describe(dir: &Path, trust: &Trust) -> Result<Value, String> {
     let hash = rules.as_ref().map(rules::hash);
     let other_rules = hash.as_ref().map_or(false, |h| trust.networks.iter().any(|n| network == n.name.as_str() && !n.rules_hash.is_empty() && n.rules_hash != *h));
     let seeds = rules.as_ref().map(|r| crate::peers::seed_list(r, None)).unwrap_or_default();
-    let chain = match crate::chain_file::blocks_in(&dir.join("zincir.jsonl")) { Ok(n) => (n > 0).then_some(n), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e.to_string()) };
+    // a chain that is a link is not opened here; it stands in `more`
+    let chain = match if crate::own_folders::link(&dir.join("zincir.jsonl")) { Ok(0) } else { crate::chain_file::blocks_in(&dir.join("zincir.jsonl")) } { Ok(n) => (n > 0).then_some(n), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e.to_string()) };
     Ok(json!({ "digest": digest, "more": more_than_brought(dir)?, "network": network, "rulesHash": hash, "otherRules": other_rules, "seeds": seeds, "checkpoint": record.checkpoint.as_ref().map(|(h, x)| json!({ "height": h, "hash": x })), "fromGenesis": record.from_genesis, "chainBlocks": chain, "mines": mines(&o),
         "reward": reward.and_then(|a| crate::services::write_address(&a)), "rewardKey": whose, "peers": o.get("peers"), "port": o.get("port") }))
 }

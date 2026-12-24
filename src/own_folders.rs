@@ -46,6 +46,20 @@ pub fn local(dir: &Path) -> bool {
     #[cfg(not(windows))]
     { t.starts_with('/') && !t.contains('"') }
 }
+/// Is this name itself a link to another place (symbolic link, junction, any reparse point)? Looks at the name, not at what it points to
+pub fn link(at: &Path) -> bool {
+    std::fs::symlink_metadata(at).map_or(false, |m| {
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0 { return true; } // FILE_ATTRIBUTE_REPARSE_POINT
+        m.file_type().is_symlink()
+    })
+}
+/// Does a link stand anywhere on the way to this folder? From the top down, so no link is followed to look at what is behind it
+pub fn through_link(dir: &Path) -> bool {
+    let mut way: Vec<&Path> = dir.ancestors().skip(1).collect();
+    way.reverse();
+    way.iter().any(|a| std::fs::symlink_metadata(a).map_or(false, |m| m.file_type().is_symlink())) || link(dir)
+}
 /// The folder itself, wherever the path leads: a link counts as what it points to. The system gives its name as it is on the disk, with the case it has there
 fn key(dir: &Path) -> Option<String> { std::fs::canonicalize(dir).ok()?.to_str().map(Into::into) }
 fn digest(dir: &Path) -> Option<String> { crate::join::Decides::read(dir).ok().map(|d| d.digest()) }
@@ -76,7 +90,7 @@ pub fn yes(list: &Path, dir: &Path, shown: &str, own: bool) -> std::io::Result<(
     if digest(dir).as_deref() != Some(shown) { return Err(other("the folder is not what was shown, so the yes does not count")); }
     if whose_as(list, dir, shown).is_some() { return Ok(()); }
     let more = crate::join::more_than_brought(dir).map_err(|e| other(&e))?;
-    if !own && !more.is_empty() { return Err(other(&format!("this folder holds a node's own files ({}); a folder from somebody else must not", more.iter().take(5).map(|n| n.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(40).collect::<String>()).collect::<Vec<_>>().join(", ")))); }
+    if !own && !more.is_empty() { return Err(other(&format!("this folder holds a node's own files; a folder from somebody else must not. If it is your own node, say so once: jjnet folder-yes <folder> <digest> own\n{}", more.iter().take(5).map(|n| format!("  \"{}\"", n.chars().filter(|c| *c != '"' && (c.is_ascii_graphic() || *c == ' ')).take(40).collect::<String>())).collect::<Vec<_>>().join("\n")))); }
     note(list, dir, Whose::Asked, shown)
 }
 /// The program itself writes something into a folder that decides what its node does. If the folder was in the list, and as noted there, it still is afterwards
