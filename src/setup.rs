@@ -10,7 +10,7 @@
 //! All texts are in `assets/setup/texts.json`, in English and Turkish. This file names them by key, with values; the page shows them in the chosen
 //! language, the terminal in English.
 //!
-//! Neither asks for a password or the 24 words: the wallet is separate (`jjnet create`).
+//! Neither asks for a password or the 24 words: the wallet is separate (`jjnet create --network <name>`).
 use crate::join::{self, Checkpoint, Entry, NetworkState, Record, Trust};
 use crate::rules;
 use serde_json::{json, Value};
@@ -365,7 +365,11 @@ fn has_browser() -> bool {
 }
 fn open_browser(url: &str) -> bool {
     use std::process::{Command, Stdio};
-    let (program, first): (&str, &[&str]) = if cfg!(windows) { ("rundll32", &["url.dll,FileProtocolHandler"]) } else if cfg!(target_os = "macos") { ("open", &[]) } else { ("xdg-open", &[]) };
+    // the full path: a program of this name next to ours is not started
+    #[cfg(windows)]
+    let (program, first) = (crate::services::system_folder().join("rundll32.exe"), ["url.dll,FileProtocolHandler"]);
+    #[cfg(not(windows))]
+    let (program, first): (&str, [&str; 0]) = (if cfg!(target_os = "macos") { "open" } else { "xdg-open" }, []);
     Command::new(program).args(first).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
 }
 
@@ -377,10 +381,23 @@ pub fn run(trust: &Trust, a: &[String]) {
         terminal(trust, &mut std::io::stdin().lock(), &mut std::io::stdout(), &crate::node::read_rules)
     } else { browser(trust, !has("--no-open")) };
     match options { Some(o) => {
-        // a double-click later has to find this node (`double_click`); without the note it only opens the setup again
-        if let Some(d) = o.get("data") { if let Err(e) = crate::double_click::remember(&jj_dir(), std::path::Path::new(d)) { println!("The folder of this node could not be noted for a later double-click: {}", e); } }
+        note(&o);
         crate::node::run_with(o, trust)
     }, None => { println!("Nothing was started."); crate::own_console::wait(); } }
+}
+/// a double-click later has to find this node (`double_click`); without the note it only opens the setup again
+fn note(o: &HashMap<String, String>) {
+    if let Some(d) = o.get("data") {
+        let noted = crate::own_folders::list().map_or(Ok(()), |l| crate::own_folders::made(&l, std::path::Path::new(d)));
+        if let Err(e) = noted.and_then(|_| crate::double_click::remember(&jj_dir(), std::path::Path::new(d))) { println!("The folder of this node could not be noted for a later double-click: {}", e); }
+    }
+}
+/// For the picture: the setup in the browser, without starting the node. Its folder, or None if the page was closed. The page goes on in this program
+/// until it has seen the node running.
+pub fn ask_in_browser(trust: &Trust) -> Option<std::path::PathBuf> {
+    let o = browser(trust, true)?;
+    note(&o);
+    o.get("data").map(Into::into)
 }
 fn browser(trust: &Trust, open: bool) -> Option<HashMap<String, String>> {
     let listener = match TcpListener::bind(("127.0.0.1", 0)) { Ok(l) => l, Err(e) => { eprintln!("The setup page cannot be opened: {}. Try: jjnet setup --terminal", e); return None; } };

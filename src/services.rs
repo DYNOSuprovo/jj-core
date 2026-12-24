@@ -235,6 +235,25 @@ pub fn parse_percent(s: &str) -> Option<String> {
 extern "system" {
     fn SystemFunction036(buffer: *mut u8, height: u32) -> u8;
 }
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
+    fn SetDefaultDllDirectories(flags: u32) -> i32;
+}
+/// The folder of Windows itself (C:\Windows\System32), asked of Windows and not of the environment
+#[cfg(windows)]
+pub fn system_folder() -> std::path::PathBuf {
+    let mut b = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(b.as_mut_ptr(), b.len() as u32) } as usize;
+    assert!(n > 0 && n < b.len(), "Windows does not name its own folder");
+    <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&b[..n]).into()
+}
+/// The first thing jjnet does: from here on libraries are loaded from the folder of Windows only, not from the one jjnet.exe lies in (build.rs says the same for those loaded before)
+pub fn system_libraries_only() {
+    #[cfg(windows)]
+    if unsafe { SetDefaultDllDirectories(0x800) } == 0 { eprintln!("ERROR: Windows did not limit the folders that libraries are loaded from. Nothing was started."); std::process::exit(4); }
+}
 /// 32 random bytes from the operating system
 pub fn random32() -> [u8; 32] {
     let mut b = [0u8; 32];

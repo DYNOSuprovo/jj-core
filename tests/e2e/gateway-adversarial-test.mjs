@@ -50,9 +50,13 @@ const keyOf = (dir) => readFileSync(join(dir, 'kapi-anahtari.txt'), 'utf8').trim
 const pendingOn = async (base, dir) => (await post(base + '/wallet-requests', { anahtar: keyOf(dir) })).body || [];
 const resultOn = (base, dir, body) => post(base + '/wallet-result', { anahtar: keyOf(dir), ...body });
 const pending = () => pendingOn(D, data), result = (body) => resultOn(D, data, body);
+// The window writes the job anew from the fields it showed, as they came: a number stays a number and a field that is missing stays missing (only a mail may have no subject); the wallet takes no others, and a payment only with the fee that was agreed to
+const FIELDS = { kimlik: [], 'mail-oku': [], 'mail-gonder': ['kime', 'konu', 'metin'], ode: ['kime', 'miktar'], imzala: ['metin'] };
+const job = (is) => JSON.stringify(Object.fromEntries([['is', is.is], ...(FIELDS[is.is] || []).map((f) => [f, is[f] ?? (f === 'konu' ? '' : undefined)])]));
+const FEE = '0.001';
 // WALLET AGENT (what the desktop wallet window does after the user approves): runs the wallet with the password, leaves the result
 function runJob(k, password = PASSWORD) {
-  const r = spawnSync(JJNET, [], { env: { ...process.env, JJ_INPUT: 'json' }, input: JSON.stringify({ parola: password, kalan: ['gateway-job', JSON.stringify(k.is), k.site], sec: { node: D, keystore: join(temp, 'alice.json') } }), encoding: 'utf8', timeout: 90000 });
+  const r = spawnSync(JJNET, [], { env: { ...process.env, JJ_INPUT: 'json' }, input: JSON.stringify({ parola: password, kalan: ['gateway-job', job(k.is), k.site], sec: { node: D, ...(k.is.is === 'ode' ? { 'fee-exact': FEE } : {}), keystore: join(temp, 'alice.json') } }), encoding: 'utf8', timeout: 90000 });
   const output = (r.stdout || '') + (r.stderr || ''), error = (output.match(/^ERROR: (.*)$/m) || [])[1];
   let out = null; try { out = JSON.parse((r.stdout || '').trim().split('\n').pop()); } catch {}
   return error || !out ? { red: error || 'the wallet did not answer' } : { sonuc: out };

@@ -15,10 +15,14 @@ pub mod join;
 pub mod pin;
 pub mod pmap;
 pub mod setup;
-pub mod stop;               // jjnet stop
+pub mod stop;                 // jjnet stop
+pub mod strict;
 pub mod sshsig;
 pub mod own_console;
+pub mod own_folders;
 pub mod double_click;
+#[cfg(jj_picture)]
+pub mod picture;            // the desktop program (picture/)
 pub mod peers;
 pub mod services;
 pub mod version;

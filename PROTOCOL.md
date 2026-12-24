@@ -232,6 +232,10 @@ Network: between a page and the node that serves it.
 | `istek` | ask the wallet for a job |
 | `dogrula` | verify a signature |
 
+What the user agrees to is byte for byte what the wallet window showed. A request is refused unseen when that is not possible: the site has no plain name (`a-z`, `0-9`,
+`.`, `-`, at most 62), a text has control characters other than a line break, marks that are not seen (such as U+200B, U+202E, U+FE0F), or is longer than 30000 bytes, a
+subject has a line break or more than 400 bytes, or an amount is no plain decimal number.
+
 Jobs a page can ask for (`jj.istek({ is: <job> })`):
 
 | Name | Meaning |
@@ -258,6 +262,7 @@ Jobs a page can ask for (`jj.istek({ is: <job> })`):
 | `cok-istek` | too many requests |
 | `yol` | unknown path |
 | `zaman-asimi` | timed out |
+| `bilinmiyor` | not known whether it was done: a payment or a mail may have gone out. Do not ask again without the user looking first |
 | `anahtar` | bad wallet key |
 
 ## Data-directory files
@@ -903,7 +908,7 @@ Lines to it, each with a number `nr` of one's choice; it answers each with `{"ty
 | `{"do":"no","terms":"<hash>"}` | declines it, if `mayDecline` |
 | `{"do":"leave"}` | forgets the last `take` |
 
-**Terms** have `step` (`take-offer`, `ask-seller`, `lock-jj`, `lock-coins`), `give`, `get`, `with`, `until`, what else belongs to the step (such as `coinsThere`: whether the buyer's coins are there now, or `null` if that cannot be seen; and how long each side is locked; for `lock-coins` also `claimFeeUpTo`, the most that taking the JJ normally costs later, and `claimFeeAtMost`, half of the JJ: if the network's fee has risen since, the claim pays more than the first, never more than the second, and says so), and `terms`, the sha256 of the JSON before this field was added. The program shows them and has the
+**Terms** have `step` (`take-offer`, `ask-seller`, `lock-jj`, `lock-coins`), `give`, `get`, `with`, `until`, what else belongs to the step (such as `coinsThere`: whether the buyer's coins are there now, or `null` if that cannot be seen; and how long each side is locked; for `lock-jj` also `fee`, the network fee that locking costs: exactly this one is paid, and if the network asks for another one the answer is `changed`; for `lock-coins` `claimFeeUpTo`, the most that taking the JJ normally costs later, and `claimFeeAtMost`, half of the JJ: if the network's fee has risen since, the claim pays more than the first, never more than the second, and says so; for both `otherFeeEach`, the most that one transaction on the other chain costs, or `null` if it costs nothing there), and `terms`, the sha256 of the JSON before this field was added. The program shows them and has the
 amount under `give` typed again. At the yes the wallet makes the terms anew: only if their hash is the one in the line, and the amount is the same, does it go on, with the same checks as in a terminal. `lock-jj` and `lock-coins` lock something, the others do not.
 
 Refused: `changed` (these terms do not stand any more), `amount`, `input` (no such line), `not-ready` (the other chain does not answer, or this address has not what it takes there), `failed` (the step was refused; `swaps` says what is open).

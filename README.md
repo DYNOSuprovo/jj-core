@@ -35,6 +35,7 @@ consensus rules, the node, the wallet and the end-to-end tests.
 | `src/setup.rs`, `assets/setup` | First run: the setup page on 127.0.0.1 and the same questions in the terminal. |
 | `src/own_console.rs` | Started by double-click on Windows: keeps the window open after an error until a key is pressed. |
 | `src/double_click.rs` | What a double-click does: the setup, or the node it made before. |
+| `src/own_folders.rs` | Which node folders the setup made on this computer, and about which ones the user was asked, each with the digest of what decides what its node does. Any other folder, and one that has changed, is started by nothing without a question. |
 | `src/join.rs`, `src/pin.rs`, `src/sshsig.rs` | The list of known networks (`assets/networks.json`, none open today), signed checkpoints, and the rule that a chain without the checkpoint block is never followed. |
 | `src/supervisor.rs` | Keeps a node and its helper jobs running. |
 | `src/wire.rs` | Every fixed protocol name, with its English meaning. |
@@ -77,7 +78,7 @@ jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
   and an option on the command line still wins. An address that is not a JJ address stops the start.
 - `--mining-thread <n>` sets how many threads mine (1; a node made by the setup starts with half the cores), always at the lowest priority.
   `--mine-only-idle 1` mines only while nobody uses mouse or keyboard (Windows).
-- `jjnet folder --data <dir>` says what the node in a folder will do when it is started (network, whether it mines, for whom, with whom it speaks, and how many blocks of a chain it brings along), as one line of JSON. It starts nothing. A node that is started in a folder of somebody else belongs started with `--check-entry 1`: then the rules and the checkpoint are checked as at a first start, and a checkpoint or `fromGenesis` in the folder's own `join.json` counts for nothing.
+- `jjnet folder --data <dir>` says what the node in a folder will do when it is started (network, whether it mines, for whom, with whom it speaks, and how many blocks of a chain it brings along), as one line of JSON. It starts nothing. `digest` is of all that decides this; `jjnet folder-yes <dir> <digest>` writes down that somebody was shown it and said yes, and refuses if the folder is another by then. It also refuses a folder with more in it than `rules.json`, `join.json` and `zincir.jsonl`: the other files are a node's own (`more` names them), and a folder from somebody else must not bring them. `own` behind the digest says that it is your own node. A node in a folder of somebody else belongs started with `--check-entry 1`: then the rules and the checkpoint are checked as at a first start, and a checkpoint or `fromGenesis` in the folder's own `join.json` counts for nothing. With this option the node starts only in a folder that is in the list as it is now.
 - `jjnet stop --data <dir>` ends a node. One that `jjnet supervisor` keeps running is ended with `jjnet supervisor stop`.
 - More nodes join with `--peers http://127.0.0.1:7801`, the same `--network`, and the network's rules: either a copy of
   `rules.json` in the new data directory, or `--rules-hash <hash>`, which takes exactly that file from a peer. The first node

@@ -60,7 +60,7 @@ if [ "$(sed -n 's/^release: //p' <<<"$compiler")" != "$pinned" ] || [ "$(sed -n 
 fi
 
 # Everything the result may depend on is set here; what the caller has in the environment is dropped.
-for v in $(compgen -e | grep -E '^(CARGO_(BUILD|PROFILE|TARGET|ENCODED|INCREMENTAL)|RUSTFLAGS|RUSTC_|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|CC$|CXX$|AR$|CL$|_CL_$|LINK$|_LINK_$|TARGET_|HOST_|OPENSSL_|JJ_BUILD_COMMIT)' || true); do unset "$v"; done
+for v in $(compgen -e | grep -E '^(CARGO_(BUILD|PROFILE|TARGET|ENCODED|INCREMENTAL)|RUSTFLAGS|RUSTC_|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|CC$|CXX$|AR$|CL$|_CL_$|LINK$|_LINK_$|TARGET_|HOST_|OPENSSL_|JJ_BUILD_COMMIT|JJ_PICTURE)' || true); do unset "$v"; done
 # one codegen unit: with several, which of them keeps a shared constant depends on which was ready first, and then the linker lays the data out in another order
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_STRIP=symbols SOURCE_DATE_EPOCH=0 LC_ALL=C TZ=UTC
 [ -z "$commit" ] || export JJ_BUILD_COMMIT=$commit

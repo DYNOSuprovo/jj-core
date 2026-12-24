@@ -25,8 +25,52 @@ fn commit() {
     println!("cargo:rustc-env=JJ_BUILD={}", build);
 }
 
+/// The desktop program (picture/), part of jjnet on Windows with MSVC. It is C++ of our own, compiled as one file, and has nothing to do with the rules.
+fn picture() {
+    println!("cargo:rustc-check-cfg=cfg(jj_picture)");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") { return; }
+    println!("cargo:rustc-cfg=jj_picture");
+    println!("cargo:rerun-if-changed=picture");
+    println!("cargo:rerun-if-env-changed=JJ_PICTURE_CHECK");
+    let mut b = cc::Build::new();
+    b.cpp(true).std("c++17").opt_level(2).file("picture/jj.cpp").define("JJ_IN_JJNET", None).define("_CRT_SECURE_NO_WARNINGS", None);
+    for f in ["/EHsc", "/utf-8", "/W3", "/Brepro", "/GS", "/sdl", "/guard:cf"] { b.flag(f); }
+    // the trial options; never in a program for users (picture/options.py proves it)
+    if std::env::var("JJ_PICTURE_CHECK").as_deref() == Ok("1") { b.define("JJ_DENETIM", None); }
+    b.compile("jj_picture");
+    for l in ["user32", "gdi32", "gdiplus", "shlwapi", "shell32", "winhttp", "ole32", "comdlg32", "uxtheme", "advapi32", "ws2_32", "bcrypt"] { println!("cargo:rustc-link-lib={}", l); }
+    // icon, logo and manifest: only for jjnet, not for the other programs of this crate
+    let out = std::env::var("OUT_DIR").unwrap() + "\\jjnet.res";
+    let mut rc = resource_compiler();
+    let done = rc.args(["/nologo", "/fo", &out, "jjnet.rc"]).current_dir("picture").status();
+    if !done.as_ref().map_or(false, |s| s.success()) { panic!("rc.exe (Windows SDK) failed for picture/jjnet.rc: {:?}", done); }
+    println!("cargo:rustc-link-arg-bin=jjnet={}", out);
+    println!("cargo:rustc-link-arg-bin=jjnet=/MANIFEST:NO");
+    // libraries come from the Windows folder only: a file with such a name next to the program (the Downloads folder) is not loaded
+    println!("cargo:rustc-link-arg-bin=jjnet=/DEPENDENTLOADFLAG:0x800");
+    // these two hand calls on to cryptbase.dll and sspicli.dll, and those Windows looks for beside the program all the same. Loaded at the first use, after main has set the folder, they are not
+    for l in ["advapi32", "secur32"] { println!("cargo:rustc-link-arg-bin=jjnet=/DELAYLOAD:{}.dll", l); }
+    println!("cargo:rustc-link-arg-bin=jjnet=delayimp.lib");
+    // checked jumps, addresses that change at every start, memory that is either written or run
+    for f in ["/guard:cf", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT"] { println!("cargo:rustc-link-arg-bin=jjnet={}", f); }
+}
+/// rc.exe of the same Windows SDK whose headers the compiler uses
+fn resource_compiler() -> std::process::Command {
+    let cl = cc::windows_registry::find_tool("x86_64-pc-windows-msvc", "cl.exe");
+    let set = |k: &str| cl.as_ref().and_then(|t| t.get_envs().find(|(n, _)| n.eq_ignore_ascii_case(k)).and_then(|(_, v)| Some(v.to_os_string()))).or_else(|| std::env::var_os(k)).unwrap_or_default();
+    let include = set("INCLUDE");
+    let beside = std::env::split_paths(&include).filter_map(|p| {          // <kits>\Include\<version>\um -> <kits>\bin\<version>\x64
+        let version = p.parent()?;
+        Some(version.parent()?.parent()?.join("bin").join(version.file_name()?).join("x64\\rc.exe"))
+    }).find(|p| p.exists());
+    let mut c = std::process::Command::new(beside.unwrap_or_else(|| "rc.exe".into()));
+    c.env("INCLUDE", include);
+    c
+}
+
 fn main() {
     commit();
+    picture();
     let root = Path::new("third_party/RandomX/src");
     if !root.exists() { panic!("RandomX source not found: git clone https://github.com/tevador/RandomX third_party/RandomX"); }
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").map(|e| e == "msvc").unwrap_or(false);

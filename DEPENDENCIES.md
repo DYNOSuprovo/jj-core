@@ -61,3 +61,11 @@ needed, and what is known about its review status. Versions are pinned in `Cargo
   write of zeros can be left out by the compiler.
 - **New in the build:** nothing. It was compiled already, as a dependency of `ed25519-dalek`, `x25519-dalek` and `aes-gcm`; the version is the one in `Cargo.lock`.
 - **What it does not do:** copies that the compiler, a library or the operating system (swap file, crash dump) made are not reached.
+
+## serde_core (version as in Cargo.lock)
+
+- **License:** MIT OR Apache-2.0.
+- **Repository:** https://github.com/serde-rs/serde.
+- **Why:** `serde_json` keeps the last of two equal keys. `src/strict.rs` reads the same text through the same parser, but refuses a key that stands twice or is written with an escape: what a window
+  showed must be what the wallet does.
+- **New in the build:** nothing. It is what `serde_json` is built on; the version is the one in `Cargo.lock`.

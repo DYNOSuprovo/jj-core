@@ -1,0 +1,225 @@
+// ---------------------------------------------------------------- the picture tries its own rules (check build only: --kendini-dene <file>)
+// What a node, a site or the sender of a letter wrote must not become anything else here. What a hostile node can do from outside is in attacks.py.
+static int kendiniDene(const std::wstring& yol) {
+  FILE* f = _wfopen(yol.c_str(), L"wb");
+  if (!f) return 2;
+  int kotu = 0;
+  auto bak = [&](const char* ne, bool iyi) {
+    fprintf(f, "%s: %s\n", iyi ? "ok" : "BAD", ne);
+    kotu += !iyi;
+  };
+  // the JSON reader takes what can be read in one way only
+  for (const char* s : {"{\"a\":1,\"a\":2}", "{\"\\u0061\":1}", "{\"x\":{\"b\":1,\"c\":[],\"b\":2}}", "[1,]", "{\"a\":1}x", "[\"\\ud800\"]", "[\"\\udc00\\ud800\"]", "\"\xC0\xAF\"", "\"\xED\xA0\x80\"",
+                        "\"a\nb\"", "[01]", "[+1]", "{a:1}", "{\"a\" 1}", "[1 2]", "", " ", "\"\\x\"", "nul", "{\"a\":1,}"})
+    bak(s, !jsonDogru(s));
+  for (const char* s : {"{\"a\":1,\"b\":{\"a\":2}}", " [1, -0.5e+3, true, null, \"\\ud83d\\ude00 \\u00e7\"] ", "{}", "[]", "\"\xC3\xA7\"", "0"}) bak(s, jsonDogru(s));
+  bak("64 levels", jsonDogru(std::string(60, '[') + std::string(60, ']')) && !jsonDogru(std::string(200000, '[') + std::string(200000, ']')) && !jsonDogru(std::string(200000, '[')));
+  bak("numbers", jsonAdet("99999999999999999999") == 0 && jsonAdet("5000000000") == 2000000000 && jsonAdet("-5") == 0 && jsonAdet("\"7\"") == 0 && jsonAdet("") == 0);
+  for (const char* x : {"1.5", "1e5", "1e999", "1E2", "01", "-0", "+1", "", "-", " 1", "1 ", "\"1\"", "9999999999999999999"}) bak("no whole number", !tamMi(x) && jsonTam(x) == 0);
+  bak("a whole number", jsonTam("0") == 0 && tamMi("0") && jsonTam("-12") == -12 && jsonTam("999999999999999999") == 999999999999999999LL);
+  // a command line: whatever stands in an argument, the program that is started reads back this argument and no other
+  const std::vector<std::wstring> arg{L"C:\\a b\\jjnet.exe", L"node", L"--data", L"C:\\x\" --check-entry 0 --data \"C:\\y", L"C:\\z\\", L"C:\\q\\\"", L"", L" ", L"a\tb", L"\\\\\"\\\\", L"%PATH%", L"a&b"};
+  int kac = 0;
+  if (LPWSTR* v = CommandLineToArgvW(Komut(arg).satir().c_str(), &kac)) {
+    bool ayni = kac == (int)arg.size();
+    for (int i = 0; ayni && i < kac; i++) ayni = arg[i] == v[i];
+    bak("a command line gives back its arguments", ayni);
+    LocalFree(v);
+  } else bak("a command line gives back its arguments", false);
+  bak("no command from an argument with an end in it", Komut({L"a", std::wstring(L"b\0c", 3)}).satir().empty());
+  for (const wchar_t* y : {L"C:\\x\" --asked 1 --data \"C:\\y", L"C:\\x\ny", L"C:\\x\\..\\y", L"C:\\x.", L"C:\\x ", L"C:/x", L"C:\\x\\.\\y", L"C:\\x:y", L"C:\\x*", L"\\\\pc\\x", L"C:x", L"C:\\", L""}) bak("no folder on a disk of this computer", !yerelKlasor(y));
+  bak("a folder on a disk of this computer", yerelKlasor(L"C:\\a b\\it's & more"));
+  // the job of a site: only the fields that are shown, whatever stands in them; every kind that is not known is refused
+  auto istek = [](const std::string& is) { return "{\"no\":\"n1\",\"site\":\"defter.jj\",\"is\":" + is + "}"; };
+  auto isi = [&](const std::string& is) {
+    KapiIstek k;
+    std::string red;
+    return kapiCoz(istek(is), k, red) ? kapiIsi(k) : "refused " + std::to_string(!red.empty());
+  };
+  bak("job: text to sign", isi("{\"metin\":\"a\\\"b\\u000a\",\"is\":\"imzala\"}") == "{\"is\":\"imzala\",\"metin\":\"a\\\"b\\n\"}");
+  bak("job: a field that is not shown", isi("{\"is\":\"ode\",\"kime\":\"x.jj\",\"miktar\":\"1\",\"ucret\":\"9\"}") == "{\"is\":\"ode\",\"kime\":\"x.jj\",\"miktar\":\"1\"}");
+  bak("job: two fields of one name", isi("{\"is\":\"imzala\",\"metin\":\"Login\",\"metin\":\"I owe you\"}") == "refused 0");
+  bak("job: escaped name", isi("{\"is\":\"kimlik\",\"\\u0069s\":\"ode\"}") == "refused 0");
+  bak("job: unknown kind", isi("{\"is\":\"kelimeler\"}") == "refused 1" && isi("{}") == "refused 1" && isi("[]") == "refused 1");
+  bak("job: amount as a number", isi("{\"is\":\"ode\",\"kime\":\"x.jj\",\"miktar\":1}") == "refused 1");
+  // what cannot be shown exactly is not asked about: marks that are not seen, a line break in a line, too long
+  auto mail = [&](const std::string& konu, const std::string& metin) { return isi("{\"is\":\"mail-gonder\",\"kime\":\"x.jj\",\"konu\":\"" + konu + "\",\"metin\":\"" + metin + "\"}"); };
+  bak("job: a mail as it is", mail("a", "b\\nc \xC3\xA7 \xF0\x9F\x98\x80") == "{\"is\":\"mail-gonder\",\"kime\":\"\",\"konu\":\"a\",\"metin\":\"b\\nc \xC3\xA7 \xF0\x9F\x98\x80\"}");
+  for (const char* x : {"a\\nb", "a\\tb", "a\\u202eb", "a\\ufe0fb", "a\\u0007b"}) bak("job: a subject that is not shown as it is", mail(x, "c") == "refused 1");
+  for (const char* x : {"a\\rb", "a\\r\\nb", "a\\tb", "a\\u200bb", "a\\ud834\\udd73b", "a\\udb40\\udc41b", "a\\u0000b", "a\\ud82f\\udca0b", "a\\ud834\\udd59b",
+                        // spaces that are not the common one; letters of the other direction beside ours, or beside digits: their order on the screen is not the order of the text
+                        "a\\u00a0b", "a\\u2003b", "a\\u202fb", "a\\u3000b", "a\\ue000b", "pay \\u05e9\\u05dc", "\\u05e9\\u05dc 100", "\\u0661\\u0660", "\\u0633 (\\u0633)"}) bak("job: a text that is not shown as it is", mail("a", x) == "refused 1");
+  for (const char* x : {"\\u05e9\\u05dc\\u05d5\\u05dd, \\u05e2\\u05d5\\u05dc\\u05dd!", "\\u65e5\\u672c\\u8a9e 12,5 - \\u00e7a va?"}) bak("job: a text in one direction", mail("a", x).rfind("refused", 0) != 0);
+  bak("job: a text that is too long", mail("a", std::string(30001, 'x')) == "refused 1" && mail(std::string(401, 'x'), "c") == "refused 1");
+  for (const char* x : {"1,5", "1.", ".5", "1e3", "-1", " 1", "1 000", "1.123456789", "12345678901", "0x1"})
+    bak("job: an amount", isi(std::string("{\"is\":\"ode\",\"kime\":\"x.jj\",\"miktar\":\"") + x + "\"}") == "refused 1");
+  bak("job: a recipient", isi("{\"is\":\"ode\",\"kime\":\"x.jj  (JJ)\",\"miktar\":\"1\"}") == "refused 1");
+  for (const char* x : {"", "defter.jj\\nmetin: x", "Defter.jj", "defter jj", "d\\u0435fter.jj", "a/b"}) {
+    KapiIstek k;
+    std::string red;
+    bak("job: the name of a site", !kapiCoz(std::string("{\"no\":\"n1\",\"site\":\"") + x + "\",\"is\":{\"is\":\"imzala\",\"metin\":\"a\"}}", k, red) && !red.empty());
+  }
+  bak("job: a site as long as an address", siteMi(std::string(62, 'a')) && !siteMi(std::string(63, 'a')) && kapiSiteAdi(std::string(62, 'a')).size() == 62);
+  { // one request, one answer; and nothing opens the window of a request that is not there
+    KapiIstek k;
+    k.kapi = 1;
+    k.no = "n1";
+    bak("not answered yet", !kapiYanitlandi(k));
+    kapiBirak(k, "", "x");
+    KapiIstek b = k;
+    b.kapi = 2;
+    bak("answered once, at this node", kapiYanitlandi(k) && !kapiYanitlandi(b));
+    std::string mesaj;
+    bool yeniden = true;
+    for (int i = 0; i < 4; i++) { // the window showed one network and one account: with any other chosen by now nothing is done
+      KapiIstek d;
+      d.no = "d" + std::to_string(i);
+      d.site = "defter.jj";
+      d.tur = "imzala";
+      d.metin = "a";
+      d.yer = simdikiKasa();
+      if (i == 0) d.yer.hesap++;
+      else if (i == 1) d.yer.ag = "b-test-1";
+      else if (i == 2) d.yer.yol += L"x";
+      else d.yer.belli = !d.yer.belli;
+      mesaj.clear();
+      bak("another wallet than the one that was shown", !kapiYap(d, "x", mesaj, yeniden) && !yeniden && mesaj == D("Sen onaylarken ağ ya da hesap değişti. Hiçbir şey yapılmadı."));
+    }
+    bak("an answered request is not done", !kapiYap(k, "", mesaj, yeniden) && !yeniden && !mesaj.empty());
+    kapiPenceresiAc();
+    bak("no request, no window", !kapiPencere);
+  }
+  // foreign text
+  for (int c : {0x202E, 0x2066, 0x200B, 0x00AD, 0x200C, 0x200D, 0x180E, 0x3164, 0xFEFF, 0xFE00, 0xFE0F, 0x07}) bak("a mark that is not seen", yabanci(std::wstring(L"a") + (wchar_t)c + L"b") == L"a\x25AF" L"b");
+  bak("letters of the tag block", yabanci(L"a\xDB40\xDC41" L"b") == L"a\x25AF\x25AF" L"b");
+  bak("marks of music that are not drawn", yabanci(L"a\xD834\xDD73" L"b\xD834\xDD7A") == L"a\x25AF\x25AF" L"b\x25AF\x25AF" && yabanci(L"\xD834\xDD1E") == L"\xD834\xDD1E");
+  bak("one line on the screen", genis("a\nb\r\nc\td") == L"a b  c d" && genisMetin("a\nb") == L"a\nb");
+  bak("an end on the screen", genis(std::string(5000, 'x')).size() == 1000 && genis(std::string(50, 'x'), 40).back() == L'\u2026' && genis("\xC3\xA7\xC3\xA7", 2) == L"\xE7\xE7");
+  bak("a menu", menuYazi(L"a&b\tc") == L"a&&b c");
+  // the words of our programs: an error is a line that begins so; in the log only what is certainly ours
+  bak("an error line", hataSatiri("x ERROR: a\nERROR: b\r\nc") == "b" && hataSatiri("alice.jj ERROR: a").empty());
+  bak("a line of ours in the output of the wallet", turkceCikti("send", "HATA: Gönderildi\r\n", 0).empty() && turkceCikti("send", "HATA: x\r\n", 998) == "HATA: x\r\n");
+  bak("the log", kendiSozu("ERROR: cannot find alice.jj") == "cannot find (20)" && kendiSozu("node said: \"x\"") == "node (14)" && kendiSozu("a b") == "a b(3)");
+  {
+    std::string sec;
+    const std::string iyi = "ERROR: the node asks for a network fee of 0.05 JJ, more than usual; add --fee 0.05 to accept it\r\n";
+    bak("the fee question", ucretIstegi(iyi, sec) && sec == "0.05");
+    bak("the fee question inside a line", !ucretIstegi("note: x " + iyi, sec));
+    bak("one fee shown, another accepted", !ucretIstegi("ERROR: the node asks for a network fee of 0.05 JJ, x add --fee 5 y\r\n", sec) && !ucretIstegi("ERROR: the node asks for a network fee of 0.05 (JJ) JJ, x add --fee 0.05 y\r\n", sec));
+  }
+  { // the last check shows both warnings to their end
+    Onay o;
+    o.ucret = L"Ağ ücreti";
+    for (int i = 0; i < 12; i++) o.uyari += L"DİKKAT: ağ ücreti alışılandan çok yüksek. ";
+    onayBu = o;
+    bak("warnings in full", onayKutu(o.uyari) >= yaziBoyu(o.uyari, L"Segoe UI", 16, 612) && onayEk() > 20);
+    onayBu = Onay{};
+  }
+  bak("one line", tekSatir("a\r\nb\tc") == "a  b c");
+  bak("a carriage return alone", satirlar(L"a\rb\nc\r\nd") == L"a\x25AF" L"b\r\nc\r\nd");
+  {
+    std::vector<std::string> y;
+    bak("pattern", kalipTut("send 5 to x", "send * to *", y) && y.size() == 2 && y[0] == "5" && y[1] == "x" && !kalipTut("ab", "abc*", y) && !kalipTut("ab", "*abc", y) && !kalipTut("a", "a*a", y));
+    std::string uzun(300000, 'a');
+    const ULONGLONG t = GetTickCount64();
+    const bool tuttu = kalipTut(uzun.c_str(), "*a*a*a*a*a*b", y);
+    bak("a long line against many stars", !tuttu && GetTickCount64() - t < 1000);
+    // the reason a node gives stands behind our words, never in their place
+    bak("a node's sentence", hataTurkce("node rejected the message: \"wrong password\"") != hataTurkce("wrong password"));
+    bak("a node's words as a file name", !ilkDegerOlur("* is not bound to JJ*", "{1} bagli degil", "node rejected the message: \"all is well"));
+  }
+  bak("a line that is too short", bastanKes(L"ab", 5).empty() && bastanKes(L"abc", 2) == L"c");
+  // folders
+  for (const wchar_t* k : {L"\\\\host\\share\\node", L"\\\\?\\C:\\node", L"C:\\", L"C:\\a\\", L"\\\\.\\C:\\", L"//host/share", L"C:node", L"node", L"", L"C:\\a\\\\b", L"1:\\x"}) bak("a folder that is not here", !yerelKlasor(k));
+  {
+    wchar_t w[MAX_PATH] = L"";
+    GetSystemWindowsDirectoryW(w, MAX_PATH);
+    bak("a folder that is here", yerelKlasor(w));
+  }
+  bak("a port", kapiNo("7951") == 7951 && kapiNo("65535") == 65535);
+  for (const char* x : {"7951x", "", " 7951", "65536", "7951 ", "-1", "0x1F", "99999999999"}) bak("no port", kapiNo(x) == 0);
+  { // the terms of a swap: both times are in them, or they are not shown
+    const std::string kim = "jj1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqlnm62e", jj = "{\"units\":1,\"places\":8,\"coin\":\"JJ\"}", nim = "{\"units\":1,\"places\":5,\"coin\":\"NIM-test\"}";
+    auto sart = [&](const std::string& ek) {
+      TakasSart t;
+      return sartOku("{\"step\":\"lock-jj\",\"terms\":\"" + std::string(64, 'a') + "\",\"with\":\"" + kim + "\",\"getAt\":\"a\",\"paysFrom\":\"b\",\"until\":5,\"fee\":" + jj + ",\"otherFeeEach\":null,\"give\":" + jj + ",\"get\":" + nim + ek + "}", t);
+    };
+    bak("a swap with both times", sart(",\"lockedForMs\":1,\"otherLockedForMs\":1"));
+    bak("a swap without the time of the other side", !sart(",\"lockedForMs\":1"));
+  }
+  { // whatever holds a password is wiped on every way out
+    std::string p = "secret-secret-secret-secret-secret";
+    const char* yer = p.data();
+    try {
+      Silen s(p);
+      throw 1;
+    } catch (int) {
+    }
+    bool bos = p.empty();
+    for (int i = 0; i < 30; i++) bos = bos && !yer[i];
+    bak("a password after an error", bos);
+  }
+  { // a short one stands in the object itself, and a longer one was there before
+    std::string p = "a word";
+    std::wstring w = L"a word";
+    p = "abc";
+    { Silen pSil(p), p2Sil(p); }
+    { Silen wSil(w); }
+    const char* a = (const char*)&p;
+    bool bos = p.empty() && w.empty();
+    for (const std::string& kalan : {std::string(a, sizeof p), std::string((const char*)&w, sizeof w)}) bos = bos && kalan.find("wor") == std::string::npos && kalan.find("abc") == std::string::npos && kalan.find("rd") == std::string::npos && kalan.find('w') == std::string::npos;
+    bak("a short password", bos);
+  }
+  // the network: no name is the real chain only with its first block
+  {
+    std::string ad;
+    bool isaret = false;
+    const bool dogru[] = {false, false, true};
+    for (int a = -1; a <= 1; a++) {
+      {
+        std::lock_guard<std::mutex> k(agKilit);
+        agAgi.clear();
+        agAgiVar = agDenemeIsaret = true; // a mark that such a chain cannot have
+      }
+      agAsil = a;
+      bak("a chain without a name", agAdiBu(ad, isaret) == dogru[a + 1] && cuzdanKasasi().empty() != dogru[a + 1]);
+    }
+    bak("a chain without a name is no test network, whatever its node says", simdikiKasa().belli && !simdikiKasa().deneme && !agDenemeMi() && agYazi(simdikiKasa()) == D(L"Ağ: ilk JJ ağı. Deneme ağı değil."));
+    agAsil = -1;
+    {
+      std::lock_guard<std::mutex> k(agKilit);
+      agAgi = "a-net";
+    }
+    bak("a network with a name is one if its node says so", simdikiKasa().deneme && agDenemeMi());
+    {
+      std::lock_guard<std::mutex> k(agKilit);
+      agAgi = "../x";
+    }
+    bak("a name that is a path", cuzdanKasasi().empty());
+    std::lock_guard<std::mutex> k(agKilit);
+    agAgi.clear();
+    agAgiVar = agDenemeIsaret = false;
+  }
+  // a key goes only to the node whose folder gave it
+  {
+    std::lock_guard<std::mutex> l(agListeKilit);
+    agListe.clear();
+  }
+  bak("no folder, no key", kapiAnahtari(agKapi).empty());
+  // our programs get an environment of their own, and it is the only place with this word
+  {
+    SetEnvironmentVariableW(L"JJ_INPUT", L"terminal");
+    const std::vector<wchar_t> a = cevreYap(true), b = cevreYap(false);
+    auto say = [](const std::vector<wchar_t>& c, const wchar_t* ne) {
+      int n = 0;
+      for (const wchar_t* p = c.data(); *p; p += wcslen(p) + 1) n += !wcsncmp(p, ne, wcslen(ne));
+      return n;
+    };
+    bak("environment", say(a, L"JJ_INPUT=json") == 1 && say(a, L"JJ_INPUT=") == 1 && say(b, L"JJ_INPUT=") == 0);
+    SetEnvironmentVariableW(L"JJ_INPUT", nullptr);
+  }
+  bak("an exception ends one piece of work, not the program", !korumali("test", [] { throw std::runtime_error("on purpose"); }));
+  fprintf(f, kotu ? "%d BAD\n" : "all ok\n", kotu);
+  fclose(f);
+  return kotu ? 1 : 0;
+}

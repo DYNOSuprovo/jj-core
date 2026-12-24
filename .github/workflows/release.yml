@@ -67,6 +67,17 @@ jobs:
         if: matrix.system == 'windows'
         run: cargo test --release --locked
 
+      # another program from the same sources, with the trial paths, in a folder of its own: a node that means harm is tried against it
+      - name: The picture under attack
+        if: matrix.system == 'windows'
+        shell: bash
+        env:
+          JJ_PICTURE_CHECK: "1"
+          PYTHONUTF8: "1"
+        run: |
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/check"
+          python picture/attacks.py "$RUNNER_TEMP/check/release/jjnet.exe"
+
       # no cache: a release is built from the sources and Cargo.lock only
       - name: Build twice and compare
         run: bash scripts/repro-build.sh --commit "$GITHUB_SHA" --work "$RUNNER_TEMP/repro" --out "$GITHUB_WORKSPACE/dist" --differ "$RUNNER_TEMP/differ"
@@ -79,6 +90,12 @@ jobs:
           path: ${{ runner.temp }}/differ
           if-no-files-found: ignore
           retention-days: 30
+
+      # the file itself, as it would be given to people: none of the trial paths may be in it (picture/README.md)
+      - name: No trial paths in the program
+        if: matrix.system == 'windows'
+        shell: bash
+        run: python picture/options.py "$(ls dist/jjnet-*.exe)"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

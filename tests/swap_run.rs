@@ -663,6 +663,25 @@ fn an_address_with_something_waiting_is_refused() {
     assert!(b.with(&b.seller, |w| lock(&a, &b.seller.keys, w, None)).unwrap_err().contains("waiting"));
 }
 
+/// The lock pays exactly the fee that stood in the terms, whatever the node asks for by then
+#[test]
+fn a_lock_pays_the_fee_that_was_agreed_to_or_nothing_is_locked() {
+    let b = Both::new("NIM-test");
+    let a = b.asked();
+    let at = |least: i64, fee: Option<i64>| { let node = Costly(&b.jj, least); b.with(&b.seller, |w| lock(&a, &b.seller.keys, &World { jj: &node, network: NETWORK, other: w.other, now: w.now, save: w.save }, fee)) };
+    assert_eq!(jj_core::swap_run::fee_now(&Costly(&b.jj, MIN_FEE), NETWORK, None).unwrap(), MIN_FEE);
+    // far too much: not without a fee that was chosen, and not with a lower one either
+    let much = 500 * MIN_FEE;
+    assert!(jj_core::swap_run::fee_now(&Costly(&b.jj, much), NETWORK, None).is_err());
+    assert!(jj_core::swap_run::fee_now(&Costly(&b.jj, much), NETWORK, Some(MIN_FEE)).is_err());
+    assert_eq!(jj_core::swap_run::fee_now(&Costly(&b.jj, much), NETWORK, Some(much)).unwrap(), much);
+    // the terms said the least fee; the node wants a little more when the yes comes
+    assert!(at(2 * MIN_FEE, Some(MIN_FEE)).unwrap_err().contains("fee has changed"));
+    assert!(b.jj.z.borrow().pending.is_empty(), "nothing was sent");
+    at(MIN_FEE, Some(3 * MIN_FEE)).unwrap();
+    assert_eq!(b.jj.z.borrow().pending[0]["ucret"], 3 * MIN_FEE);
+}
+
 /// Before the buyer locks, a network that asks for more than was agreed to stops the swap. Afterwards nothing does: the claim goes out with the fee the node asks for, and the
 /// program says that it is more. A claim that is not sent loses all the JJ.
 #[test]

@@ -4,15 +4,29 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-/// Sends a request to `http://host:port/path`; returns (status code, body). None if the node cannot be reached.
-pub fn request(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> {
+/// What became of something that was handed to a node
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lost { NotSent, Unknown }
+/// POST for what must not be done twice. `NotSent`: no connection, so the node never had it. `Unknown`: it may have it, but no answer came
+pub fn hand_over(url: &str, body: &Value) -> Result<Value, Lost> {
+    let (mut b, server, path_) = connect(url, 60000).ok_or(Lost::NotSent)?;
+    exchange(&mut b, "POST", server, path_, &body.to_string()).and_then(|(_, x)| serde_json::from_slice(&x).ok()).ok_or(Lost::Unknown)
+}
+fn connect(url: &str, duration_ms: u64) -> Option<(TcpStream, &str, &str)> {
     let remaining = url.strip_prefix("http://")?;
     let (server, path_) = match remaining.find('/') { Some(i) => (&remaining[..i], &remaining[i..]), None => (remaining, "/") };
     let duration = Duration::from_millis(duration_ms);
-    let mut b = TcpStream::connect_timeout(&server.to_socket_addrs().ok()?.next()?, duration).ok()?;
+    let b = TcpStream::connect_timeout(&server.to_socket_addrs().ok()?.next()?, duration).ok()?;
     b.set_read_timeout(Some(duration)).ok()?;
     b.set_write_timeout(Some(duration)).ok()?;
-    let g = body.unwrap_or("");
+    Some((b, server, path_))
+}
+/// Sends a request to `http://host:port/path`; returns (status code, body). None if the node cannot be reached.
+pub fn request(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> {
+    let (mut b, server, path_) = connect(url, duration_ms)?;
+    exchange(&mut b, method, server, path_, body.unwrap_or(""))
+}
+fn exchange(b: &mut TcpStream, method: &str, server: &str, path_: &str, g: &str) -> Option<(u16, Vec<u8>)> {
     b.write_all(format!("{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", method, path_, server, g.len(), g).as_bytes()).ok()?;
     let mut response = Vec::new();
     b.read_to_end(&mut response).ok()?;
