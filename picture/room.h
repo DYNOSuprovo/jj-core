@@ -441,6 +441,7 @@ static void kendiSor() {
     arkada([&] { oldu = dugumBaslat(b, !baskaKazan().empty()); });
   }
   if (!oldu) kayit("kendi dugumu acilamadi");
+  if (!IsWindow(ana)) return; // the program was closed while the question stood there: no setup after that
   soruluyor = false; // after a no the folder stays in the menu, and at the next start it is asked about again
   if (!evet && (ilk || acilmaz)) kurulumAc();
 }
@@ -516,7 +517,7 @@ static void kurulumAc() {
 }
 static void agGec(const AgSecenek& a) {
   if (a.kapi == agKapi && a.acik) return;
-  if (isimDurdurur(&a)) return;
+  if (isDurdurur(&a)) return;
   if (!a.acik && !klasorIzni(yolu(a.klasor))) return;
   if (takasDurdurur()) return;
   const std::wstring benim = baslattigim();

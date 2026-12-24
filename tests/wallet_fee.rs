@@ -121,6 +121,36 @@ fn setup_waiting(min_fee: i64, waiting: impl Fn(&jj_core::wallet::Account) -> Ve
     s.node = node;
     s
 }
+/// The window that started the purchase is closed between the two steps: nobody reads the lines any more. The second step still goes out, or the deposit is burned
+#[test]
+fn a_name_is_bought_to_the_end_when_nobody_reads() {
+    use std::io::BufRead;
+    use std::sync::atomic::AtomicI64;
+    let mut s = setup(MIN_FEE);
+    let tip = Arc::new(AtomicI64::new(11));
+    let (now, sent) = (tip.clone(), s.txs.clone());
+    let chain: Balances = Box::new(move |p| match p {
+        "/tip" => Some((200, json!({ "yukseklik": now.load(Ordering::SeqCst), "tepe": "aa" }))),
+        "/block/aa" => Some((200, json!({ "yukseklik": 11, "onceki": "bb", "txler": *sent.lock().unwrap() }))),
+        _ => None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    s.node = format!("http://{}", listener.local_addr().unwrap());
+    let (rules, seen, asked) = (json!({ "feeHeight": 1, "minFee": MIN_FEE, "nameCommitHeight": 1 }), s.txs.clone(), s.paths.clone());
+    std::thread::spawn(move || for x in listener.incoming().flatten() { answer(x, &rules, "", &seen, &asked, &chain); });
+    let record = json!({ "parola": PASSWORD, "kalan": ["name-register", "alice"], "sec": { "node": s.node, "keystore": s.dir.join("keystore.json").to_string_lossy(), "fee": "0.001" } });
+    let mut p = s.program().env("JJ_INPUT", "json").spawn().unwrap();
+    p.stdin.take().unwrap().write_all(record.to_string().as_bytes()).unwrap();
+    let mut lines = std::io::BufReader::new(p.stdout.take().unwrap()).lines();
+    assert!(lines.by_ref().map(|l| l.unwrap()).any(|l| l.starts_with("step 1/2")), "the first step was not taken");
+    drop((lines, p.stderr.take()));
+    tip.store(12, Ordering::SeqCst); // one more line that nobody reads
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    tip.store(20, Ordering::SeqCst);
+    assert!(p.wait().unwrap().success());
+    let txs = s.txs.lock().unwrap();
+    assert_eq!(txs.iter().map(|t| t["tur"].as_str().unwrap()).collect::<Vec<_>>()[..2], ["isim-niyet", "isim"]);
+}
 #[test]
 fn raise_changes_the_fee_and_nothing_else() {
     let pay = |h: &jj_core::wallet::Account, fee: i64, seq: i64| jj_core::wallet::transfer_tx_(h, &account(&[7u8; 64], 0).address, 5 * UNIT, fee, seq, Some("jj-x"));

@@ -671,6 +671,7 @@ static void takasKur(TakasGorunum yeni) {
   Panel& P = takasPan;
   if (yeni != takasG) takasBas = 0;
   takasG = yeni;
+  if (yeni != TG_KAPAT) takasCikis = false; // the wish to close the program belongs to that question alone
   for (HWND& a : takasA) a = nullptr;
   for (HWND c = GetWindow(takasPencere, GW_CHILD); c;) {
     const HWND s = GetWindow(c, GW_HWNDNEXT);
@@ -1297,11 +1298,23 @@ static void takasDongu() {
 // check build: opens the window outside the screen and does the steps in order, separated by ';': ilan | masa | soru | bitti (wait) · dugme:<id> · yaz:<field>:<text> · resim:<png> · besle:<file> (sample lines) · bekle:<ms>
 // --takas-tam 1: while the whole picture runs outside the screen · kapat: as if the picture were closed · agdegis: as if another network were chosen in the menu (only with a locked swap) · uyari: waits for the warning · ag:<name>: as if another network were chosen · zaman: the timer · yazili:<field>: how much is typed there · soz: which place and which sentence the window has · cikti: waits for the end of the picture
 // isim:<name>: buys that name in the room (--parola-dene, --onay-dene dogru) · kapan:<id>: presses a button of the window that asks before closing, 0: there must be none, <id>:<png>: an image of it first · aggec: another network, without a locked swap · mesgul:<ms>: a job is waited for
+// gonder:<address>: sends 1,5 there in the room, as isim:; the steps after it are done while that is waited for · enter:<id>: the last step after gonder: the key Enter on a button of the window that asks, for the loop that waits · oturum:<0|1>: what Windows hears when it wants to end
+static HWND kapanisPenceresi() {
+  HWND p = nullptr;
+  DWORD kim = 0;
+  while ((p = FindWindowExW(nullptr, p, L"JJKapanis", nullptr)) != nullptr && (GetWindowThreadProcessId(p, &kim), kim != GetCurrentProcessId())) {}
+  return p;
+}
+static std::wstring gonderKalan;
+static int gonderSonuc = 0;
+static int takasAdimlar(const std::wstring& adimlar);
 static int takasDene(const std::wstring& adimlar) {
   denemeKay = 30000;
   denetim = true;
   takasAc();
-  if (!takasPencere) return 1;
+  return takasPencere ? takasAdimlar(adimlar) : 1;
+}
+static int takasAdimlar(const std::wstring& adimlar) {
   size_t i = 0;
   static bool cikti = false;
   auto don = [](DWORD ms) {
@@ -1349,10 +1362,32 @@ static int takasDene(const std::wstring& adimlar) {
       SetWindowTextW(ozParola, denemeParola.c_str());
       SendMessageW(ozPencere, WM_COMMAND, GetDlgCtrlID(ozAna), (LPARAM)ozAna);
       if (!isimSuruyor) return 9;
+    } else if (ne == L"gonder") {
+      ozellikAc(0);
+      don(1500);
+      if (!ozPencere || !ozAna) return 8;
+      SetWindowTextW(ozAlan[0], v.c_str());
+      SetWindowTextW(ozAlan[1], L"1,5");
+      SetWindowTextW(ozParola, denemeParola.c_str());
+      gonderKalan = i <= adimlar.size() ? adimlar.substr(i) : L"";
+      gonderSonuc = 12; // it was never on its way
+      SetTimer(nullptr, 0, 200, [](HWND, UINT, UINT_PTR no, DWORD) {
+        if (!paraYolda) return;
+        KillTimer(nullptr, no);
+        gonderSonuc = takasAdimlar(gonderKalan);
+        if (gonderSonuc) ExitProcess(gonderSonuc);
+      });
+      SendMessageW(ozPencere, WM_COMMAND, GetDlgCtrlID(ozAna), (LPARAM)ozAna);
+      return gonderSonuc;
+    } else if (ne == L"enter") {
+      const HWND d = GetDlgItem(kapanisPenceresi(), _wtoi(v.c_str()));
+      if (!d) return 10;
+      PostMessageW(d, WM_KEYDOWN, VK_RETURN, 0);
+      return 0;
+    } else if (ne == L"oturum") {
+      if (SendMessageW(ana, WM_QUERYENDSESSION, 0, 0) != _wtoi(v.c_str())) return 11;
     } else if (ne == L"kapan") {
-      HWND p = nullptr;
-      DWORD kim = 0;
-      while ((p = FindWindowExW(nullptr, p, L"JJKapanis", nullptr)) != nullptr && (GetWindowThreadProcessId(p, &kim), kim != GetCurrentProcessId())) {}
+      const HWND p = kapanisPenceresi();
       const int no = _wtoi(v.c_str());
       if (!p != !no) return 10;
       if (const size_t r = v.find(L':'); p && r != std::wstring::npos) panelGoruntu(p, v.substr(r + 1));

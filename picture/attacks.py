@@ -125,7 +125,7 @@ def make_wallet():
 
 
 def wallet_that_says(*lines, wait=0, old=False):
-    """a wallet program of our own making: finds every recipient, answers a job with these lines, a list that is read at once and the rest after `wait` seconds. old: it does not know --expect-network"""
+    """a wallet program of our own making: finds every recipient, answers a job with these lines, what sends something after `wait` seconds. old: it does not know --expect-network"""
     address = wallet('address', '0').stdout.decode().strip()
     py, cmd = work / 'wallet.py', work / 'wallet.cmd'
     py.write_text(f"""import json, sys, time
@@ -140,7 +140,7 @@ else:
     open({str(work / 'sec.txt')!r}, 'a').write(json.dumps(record['sec']) + '\\n')
     open({str(work / 'jobs.txt')!r}, 'a').write(job[0] + '\\n')
     open({str(work / 'whole.txt')!r}, 'a').write(json.dumps(job) + '\\n')
-    time.sleep(0 if job[0] in ('swaps', 'offers', 'names') else {wait})
+    time.sleep({wait} if job[0] in ('gateway-job', 'name-register', 'send') else 0)
     print({chr(10).join(lines)!r})
     sys.exit(1)
 """)
@@ -287,13 +287,20 @@ def closing():
     def go(steps, *more, seconds=60):
         return picture(node.port, '--takas-tam', 1, '--takas-dene', steps, *more, seconds=seconds)
 
-    asked = 'kapanmadan once soruluyor'
+    asked = 'once soruluyor'
     for wait, steps, times, what in [
-            (90, 'isim:abcde;kapat;bekle:700;kapan:473;bekle:700;kapat;bekle:700;kapan:474;cikti', 2, 'closed while a name is bought: asked, stays after a no, closes after a yes'),
+            (90, 'isim:abcde;oturum:0;kapat;bekle:700;kapan:473;bekle:700;kapat;bekle:700;kapan:474;cikti', 2, 'closed while a name is bought: asked, stays after a no, closes after a yes'),
             (90, 'isim:abcde;aggec;bekle:700;kapan:473;bekle:700;kapan:0', 1, 'another network while a name is bought: asked, stays after a no'),
             (6, 'isim:abcde;kapat;bekle:9000;kapan:0;kapat;cikti', 1, 'the name is bought while the question stands there: the question goes')]:
         code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru')
-        check(what, code == 0 and (log.count(asked) or log.count('asked before closing')) == times, f'{code} {log[-600:]}')
+        check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times, f'{code} {log[-600:]}')
+    # money that is on its way: the same question, and it can be answered while the window waits for the wallet program. Windows itself is told why it should not end now
+    slow, address = wallet_that_says('ERROR: x', wait=50), wallet('address', '0').stdout.decode().strip()
+    for steps, times, what in [
+            ('oturum:1;gonder:{};oturum:0;kapat;bekle:700;kapan:473;bekle:700;kapan:0;kapat;bekle:700;enter:474', 2, 'closed while a payment is sent: asked, stays after a no, closes after a yes'),
+            ('gonder:{};aggec;bekle:700;kapan:473;kapat;bekle:700;enter:474', 2, 'another network while a payment is sent: asked')]:
+        code, log = go(steps.format(address), '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', slow, '--onay-dene', 'dogru', seconds=40)
+        check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times and (work / 'jobs.txt').read_text().split()[-1] == 'send', f'{code} {log[-600:]}')
     code, log = go('mesgul:50000;kapat;cikti', seconds=30)
     check('closed while a job is waited for: the program ends, and not only when the job does', code == 0 and 'mesgul' in log and 'bekleme bitti' not in log, f'{code} {log[-600:]}')
 

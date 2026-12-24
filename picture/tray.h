@@ -178,9 +178,12 @@ static void tepsiPenceresiAc(POINT f) {
   panelGoster(tepsiPan);
   if (!denemeKay) SetFocus(ilk);
 }
-static int kapanIsim = 0;     // 1, 2: the window asks about the name that is being bought; after the yes the program closes (1) or goes to the network kapanAg (2)
+// What must not be cut off without a question, besides a locked swap: a name that is being bought (1) and money that is on its way (2)
+static int surenIs() { return (isimSuruyor ? 1 : 0) | (paraYolda ? 2 : 0); }
+static int kapanIs = 0;       // the one that the window asks about
+static bool kapanDevir = false, kapanGec = false; // the money is a name that is handed over; after the yes to the network kapanAg, otherwise the program closes
 static AgSecenek kapanAg;
-static bool isimBirakildi = false; // the yes to that; it counts until what was asked for is done or given up
+static int kapanEvet = 0; // those that were answered with yes; it counts until what was asked for is done or given up
 static void kapat();
 static void kapanCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::FontFamily aile(L"Segoe UI");
@@ -188,7 +191,13 @@ static void kapanCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::StringFormat sf;
   auto F = [&](float v) { return (float)pw(P, v); };
   Gdiplus::Font f(&aile, F(17), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-  if (kapanIsim) { // a name is being bought: closing would cut that off
+  if (kapanIs == 2) {
+    panelBaslik(P, g, D(L"İŞ SÜRÜYOR"), kapanDevir ? D(L"Bir isim devrediliyor") : D(L"Bir ödeme gönderiliyor"));
+    g.DrawString(D(L"İşlem başladı, sonucu daha gelmedi. Program şimdi kapanırsa ya da ağ değişirse işlem geri alınmış olmaz, sonucu da burada gösterilmez. Yeniden denemeden önce Hareketler'e bak."), -1,
+                 &f, Gdiplus::RectF(F(56), F(146), F(608), F(130)), &sf, &soluk);
+    return;
+  }
+  if (kapanIs) {
     panelBaslik(P, g, D(L"İŞ SÜRÜYOR"), D(L"Bir isim alınıyor"));
     g.DrawString(yerKoy(D(L"{1} daha alınmadı. Program şimdi kapanırsa ya da ağ değişirse iş yarım kalabilir: ayırdığın depozito kilitli kalır. Aynı cüzdanla ismi yeniden alırsan iş kaldığı yerden sürer; ağın verdiği süre içinde almazsan depozito yanar."),
                         kapanAd)
@@ -206,18 +215,19 @@ static LRESULT CALLBACK kapanIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   LRESULT s;
   if (panelOrtak(kapanPan, h, m, w, l, s)) return s;
   switch (m) {
-  case DM_GETDEFID: return MAKELONG(kapanIsim ? KP_VAZGEC : KP_KALSIN, DC_HASDEFID);
+  case DM_GETDEFID: return MAKELONG(kapanIs ? KP_VAZGEC : KP_KALSIN, DC_HASDEFID);
   case WM_COMMAND:
     if (LOWORD(w) == KP_BIRAK) {
-      const int ne = kapanIsim;
+      const int evet = kapanEvet | kapanIs;
+      const bool gec = kapanGec;
       const AgSecenek ag = kapanAg;
       DestroyWindow(h);
-      kayit("isim alma yarida birakiliyor");
-      isimBirakildi = true;
-      if (ne == 2) agGec(ag);
-      else if (ne) kapat();
-      if (!kapanPencere) isimBirakildi = false;
-    } else if ((LOWORD(w) == KP_KALSIN || LOWORD(w) == KP_DURSUN) && isimSuruyor && !isimBirakildi) { // it began while the question about the node stood here
+      kayit("suren is birakiliyor");
+      kapanEvet = evet;
+      if (gec) agGec(ag);
+      else kapat();
+      if (!kapanPencere) kapanEvet = 0;
+    } else if ((LOWORD(w) == KP_KALSIN || LOWORD(w) == KP_DURSUN) && (surenIs() & ~kapanEvet)) { // it began while the question about the node stood here
       DestroyWindow(h);
       kapat();
     } else if (LOWORD(w) == KP_KALSIN) {
@@ -244,13 +254,12 @@ static LRESULT CALLBACK kapanIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     } else if (LOWORD(w) == KP_VAZGEC || LOWORD(w) == IDCANCEL) DestroyWindow(h);
     return 0;
   case WM_TIMER:
-    if (kapanIsim && !isimSuruyor) DestroyWindow(h); // it is done meanwhile: the question is no longer true
+    if (kapanIs && !(surenIs() & kapanIs)) DestroyWindow(h); // it is done meanwhile: the question is no longer true
     return 0;
   case WM_CLOSE: DestroyWindow(h); return 0;
   case WM_DESTROY:
     kapanPencere = nullptr;
-    kapanIsim = 0;
-    isimBirakildi = false;
+    kapanIs = kapanEvet = 0;
     panelKapat(kapanPan);
     return 0;
   }
@@ -272,32 +281,53 @@ static bool kapanPenceresi() {
   if (!denemeKay) SetFocus(v);
   return true;
 }
-// while a name is being bought, closing and changing the network ask first. true: not now. ag: the network to go to, nothing: the program closes
-static bool isimDurdurur(const AgSecenek* ag) {
-  if (!isimSuruyor || isimBirakildi) return false;
+static bool kapanisIletisi(MSG& m) {
+  const bool tus = m.message >= WM_KEYFIRST && m.message <= WM_KEYLAST, fare = m.message >= WM_MOUSEFIRST && m.message <= WM_MOUSELAST;
+  if (!kapanPencere || (!tus && !fare) || (m.hwnd != kapanPencere && !IsChild(kapanPencere, m.hwnd))) return false;
+  if (!pencereIletisi(kapanPencere, m)) {
+    TranslateMessage(&m);
+    DispatchMessageW(&m);
+  }
+  return true;
+}
+// Why Windows should not end now; nullptr: nothing runs that must not be cut off
+static const wchar_t* kapanmaz() {
+  if (takasYaz && (takasSuren() || (takasBekler && takasG == TG_ONAY && takasSart.adim != "take-offer"))) return D(L"Bir takas sürüyor. Bilgisayar kapanırsa takas ilerlemez, para kaybedilebilir.");
+  const int is = surenIs();
+  if (is & 1) return D(L"Bir isim alınıyor. Yarıda kalırsa depozito yanabilir.");
+  return is ? D(L"Bir ödeme ya da isim devri gönderiliyor. Sonucu daha gelmedi.") : nullptr;
+}
+// While such work runs, closing and changing the network ask first. true: not now. ag: the network to go to, nothing: the program closes
+static bool isDurdurur(const AgSecenek* ag) {
+  const int kalan = surenIs() & ~kapanEvet;
+  if (!kalan) return false;
+  const int evet = kapanEvet;
   if (kapanPencere) DestroyWindow(kapanPencere);
+  kapanEvet = evet;
+  kapanIs = kalan & 1 ? 1 : 2;
+  kapanDevir = paraYolda == 2;
   {
     std::lock_guard<std::mutex> k(isimKilit);
     kapanAd = isimYaz(isimAdi);
   }
-  kapanIsim = ag ? 2 : 1;
+  kapanGec = ag != nullptr;
   if (ag) kapanAg = *ag;
-  if (!panelAc(kapanPan, L"JJKapanis", korunan<kapanIslem>, D(L"JJ: bir isim alınıyor"), 720, 392, 0, kapanCizim)) {
-    kapanIsim = 0;
+  if (!panelAc(kapanPan, L"JJKapanis", korunan<kapanIslem>, D(L"JJ: iş sürüyor"), 720, 392, 0, kapanCizim)) {
+    kapanIs = kapanEvet = 0;
     return true;
   }
   kapanPencere = kapanPan.p;
   HWND v = panelDugme(kapanPan, D(L"Bitmesini bekle"), KP_VAZGEC, 1, 56, 290, 200, 52);
-  panelDugme(kapanPan, D(L"Yarıda bırak"), KP_BIRAK, 0, 272, 290, 170, 52);
+  panelDugme(kapanPan, ag ? D(L"Yine de ağı değiştir") : D(L"Yine de kapat"), KP_BIRAK, 0, 272, 290, 210, 52);
   panelCiz(kapanPan);
   panelGoster(kapanPan);
   if (!denemeKay) SetFocus(v);
   SetTimer(kapanPencere, 1, 500, nullptr);
-  kayit("isim aliniyor: kapanmadan once soruluyor");
+  kayit("is suruyor (%d): once soruluyor", kapanIs);
   return true;
 }
 static void kapat() {
-  if (isimDurdurur(nullptr)) return;
+  if (isDurdurur(nullptr)) return;
   if (takasDurdurur()) return; // while a swap is locked its window asks first
   kapanKlasor.clear();
   const std::wstring benim = baslattigim();

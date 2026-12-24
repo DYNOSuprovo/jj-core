@@ -252,6 +252,14 @@ static int kendiniDene(const std::wstring& yol) {
     bak("Enter on the way back of the last check of a swap", geri == 0 && takasG == TG_TAKASLAR);
     bak("Enter in the field where the amount was typed", enter(0) > 0);
     takasBekler = 0;
+    TakasAcik kilit{};
+    kilit.kilitli = true;
+    takasAcik.assign(1, kilit);
+    bak("a locked swap: Windows is asked not to end", kapanmaz() != nullptr && takasDurdurur() && takasG == TG_KAPAT && takasCikis);
+    takasKur(TG_TAKASLAR);
+    bak("the wish to close goes with the question", !takasCikis);
+    takasAcik.clear();
+    bak("no swap: it may", !kapanmaz());
     takasYaz = nullptr;
     DestroyWindow(takasPencere);
     CloseHandle(yaz);

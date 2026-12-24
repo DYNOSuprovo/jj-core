@@ -39,6 +39,7 @@ static std::wstring sistemKlasoru() {
   return n && n < MAX_PATH ? y : L"C:\\Windows\\System32";
 }
 static DWORD anaIs = 0; // the thread of the windows
+static bool kapanisIletisi(MSG& m); // for the window that asks before closing: true: done, false: not for it
 // while the wallet works the window does not freeze: drawing and timers go on. Keyboard and mouse are not taken meanwhile (no second job on top of half a one).
 static bool beklerkenCiz() {
   MSG m;
@@ -47,6 +48,7 @@ static bool beklerkenCiz() {
       PostQuitMessage((int)m.wParam);
       return false;
     }
+    if (kapanisIletisi(m)) continue; // it can stand there while a job is waited for, and has to be answered
     if ((m.message >= WM_KEYFIRST && m.message <= WM_KEYLAST) || (m.message >= WM_MOUSEFIRST && m.message <= WM_MOUSELAST) ||
         (m.message >= WM_NCMOUSEMOVE && m.message <= WM_NCXBUTTONDBLCLK))
       continue;
@@ -56,7 +58,7 @@ static bool beklerkenCiz() {
   return true;
 }
 // The end of the program, from wherever the window thread learns of it. Nothing is waited for: a job in another thread may need this thread for its own end.
-// A wallet program that has its record goes on by itself; what must not be cut off is asked about before (takasDurdurur, isimDurdurur).
+// A wallet program that has its record goes on by itself; what must not be cut off is asked about before (takasDurdurur, isDurdurur).
 static void cik() {
   calisiyor = false;
   kayit("kapandi");
