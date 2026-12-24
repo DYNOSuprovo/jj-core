@@ -50,7 +50,7 @@ impl Node {
         std::fs::create_dir_all(dir.join("node")).unwrap();
         std::fs::create_dir_all(dir.join("wallet")).unwrap();
         std::fs::write(dir.join("node").join("hizmet.jsonl"), stored).unwrap();
-        std::fs::write(dir.join("node").join("rules.json"), json!({ "network": "bridge-stored-1", "networkSigHeight": 1, "difficulty": 4, "strictBlockHeight": 1 }).to_string()).unwrap();
+        std::fs::write(dir.join("node").join("rules.json"), json!({ "network": "bridge-stored-1", "networkSigHeight": 1, "difficulty": 4, "timedHeight": 1, "initialWork": 2, "feeHeight": 1, "strictBlockHeight": 1 }).to_string()).unwrap();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
         let p = Command::new(env!("CARGO_BIN_EXE_jjnet")).args(["node", "--discovery", "0", "--mine", "0", "--bind-renew", "1", "--port", &port, "--data"]).arg(dir.join("node")).args(more)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();

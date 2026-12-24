@@ -414,7 +414,9 @@ fn timewarp_cannot_drive_work_down_without_bound() {
     assert!(worst_low.0 >= 0.25, "work never falls below a quarter of the equilibrium: {worst_low:?}");
 }
 
-// ---------------------------------------------------------------- KNOWN DEFECT (new): fractional zorluk inflates chain work (untimed rule)
+// ---------------------------------------------------------------- KNOWN DEFECT of the unnamed old form only: fractional zorluk inflates chain work (untimed rule)
+// Only on the first chain, which has no name: a named network needs timedHeight and strictBlockHeight 1 (`Config::check_params`), and with
+// either of them the block is refused.
 // Untimed blocks: add_block checks `zorluk >= difficulty` and `work_ok(hash, zorluk as i64)` (truncated), but credits the block with
 // 2^zorluk work for fork choice. A block claiming zorluk 1.99 only needs 1 zero bit yet weighs 2^1.99 = 3.97 instead of 2. In general a
 // miner claiming d + 0.99 gets ~2x the fork-choice weight for the same proof, so a minority with ~1/3 of the hash rate can outweigh an
@@ -423,7 +425,7 @@ fn timewarp_cannot_drive_work_down_without_bound() {
 // (or any network without timedHeight) it is. Fix: require an integer zorluk (or credit 2^floor(zorluk)).
 // This test asserts the DESIRED behaviour and fails under --ignored until fixed.
 #[test]
-#[ignore = "known defect: fractional zorluk is credited 2^zorluk work while the proof only shows floor(zorluk) zero bits"]
+#[ignore = "known defect of the unnamed old form: fractional zorluk is credited 2^zorluk work while the proof only shows floor(zorluk) zero bits"]
 fn fractional_difficulty_should_not_inflate_chain_work() {
     let (honest, attacker) = (acct(1), acct(2));
     let mut z = chain(json!({}));
@@ -650,7 +652,9 @@ fn odd_but_accepted_block_forms() {
     assert_eq!(z.state().balance["undefined"], 500_000_000);
 }
 
-// ---------------------------------------------------------------- KNOWN DEFECT (new): fields outside the hash preimage (block malleability)
+// ---------------------------------------------------------------- KNOWN DEFECT of the unnamed old form only: fields outside the hash preimage (block malleability)
+// Only on the first chain, which has no name: a named network needs strictBlockHeight 1 (`Config::check_params`), and the strict form
+// refuses both blocks below ("format").
 // The block hash covers y, o, k, n, z, the txs' signatures, d, s and i only. Any other top-level field, and the contents of a non-array
 // `txler`, can be changed by anyone who relays the block without redoing its proof of work. add_block stores the block value as received
 // and the node re-broadcasts it as received (node.rs block_arrived_inner), so one block id can stand for many different byte strings,
@@ -658,7 +662,7 @@ fn odd_but_accepted_block_forms() {
 // No state changes (balances and payouts are unaffected); impact: storage / bandwidth bloat and ambiguous block encodings.
 // Fix: reject unknown top-level fields and a non-array `txler` (or store a canonical re-encoding).
 #[test]
-#[ignore = "known defect: fields outside the block hash preimage are accepted and stored under the original block id"]
+#[ignore = "known defect of the unnamed old form: fields outside the block hash preimage are accepted and stored under the original block id"]
 fn fields_outside_the_hash_should_not_be_accepted() {
     let m = acct(9);
     let mut z = chain(json!({}));

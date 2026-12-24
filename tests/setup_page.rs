@@ -15,7 +15,7 @@ use std::time::Instant;
 const PORT: u16 = 40_123;
 const GOOD: &str = "http://192.0.2.1:7801";
 const EVIL: &str = "http://192.0.2.66:7801";
-fn rules() -> Value { json!({ "timedHeight": 1, "blockTime": 1000, "p2pEncryption": "require", "network": "join-1" }) }
+fn rules() -> Value { json!({ "timedHeight": 1, "blockTime": 1000, "p2pEncryption": "require", "network": "join-1", "strictBlockHeight": 1, "feeHeight": 1 }) }
 fn altered() -> Value { let mut r = rules(); r["p2pEncryption"] = json!("off"); r }
 /// what the nodes at these addresses answer; nothing goes over the network
 fn fetch(url: &str) -> Option<Value> { match url { GOOD => Some(rules()), EVIL => Some(altered()), _ => None } }

@@ -221,10 +221,12 @@ impl Decides {
         Some(Decides { record: record.unwrap_or_default(), rules, own: Some(own.into()), halt: self.halt })
     }
     /// The same as long as nothing of it changes. A yes to a folder, and the note that a folder is ours, count for this only (`own_folders`)
-    pub fn digest(&self) -> String {
+    pub fn digest(&self) -> String { self.digest_with(self.own.as_deref()) }
+    /// The digest of the same folder once this is the address of the key in it
+    pub fn digest_with(&self, own: Option<&str>) -> String {
         let mut node = self.record.node.clone();
         node.sort();
-        crate::chain::sha(&json!([self.record.checkpoint, self.record.from_genesis, node, self.rules, self.own, self.halt]).to_string())
+        crate::chain::sha(&json!([self.record.checkpoint, self.record.from_genesis, node, self.rules, own, self.halt]).to_string())
     }
 }
 /// What a folder may bring that somebody else made

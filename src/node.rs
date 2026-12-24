@@ -689,6 +689,7 @@ impl Node {
         for peer in self.peers.lock().unwrap().iter() {
             if Some(peer.as_str()) == except { continue; }
             let (u, g) = (format!("{}{}", peer, path_), body.to_string());
+            if path_ == "/take" { std::thread::spawn(move || offers::send_word(|| peer_http("POST", &u, Some(&g), 2000).map(|(code, _)| code), &offers::AGAIN)); continue; }
             if path_ != "/block" { std::thread::spawn(move || { peer_http("POST", &u, Some(&g), 2000); }); continue; }
             let (main_, peers, peer, self_addr, name) = (self.main_.clone(), self.peers.clone(), peer.clone(), self.self_addr.clone(), self.name.clone());
             std::thread::spawn(move || {
@@ -2256,6 +2257,8 @@ pub fn run(o: HashMap<String, String>) { run_with(o, &crate::join::Trust::shippe
 /// `run` with a given catalogue and keys. The program itself only ever passes `Trust::shipped()`.
 /// where block rewards go, as an option or a program gives it: jj1..., or the 88-hex form of the chain
 pub(crate) fn reward_address(a: &str) -> Option<String> { if is_address(a) { Some(a.to_string()) } else { read_address(a) } }
+/// one of the peers, by chance
+fn pick(peers: &Peers, r: &mut Rng) -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } }
 pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let refuse = |why: String| -> ! { println!("{} {} (node not starting)", clock_text(), why); crate::own_console::exit(3) };
     // is the folder in the program's own list? The start writes the key, the rules and the checkpoint into it, and it is still ours after that
@@ -2309,6 +2312,9 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let identity = match &data { Some(v) => Identity::from_file(&v.join("kimlik.json")).expect("cannot read node identity"), None => Identity::new_() };
     // an identity made just now never voted: its empty vote log is marked as complete (votelog.rs)
     if new_identity { if let Some(v) = &data { crate::votelog::mark_new_identity(v, &identity.address).expect("cannot write the vote log marker"); } }
+    // the key is new in the folder, and the folder is still ours: noted now, not at the end of the start. Whatever stops the start in between (a port that is taken) would leave a
+    // folder that nobody said yes to, with a node's own files in it, and those are refused
+    if new_identity { if let (Some(f), Some(v)) = (&folder, &data) { crate::own_folders::renew_as(v, noted, &f.digest_with(Some(&identity.address))); } }
     // an address that is none stops the start: the rewards would go to the node's own address without a word
     let reward = match o.get("reward") {
         None => identity.address.clone(),
@@ -2414,7 +2420,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 rules = json!({ "timedHeight": 1, "blockTime": (o["block-time"].parse::<f64>().unwrap_or(60.0) * 1000.0).round() as i64, "window": 20, "difficulty": number("difficulty", 16), "initialWork": 2f64.powi(number("difficulty", 16) as i32) as i64, "scoreHeight": 1 });
                 if number("fee-height", 0) != 0 { rules["feeHeight"] = number("fee-height", 0).into(); }
                 rules["p2pEncryption"] = "require".into();          // a network created by this binary never falls back to plain node-to-node HTTP (p2p.rs)
-                if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); }       // the network name is written into the new chain's rules (below: the root is bound to it)
+                if let Some(a) = wanted_network.as_ref() { rules["network"] = a.clone().into(); rules["networkSigHeight"] = 1.into(); rules["strictBlockHeight"] = 1.into(); if rules["feeHeight"].is_null() { rules["feeHeight"] = 1.into(); } }       // the network name is written into the new chain's rules (below: the root is bound to it)
                 // RandomX rule on a new chain (for test chains): --randomx-height N [--randomx-version 1|2] [--randomx-epoch] [--randomx-lag] [--randomx-initial-work]
                 if number("finality-v2-height", 0) != 0 { rules["finalityV2Height"] = number("finality-v2-height", 0).into(); rules["strictBlockHeight"] = 1.into(); }
                 // small finality v2 values for test chains: --finality-epoch-blocks E --finality-inactivity-blocks L --finality-span-epochs K
@@ -2435,6 +2441,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         // a known network: its first start needs a signed checkpoint or the explicit option; nothing is written before that is settled
         let empty = chain_file.as_ref().and_then(|d| std::fs::metadata(d).ok()).map_or(true, |m| m.len() == 0);
         entry = match crate::join::entry(trust, &crate::join::Given { rules: &rules, file: checkpoint_file.as_deref(), from_genesis: o.get(crate::join::FROM_GENESIS).map_or(false, |k| k != "0"), record: record.as_ref(), chain_exists: !empty && !foreign, now_ms: local_time() }) { Ok(e) => e, Err(e) => refuse(format!("{} {}", name, e)) };
+        // nor rules that this program refuses: the next start would find them and refuse as well
+        if save { if let Err(e) = Config::from_rules(&rules, number("difficulty", 16)).check_params() { println!("{} {} RULES INVALID: {}", clock_text(), name, e); crate::own_console::exit(3); } }
         // a rules file of another network is not left behind: the name is checked before it is written
         if save && wanted_network.as_deref().map(|a| a == crate::rules::network(&rules)).unwrap_or(true) { if let Some(d) = &rules_file { if let Err(e) = crate::chain_file::replace(d, crate::rules::canonical(&rules).as_bytes()) { println!("{} {} cannot write rules.json: {} (node not starting)", clock_text(), name, e); crate::own_console::exit(3); } own_rules = serde_json::from_str(&crate::rules::canonical(&rules)).ok(); } }
         println!("{} {} rules hash: {} ({})", clock_text(), name, crate::rules::hash(&rules), source);
@@ -2598,7 +2606,6 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     d.write_(&format!("ready {} kind=rust address={} reward={} height={} finality={} sites={} load={} ms", d.self_addr, &d.identity.address[24..36], &d.reward[24..36], d.height(), d.z.finalized_height, d.sites.len(), t0.elapsed().as_millis()));
     tip_height.store(d.height(), Ordering::Relaxed);
     // threads polling peers: tip (catches missed broadcasts and late joining), finality votes, clock, missing sites and mailboxes, discovery
-    let pick = |peers: &Peers, r: &mut Rng| -> Option<String> { let l = peers.lock().unwrap(); if l.is_empty() { None } else { Some(l[(r.next_() % l.len() as u64) as usize].clone()) } };
     {
         let (main1, peers1, busy1, root1, set1) = (main_.clone(), common_peers.clone(), d.busy.clone(), d.z.root.clone(), peer_set.clone());
         let (self_addr1, name1, heights1) = (self_addr.clone(), d.name.clone(), d.peer_heights.clone());
@@ -2708,13 +2715,14 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         let (main3, peers3) = (main_.clone(), common_peers.clone());
         let first_measure = clock_ok;
         std::thread::spawn(move || { let mut measured = first_measure; loop { std::thread::sleep(Duration::from_secs(if measured { 20 } else { 1 })); let l = peers3.lock().unwrap().clone(); if l.is_empty() { continue; } if let Some(y) = clock_measure(&l) { measured = true; let _ = main3.send(Event::Clock(y.0, y.1)); } } });
+        offers::follow_takes(main_.clone(), common_peers.clone(), Duration::from_secs(number("peer-interval", 20).max(1) as u64));
         // fill in missing pages and mailboxes from peers: a node that joined late or was down catches up this way
         let (main4, peers4, interval, rpc4) = (main_.clone(), common_peers.clone(), number("peer-interval", 20).max(1) as u64, bridge.clone());
         std::thread::spawn(move || {
             let mut r = Rng::new_();
             // mail reconciliation memory: this bucket of this peer was checked in this state (not asked again until it changes); records that could not be stored are not requested again
             let (mut checked, mut rejected): (HashMap<(String, &'static str, usize), String>, HashSet<String>) = (HashMap::new(), HashSet::new());
-            let (mut boards, mut takes) = (HashMap::new(), HashMap::new());
+            let mut boards = HashMap::new();
             loop {
                 std::thread::sleep(Duration::from_secs(interval));
                 let peer = match pick(&peers4, &mut r) { Some(e) => e, None => continue };
@@ -2758,7 +2766,6 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 }
                 let own = |m: &str, p: &str, b: Vec<u8>| make_request(&main4, m, p, b).and_then(|y| serde_json::from_slice(&y.body).ok());
                 offers::catch_up(&peer, &mut boards, &own);
-                offers::catch_up_takes(&peer, &mut takes, &own);
                 let ours: HashMap<String, i64> = make_request(&main4, "GET", "/sites", Vec::new()).and_then(|y| serde_json::from_slice::<Value>(&y.body).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().map(|x| (x["sahip"].as_str().unwrap_or("").to_string(), x["surum"].as_i64().unwrap_or(0))).collect();
                 for x in peer_json(&format!("{}/sites", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                     let owner = x["sahip"].as_str().unwrap_or("");

@@ -4,7 +4,8 @@ attacks.py calls single paths of a check build; nobody clicks there, and the win
 user starts it, and after each click it must still run and show what the click opens. No node is asked, and nothing that is opened is pressed, except
 "Windows açılınca başla" in a check build (its entry is another one, Software\\JJDeneme).
 Without --mouse: on a desktop of its own, which nobody sees, by the messages that Windows sends for a click. With --mouse: the mouse itself moves and
-clicks on the screen; for a computer that nobody sits at. Only then is it certain which window a left click opens: the program asks Windows where the mouse is.
+clicks on the screen, and every window that covers the picture is minimized: never on a computer that somebody uses, only on the runners.
+Only then is it certain which window a left click opens: the program asks Windows where the mouse is.
 The program for users keeps its settings in the user's folder, so it is taken only where CI=true is set; a check build has a folder of its own.
 Exit code 0: all of it opened and the program still ran.
 """

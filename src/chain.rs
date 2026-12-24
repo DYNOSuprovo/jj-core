@@ -412,6 +412,13 @@ impl Config {
     /// nameGraceBlocks (default and every entry). The last rule is what keeps `name_free_at` complete (see there) across schedule changes.
     pub fn check_params(&self) -> Result<(), String> {
         if let Some(e) = &self.rules_error { return Err(e.clone()); }
+        // the old forms of blocks and transactions exist only on the first, unnamed chain: a network with a name has times, the strict
+        // block form and the fee rule (with it the limits of the queue) from its first block on
+        if self.network.is_some() {
+            for (key, from) in [("timedHeight", self.timed_height), ("strictBlockHeight", self.strict_block_height), ("feeHeight", self.fee_height)] {
+                if from != Some(1) { return Err(format!("a network with a name needs {} 1 (it is {})", key, from.map_or("not set".into(), |h| h.to_string()))); }
+            }
+        }
         for (h, m) in &self.params {
             if *h < 0 { return Err("params: every entry needs a non-negative integer height".into()); }
             for (name, v) in m {

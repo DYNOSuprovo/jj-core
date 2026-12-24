@@ -70,7 +70,7 @@ network yet: you can join one that somebody runs, or start a private one. See [`
 jjnet node --port 7801 --data ./node1 --network devnet-1 --block-time 60
 ```
 
-- `--network` names a new chain. A node refuses to start, or to talk to peers, if the network name does not match.
+- `--network` names a new chain; it has block times, the strict block form and fees from block 1. A node refuses to start, or to talk to peers, if the network name does not match.
 - `--block-time` (in seconds) is only needed when the data directory is new. The node writes the chain's rules to
   `rules.json` there, the start difficulty (`--difficulty`, 16) included. A `--difficulty` that contradicts the rules stops the start.
 - The node mines by default; `--mine 0` turns mining off. `--reward <address>` sets where block rewards go.

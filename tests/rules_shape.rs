@@ -37,10 +37,23 @@ fn a_malformed_value_names_its_key_and_what_it_needs() {
     assert_eq!(v2(json!({ "height": 5, "hash": "a".repeat(64) })), None);
     for s in [json!("x"), json!({ "height": "5", "hash": "a".repeat(64) }), json!({ "height": 5.0, "hash": "a".repeat(64) }), json!({ "height": 5, "hash": "A".repeat(64) }), json!({ "height": 5 }), json!({ "height": 5, "hash": "a".repeat(64), "x": 1 })] { assert!(v2(s.clone()).map_or(false, |e| e.contains("finalityV2Start must be")), "{}", s); }
     // null is absent, and a key that this program does not know is allowed
-    for k in whole().as_object().unwrap().keys().filter(|k| !["scoreHeight", "proberSetHeight"].contains(&k.as_str())) { assert_eq!(refused(&with(k, Value::Null)), None, "{}", k); }
+    for k in whole().as_object().unwrap().keys().filter(|k| !["scoreHeight", "proberSetHeight", "timedHeight", "strictBlockHeight", "feeHeight"].contains(&k.as_str())) { assert_eq!(refused(&with(k, Value::Null)), None, "{}", k); }
     assert_eq!(refused(&with("somethingNew", json!({ "x": "y" }))), None);
     let long = refused(&with("network", json!(["x".repeat(5000)]))).unwrap();
     assert!(long.len() < 200, "a long value is cut");
+}
+/// the old forms belong to the unnamed first chain: a network with a name has times, the strict block form and the fee rule from block 1 on
+#[test]
+fn a_network_with_a_name_needs_the_three_rules_from_its_first_block() {
+    let with = |k: &str, v: Value| { let mut r = json!({ "network": "n", "timedHeight": 1, "strictBlockHeight": 1, "feeHeight": 1 }); r[k] = v; r };
+    assert_eq!(refused(&with("x", Value::Null)), None);
+    for k in ["timedHeight", "strictBlockHeight", "feeHeight"] {
+        for (v, is) in [(Value::Null, "not set"), (json!(0), "not set"), (json!(2), "2"), (json!(1_000_000), "1000000")] {
+            assert_eq!(refused(&with(k, v)), Some(format!("a network with a name needs {k} 1 (it is {is})")));
+            let mut unnamed = with(k, json!(2));
+            for none in [Value::Null, json!("")] { unnamed["network"] = none; assert_eq!(refused(&unnamed), None, "{k}: the unnamed chain is as it was"); }
+        }
+    }
 }
 #[test]
 fn the_start_difficulty_comes_from_the_rules_if_they_have_it() {

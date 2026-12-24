@@ -454,7 +454,7 @@ fn a_full_vote_pool_does_not_crowd_out_evidence() {
 fn one_identity_on_two_networks_is_slashable_on_neither() {
     // the same four identities, bonded and voting on networks "a" and "b" at the same heights
     let mut nets = ["a", "b"].map(|name| {
-        let mut n = Net::new(&rules(json!({ "network": name }), json!({})), 100..104);
+        let mut n = Net::new(&rules(json!({ "network": name, "timedHeight": 1, "blockTime": 1, "initialWork": 16, "strictBlockHeight": 1, "feeHeight": 1 }), json!({})), 100..104);
         for k in 100..104 { n.bond(&acct(k)); }
         n.to(40);
         n
