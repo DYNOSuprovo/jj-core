@@ -264,29 +264,44 @@ impl Rng {
 }
 
 /// Whom to ask next for the tip: every peer once, in an order made by chance, then all of them again. By chance alone, a peer that lies about its tip and never
-/// serves the block (six seconds each time) could be asked many times in a row while an honest one waits. A peer that did so is left out for a while, twice as long each time;
-/// if no other peer is left, it is asked all the same.
-#[derive(Default)]
-struct Turns { round: Vec<String>, silent: HashMap<String, (u32, Instant)> } // silent: how often in a row, and until when it is left out
+/// serves the block (six seconds each time) could be asked many times in a row while an honest one waits.
+///
+/// A peer that names a block and does not give it is not asked for a block for a while. Its tip is still asked for in every round: so it goes on counting as
+/// one that answers, and what the node says of it stays true. If no other peer is of use, it is asked for the block all the same.
+struct Turns { round: Vec<String>, failing: HashMap<String, Failing>, longest: Duration }
+/// times: how often in a row it gave nothing. mute: the last time it did not even name a tip
+struct Failing { times: usize, until: Instant, mute: bool }
 impl Turns {
-    /// The longest pause stays well below the time after which a peer without an answer is dropped (`--peer-drop`): one that serves again is heard before
-    const PAUSES: [u64; 3] = [60, 120, 240];
-    fn next_(&mut self, peers: &[String], r: &mut Rng, now: Instant) -> Option<String> {
-        self.silent.retain(|p, _| peers.contains(p));
+    /// After the first time there is no pause: one request can always go wrong
+    const PAUSES: [u64; 4] = [0, 60, 120, 120];
+    /// After this long without another failure the next one is a first one again
+    const FORGOTTEN: Duration = Duration::from_secs(600);
+    /// a quarter of `--peer-drop` at most, so that a found peer is heard several times before it would be dropped
+    fn new(drop_after_ms: i64) -> Turns { Turns { round: Vec::new(), failing: HashMap::new(), longest: Duration::from_millis(drop_after_ms.max(0) as u64 / 4) } }
+    fn next_(&mut self, peers: &[String], r: &mut Rng) -> Option<String> {
+        self.failing.retain(|p, _| peers.contains(p));
         self.round.retain(|p| peers.contains(p));
         if self.round.is_empty() {
-            self.round = peers.iter().filter(|p| self.silent.get(*p).map_or(true, |s| s.1 <= now)).cloned().collect();
+            self.round = peers.to_vec();
             for i in (1..self.round.len()).rev() { self.round.swap(i, (r.next_() % (i as u64 + 1)) as usize); }
         }
-        self.round.pop().or_else(|| self.silent.iter().min_by_key(|(_, s)| s.1).map(|(p, _)| p.clone()))
+        self.round.pop()
     }
-    /// it named a tip that we do not have, and did not give the block
-    fn unserved(&mut self, peer: &str, now: Instant) {
-        let n = self.silent.get(peer).map_or(0, |s| s.0);
-        self.silent.insert(peer.into(), (n + 1, now + Duration::from_secs(Self::PAUSES[(n as usize).min(Self::PAUSES.len() - 1)])));
+    /// May this one, which has just named a tip, be asked for the block? Not during its pause, unless every other peer is mute or in a pause that ends later
+    fn may_fetch(&self, peers: &[String], peer: &str, now: Instant) -> bool {
+        let Some(own) = self.failing.get(peer).filter(|f| f.until > now) else { return true };
+        peers.iter().filter(|p| *p != peer).all(|p| self.failing.get(p).map_or(false, |f| f.mute || f.until > now && (f.until, p.as_str()) > (own.until, peer)))
     }
-    /// we have the tip that it names
-    fn served(&mut self, peer: &str) { self.silent.remove(peer); }
+    /// it named a tip and did not give the block, or gave a bad one; `mute`: it did not name one
+    fn unserved(&mut self, peer: &str, mute: bool, now: Instant) {
+        let times = self.failing.get(peer).filter(|f| now.saturating_duration_since(f.until) < Self::FORGOTTEN).map_or(0, |f| f.times);
+        let pause = Duration::from_secs(Self::PAUSES[times.min(Self::PAUSES.len() - 1)]).min(self.longest);
+        self.failing.insert(peer.into(), Failing { times: times + 1, until: now + pause, mute });
+    }
+    /// It named a tip. That alone ends no pause: anybody can name a block that we have
+    fn spoke(&mut self, peer: &str) { if let Some(f) = self.failing.get_mut(peer) { f.mute = false; } }
+    /// it gave a good block
+    fn served(&mut self, peer: &str) { self.failing.remove(peer); }
 }
 /// A block by its hash from a peer; None if the peer does not give it, or gives something else
 fn block_of(peer: &str, hash_: &str) -> Option<Value> { peer_json(&format!("{}/block/{}", peer, hash_), 3000).filter(|b| b["hash"].as_str() == Some(hash_)) }
@@ -2660,13 +2675,13 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         std::thread::spawn(move || {
             let mut r = Rng::new_();
-            let (mut behind, mut turns) = (handover::Behind::default(), Turns::default());
+            let (mut behind, mut turns) = (handover::Behind::default(), Turns::new(set1.lock().unwrap().settings.drop_after_ms));
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
                 let list = peers1.lock().unwrap().clone();
-                let peer = match turns.next_(&list, &mut r, Instant::now()) { Some(e) => e, None => continue };
+                let peer = match turns.next_(&list, &mut r) { Some(e) => e, None => continue };
                 let answer = peer_json(&format!("{}/tip", peer), 3000);
-                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => t, None => continue };
+                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); turns.spoke(&peer); t } None => { turns.unserved(&peer, true, Instant::now()); continue } };
                 // while blocks are being downloaded our own final is expected to be behind: no comparison
                 if v2_set && !busy1.load(Ordering::SeqCst) {
                     let id = crate::p2p::context().and_then(|c| c.pins.lock().unwrap().pinned_id(&peer).map(String::from));
@@ -2681,12 +2696,15 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                     let (m, l, p, a, n) = (main1.clone(), peers1.clone(), peer.clone(), self_addr1.clone(), name1.clone());
                     std::thread::spawn(move || handover::start(m, l, p, a, &n));
                 }
-                // a peer counts as one that answers if it also gives the block that it names; while a sync runs nobody is asked for it
-                let have = tip == root1 || ask(&main1, Query::BlockKnown(tip.clone()));
-                let block = if have || busy1.load(Ordering::SeqCst) { None } else { match block_of(&peer, &tip) { Some(b) => Some(b), None => { turns.unserved(&peer, Instant::now()); continue; } } };
-                set1.lock().unwrap().mark_ok(&peer, local_time());
-                if have { turns.served(&peer); }
-                if let Some(b) = block { serve_block(&main1, b, Some(peer)); }
+                if tip == root1 { continue; }
+                if busy1.load(Ordering::SeqCst) || ask(&main1, Query::BlockKnown(tip.clone())) || !turns.may_fetch(&list, &peer, Instant::now()) { continue; }
+                match block_of(&peer, &tip).map(|b| serve_block(&main1, b, Some(peer.clone()))) {
+                    Some(None) => turns.served(&peer),
+                    Some(Some(why)) if why == "exists" => turns.served(&peer),
+                    // the blocks before it are being fetched, or this node ends: nothing is known about the peer yet
+                    Some(Some(why)) if why == "unknown-parent" || why == "closed" => {}
+                    _ => turns.unserved(&peer, false, Instant::now()),
+                }
             }
         });
         if d.finality_on && d.z.config.finality_v2_height.is_some() {
@@ -2712,10 +2730,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 loop {
                     std::thread::sleep(Duration::from_millis(2000));
                     let peer = match pick(&peers2, &mut r) { Some(e) => e, None => continue };
+                    let mut gives = true;       // after the first block that it does not give, it is asked for none of this list: each would cost the full wait
                     for k in peer_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                         let hash_ = match k["ozet"].as_str() { Some(o) => o.to_string(), None => continue };
                         if !ask(&main2, Query::BlockKnown(hash_.clone())) {
-                            let b = match block_of(&peer, &hash_) { Some(b) => b, None => break };       // votes for blocks that it does not give: each would cost the full wait
+                            let b = match gives.then(|| block_of(&peer, &hash_)).flatten() { Some(b) => b, None => { gives = false; continue } };
                             if serve_block(&main2, b, Some(peer.clone())).as_deref() == Some("unknown-parent") {
                                 let t = Instant::now();       // syncing runs in another thread; wait until it finishes
                                 while (busy2.load(Ordering::SeqCst) || !ask(&main2, Query::BlockKnown(hash_.clone()))) && t.elapsed() < Duration::from_secs(120) { std::thread::sleep(Duration::from_millis(100)); }
@@ -2830,14 +2849,28 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 if let Some(peer) = &peer { to_check.extend(peer_json(&format!("{}/peers", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(|u| (u.to_string(), Origin::Outgoing))).take(20)); }
                 let fallback = { let set = set5.lock().unwrap(); let mut l = known.to_try(&set, local_time(), crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64); l.extend(set.seed_fallback(&seeds5)); l };
                 to_check.extend(fallback.into_iter().map(|u| (u, Origin::Outgoing)));
-                // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them
-                let probe = |u: &str| peer_json(&format!("{}/tip", u), 2000).map_or(false, |t| t["tepe"].is_string())
-                    && peer_json(&format!("{}/rules", u), 2000).map_or(false, |k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed)));
-                to_check.retain(|(u, _)| is_peer_address(u) && *u != self_addr5);
+                // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them. Looking up a name has no time limit
+                // of ours, so that is done there too
+                let look = |u: &str, origin: Origin, group: Option<String>| {
+                    let group = group.unwrap_or_else(|| crate::peers::group_of(u));
+                    let good = set5.lock().unwrap().check(u, origin, &group).is_ok()       // the lock is taken once and released immediately
+                        && peer_json(&format!("{}/tip", u), 2000).map_or(false, |t| t["tepe"].is_string())
+                        && peer_json(&format!("{}/rules", u), 2000).map_or(false, |k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed)));
+                    (group, good)
+                };
+                let mut seen = HashSet::new();
+                to_check.retain(|(u, _)| is_peer_address(u) && *u != self_addr5 && seen.insert(u.clone()));
                 for some in to_check.chunks(10) {
-                    let some: Vec<(&String, Origin, String)> = some.iter().map(|(u, origin)| (u, *origin, group_cache.get(u))).filter(|(u, origin, group)| set5.lock().unwrap().check(u, *origin, group).is_ok()).collect();
-                    let good: Vec<bool> = std::thread::scope(|s| some.iter().map(|(u, _, _)| s.spawn(|| probe(u))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap_or(false)).collect());
-                    for ((u, origin, group), _) in some.into_iter().zip(good).filter(|x| x.1) {
+                    // known, refused, or no place for it: nothing is looked up. The group is not known yet for all of them; `admit` looks at it again
+                    let some: Vec<(&String, Origin, Option<String>)> = some.iter().map(|(u, origin)| (u, *origin, group_cache.known(u))).filter(|(u, origin, group)| set5.lock().unwrap().check(u, *origin, group.as_deref().unwrap_or("")).is_ok()).collect();
+                    let found: Vec<Option<(String, bool)>> = std::thread::scope(|s| {
+                        // no thread to be had, or one that failed: like an address that does not answer
+                        let l: Vec<_> = some.iter().map(|(u, origin, group)| std::thread::Builder::new().spawn_scoped(s, || look(u, *origin, group.clone())).ok()).collect();
+                        l.into_iter().map(|t| t.and_then(|t| t.join().ok())).collect()
+                    });
+                    for ((u, origin, _), (group, good)) in some.into_iter().zip(found).filter_map(|(x, f)| Some((x, f?))) {
+                        group_cache.keep(u, &group);
+                        if !good { continue; }
                         { let mut set = set5.lock().unwrap(); if set.admit(u, origin, group, local_time()).is_err() { continue; } *peers5.lock().unwrap() = set.all(); }
                         report(u);
                     }
@@ -3077,51 +3110,69 @@ mod tests {
     }
     #[test]
     fn every_peer_is_asked_once_before_any_is_asked_again() {
-        let (mut t, mut r) = (Turns::default(), Rng(7));
-        let now = Instant::now();
-        assert_eq!(t.next_(&[], &mut r, now), None);
+        let (mut t, mut r) = (Turns::new(600_000), Rng(7));
+        assert_eq!(t.next_(&[], &mut r), None);
         let l: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
         let mut firsts = HashSet::new();
-        for _ in 0..200 {
-            let round: Vec<String> = (0..3).map(|_| t.next_(&l, &mut r, now).unwrap()).collect();
+        for i in 0..200 {
+            if i == 100 { for _ in 0..3 { t.unserved("a", false, Instant::now()); } }       // a pause is for blocks: the tip is asked for all the same
+            let round: Vec<String> = (0..3).map(|_| t.next_(&l, &mut r).unwrap()).collect();
             assert_eq!(round.iter().collect::<HashSet<_>>().len(), 3, "{:?}", round);
             firsts.insert(round[0].clone());
         }
         assert_eq!(firsts.len(), 3, "the order is made by chance");
         // a peer that left is not asked; a new one comes with the next round
-        t.next_(&l, &mut r, now);
-        assert!((0..20).all(|_| t.next_(&l[..1], &mut r, now).as_deref() == Some("a")));
+        t.next_(&l, &mut r);
+        assert!((0..20).all(|_| t.next_(&l[..1], &mut r).as_deref() == Some("a")));
         let two = [l[0].clone(), "d".to_string()];
-        assert!((0..2).map(|_| t.next_(&two, &mut r, now).unwrap()).collect::<Vec<_>>().contains(&two[1]));
+        assert!((0..2).map(|_| t.next_(&two, &mut r).unwrap()).collect::<Vec<_>>().contains(&two[1]));
+        assert!(t.failing.contains_key("a"));
+        t.next_(&two[1..], &mut r);
+        assert!(!t.failing.contains_key("a"), "a peer that left the list is forgotten");
     }
     #[test]
     fn a_peer_that_does_not_serve_its_tip_is_left_out_for_a_while() {
-        let (mut t, mut r, now) = (Turns::default(), Rng(7), Instant::now());
+        let now = Instant::now();
         let at = |s: u64| now + Duration::from_secs(s);
-        let l: Vec<String> = ["liar", "honest"].map(String::from).to_vec();
-        let asked = |t: &mut Turns, r: &mut Rng, s: u64| (0..10).any(|_| t.next_(&l, r, at(s)).as_deref() == Some("liar"));
-        // left out for 60, 120, 240, 240 s after each time in a row
-        let mut s = 0;
-        for pause in [60, 120, 240, 240] {
-            t.round.clear();
-            t.unserved("liar", at(s));
-            assert!(!asked(&mut t, &mut r, s + pause - 1), "{pause}");
-            assert!(asked(&mut t, &mut r, s + pause), "{pause}");
-            s += pause;
+        let l: Vec<String> = ["x", "good"].map(String::from).to_vec();
+        for (drop_after, pauses) in [(600, [0, 60, 120, 120, 120]), (4, [0, 1, 1, 1, 1]), (400, [0, 60, 100, 100, 100])] {
+            let mut t = Turns::new(drop_after * 1000);
+            let mut s = 0;
+            for pause in pauses {
+                assert!(t.may_fetch(&l, "x", at(s)));
+                t.unserved("x", false, at(s));
+                t.spoke("x");       // naming a tip ends no pause
+                assert!(t.may_fetch(&l, "good", at(s)) && (pause == 0 || !t.may_fetch(&l, "x", at(s + pause) - Duration::from_millis(1))), "{drop_after} {pause}");
+                s += pause;
+                assert!(t.may_fetch(&l, "x", at(s)), "{drop_after} {pause}");
+            }
+            // one good block, or a long time without a failure, and the next failure is a first one again
+            t.served("x");
+            t.unserved("x", false, at(s));
+            assert!(t.may_fetch(&l, "x", at(s)));
+            t.unserved("x", false, at(s));
+            assert!(!t.may_fetch(&l, "x", at(s)));
+            t.unserved("x", false, at(s + 1000));
+            assert!(t.may_fetch(&l, "x", at(s + 1000)));
         }
-        // one served tip, and it begins with the short pause again
-        t.served("liar");
-        t.round.clear();
-        t.unserved("liar", at(s));
-        assert!(!asked(&mut t, &mut r, s + 59) && asked(&mut t, &mut r, s + 60));
-        // nobody else is left: the one whose pause ends first is asked all the same
-        t.round.clear();
-        t.unserved("liar", at(s));
-        t.unserved("honest", at(s));
-        assert_eq!(t.next_(&l, &mut r, at(s)).as_deref(), Some("honest"));
-        // a peer that left the list is forgotten
-        t.next_(&l[1..], &mut r, at(s));
-        assert!(!t.silent.contains_key("liar"));
+    }
+    #[test]
+    fn the_only_useful_peer_is_not_left_out() {
+        let (mut t, now) = (Turns::new(600_000), Instant::now());
+        let l: Vec<String> = ["useful", "dead", "liar"].map(String::from).to_vec();
+        for _ in 0..3 { t.unserved("useful", false, now); }
+        assert!(!t.may_fetch(&l[..2], "useful", now), "the other one has done nothing wrong yet");
+        t.unserved("dead", true, now);
+        assert!(t.may_fetch(&l[..2], "useful", now), "one that does not even name a tip is no other peer");
+        assert!(!t.may_fetch(&l, "useful", now));
+        // all are in a pause: the one whose pause ends first, one after the other
+        for _ in 0..2 { t.unserved("liar", false, now); }
+        assert!(t.may_fetch(&l, "liar", now) && !t.may_fetch(&l, "useful", now));
+        t.unserved("liar", false, now + Duration::from_secs(1));
+        assert!(t.may_fetch(&l, "useful", now + Duration::from_secs(1)) && !t.may_fetch(&l, "liar", now + Duration::from_secs(1)));
+        // it speaks again
+        t.spoke("dead");
+        assert!(!t.may_fetch(&l[..2], "useful", now));
     }
     #[test]
     fn the_limit_for_pushed_blocks_follows_the_rules() {

@@ -759,22 +759,43 @@ def strangers():
     check('no key goes to a node without a folder', not any('anahtar' in b for _, b in node.asked + stranger.asked))
 
 
+def shows_its_icon_window(pid):
+    from ctypes import wintypes as w
+    user, out = ctypes.windll.user32, []
+
+    def one(h, _):
+        who, name = w.DWORD(), ctypes.create_unicode_buffer(80)
+        user.GetWindowThreadProcessId(w.HWND(h), ctypes.byref(who))
+        user.GetClassNameW(w.HWND(h), name, 80)
+        if who.value == pid and name.value == 'JJTepsi':
+            out.append(h)
+        return True
+
+    user.EnumWindows(ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)(one), 0)
+    return bool(out)
+
+
 def side_by_side():
     """a picture that is open already sends the second one away, but only the second one of the same folder: a trial beside this one does not end it"""
-    other = work / 'other'
-    other.mkdir()
-    long = subprocess.Popen([str(exe), 'picture', '--ag', '9', '--ag-klasor', str(other), '--takas-tam', '1', '--takas-dene', 'bekle:90000', '--gunluk', str(other / 'log.txt')], creationflags=IDLE)
+    folders = [work / 'side-a', work / 'side-b']
+    long = []
     try:
-        end = time.time() + 60
-        while not (other / 'log.txt').exists() and time.time() < end:
-            time.sleep(0.2)
-        code, log = picture(9, '--takas-tam', 1, '--takas-dene', 'bekle:300')
-        check('a picture of another folder is open: this one opens too', code == 0 and log and long.poll() is None, f'{code} {log[-300:]}')
-        code, log = picture(9, '--ag-klasor', other, '--takas-tam', 1, '--takas-dene', 'bekle:300')
-        check('one of the same folder is open: the second one goes', code == 0 and not log and long.poll() is None, f'{code} {log[-300:]}')
+        for f in folders:
+            f.mkdir()
+            long.append(subprocess.Popen([str(exe), 'picture', '--ag', '9', '--ag-klasor', str(f), '--takas-tam', '1', '--takas-dene', 'bekle:120000', '--gunluk', str(f / 'log.txt')], creationflags=IDLE))
+            end = time.time() + 60
+            while not (f / 'log.txt').exists() and time.time() < end:
+                time.sleep(0.2)
+        check('pictures of two folders are open side by side', all((f / 'log.txt').exists() for f in folders) and all(p.poll() is None for p in long))
+        # the same folder, written in another way: this one goes, and the picture of that folder shows the window of its icon, not the other one
+        code, log = picture(9, '--ag-klasor', str(folders[0]).upper() + '\\', '--takas-tam', 1, '--takas-dene', 'bekle:300')
+        time.sleep(2)
+        shown = [shows_its_icon_window(p.pid) for p in long]
+        check('a second one of the same folder goes, and the first one shows itself', code == 0 and not log and all(p.poll() is None for p in long) and shown == [True, False], f'{code} {shown} {log[-300:]}')
     finally:
-        long.kill()
-        long.wait()
+        for p in long:
+            p.kill()
+            p.wait()
 
 
 def bad_answers():

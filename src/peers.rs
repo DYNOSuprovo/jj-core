@@ -247,4 +247,10 @@ impl GroupCache {
         if self.0.len() > 10_000 { self.0.clear(); }
         self.0.entry(url.to_string()).or_insert_with(|| group_of(url)).clone()
     }
+    /// without looking it up: that can take long for a name
+    pub fn known(&self, url: &str) -> Option<String> { self.0.get(url).cloned() }
+    pub fn keep(&mut self, url: &str, group: &str) {
+        if self.0.len() > 10_000 { self.0.clear(); }
+        self.0.insert(url.to_string(), group.to_string());
+    }
 }
