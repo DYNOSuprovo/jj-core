@@ -295,7 +295,7 @@ def closing():
         code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru')
         check(what, code == 0 and (log.count(asked) or log.count('asked before closing')) == times, f'{code} {log[-600:]}')
     code, log = go('mesgul:50000;kapat;cikti', seconds=30)
-    check('closed while a job is waited for: the program ends, and not only when the job does', code == 0, f'{code} {log[-600:]}')
+    check('closed while a job is waited for: the program ends, and not only when the job does', code == 0 and 'mesgul' in log and 'bekleme bitti' not in log, f'{code} {log[-600:]}')
 
 
 def a_name_that_moves():
