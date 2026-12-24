@@ -236,8 +236,10 @@ static bool kutuGetir(const char* yol, const std::string& etiket, long long gun,
     }
   return true;
 }
+static int kutuArtan(bool ilk, int e0, int e1) { return ilk ? 0 : (yeniKutu[0] > e0 ? 1 : 0) | (yeniKutu[1] > e1 ? 2 : 0); } // 1 a message, 2 a mail. The first count after a start, or for another wallet, is no news
 static void kutuDongu() {
   std::string onceki;
+  bool ilk = true;
   int zarf = -1, mail = -1;
   long long sonGun = 0;
   bool tekrar = false;
@@ -260,6 +262,7 @@ static void kutuDongu() {
     const std::string bu = ad + "|" + adres;
     if (bu != onceki) {
       onceki = bu;
+      ilk = true;
       zarf = mail = -1;
       hepsi = 0;
       std::lock_guard<std::mutex> k(kutuKilit);
@@ -306,6 +309,7 @@ static void kutuDongu() {
       tekrar = false;
       hepsi = GetTickCount64();
       sonGun = gun;
+      ilk = false;
       continue;
     } // no mailbox yet: nobody can write
     std::string eskiler;
@@ -347,6 +351,8 @@ static void kutuDongu() {
     }
     const int e0 = yeniKutu[0], e1 = yeniKutu[1];
     kutuSay();
+    if (const int ne = kutuArtan(ilk, e0, e1)) PostMessageW(ana, WM_APP + 12, ne, 0);
+    ilk = false;
     if (e0 != yeniKutu[0] || e1 != yeniKutu[1]) kayit(D("kutu: okunmamis %d mesaj, %d mail"), yeniKutu[0].load(), yeniKutu[1].load());
   }
 }

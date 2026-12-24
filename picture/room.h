@@ -2684,3 +2684,43 @@ static int ozellikDene(int renk, const std::wstring& png,
   if (sahne) DestroyWindow(sahne);
   return 0;
 }
+// A new message or mail is said by a notice of Windows: that there is one, and nothing about who wrote or what. A click opens its room
+static int haberOda = 0; // the room that a click on the notice opens; 0: the last notice was about something else
+static ULONGLONG haberAn = 0;
+static bool haberBekler = false; // it has not been shown yet
+static bool denemeHaberOnde = false; // check build: its rooms are never really in front
+static bool kutuOnde(int n) {
+  if (!ozPencere || ozRenk != n + 1) return false;
+  if (denemeKay) return denemeHaberOnde;
+  const HWND on = GetForegroundWindow();
+  return on && GetAncestor(on, GA_ROOTOWNER) == GetAncestor(ozPencere, GA_ROOTOWNER);
+}
+static void kutuHaber(int ne) { // thread of the windows (WM_APP + 12)
+  for (int n = 0; n < 2; n++)
+    if (!yeniKutu[n] || kutuOnde(n)) ne &= ~(1 << n);
+  if (!(ne & 3)) return;
+  haberOda = ne & 1 ? 1 : 2;
+  haberAn = GetTickCount64();
+  haberBekler = true;
+  gunluk("haber: %d", ne);
+  if (!tepsiVar || denetim) return;
+  NOTIFYICONDATAW t = tepsi;
+  t.uFlags = NIF_INFO;
+  wcsncpy_s(t.szInfoTitle, ne == 3 ? D(L"JJ: yeni mesaj ve mail") : ne == 1 ? D(L"JJ: yeni mesaj") : D(L"JJ: yeni mail"), _TRUNCATE);
+  wcsncpy_s(t.szInfo, D(L"Açmak için tıkla."), _TRUNCATE);
+  t.dwInfoFlags = NIIF_USER;
+  Shell_NotifyIconW(NIM_MODIFY, &t);
+}
+static bool haberTiklandi(UINT ne) { // true: the room is open. Any other notice opens the window of the icon, as before
+  if (ne == NIN_BALLOONSHOW) {
+    if (!haberBekler || GetTickCount64() - haberAn > 10000) haberOda = 0; // a notice is shown, and it is not that one
+    haberBekler = false;
+  }
+  if (ne != NIN_BALLOONUSERCLICK || !haberOda) return false;
+  const int oda = haberOda;
+  haberOda = 0;
+  if (ozPencere && ozRenk == oda) { // open behind another program: what is written there stays
+    if (!denemeKay) SetForegroundWindow(ozPencere);
+  } else ozellikAc(oda);
+  return true;
+}

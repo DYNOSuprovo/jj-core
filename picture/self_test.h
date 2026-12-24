@@ -219,6 +219,59 @@ static int kendiniDene(const std::wstring& yol) {
     bak("environment", say(a, L"JJ_INPUT=json") == 1 && say(a, L"JJ_INPUT=") == 1 && say(b, L"JJ_INPUT=") == 0);
     SetEnvironmentVariableW(L"JJ_INPUT", nullptr);
   }
+  { // a new message or mail: when it is said, and what a click opens
+    denemeKay = 30000;
+    if (sabit.empty()) {
+      varsayilanYer();
+      boyutHesapla();
+      sabitCiz();
+    }
+    auto say = [](int m, int l) {
+      yeniKutu[0] = m;
+      yeniKutu[1] = l;
+    };
+    auto ileti = [](UINT m, WPARAM w, LPARAM l) { anaIslem(nullptr, m, w, l); };
+    auto kapa = [] {
+      if (sahne) DestroyWindow(sahne);
+      if (ozPencere) DestroyWindow(ozPencere);
+      if (tepsiPencere) DestroyWindow(tepsiPencere);
+    };
+    say(3, 2);
+    bak("news: not the first count", kutuArtan(true, 0, 0) == 0);
+    bak("news: more than before", kutuArtan(false, 2, 2) == 1 && kutuArtan(false, 3, 1) == 2 && kutuArtan(false, 0, 0) == 3 && kutuArtan(false, 3, 2) == 0 && kutuArtan(false, 4, 5) == 0);
+    haberOda = 0;
+    ileti(WM_APP + 12, 1, 0);
+    bak("news of a message: a click opens the messages", haberOda == 1);
+    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
+    bak("the room of the messages is open", ozPencere && ozRenk == 1 && !tepsiPencere && !haberOda);
+    const HWND oda = ozPencere;
+    denemeHaberOnde = true;
+    ileti(WM_APP + 12, 1, 0);
+    bak("that room is in front: nothing is said", !haberOda);
+    ileti(WM_APP + 12, 3, 0);
+    bak("but the mail is", haberOda == 2);
+    denemeHaberOnde = false;
+    SetWindowTextW(ozAlan[1], L"taslak");
+    ileti(WM_APP + 12, 1, 0);
+    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
+    bak("its room is open behind another program: it stays, with what is written there", ozPencere == oda && alanOku(ozAlan[1]) == "taslak");
+    say(0, 1);
+    ileti(WM_APP + 12, 1, 0);
+    bak("read meanwhile: nothing is said", !haberOda);
+    kapa();
+    ileti(WM_APP + 12, 2, 0);
+    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
+    bak("its own notice is shown", haberOda == 2);
+    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
+    bak("another notice right after it is not taken for it", !haberOda);
+    ileti(WM_APP + 12, 2, 0);
+    haberAn -= 11000;
+    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
+    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
+    bak("a click on another notice opens the window of the icon", !ozPencere && tepsiPencere);
+    kapa();
+    say(0, 0);
+  }
   // the last check of a swap: Enter on the button that goes back does not lock
   {
     HANDLE oku = nullptr, yaz = nullptr;

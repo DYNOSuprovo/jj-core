@@ -378,6 +378,8 @@ static void ozellikAc(int renk);
 static void odaKapat();
 static void kendiSor();
 static void kapiPenceresiAc();
+static void kutuHaber(int ne);
+static bool haberTiklandi(UINT ne);
 struct AgSecenek {
   int kapi;
   Ham klasor;
@@ -561,7 +563,9 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
 #endif
   case WM_APP + 4: kapiPenceresiAc(); return 0;
   case WM_APP + 6: kendiSor(); return 0; // the node that belongs to the picture is in a folder that has to be asked about first (kendiDugumum)
+  case WM_APP + 12: kutuHaber((int)w); return 0; // a message or mail has come (said by kutuDongu)
   case WM_APP + 7:
+    if (haberTiklandi(LOWORD(l))) return 0;
     if (LOWORD(l) == WM_RBUTTONUP) menuAc();
     else if (LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == NIN_BALLOONUSERCLICK) {
       POINT f;

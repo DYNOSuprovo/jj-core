@@ -806,6 +806,27 @@ def bad_answers():
     check('rubbish of every kind', code == 0 and turn[0] > len(rubbish), f'{code} {turn[0]} {log[-300:]}')
 
 
+def news():
+    """a message or a mail that comes while the picture runs is said; what was there at the start is not"""
+    keys = work / 'box.json'  # a keystore is only read for its address here
+    keys.write_text(json.dumps({'adresler': ['A' * 88]}))
+    scans = [0]  # the picture looks again when the number of envelopes in /status has changed
+
+    def answers(h, path, body):
+        if path.startswith('/mailbox-of/'):
+            scans[0] += 1
+            return {'govde': json.dumps({'kutu': 'B' * 88})}
+        if path.startswith('/envelope/'):
+            return [{'gecici': f'message {i}'} for i in range(min(scans[0], 2))]
+        if path.startswith('/mail/'):
+            return [{'gecici': f'mail {i}'} for i in range(1 if scans[0] < 3 else 2)]
+        return {'/rules': {'network': NET}, '/status': status(zarf=min(scans[0], 3), kural={'network': NET})}.get(path, {})
+
+    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:45000', '--kasa-yolu', keys, seconds=90)
+    said = [line.split('haber: ')[1].strip() for line in log.splitlines() if 'haber: ' in line and 'takas' not in line]
+    check('news: not what was there at the start, then the message, then the mail', code == 0 and scans[0] >= 4 and said == ['1', '2'], f'{code} {scans} {said} {log[-500:]}')
+
+
 def planted_libraries():
     """a download folder can hold a library that is no library of ours"""
     d = work / 'downloads'
@@ -823,7 +844,7 @@ def planted_libraries():
 
 
 try:
-    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers, closing):
+    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers, news, closing):
         if len(sys.argv) < 3 or attack.__name__ in sys.argv[2:]:
             attack()
 finally:
