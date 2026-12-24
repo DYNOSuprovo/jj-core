@@ -47,6 +47,22 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # the picture as a program of its own, with the trial options: whoever works on it builds it this way, and cargo never does. The path that build.bat itself
+  # has for Visual Studio is that of another computer, so the tools are set up before it
+  alone:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: build.bat, with the trial options
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call picture\build.bat "%RUNNER_TEMP%\picture-check.exe" check || exit /b 1
+          if not exist "%RUNNER_TEMP%\picture-check.exe" exit /b 1
+
   suite:
     needs: file
     runs-on: windows-2022
