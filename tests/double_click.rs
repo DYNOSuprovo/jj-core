@@ -9,7 +9,7 @@ use jj_core::{join::Record, rules};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-fn rules_of(network: &str) -> Value { json!({ "timedHeight": 1, "blockTime": 60000, "network": network }) }
+fn rules_of(network: &str) -> Value { json!({ "timedHeight": 1, "strictBlockHeight": 1, "feeHeight": 1, "blockTime": 60000, "network": network }) }
 fn made(dir: &Path, network: &str, port: u16) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("rules.json"), rules_of(network).to_string()).unwrap();

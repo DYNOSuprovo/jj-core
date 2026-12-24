@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 fn acct(n: u8) -> Account { account_from_seed([n; 32]) }
 fn node(n: usize) -> String { format!("302a300506032b6570032100{:064x}", n * 7919 + 1) }
 fn chain(h: i64, p: &Account) -> Chain {
-    let c = Config::from_rules(&json!({ "network": "box", "networkSigHeight": 1, "feeHeight": 1, "scoreHeight": 1, "proberSetHeight": 1, "proberRecordHeight": h, "probers": [p.address] }), 1);
+    let c = Config::from_rules(&json!({ "network": "box", "networkSigHeight": 1, "timedHeight": 1, "blockTime": 1, "initialWork": 16, "strictBlockHeight": 1, "feeHeight": 1, "scoreHeight": 1, "proberSetHeight": 1, "proberRecordHeight": h, "probers": [p.address] }), 1);
     c.check_params().unwrap();
     Chain::new_(c)
 }

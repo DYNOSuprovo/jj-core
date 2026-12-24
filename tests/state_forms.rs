@@ -83,7 +83,12 @@ fn rules(finality: Finality) -> Value {
             "finalityInactivityBlocks": 2 * DEPTH + 4, "finalitySpanEpochs": 2, "bondAmount": UNIT, "bondUnbondBlocks": 4 * DEPTH + 8, "bondGraceEpochs": 1, "bondGraceMax": 3 } }, { "height": h(200), "values": { "nameCommitMaxAge": 9, "bondSlashBps": 3000 } }] });
     match finality {
         Finality::Off => {}
-        Finality::V1 => { r["network"] = "two-1".into(); r["networkSigHeight"] = h(50).into(); r["finalityMembers"] = json!(p(20..24)); }
+        Finality::V1 => {
+            // a network with a name has these three from its first block; the time of a block decides here how heavy the ones after it are
+            for k in ["timedHeight", "strictBlockHeight", "feeHeight"] { r[k] = 1.into(); }
+            (r["blockTime"], r["initialWork"], r["window"]) = (1000.into(), 16.into(), 10.into());
+            r["network"] = "two-1".into(); r["networkSigHeight"] = h(50).into(); r["finalityMembers"] = json!(p(20..24));
+        }
         Finality::V2 => { r["finalityV2Height"] = h(130).into(); r["finalityV2Start"] = json!({ "height": h(125), "hash": "0".repeat(64) }); r["bondHeight"] = h(140).into(); }
     }
     r
@@ -155,7 +160,7 @@ impl History {
                 let ok = good(r, &n);
                 sign(&p, vec![("tur", json!("deneme")), ("gon", json!(p.address)), ("dugum", json!(n)), ("is", json!(probes::WORKS[r.below(4)])), ("basari", json!(ok)), ("sira", json!(seq(&p)))])
             }
-            10 if !fee_on_at(c, d.height) || (self.stamps > 0 && r.one_in(60)) => {
+            10 if !fee_on_at(c, d.height) || (self.stamps > 0 && r.one_in(if net.is_some() { 6 } else { 60 })) => {
                 let k = if r.one_in(2) { acct(20 + r.below(4) as u8) } else { who };
                 let make = |n: u64| { let mut f = vec![("tur", json!("bag")), ("gon", json!(k.address)), ("odul", json!(other.address)), ("sira", json!(seq(&k))), ("damga", json!(n))]; if let Some(a) = net { f.push(("ag", json!(a))); } f };
                 let mut n = 0;
@@ -221,7 +226,7 @@ impl History {
         for _ in &e { self.note("evidence"); }
         v.iter().map(fin::vote_record).chain(e.iter().map(fin::evidence_record)).collect()
     }
-    /// A block after `parent`; `weight`: its difficulty. With `broken` something in it is wrong that only its parent's state shows.
+    /// A block after `parent`; `weight`: its difficulty, and where blocks have times, how soon it comes (the work then rises). With `broken` something in it is wrong that only its parent's state shows.
     fn block(&mut self, z: &Chain, parent: &str, weight: i64, broken: bool) -> Value {
         let before = self.plain[parent].clone();
         let mut d = before.clone();
@@ -241,7 +246,12 @@ impl History {
         let mut b = json!({ "yukseklik": d.height, "onceki": parent, "kazan": miner, "zorluk": weight, "txler": txs, "odeme": pay, "nonce": 0 });
         let l = self.records(z, parent);
         if !l.is_empty() { b[fin::RECORDS_FIELD] = Value::Array(l); }
-        find_work(&mut b, None, weight, 0, u64::MAX).unwrap();
+        let work = z.timed(d.height).then(|| z.next_work(parent) as i64);
+        if let Some(i) = work {
+            b["zaman"] = json!(z.next_time(parent, 0) + 1500 - 150 * weight + self.dice.below(50) as i64);
+            b["is"] = json!(i);
+        }
+        find_work(&mut b, work, weight, 0, u64::MAX).unwrap();
         b
     }
     /// Gives the block to the chain and to the second opinion, and compares.
@@ -344,15 +354,15 @@ fn history(finality: Finality, seed: u64, blocks: i64) -> BTreeMap<String, usize
     config.check_params().unwrap();
     let mut z = empty(&config);
     let root = z.root.clone();
-    let mut h = History { dice: Dice(seed), plain: HashMap::from([(root, Plain::of(&first_state()))]), blocks: HashMap::new(), file: vec![], promised: vec![], votes: HashMap::new(), awake: 10, stamps: 1, gap: false, seen: BTreeMap::new() };
-    let mut rival: Option<String> = None;                                      // the tip of a branch that grows until it wins or is left behind
+    let mut h = History { dice: Dice(seed), plain: HashMap::from([(root, Plain::of(&first_state()))]), blocks: HashMap::new(), file: vec![], promised: vec![], votes: HashMap::new(), awake: 10, stamps: if finality == Finality::V1 { 4 } else { 1 }, gap: false, seen: BTreeMap::new() };
+    let mut rival: Option<String> = None;                                      // the tip of a branch that grows until it wins, is left behind or, kept out by a final block, is far ahead
     let mut tries = 0;
     while z.height_at(&z.tip) < ROOT + blocks {
         tries += 1;
         assert!(tries < 6 * blocks, "the chain stands still at {}", z.height_at(&z.tip));
         let height = z.height_at(&z.tip);
         if h.dice.one_in(60) { h.awake = [10, 10, 9, 5][h.dice.below(4)]; }
-        if rival.as_ref().map_or(true, |x| !z.states.contains_key(x) || height - z.height_at(x) > DEPTH as i64) { rival = None; }
+        if rival.as_ref().map_or(true, |x| !z.states.contains_key(x) || (height - z.height_at(x)).abs() > DEPTH as i64) { rival = None; }
         if rival.is_none() && h.dice.one_in(14) { let back = 1 + h.dice.below(DEPTH); rival = z.path_(&z.tip).get(back).filter(|x| z.states.contains_key(*x)).cloned(); }
         let racing = rival.is_some() && !h.dice.one_in(4);
         let parent = if racing { rival.clone().unwrap() } else if h.dice.one_in(12) { let mut l: Vec<&String> = z.states.keys().collect(); l.sort(); l[h.dice.below(l.len())].clone() } else { z.tip.clone() };
