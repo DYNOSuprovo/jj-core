@@ -7,6 +7,12 @@ use std::collections::BTreeMap;
 fn u32_at(b: &[u8], i: usize) -> usize { u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize }
 fn u64_at(b: &[u8], i: usize) -> u64 { u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) }
 
+/// the program that cargo has just built; with JJ_FINISHED_FILE the one at that path, as people get it: that one was linked on its own
+fn program() -> Vec<u8> {
+    let at = std::env::var("JJ_FINISHED_FILE").unwrap_or(env!("CARGO_BIN_EXE_jjnet").into());
+    println!("reads {at}");
+    std::fs::read(&at).unwrap_or_else(|e| panic!("{at}: {e}"))
+}
 struct Program { image: Vec<u8>, slots: std::ops::Range<usize>, tables: usize }
 /// the file as it lies in memory, the section of the slots and the place of the tables
 fn read(file: &[u8]) -> Program {
@@ -40,7 +46,7 @@ fn tables(p: &Program) -> (BTreeMap<String, Vec<(usize, String)>>, Vec<usize>) {
 
 #[test]
 fn every_call_that_loads_a_library_finds_its_table() {
-    let p = read(&std::fs::read(env!("CARGO_BIN_EXE_jjnet")).unwrap());
+    let p = read(&program());
     let (tables, lost) = tables(&p);
     assert!(!p.slots.is_empty() && tables.contains_key("advapi32.dll") && tables.contains_key("secur32.dll"), "the libraries that build.rs names are not loaded late: {:?}", tables.keys());
     assert!(tables.values().all(|f| !f.is_empty() && f.iter().all(|(at, _)| p.slots.contains(at))), "{:?}", tables);
@@ -48,7 +54,7 @@ fn every_call_that_loads_a_library_finds_its_table() {
 }
 #[test]
 fn a_slot_beside_the_tables_is_found() {
-    let mut p = read(&std::fs::read(env!("CARGO_BIN_EXE_jjnet")).unwrap());
+    let mut p = read(&program());
     let before = tables(&p).1.len();
     // the first function of the first table is taken out of it
     let (slots, names) = (u32_at(&p.image, p.tables + 12), u32_at(&p.image, p.tables + 16));

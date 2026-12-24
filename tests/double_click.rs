@@ -2,7 +2,7 @@
 // tested in src/own_console.rs; that scripts and terminals see the help text as before, in tests/join_program.rs.
 // Run: cargo test --release --test double_click
 mod common;
-use common::Dir;
+use common::{went_well, Dir};
 use jj_core::double_click::{decide, nodes, remember, running, waiting, Then, ELSEWHERE};
 use jj_core::own_folders::{list, whose, yes, Whose};
 use jj_core::{join::Record, rules};
@@ -130,11 +130,11 @@ fn a_yes_is_written_down_by_the_program() {
     // to read is no yes, whatever stands behind it
     assert_eq!(folder(&["--asked", "1"])["whose"], Value::Null);
     let shown = folder(&[])["digest"].as_str().unwrap().to_string();
-    for a in [vec!["folder-yes", at], vec!["folder-yes", at, ""], vec!["folder-yes", at, &"0".repeat(64)], vec!["folder-yes", "nowhere", &shown], vec!["folder-yes", at, &shown, "more"]] { assert!(!run(&a).status.success(), "{a:?}"); }
+    for a in [vec!["folder-yes", at], vec!["folder-yes", at, ""], vec!["folder-yes", at, &"0".repeat(64)], vec!["folder-yes", "nowhere", &shown], vec!["folder-yes", at, &shown, "more"]] { assert!(!went_well(run(&a).status), "{a:?}"); }
     assert_eq!(folder(&[])["whose"], Value::Null);
     // the folder changes between the summary and the yes
     Record::keep(&dir, &[("reward", &address())]).unwrap();
-    assert!(!run(&["folder-yes", at, &shown]).status.success());
+    assert!(!went_well(run(&["folder-yes", at, &shown]).status));
     let shown = folder(&[])["digest"].as_str().unwrap().to_string();
     assert!(run(&["folder-yes", at, &shown]).status.success());
     assert_eq!(folder(&[])["whose"], "asked");

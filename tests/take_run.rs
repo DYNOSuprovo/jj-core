@@ -1,6 +1,8 @@
 // An offer is taken and becomes a whole swap: the real program for both people, each at a node of its own, on a JJ chain that is really mined, against small
 // models of the two other chains behind HTTP. Both directions, both coins. Also: what the maker's program does when the terms change under its feet.
 // Run: cargo test --release --test take_run   (about 90 s)
+mod common;
+use common::{node_port, went_well};
 use jj_core::chain::UNIT;
 use jj_core::client::get_json;
 use jj_core::deal::{Kept, ANSWER_MS, CLOSE_MS};
@@ -74,8 +76,7 @@ fn setup(name: &str, coin: &'static str, sells: bool) -> Setup {
     let person = |n: &str| { let d = dir.join(n); std::fs::create_dir_all(&d).unwrap(); let w = new_mnemonic(); let mut k = write_keystore(&w, PASSWORD, 1).unwrap(); k["network"] = json!("take-test"); std::fs::write(d.join("cuzdan.json"), k.to_string()).unwrap(); let s = seed(&w, ""); Person { address: account(&s, 0).address, seed: s, dir: d } };
     let (maker, taker) = (person("maker"), person("taker"));
     let model = Arc::new(Mutex::new(if coin == "NIM-test" { Model::Nim(nim::Nim { height: 1000, name: "TestAlbatross", ..Default::default() }) } else { Model::Xrp(ledger::Ledger { seq: 100, network: 1, ..Default::default() }) }));
-    let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut s = Setup { ports: [free(), free()], other: serve(model.clone()), dir, maker, taker, nodes: Vec::new(), model, coin };
+    let mut s = Setup { ports: [node_port(), node_port()], other: serve(model.clone()), dir, maker, taker, nodes: Vec::new(), model, coin };
     let (buyer, seller) = if sells { (&s.taker, &s.maker) } else { (&s.maker, &s.taker) };
     s.model.lock().unwrap().give(&s.at(buyer), 100 * s.unit());
     if coin == "XRP-test" { s.model.lock().unwrap().give(&s.at(seller), 2 * s.unit()); }
@@ -90,7 +91,12 @@ fn setup(name: &str, coin: &'static str, sells: bool) -> Setup {
         if i == 0 { c.args(["--mine", "1", "--reward", &seller, "--rate", "20000"]); } else { c.args(["--mine", "0", "--peers", &format!("http://127.0.0.1:{}", s.ports[0])]); }
         s.nodes.push(c.spawn().unwrap());
     }
-    for i in 0..2 { until("JJ of the seller", 120, || s.jj(i, &seller) > 20 * UNIT); }
+    let t = Instant::now();
+    while (0..2).any(|i| s.jj(i, &seller) <= 20 * UNIT) {
+        for n in &mut s.nodes { if let Some(e) = n.try_wait().unwrap() { panic!("a node ended: {e}"); } }
+        assert!(t.elapsed().as_secs() < 120, "waited 120 s for: JJ of the seller");
+        std::thread::sleep(Duration::from_millis(300));
+    }
     s
 }
 impl Setup {
@@ -119,7 +125,7 @@ impl Wallet {
     fn type_(&mut self, l: &str) { writeln!(self.input.as_ref().unwrap(), "{}", l).unwrap(); }
     fn text(&self) -> String { self.text.lock().unwrap().clone() }
     fn see(&self, what: &str, seconds: u64) { let t = Instant::now(); while !self.text().contains(what) { assert!(t.elapsed().as_secs() < seconds, "waited {} s for \"{}\" in:\n{}", seconds, what, self.text()); std::thread::sleep(Duration::from_millis(200)); } }
-    fn ended(&mut self) -> bool { let r = self.p.wait().unwrap(); std::thread::sleep(Duration::from_millis(300)); r.success() }
+    fn ended(&mut self) -> bool { let r = self.p.wait().unwrap(); std::thread::sleep(Duration::from_millis(300)); went_well(r) }
 }
 
 /// 3 of 5 JJ: the other coins arrive, the JJ arrive, and 2 JJ stay on the board
