@@ -11,7 +11,7 @@ import { randomBytes } from 'node:crypto';
 import { findStamp, MESSAGE_BITS, MAIL_BITS } from './lib/protocol.mjs';
 import { envelopeDigest } from './lib/mailbox.mjs';
 import { joinArgs } from './lib/rules.mjs';
-import { freePorts } from './lib/ports.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const JJNET = join(ROOT, 'target', 'release', 'jjnet' + (process.platform === 'win32' ? '.exe' : ''));
@@ -26,7 +26,7 @@ const dirOf = (port) => join(temp, 'd' + port);
 const start = (port, options) => { mkdirSync(dirOf(port), { recursive: true }); const p = spawn(JJNET, ['node', '--port', String(port), '--name', 'n' + port, '--data', dirOf(port), '--discovery-interval', '2', '--peer-interval', '2', '--difficulty', '8', '--rate', '4000', ...options], { stdio: 'ignore' }); processes.set(port, p); };
 const stop = async (port) => { processes.get(port)?.kill(); processes.delete(port); await sleep(700); };
 const until = async (condition, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await condition()) return Date.now() - t; await sleep(300); } return -1; };
-const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
+const ready = (port) => started(processes.get(port), port, async () => !!(await get(u(port) + '/tip')));
 const hex = (n) => randomBytes(n).toString('hex');
 // wire records keep their protocol keys: etiket (tag), zarf (envelope), icerik (content), damga (stamp)
 const newMail = (stamped, size = 60) => { const tag = hex(12), envelope = { iv: hex(12), icerik: hex(Math.ceil(size / 2)) }; return { etiket: tag, zarf: envelope, ...(stamped ? { damga: findStamp('mail2|' + tag + '|' + envelopeDigest(envelope), MAIL_BITS) } : {}) }; };

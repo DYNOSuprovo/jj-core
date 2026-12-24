@@ -11,7 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, transferTx, nameTx, UNIT, MIN_FEE } from './lib/protocol.mjs';
 import { siteManifest } from './lib/mailbox.mjs';
-import { freePorts } from './lib/ports.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -25,7 +25,7 @@ const post = async (p, body) => { try { const r = await fetch(U + p, { method: '
 const until = async (cond, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await cond()) return Date.now() - t; await sleep(300); } return -1; };
 const [PORT] = await freePorts(1), U = 'http://127.0.0.1:' + PORT;
 const COMMON = ['--port', String(PORT), '--name', 'fee', '--data', data, '--difficulty', '8', '--rate', '4000', '--fee-height', '1', '--site-grace', '5', '--cleanup-interval', '1'];
-const start = async (extra) => { mkdirSync(data, { recursive: true }); proc = spawn(NODE, [...COMMON, ...extra], { stdio: 'ignore' }); await until(async () => proc.exitCode !== null || !!(await get('/tip')), 60000); if (proc.exitCode !== null) throw new Error(`the node did not start (exit code ${proc.exitCode})`); };
+const start = async (extra) => { mkdirSync(data, { recursive: true }); proc = spawn(NODE, [...COMMON, ...extra], { stdio: 'ignore' }); await started(proc, PORT, async () => !!(await get('/tip')), 60000); };
 const stop = async () => { proc?.kill(); proc = null; await sleep(900); };
 const balance = async (w) => (await get('/status'))?.bakiye?.[w.address] || 0;
 const seq = async (w) => (await get('/seq/' + w.address))?.sira ?? 0;

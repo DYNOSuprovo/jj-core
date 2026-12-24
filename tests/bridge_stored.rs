@@ -1,6 +1,8 @@
 // Names of other networks that a node reads from its own disk: they resolve only after their owner was read again since the start.
 // A real node, the real wallet, a model of the read endpoint, and a data folder into which somebody put lines of their own.
 // Run: cargo test --release --test bridge_stored
+mod common;
+use common::{node_port, went_well};
 use jj_core::bridge::bind_text;
 use jj_core::client::request;
 use jj_core::services::{write_address, Identity};
@@ -51,7 +53,7 @@ impl Node {
         std::fs::create_dir_all(dir.join("wallet")).unwrap();
         std::fs::write(dir.join("node").join("hizmet.jsonl"), stored).unwrap();
         std::fs::write(dir.join("node").join("rules.json"), json!({ "network": "bridge-stored-1", "networkSigHeight": 1, "difficulty": 4, "timedHeight": 1, "initialWork": 2, "feeHeight": 1, "strictBlockHeight": 1 }).to_string()).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let port = node_port().to_string();
         let p = Command::new(env!("CARGO_BIN_EXE_jjnet")).args(["node", "--discovery", "0", "--mine", "0", "--bind-renew", "1", "--port", &port, "--data"]).arg(dir.join("node")).args(more)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let n = Node { p, dir, url: format!("http://127.0.0.1:{port}") };
@@ -71,7 +73,7 @@ impl Node {
         let mut p = c.spawn().unwrap();
         let _ = p.stdin.take().unwrap().write_all(input.as_bytes());
         let o = p.wait_with_output().unwrap();
-        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
+        (went_well(o.status), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
     }
     /// neither the node nor the wallet gives the address away as the name's
     fn refuses(&self, to: &str) {

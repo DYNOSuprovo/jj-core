@@ -108,7 +108,20 @@ jobs:
         shell: bash
         run: |
           JJ_FINISHED_FILE="$(ls "$PWD"/dist/jjnet-*.exe)" cargo test --release --locked --test delay_load
-          for l in tr en; do python -X utf8 tests/picture_trials.py "$(ls dist/jjnet-*.exe)" --mouse --windows $l; done
+          red=0
+          for l in tr en; do python -X utf8 tests/picture_trials.py "$(ls dist/jjnet-*.exe)" --mouse --language $l || red=1; done
+          exit $red
+
+      # the file that failed, the screen at each red step, and what the picture and the nodes wrote
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() && matrix.system == 'windows'
+        with:
+          name: failed-${{ matrix.system }}
+          path: |
+            ${{ runner.temp }}/shots
+            dist
+          if-no-files-found: ignore
+          retention-days: 30
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

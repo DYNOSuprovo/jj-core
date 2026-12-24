@@ -89,11 +89,12 @@ fn setup(name: &str, coin: &'static str, sells: bool) -> Setup {
         let mut c = program(&d);
         c.args(["node", "--port", &s.ports[i].to_string(), "--name", &format!("take-{i}"), "--data"]).arg(&d).args(["--peer-interval", "2", "--discovery", "0"]);
         if i == 0 { c.args(["--mine", "1", "--reward", &seller, "--rate", "20000"]); } else { c.args(["--mine", "0", "--peers", &format!("http://127.0.0.1:{}", s.ports[0])]); }
-        s.nodes.push(c.spawn().unwrap());
+        let log = std::fs::File::create(s.dir.join(format!("node{i}.txt"))).unwrap();
+        s.nodes.push(c.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
     }
     let t = Instant::now();
     while (0..2).any(|i| s.jj(i, &seller) <= 20 * UNIT) {
-        for n in &mut s.nodes { if let Some(e) = n.try_wait().unwrap() { panic!("a node ended: {e}"); } }
+        for (i, n) in s.nodes.iter_mut().enumerate() { if let Some(e) = n.try_wait().unwrap() { panic!("node {i} ended: {e}\n{}", std::fs::read_to_string(s.dir.join(format!("node{i}.txt"))).unwrap_or_default()); } }
         assert!(t.elapsed().as_secs() < 120, "waited 120 s for: JJ of the seller");
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -210,7 +211,7 @@ fn a_yes_to_changed_terms_does_nothing() {
     for (args, says) in [(vec!["offer-take", &address, "1"], "this offer is for 2,00 to 5,00 JJ"), (vec!["offer-take", &address, "--slot", "3"], "no such offer")] {
         let node = s.url(1);
         let o = program(&s.taker.dir).args(&args).args(["--node", &node, "--nimiq", &s.other]).stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap();
-        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(says), "{:?}: {}", args, String::from_utf8_lossy(&o.stderr));
+        assert!(!went_well(o.status) && String::from_utf8_lossy(&o.stderr).contains(says), "{:?}: {}", args, String::from_utf8_lossy(&o.stderr));
     }
     let mut maker = s.wallet(true, &["swaps", "--watch", "1"]);
     let mut taker = s.wallet(false, &["offer-take", &address, "3"]);
@@ -460,4 +461,5 @@ fn a_swap_by_data() {
     maker.w.input = None;
     let t = Instant::now();
     while maker.w.p.try_wait().unwrap().is_none() { assert!(t.elapsed().as_secs() < 10, "still there"); std::thread::sleep(Duration::from_millis(200)); }
+    assert!(maker.w.ended(), "it ends in order");
 }

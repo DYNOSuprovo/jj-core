@@ -1,4 +1,4 @@
-// End-to-end test of a RandomX chain (Rust nodes + the test miner; ports 7961-7963, miner endpoint 7981; temporary folder; never touches a live network).
+// End-to-end test of a RandomX chain (Rust nodes + the test miner; free ports, also for the miner endpoint; temporary folder; never touches a live network).
 // The chain starts with the RandomX rule from the first block. The nodes do not mine themselves: blocks come from miners connected to the miner endpoint.
 // Usage: node tests/e2e/mining-test.mjs [version=1]
 import { spawn } from 'node:child_process';
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { wallet, transferTx, UNIT } from './lib/protocol.mjs';
 import { writeAddress } from './lib/address.mjs';
 import { joinArgs } from './lib/rules.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -23,18 +24,18 @@ const post = async (url, body) => { try { const r = await fetch(url, { method: '
 const u = (port) => 'http://127.0.0.1:' + port;
 const start = (port, options) => { const dir = join(temp, 'd' + port); mkdirSync(dir, { recursive: true }); const p = spawn(NODE, ['--port', String(port), '--name', 'n' + port, '--data', dir, '--discovery-interval', '2', '--difficulty', '8', ...options], { stdio: 'ignore' }); processes.set(port, p); return p; };
 const until = async (condition, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await condition()) return Date.now() - t; await sleep(400); } return -1; };
-const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
+const ready = (port) => started(processes.get(port), port, async () => !!(await get(u(port) + '/tip')));
 // runs the test miner: (exit code, output)
-const mine = (blocks, login) => new Promise((resolve) => { const p = spawn(MINER, ['127.0.0.1:7981', String(blocks), login], { stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; }); p.on('exit', (code) => resolve({ code, output: out })); processes.set('miner' + Math.random(), p); });
+const mine = (blocks, login) => new Promise((resolve) => { const p = spawn(MINER, ['127.0.0.1:' + MINERS, String(blocks), login], { stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''; p.stdout.on('data', (d) => { out += d; }); p.stderr.on('data', (d) => { out += d; }); p.on('exit', (code) => resolve({ code, output: out })); processes.set('miner' + Math.random(), p); });
 // sends one raw line to the miner endpoint, returns the first reply
-const rawRequest = (line) => new Promise((resolve) => { const s = net.connect(7981, '127.0.0.1'); let buf = ''; s.on('data', (d) => { buf += d; if (buf.includes('\n')) { s.destroy(); try { resolve(JSON.parse(buf.split('\n')[0])); } catch { resolve(null); } } }); s.on('error', () => resolve(null)); s.on('connect', () => s.write(JSON.stringify(line) + '\n')); setTimeout(() => { s.destroy(); resolve(null); }, 5000); });
+const rawRequest = (line) => new Promise((resolve) => { const s = net.connect(MINERS, '127.0.0.1'); let buf = ''; s.on('data', (d) => { buf += d; if (buf.includes('\n')) { s.destroy(); try { resolve(JSON.parse(buf.split('\n')[0])); } catch { resolve(null); } } }); s.on('error', () => resolve(null)); s.on('connect', () => s.write(JSON.stringify(line) + '\n')); setTimeout(() => { s.destroy(); resolve(null); }, 5000); });
 const failures = (out) => out.split('\n').filter((l) => /FAIL|panicked/.test(l)).join(' | ').slice(0, 300);
-const [A, B, C] = [7961, 7962, 7963];
+const [A, B, C, MINERS] = await freePorts(4);
 
 try {
   console.log('RandomX v' + VERSION);
   const k1 = wallet(), k2 = wallet(), k3 = wallet(), x = wallet();
-  start(A, ['--block-time', '3', '--randomx-height', '1', '--randomx-version', VERSION, '--randomx-initial-work', '16', '--randomx-epoch', '4', '--randomx-lag', '1', '--mine', '0', '--stratum', '1']); await ready(A);
+  start(A, ['--block-time', '3', '--randomx-height', '1', '--randomx-version', VERSION, '--randomx-initial-work', '16', '--randomx-epoch', '4', '--randomx-lag', '1', '--mine', '0', '--stratum', String(MINERS)]); await ready(A);
   start(B, ['--peers', u(A), ...await joinArgs(u(A)), '--mine', '0']); await ready(B);
   const rulesB = await get(u(B) + '/rules');
   check('the second node learned the RandomX rule from its peer', rulesB?.randomxHeight === 1 && String(rulesB?.randomxVersion) === VERSION, JSON.stringify(rulesB));

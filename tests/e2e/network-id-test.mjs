@@ -1,4 +1,4 @@
-// Network identity test (Rust nodes, on this machine, ports 7921-7925, temporary folder; does not touch the live network):
+// Network identity test (Rust nodes, on this machine, free ports, temporary folder; does not touch the live network):
 // do a named network (--network) and the unnamed network, or two different named networks, mix? They must not: separate
 // root, the foreign peer is removed from the peer list, a pushed block is not added, and a node never starts with the rules
 // of the wrong network. The unnamed network's behaviour must not change (root "0").
@@ -11,6 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, sign, UNIT } from './lib/protocol.mjs';
 import { joinArgs } from './lib/rules.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -36,13 +37,13 @@ const start = (port, options) => {
 };
 const stop = async (port) => { procs.get(port)?.kill(); procs.delete(port); await sleep(700); };
 const until = async (cond, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await cond()) return Date.now() - t; await sleep(400); } return -1; };
-const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
+const ready = (port) => started(procs.get(port), port, async () => !!(await get(u(port) + '/tip')));
 const tip = async (port) => (await get(u(port) + '/tip'))?.tepe;
 const height = async (port) => (await get(u(port) + '/tip'))?.yukseklik ?? -1;
 const root = (network) => createHash('sha256').update('JJ ag ' + network).digest('hex');      // signed/hashed text: unchanged
 // first block of the chain: walk back from the tip
 const firstBlock = async (port) => { let h = await tip(port), b = null; for (let i = 0; i < 5000 && h; i++) { const x = await get(u(port) + '/block/' + h); if (!x) break; b = x; if (x.yukseklik === 1) break; h = x.onceki; } return b; };
-const [A, B, C, D, E] = [7921, 7922, 7923, 7924, 7925];
+const [A, B, C, D, E] = await freePorts(5);
 
 try {
   // A: named network "test-1". B: unnamed network. Each first starts its own chain alone (rules are written to disk).

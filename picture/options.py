@@ -19,7 +19,7 @@ standing = [option for option in forbidden if (option + '\0').encode('utf-16-le'
 if standing:  # a check build: it is not started, its options would do something
     sys.exit(f'{len(standing)} trial options stand in the program: {standing}')
 for option in forbidden:
-    for args in ([option, '1'], [option], ['--ag', '7951', option, '1']):
+    for args in ([option, '1'], [option], ['--ag', '1', option, '1']):
         try:
             code = subprocess.run([*begin, *args], timeout=20).returncode
         except subprocess.TimeoutExpired:

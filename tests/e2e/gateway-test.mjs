@@ -1,5 +1,5 @@
 // WALLET GATEWAY test: a site (a small mail page) asks the wallet for a job; neither the key nor the password ever reaches the site or the node.
-// One Rust node (port 7861, site gateway 7871), temporary folder, test keystores and a test password. Never touches a live network or a real keystore.
+// One Rust node (a free port, site gateway 10 higher), temporary folder, test keystores and a test password. Never touches a live network or a real keystore.
 // A small "wallet agent" here stands in for the desktop wallet window: it reads pending requests, runs the wallet (jjnet gateway-job) with the test password, leaves the result.
 // Usage: node tests/e2e/gateway-test.mjs               runs the checks
 //        node tests/e2e/gateway-test.mjs --keep-open   sets up, the agent approves every request by itself, prints the address and stays up
@@ -12,10 +12,11 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { freePorts, started } from './lib/ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const JJNET = join(ROOT, 'target', 'release', 'jjnet' + (process.platform === 'win32' ? '.exe' : ''));
-const KEEP_OPEN = process.argv.includes('--keep-open'), PORT = 7861, SP = PORT + 10, D = 'http://127.0.0.1:' + PORT, PASSWORD = 'test-password';
+const KEEP_OPEN = process.argv.includes('--keep-open'), [PORT] = await freePorts(1), SP = PORT + 10, D = 'http://127.0.0.1:' + PORT, PASSWORD = 'test-password';
 // the reason the desktop wallet window sends when the user says no; pages may compare it, so the test agent sends the same word
 const REJECTED = 'reddedildi';
 const temp = mkdtempSync(join(tmpdir(), 'jj-gateway-test-')), data = join(temp, 'data'), processes = [];
@@ -75,7 +76,7 @@ try {
   mkdirSync(data, { recursive: true });
   writeFileSync(join(data, 'rules.json'), JSON.stringify({ timedHeight: 1, blockTime: 1000, window: 20, initialWork: 256, scoreHeight: 1, transferHeight: 1 }));
   processes.push(spawn(JJNET, ['node', '--port', String(PORT), '--data', data, '--difficulty', '8', '--rate', '4000', '--reward', inA, '--gateway-wait', KEEP_OPEN ? '120' : '15'], { stdio: 'ignore' }));
-  await until(async () => (await get(D + '/status'))?.bakiye?.[inA] >= 12e8, 60000);
+  await started(processes.at(-1), PORT, async () => (await get(D + '/status'))?.bakiye?.[inA] >= 12e8, 60000);
   const siteDir = join(temp, 'mail-site'); mkdirSync(siteDir, { recursive: true }); writeFileSync(join(siteDir, 'index.html'), MAIL_PAGE);
   const published = rc('alice.json', 'site-publish', siteDir);
   rc('alice.json', 'mailbox-open'); rc('bob.json', 'mailbox-open');

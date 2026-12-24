@@ -24,6 +24,11 @@ on:
 permissions:
   contents: read
 
+# a new push to a pull request ends the run of the one before; a run started by hand is left alone
+concurrency:
+  group: by-hand-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # the same commit on different machines: does it give the same file? (docs/RELEASING.md, "Two machines")
   build:

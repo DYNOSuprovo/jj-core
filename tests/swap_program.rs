@@ -1,6 +1,7 @@
 // A swap with the real program, two wallets and a JJ network of its own on this computer; the other chain is a model that answers like a node (tests/nimiq_model).
 // Every program is killed in the middle and started again, and each side walks away once. tests/swap_run.rs tries many more cases, without processes.
 // Run: cargo test --release --test swap_program   (about 2 minutes)
+mod common;
 use jj_core::deal::{Kept, ANSWER_MS, CLOSE_MS};
 use jj_core::chain::UNIT;
 use serde_json::{json, Value};
@@ -68,7 +69,7 @@ impl World {
         // quick blocks: a lock lasts at least 720 of them
         let rules = json!({ "network": "swap-program", "networkSigHeight": 1, "difficulty": 4, "timedHeight": 1, "blockTime": 100, "window": 20, "initialWork": 1000, "feeHeight": 1, "strictBlockHeight": 1, "swapHeight": 1 });
         std::fs::write(dir.join("node").join("rules.json"), rules.to_string()).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = common::node_port();
         let (other, other_url) = other_chain();
         World { dir, port, other, other_url, node: None }
     }

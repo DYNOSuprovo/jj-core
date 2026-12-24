@@ -6,7 +6,7 @@ user starts it, and after each click it must still run and show what the click o
 Without --mouse: on a desktop of its own, which nobody sees, by the messages that Windows sends for a click. With --mouse: the mouse itself moves and
 clicks on the screen, and every window that covers the picture is minimized: never on a computer that somebody uses, only on the runners.
 Only then is it certain which window a left click opens: the program asks Windows where the mouse is.
-The program for users keeps its settings in the user's folder, so it is taken only where CI=true is set; a check build has a folder of its own.
+The program for users keeps its settings in the user's folder, so it is taken only on a computer that GitHub lends for one job; a check build has a folder of its own.
 Exit code 0: all of it opened and the program still ran.
 """
 import ctypes
@@ -42,8 +42,8 @@ user.SetProcessDPIAware()
 mouse = '--mouse' in sys.argv
 exe = pathlib.Path([a for a in sys.argv[1:] if not a.startswith('--')][0]).resolve()
 check_build = '--ag-klasor\0'.encode('utf-16-le') in exe.read_bytes()
-if (mouse or not check_build) and os.environ.get('CI') != 'true':
-    sys.exit('the mouse, and the program for users, only on a computer that nobody uses (CI=true)')
+if (mouse or not check_build) and (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) != ('true', 'github-hosted'):
+    sys.exit('the mouse, and the program for users, only on a computer that GitHub lends for one job')
 work = pathlib.Path(tempfile.mkdtemp(prefix='jj-clicks-'))
 os.environ['LOCALAPPDATA'] = str(work / 'state')
 with socket.socket() as s:  # a port at which nobody answers

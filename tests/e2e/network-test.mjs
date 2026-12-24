@@ -1,4 +1,4 @@
-// Network test (Rust nodes, on this machine, ports 7941-7945, temporary folder; does not touch the live network):
+// Network test (Rust nodes, on this machine, free ports, temporary folder; does not touch the live network):
 // do nodes find each other by themselves, does the network go on when the node everyone knows stops, does a tx missed
 // while a node was down catch up, how much traffic is there.
 // Usage: node tests/e2e/network-test.mjs   (needs target/release/node; build with cargo build --release)
@@ -9,6 +9,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, transferTx, UNIT } from './lib/protocol.mjs';
 import { joinArgs } from './lib/rules.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -23,8 +24,8 @@ const u = (port) => 'http://127.0.0.1:' + port;
 const start = (port, options) => { const k = join(temp, 'v' + port); mkdirSync(k, { recursive: true }); const p = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', k, '--discovery-interval', '2', '--difficulty', '8', '--rate', '4000', ...options], { stdio: 'ignore' }); procs.set(port, p); return p; };
 const stop = async (port) => { procs.get(port)?.kill(); procs.delete(port); await sleep(700); };
 const until = async (cond, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await cond()) return Date.now() - t; await sleep(400); } return -1; };
-const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
-const [A, B, C, F, G] = [7941, 7942, 7943, 7944, 7945];
+const ready = (port) => started(procs.get(port), port, async () => !!(await get(u(port) + '/tip')));
+const [A, B, C, F, G] = await freePorts(5);
 
 try {
   const w = wallet(), x = wallet();

@@ -1,17 +1,22 @@
-"""picture_trials.py <jjnet.exe> --mouse --windows tr|en: the finished file as its user meets it, with a real node, a real wallet, the mouse and the keyboard.
+"""picture_trials.py <jjnet.exe> --mouse --language tr|en: the finished file as its user meets it, with a real node, a real wallet, the mouse and the keyboard.
 
 picture/clicks.py opens every window once; here they are used. The node and the picture are two programs, as when the node was started by hand; the chain is a
-throwaway one on a free port, its coins are worth nothing. Tried are: the picture beside a node it did not start; every tab, field and button in the four rooms; the
-desk for swaps; closing by the menu and by the icon, with a node of the picture's own and without; starting with Windows. --windows: the number format that Windows
-has meanwhile, and the language in which the program is used. After every step the program must still run and answer; what a job should have done is read from the node.
-It uses the mouse, the profile and the Run entry of whoever is signed in: only where CI=true is set, and not where a JJ folder with more than settings exists.
-Exit code 0: all of it went well.
+throwaway one on a free port, its coins are worth nothing. Tried are: the picture beside a node it did not start; the 17 tabs of the four rooms, each main button without
+what it needs and then with it; mining and its settings; the desk for swaps; a wallet from 24 words; closing by the menu and by the icon, with a node of the picture's
+own and without; starting with Windows. After every step the program must still run and answer, and what a job should have done is read where it was done: from the
+node, the list in the room, the clipboard, the page as a browser gets it.
+Not tried here: a wallet from new words to its end; an offer that is placed; a page from a folder (the choice is given up); the box for the account, "Answer", "Back to
+the list" and the wheel in a room; the icon's lines for size, place, log and the network. The program uses the language, Windows the number format of the other one: a
+number that is read or written by what Windows says stands out.
+It uses the mouse, the profile, the number format and the Run entry of whoever is signed in, and puts back what it finds. So it runs only on a computer that GitHub lends
+for one job. Exit code 0: all of it went well.
 """
 import ctypes
 import ctypes.wintypes as w
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import socket
@@ -23,13 +28,18 @@ import traceback
 import urllib.request
 import winreg
 
+if (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) != ('true', 'github-hosted'):
+    sys.exit('only on a computer that GitHub lends for one job: it takes the mouse, the profile and settings of Windows')
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / 'picture'))
 import clicks as c  # noqa: E402  (it reads the same command line)
 
 assert c.mouse and not c.check_build, 'the finished file, with --mouse'
-language = sys.argv[sys.argv.index('--windows') + 1]
+language = sys.argv[sys.argv.index('--language') + 1]
 assert language in ('tr', 'en')
-home, RUN = pathlib.Path(os.environ['USERPROFILE']) / 'JJ', r'Software\Microsoft\Windows\CurrentVersion\Run'
+profile = ctypes.create_unicode_buffer(260)
+assert not ctypes.windll.shell32.SHGetFolderPathW(None, 0x28, None, 0, profile)  # asked as the program asks: it does not go by USERPROFILE
+home, RUN = pathlib.Path(profile.value) / 'JJ', r'Software\Microsoft\Windows\CurrentVersion\Run'
+assert os.path.samefile(profile.value, os.environ['USERPROFILE']), 'two profiles'
 if home.exists() and any(x.name != 'yasayan-resim.ini' for x in home.iterdir()):
     sys.exit(f'{home} is in use: not on this computer')
 NET, PASSWORD, NO_WINDOW = f'room-test-{language}', 'trial pass 1', 0x08000000
@@ -38,7 +48,8 @@ c.work = work
 os.environ['LOCALAPPDATA'] = str(work / 'state')
 (work / 'JJ program').mkdir()  # a path with a space, as most have
 exe = c.exe = pathlib.Path(shutil.copy(c.exe, work / 'JJ program' / 'jjnet.exe'))
-log = exe.with_name('jj-gunluk.txt')
+log, ini = exe.with_name('jj-gunluk.txt'), home / 'yasayan-resim.ini'
+ini_before = ini.read_bytes() if ini.exists() else None
 
 user.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, ctypes.c_void_p]
 user.GetMenuStringW.argtypes = [w.HMENU, w.UINT, w.LPWSTR, ctypes.c_int, w.UINT]
@@ -51,6 +62,8 @@ user.FindWindowExW.argtypes, user.FindWindowExW.restype = [w.HWND, w.HWND, w.LPC
 user.SendInput.argtypes = [w.UINT, ctypes.c_void_p, ctypes.c_int]
 EACH = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 user.EnumChildWindows.argtypes = [w.HWND, EACH, w.LPARAM]
+user.GetClipboardData.argtypes, user.GetClipboardData.restype = [w.UINT], w.HANDLE
+c.kernel.GlobalLock.argtypes, c.kernel.GlobalLock.restype, c.kernel.GlobalUnlock.argtypes = [w.HANDLE], ctypes.c_void_p, [w.HANDLE]
 text_of = ctypes.WinDLL('user32').SendMessageW
 text_of.argtypes, text_of.restype = [w.HWND, w.UINT, w.WPARAM, ctypes.c_void_p], ctypes.c_ssize_t
 
@@ -69,9 +82,12 @@ def watch():
     """a program that takes no message any more also stops this one, inside of Windows: that is red too, and not for the runner's time limit to find"""
     while time.time() - watch.last < 400:
         time.sleep(5)
-    c.said(False, 'something goes on', 'nothing for 400 s: a window of the program takes no messages')
-    shot()
-    os._exit(1)
+    try:
+        c.said(False, 'something goes on', 'nothing for 400 s: a window of the program takes no messages')
+        shot()
+        tidy()
+    finally:  # nothing above may keep it: this is the only way out
+        os._exit(1)
 
 
 def said(*all_, _said=c.said):
@@ -110,12 +126,50 @@ def inside(p):
     return ' | '.join(out)[-900:]
 
 
+def shots():
+    """what stands here is uploaded when a trial was red"""
+    out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'shots'
+    out.mkdir(exist_ok=True)
+    return out
+
+
 def shot(n=[0]):
     n[0] += 1
-    out = pathlib.Path(os.environ.get('RUNNER_TEMP', work)) / 'shots'
-    out.mkdir(exist_ok=True)
+    out = shots()
     subprocess.run(['powershell', '-NoProfile', '-Command', 'Add-Type -A System.Windows.Forms,System.Drawing;$s=[Windows.Forms.Screen]::PrimaryScreen.Bounds;$b=New-Object Drawing.Bitmap $s.Width,$s.Height;'
                     f"[Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size);$b.Save('{out / f'{language}-{n[0]}.png'}')"], capture_output=True, timeout=60)
+
+
+def reader(o):
+    """the part of a room that shows an answer or an opened record. It is hidden while the list has lines: after an error, or with nothing in the list, it stands there"""
+    out = []
+
+    def one(h, _):
+        if user.GetWindowLongPtrW(h, -16) & 0x804 == 0x804:  # ES_READONLY, ES_MULTILINE
+            out.append(h)
+        return True
+    user.EnumChildWindows(o, EACH(one), 0)
+    assert len(out) == 1, f'{len(out)} parts of the room look like the one for answers'
+    return out[0]
+
+
+def list_has_lines(p, o, what):
+    step(p, what, lambda: not user.IsWindowVisible(reader(o)), 90)
+
+
+def clipboard():
+    if not user.OpenClipboard(None):
+        return ''
+    try:
+        d = user.GetClipboardData(13)  # CF_UNICODETEXT
+        at = d and c.kernel.GlobalLock(d)
+        if not at:
+            return ''
+        t = ctypes.wstring_at(at)
+        c.kernel.GlobalUnlock(d)
+        return t
+    finally:
+        user.CloseClipboard()
 
 
 def step(p, what, good, seconds=20):
@@ -143,8 +197,10 @@ def answers(p, what):
     """it did not end, and its windows take messages"""
     h = main_window(p)
     assert h, 'the program has no main window'
-    out = ctypes.c_size_t()
-    step(p, what, lambda: user.SendMessageTimeoutW(h, 0, 0, 0, 2, 10000, ctypes.byref(out)), 60)
+    out, t = ctypes.c_size_t(), time.time()
+    step(p, what, lambda: user.SendMessageTimeoutW(h, 0, 0, 0, 2, 10000, ctypes.byref(out)), 10)
+    if time.time() - t > 2:
+        print(f'    it answered after {time.time() - t:.0f} s', flush=True)
 
 
 def window(p, name, seconds=20):
@@ -214,21 +270,25 @@ def fill(p, h, no, t, what=''):
 
 
 # ---- node and wallet
-def free_port():
-    while True:  # a node opens its sites ten ports higher
+def free_port(given=set()):
+    """above the ports that the setup gives to users, below those that Windows gives to connections; a node opens its sites ten ports higher"""
+    while True:
+        port = random.randrange(10000, 30000)
+        if port in given or port + 10 in given:
+            continue
         with socket.socket() as a, socket.socket() as b:
-            a.bind(('127.0.0.1', 0))
-            port = a.getsockname()[1]
             try:
+                a.bind(('127.0.0.1', port))
                 b.bind(('127.0.0.1', port + 10))
-                return port
-            except (OSError, OverflowError):
-                pass
+            except OSError:
+                continue
+        given.update((port, port + 10))
+        return port
 
 
-def ask(port, path):
+def ask(port, path, body=None):
     try:
-        return json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', timeout=5).read())
+        return json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', body and json.dumps(body).encode(), timeout=5).read())
     except (OSError, ValueError):
         return {}
 
@@ -241,6 +301,7 @@ def jjnet(*command, record=None, good=True):
     return r.stdout.decode()
 
 
+nodes, own_nodes = [], []  # the programs of the nodes that the trials started; folder and port of those that the picture started
 raw = {}  # a jj1 address, as the picture shows and takes it: the same as the node keeps it
 
 
@@ -250,6 +311,7 @@ class Node:
         self.out = open(work / f'node-{port}.txt', 'ab')
         self.p = subprocess.Popen([str(exe), 'node', '--port', str(port), '--data', str(folder), '--name', 'trial', '--discovery', '0', '--rate', '4000', *options], stdout=self.out, stderr=self.out,
                                   stdin=subprocess.DEVNULL, creationflags=NO_WINDOW | c.IDLE)
+        nodes.append(self.p)
         end = time.time() + 90
         while not self.status():
             assert self.p.poll() is None and time.time() < end, f'the node: {self.p.poll()} {(work / f"node-{port}.txt").read_text(errors="replace")[-1500:]}'
@@ -260,6 +322,11 @@ class Node:
 
     def height(self):
         return self.status().get('yukseklik', 0)
+
+    def miner(self):
+        """threads, and only while the computer is idle: said only to who can read the node's key"""
+        m = ask(self.port, '/miner', {'anahtar': (self.folder / 'kapi-anahtari.txt').read_text().strip()}).get('miner') or {}
+        return m.get('threads'), m.get('onlyIdle')
 
     def has(self, address):
         return ask(self.port, '/balance/' + raw[address]).get('bakiye', 0)
@@ -461,6 +528,14 @@ def beside_a_node(p, node, address):
     gone(p, c.NETWORK)
 
 
+def line_of_the_list(o, down):
+    """the lines are drawn, they are no windows: a click so far below the beginning of the list"""
+    r = w.RECT()
+    user.GetWindowRect(o, ctypes.byref(r))
+    s = min((r.right - r.left) / 1920, (r.bottom - r.top) / 1080)
+    press_at(r.left + int((154 + 80) * s), r.top + int((448 + down) * s))
+
+
 def amber(p, node, mine, other):
     o = room(p, 0)
     main_button(p, o, 'send, with nothing typed')
@@ -491,12 +566,13 @@ def amber(p, node, mine, other):
     for n, name in ((1, 'balance'), (2, 'history')):
         tab(p, o, n, name)
         main_button(p, o, name)
-        time.sleep(4)
-        r = w.RECT()
-        user.GetWindowRect(o, ctypes.byref(r))
-        s = min((r.right - r.left) / 1920, (r.bottom - r.top) / 1080)
-        for down in (20, 60, 100):  # the lines of the list are drawn, they are no windows
-            press_at(r.left + int((154 + 80) * s), r.top + int((448 + down) * s))
+        list_has_lines(p, o, f'the {name} has lines')
+        if name == 'balance':
+            c.said(clipboard() != mine, '  the address is not in the clipboard yet')
+            line_of_the_list(o, 20)
+            step(p, 'a click on the first account copies its address', lambda: clipboard() == mine)
+        for down in (20, 60, 100):
+            line_of_the_list(o, down)
         answers(p, f'the lines of the {name}')
     tab(p, o, 3, 'mining')
     mines = lambda: node.status().get('mining')  # noqa: E731
@@ -517,9 +593,12 @@ def amber(p, node, mine, other):
     press(p, o, MAIN, yes)
     step(p, 'the node mines again', lambda: mines() is True)
     if c.until(p, lambda: user.IsWindowVisible(user.GetDlgItem(o, SETTING)), 5):
+        cores, (threads, idle) = os.cpu_count(), node.miner()
+        c.said(cores > 1 and threads and idle is False, 'the node says how it mines', f'{cores} cores, {node.miner()}')
         for n in (1, 0, 0, 1, 2, 2):
             press(p, o, SETTING + n, f'setting {n}')
-            time.sleep(1)
+            threads, idle = min(max(threads + (-1, 1, 0)[n], 1), cores), idle != (n == 2)
+            step(p, f'the node mines with {threads} threads{", only while the computer is idle" if idle else ""}', lambda: node.miner() == (threads, idle))
         answers(p, 'the settings of mining')
     else:
         c.said(False, 'the settings of mining are there')
@@ -568,6 +647,7 @@ def letters(p, node, n, mine, count, fields):
         d = user.GetDlgItem(o, PASS)
         step(p, 'the inbox is read, and the password is gone from its field', lambda: text_of(d, 0xE, 0, None) == 0, 90)
         answers(p, 'the inbox')
+    sent = lambda: text(reader(o)).replace('\r\n', '\n')  # noqa: E731
     tab(p, o, 1, 'inbox')
     main_button(p, o, 'the inbox, without the password')
     read()
@@ -581,10 +661,9 @@ def letters(p, node, n, mine, count, fields):
     answers(p, 'after sending')
     time.sleep(3)
     read()
-    r = w.RECT()
-    user.GetWindowRect(o, ctypes.byref(r))
-    s = min((r.right - r.left) / 1920, (r.bottom - r.top) / 1080)
-    press_at(r.left + int(234 * s), r.top + int(470 * s))
+    list_has_lines(p, o, 'something stands in the inbox')
+    line_of_the_list(o, 22)
+    step(p, 'opened, it is what was sent', lambda: user.IsWindowVisible(reader(o)) and sent() == fields[-1])
     answers(p, 'opening it')
     leave(p, o)
 
@@ -627,14 +706,29 @@ def violet(p, node, mine, other):
     agree(p, o, name)
     step(p, 'the name has another owner', lambda: owner() not in (None, first), 90)
     tab(p, o, 3, 'open my site')
-    main_button(p, o, 'open my site')  # a browser opens
-    time.sleep(6)
-    subprocess.run(['taskkill', '/f', '/im', 'msedge.exe'], capture_output=True)
+    site, before = f'{mine}.localhost:{node.port + 10}', browsers()
+    page = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{node.port + 10}/', headers={'Host': site}), timeout=10).read().decode()
+    c.said('Deneme ığüşöç' in page and 'second line' in page, 'the page is what was typed', page[:300])
+    new = lambda: {k: v for k, v in browsers().items() if k not in before}  # noqa: E731
+    try:
+        main_button(p, o, 'open my site')
+        step(p, 'a browser opens with its address', lambda: any(site in x for x in new().values()), 60)
+        time.sleep(3)
+    finally:
+        for x in new():  # only what was opened here
+            subprocess.run(['taskkill', '/f', '/t', '/pid', str(x)], capture_output=True)
     leave(p, o)
 
 
+def browsers():
+    """{number of the process: its command line}"""
+    r = subprocess.run(['powershell', '-NoProfile', '-Command', "ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | ? Name -in 'msedge.exe','chrome.exe','firefox.exe','iexplore.exe' | select ProcessId,CommandLine)"],
+                       capture_output=True, timeout=60, creationflags=NO_WINDOW)
+    return {x['ProcessId']: x['CommandLine'] or '' for x in json.loads(r.stdout or b'[]')}
+
+
 def setting(name, value, part='ag'):
-    ctypes.windll.kernel32.WritePrivateProfileStringW(part, name, value, str(home / 'yasayan-resim.ini'))
+    ctypes.windll.kernel32.WritePrivateProfileStringW(part, name, value, str(ini))
 
 
 def closing(node, keystore):
@@ -653,6 +747,7 @@ def closing(node, keystore):
 
     # a folder as the setup makes it: the picture starts its node and asks about it at the end
     own, port = home / 'own', free_port()
+    own_nodes.append((own, port))
     own.mkdir()
     shutil.copy(node.folder / 'rules.json', own)
     (own / 'join.json').write_text(json.dumps({'fromGenesis': True, 'node': {'port': str(port), 'discovery': '0', 'mine': '0', 'name': 'own'}}))
@@ -712,14 +807,26 @@ def run_entry():
         return None
 
 
+def put_entry(entry):
+    """the Run entry as run_entry() reads it"""
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_SET_VALUE) as k:
+        if entry:
+            winreg.SetValueEx(k, 'JJ', 0, entry[1], entry[0])
+        elif run_entry():
+            winreg.DeleteValue(k, 'JJ')
+
+
 def with_windows(node):
     """switched on, read back, started by exactly the command that Windows would run, switched off"""
     setting('kapi', str(node.port))
-    c.said(run_entry() is None, 'it is off at first', f'{run_entry()}')
+    found = run_entry()
+    put_entry(None)
     try:
         p = picture()
+        sways = lambda: user.GetWindowLongPtrW(user.GetDlgItem(icon(p), ICON + 7), -21)  # noqa: E731  (tray.h: 6 on, 5 off)
+        at_first = sways()
         press(p, icon(p), ICON + 7, 'swaying')  # a setting that is kept, and saves the place
-        time.sleep(0.5)
+        step(p, 'its line in the window of the icon has changed', lambda: {at_first, sways()} == {5, 6})
         press(p, icon(p), ICON + 10, 'start with Windows')
         step(p, 'Windows has the entry', run_entry)
         line, kind = run_entry()
@@ -744,9 +851,10 @@ def with_windows(node):
         press(p, icon(p), ICON + 9, 'close')
         ended(p, 'closed by the icon')
     finally:
-        if run_entry():
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_SET_VALUE) as k:
-                winreg.DeleteValue(k, 'JJ')
+        put_entry(found)
+
+
+entry_before = run_entry()
 
 
 def trial(what, f, *args):
@@ -757,7 +865,7 @@ def trial(what, f, *args):
         return True
     except Red:
         pass
-    except Exception:  # the trial itself broke: red too
+    except (Exception, SystemExit):  # the trial itself broke, or the mouse found nothing (clicks.py): red too
         c.said(False, what, traceback.format_exc()[-1500:])
         shot()
     finally:
@@ -784,12 +892,59 @@ def rooms(node, words, keystore, mine, other):
         p.stop()
 
 
+def close_all():
+    """a red trial leaves its programs open"""
+    for p in opened:
+        if p.ended() is None:
+            p.stop()
+
+
+def windows_says(command):
+    return subprocess.run(['powershell', '-NoProfile', '-Command', command], capture_output=True, text=True, timeout=120, creationflags=NO_WINDOW).stdout.strip()
+
+
+culture_before = windows_says('(Get-Culture).Name')
+
+
+def kept():
+    """what the nodes and the picture wrote. The keys and the keystores beside it stay where they are"""
+    return [*work.glob('node-*.txt'), *exe.parent.glob('jj-gunluk*.txt'), *(home.glob('*/dugum.txt') if home.exists() else [])]
+
+
+def nothing_swallowed():
+    """errors that nobody sees: caught by the program, said by the wallet's program and not understood, or of a node that went on"""
+    odd = re.compile('beklenmeyen hata|unexpected error|cuzdan: .*taninmayan |wallet: .*unknown |program cevap vermedi|program did not answer|panicked at')
+    lines = [f'{f.name}: {x}' for f in kept() for x in f.read_text(encoding='utf-8', errors='replace').splitlines() if odd.search(x)]
+    c.said(not lines, 'no error was swallowed', ' / '.join(lines[:8]))
+
+
+def tidy():
+    """on every way out: nothing runs on, what a red run leaves is kept, and Windows has its settings back"""
+    def keep():
+        if c.bad:
+            for f in kept():
+                shutil.copy(f, shots() / f'{language}-{f.parent.name}-{f.name}'.replace(' ', '-'))
+
+    def back():
+        shutil.rmtree(home, ignore_errors=True)
+        if ini_before is not None:
+            home.mkdir(exist_ok=True)
+            ini.write_bytes(ini_before)
+    for f in (close_all, lambda: [x.kill() for x in nodes], lambda: [jjnet('stop', '--data', d, '--port', n, good=False) for d, n in own_nodes if ask(n, '/status')], keep,
+              lambda: put_entry(entry_before), lambda: windows_says(f'Set-Culture {culture_before}'), back, lambda: shutil.rmtree(work, ignore_errors=True)):
+        try:
+            f()
+        except Exception as e:
+            print('    not tidied:', repr(e)[:300], flush=True)
+
+
 def all_trials():
-    subprocess.run(['powershell', '-NoProfile', '-Command', f"Set-Culture {({'tr': 'tr-TR', 'en': 'en-US'})[language]}"], check=True, timeout=120)
-    mark = subprocess.run(['powershell', '-NoProfile', '-Command', '(Get-Culture).NumberFormat.NumberDecimalSeparator'], capture_output=True, text=True, timeout=120).stdout.strip()
     threading.Thread(target=watch, daemon=True).start()
-    c.said(mark == {'tr': ',', 'en': '.'}[language], 'the number format of Windows', mark)
+    windows_says(f"Set-Culture {({'tr': 'en-US', 'en': 'tr-TR'})[language]}")
+    mark = windows_says('(Get-Culture).NumberFormat.NumberDecimalSeparator')
+    c.said(mark == {'tr': '.', 'en': ','}[language], 'Windows has the number format of the other language', mark)
     trial('the language', language_of_the_program)
+    close_all()
     trial('every click', c.clicks)
     words, aside = work / 'words.txt', work / 'aside.json'
     words.write_text(jjnet(record={'parola': '', 'kalan': ['words'], 'sec': {}}))
@@ -804,22 +959,18 @@ def all_trials():
     try:
         for what, f, *more in (('the rooms', rooms, words, keystore, mine, other), ('closing', closing, keystore), ('start with Windows', with_windows)):
             trial(what, f, node, *more)
-            for p in opened:  # a red trial leaves its own
-                if p.ended() is None:
-                    p.stop()
+            close_all()
         c.said(node.p.poll() is None, 'the node ran all the time', f'{node.p.poll()}')
     finally:
         node.stop()
-    odd = [x for x in written().splitlines() if 'beklenmeyen hata' in x or 'unexpected error' in x]  # an exception that the program caught
-    c.said(not odd, 'no error was swallowed', ' / '.join(odd[:5]))
 
 
 if __name__ == '__main__':
     begun = time.time()
     try:
         trial('all', all_trials)
+        trial('what was logged', nothing_swallowed)
     finally:
-        shutil.rmtree(home, ignore_errors=True)
-        shutil.rmtree(work, ignore_errors=True)
+        tidy()
     print(f'all went well in {time.time() - begun:.0f} s' if not c.bad else f'{c.bad} did not')
     sys.exit(bool(c.bad))
