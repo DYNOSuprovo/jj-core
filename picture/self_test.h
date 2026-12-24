@@ -265,6 +265,64 @@ static int kendiniDene(const std::wstring& yol) {
     CloseHandle(yaz);
     CloseHandle(oku);
   }
+  { // a room can be left: above everything only during the passage, its panels above it, and they outlive it
+    denemeKay = 30000;
+    if (sabit.empty()) {
+      varsayilanYer();
+      boyutHesapla();
+      sabitCiz();
+    }
+    auto bekle = [](const std::function<bool()>& oldu) {
+      MSG m;
+      for (const ULONGLONG son = GetTickCount64() + 20000; !oldu() && GetTickCount64() < son; Sleep(2))
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+      return oldu();
+    };
+    auto enUstte = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+    auto ustunde = [](HWND ust, HWND alt) { // ust lies above alt
+      for (HWND h = alt; h; h = GetWindow(h, GW_HWNDPREV))
+        if (h == ust) return true;
+      return false;
+    };
+    auto gir = [&](int renk) {
+      ozellikAc(renk);
+      const bool yolda = sahne && ozPencere && enUstte(sahne) && enUstte(ozPencere);
+      return bekle([] { return odaHazir && odaYaziBitti; }) && yolda;
+    };
+    Onay o;
+    o.komut = "send";
+    o.birim = 100000000;
+    bak("a room: above everything during the passage", gir(0));
+    bak("a room: like any other window after it", sahne && ozPencere && !enUstte(sahne) && !enUstte(ozPencere));
+    bak("a room: the last check opens", onayPenceresi(0, o));
+    bak("a room: it owns the last check", ozPencere && GetWindow(onayPencere, GW_OWNER) == ozPencere);
+    SetWindowPos(ozPencere, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // as a click on the room does
+    bak("a room: the last check stays above it", ustunde(onayPencere, ozPencere) && !enUstte(ozPencere));
+    HWND panel = onayPencere;
+    odaKapat();
+    bak("a room: left from the front, with the passage above everything", sahne && enUstte(sahne) && ustunde(panel, sahne));
+    bak("a room: left, its panel is still there", bekle([] { return !sahne; }) && !ozPencere && IsWindow(panel) && onayPencere == panel && !GetWindow(panel, GW_OWNER));
+    if (onayPencere) DestroyWindow(onayPencere);
+    gir(1);
+    onayPenceresi(1, o);
+    panel = onayPencere;
+    gir(2);
+    bak("a room: another one opened, the panel is still there", ozRenk == 2 && IsWindow(panel) && onayPencere == panel);
+    if (onayPencere) DestroyWindow(onayPencere);
+    onayPenceresi(2, o);
+    panel = onayPencere;
+    denemeArkada = true;
+    odaKapat();
+    bak("a room: not in front, it closes at once and without the passage", !sahne && !ozPencere && !odaKapaniyor);
+    bak("a room: and its panel is still there", IsWindow(panel) && onayPencere == panel);
+    if (onayPencere) DestroyWindow(onayPencere);
+    gir(3);
+    onayPenceresi(3, o);
+    bak("a room that is not in front owns no new panel", onayPencere && !GetWindow(onayPencere, GW_OWNER));
+    if (onayPencere) DestroyWindow(onayPencere);
+    if (sahne) DestroyWindow(sahne);
+    denemeArkada = false;
+  }
   bak("an exception ends one piece of work, not the program", !korumali("test", [] { throw std::runtime_error("on purpose"); }));
   fprintf(f, kotu ? "%d BAD\n" : "all ok\n", kotu);
   fclose(f);

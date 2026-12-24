@@ -402,8 +402,9 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   }
   P.yazi = CreateFontW(-pw(P, 22), 0, 0, 0, FW_LIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Light");
   P.metin = CreateFontW(-pyazi(P, 16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+  // opened from a room: the room owns it, so that it stays above the room. It is let go before the room is destroyed (odaPanelBirak)
   P.p = CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_LAYERED, sinif, baslik, WS_POPUP | WS_CLIPCHILDREN,
-                        x + denemeKay, y, P.g, P.y, nullptr, nullptr, ornek, nullptr);
+                        x + denemeKay, y, P.g, P.y, odaOnde() ? ozPencere : nullptr, nullptr, ornek, nullptr);
   if (P.p) SetLayeredWindowAttributes(P.p, 0, 255, LWA_ALPHA);
   if (!P.p) {
     panelKapat(P);

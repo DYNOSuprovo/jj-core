@@ -1816,6 +1816,28 @@ odaDugmeCiz(const DRAWITEMSTRUCT* di) { // tabs and "Dışarı çık" are plain 
   DeleteObject(bm);
 }
 static void yerineOtur();
+// The stage and the room lie above everything only during the passage; what the stage owns (the room and its panels) goes with it. Once inside the room is a window like any other, and another program can come to the front.
+static void odaUstte(bool ust) {
+  if (sahne) SetWindowPos(sahne, ust ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+static bool denemeArkada = false; // check build: as if another program were in front; its windows are never in front themselves
+static bool odaOnde() { // the room is in front, or a window that belongs to it
+  if (!sahne || !odaHazir) return false;
+  if (denemeKay) return !denemeArkada;
+  const HWND on = GetForegroundWindow();
+  return on && GetAncestor(on, GA_ROOTOWNER) == sahne;
+}
+static void odaPanelBirak() { // before the room is destroyed: Windows would destroy the panels it owns too, and a wallet that is being made or a question is not over because the room is left
+  if (!ozPencere) return;
+  EnumThreadWindows(
+      GetCurrentThreadId(),
+      [](HWND h, LPARAM) -> BOOL {
+        wchar_t sinif[16] = L"";
+        if (GetWindow(h, GW_OWNER) == ozPencere && GetClassNameW(h, sinif, 16) && !wcsncmp(sinif, L"JJ", 2)) SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
+        return TRUE;
+      },
+      0);
+}
 static void odaVar() { // arrived inside: the fields appear
   gunluk("oda acildi: %.0f ms, %d kare", simdiMs() - odaBas, odaKareSayisi);
   sahneCizgiYalniz = true;
@@ -1844,11 +1866,20 @@ static void odaVar() { // arrived inside: the fields appear
       SetFocus(odak);
     }
   }
+  odaUstte(false); // after the room has come to the front, so that the taskbar does not show in between
 }
 static void odaKapat() { // leave: the fields vanish, the view draws back
   if (!sahne || odaKapaniyor || odaSonuyor) return;
+  const bool geride = odaHazir && !odaOnde();
   odaNo++;
   odaCikisBas = simdiMs();
+  if (!geride) odaUstte(true); // first, so that an open panel stays above the stage
+  odaPanelBirak();
+  if (geride) { // closed from the taskbar while another program is in front: no passage over that program
+    gunluk("oda kapandi: onde degildi");
+    DestroyWindow(sahne);
+    return;
+  }
   if (ozPencere && odaHazir && odaYaziBitti) { // first the fields fade out softly (240 ms), then the view draws back
     if (ozParola) SetWindowTextW(ozParola, L"");
     EnableWindow(ozPencere, FALSE);
@@ -2176,6 +2207,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 static void ozellikAc(int renk) {
+  odaPanelBirak();
   if (sahne) DestroyWindow(sahne);
   if (ozPencere) DestroyWindow(ozPencere);
   static bool kayitli = false;
