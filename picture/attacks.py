@@ -85,9 +85,11 @@ def wallet(*command, **record):
 
 def its_own_rules():
     out = work / 'self.txt'
-    code, _ = picture(1, '--kendini-dene', out)
-    text = out.read_text(encoding='utf-8', errors='replace') if out.exists() else 'the option does not exist'
-    check('its own rules', code == 0 and text.endswith('all ok\n'), f'{code} ' + '\n'.join(x for x in text.splitlines() if not x.startswith('ok')))
+    for language in ('tr', 'en'):  # whatever the language of this computer is
+        out.unlink(missing_ok=True)
+        code, _ = picture(1, '--dil', language, '--kendini-dene', out)
+        text = out.read_text(encoding='utf-8', errors='replace') if out.exists() else 'the option does not exist'
+        check(f'its own rules ({language})', code == 0 and text.endswith('all ok\n'), f'{code} ' + '\n'.join(x for x in text.splitlines() if not x.startswith('ok')))
 
 
 def sites():
@@ -125,7 +127,7 @@ def make_wallet():
 
 
 def wallet_that_says(*lines, wait=0, old=False):
-    """a wallet program of our own making: finds every recipient, answers a job with these lines. old: it does not know --expect-network"""
+    """a wallet program of our own making: finds every recipient, answers a job with these lines, what sends something after `wait` seconds. old: it does not know --expect-network"""
     address = wallet('address', '0').stdout.decode().strip()
     py, cmd = work / 'wallet.py', work / 'wallet.cmd'
     py.write_text(f"""import json, sys, time
@@ -140,7 +142,7 @@ else:
     open({str(work / 'sec.txt')!r}, 'a').write(json.dumps(record['sec']) + '\\n')
     open({str(work / 'jobs.txt')!r}, 'a').write(job[0] + '\\n')
     open({str(work / 'whole.txt')!r}, 'a').write(json.dumps(job) + '\\n')
-    time.sleep({wait})
+    time.sleep({wait} if job[0] in ('gateway-job', 'name-register', 'send') else 0)
     print({chr(10).join(lines)!r})
     sys.exit(1)
 """)
@@ -208,6 +210,11 @@ def requests():
     code, g, done = run({'is': 'ode', 'kime': wallet('address', '0').stdout.decode().strip(), 'miktar': '1.5'}, wallet=lost, sites=['a' * 62], more=('--onay-dene', 'dogru', '--onay-resim', work / 'pay.png'))
     check('a payment whose answer was lost', code == 0 and [x.get('red') for x in g] == ['bilinmiyor'] and len(done) == 1, f'{code} {g} {done}')
 
+    # the key Enter in the last check: on "Vazgeç" it goes back, in the field where the amount was typed it is the yes
+    for where, sent in (('vazgec', 0), ('alan', 1)):
+        code, g, done = run({'is': 'ode', 'kime': wallet('address', '0').stdout.decode().strip(), 'miktar': '1.5'}, wallet=lost, more=('--onay-dene', where))
+        check(f'Enter in the last check of a payment ({where})', code == 0 and len(done) == sent and len(g) == 1, f'{code} {g} {done}')
+
     # the site has been told that its request is over: a yes that comes later does nothing, or the site asks again and it is done twice
     address = wallet('address', '0').stdout.decode().strip()
     pay, typed = {'is': 'ode', 'kime': address, 'miktar': '1.5'}, ('--onay-dene', 'dogru')
@@ -256,7 +263,7 @@ def the_unnamed_chain():
                        '--sonuc', work / 'r.txt', '--kasa-yolu', own, '--cuzdan-programi', lost, *more)
 
     ways = {
-        'send': lambda: room(0, '--alan1', address, '--alan2', '1,5', '--onay-dene', 'bos'),
+        'send': lambda: room(0, '--alan1', address, '--alan2', '1.5', '--onay-dene', 'bos'),
         'buy a name': lambda: room(0, '--alan1', 'abcde', '--onay-dene', 'bos', colour=3),
         'a payment for a site': lambda: picture(node.port, '--kapi-dene', 8, '--kapi-anahtar', key, '--kasa-yolu', own, '--parola-dene', 'attack-pass-1', '--cuzdan-programi', lost, '--onay-dene', 'bos'),
         'a new wallet': lambda: picture(node.port, '--pencere-dene', work / 'w.png', '--kapi-pencere-tur', 'sec'),
@@ -271,6 +278,33 @@ def the_unnamed_chain():
             said = [x for x in log.splitlines() if 'ag yazisi:' in x]
             check(f"{what}: the window names the network as it is ({network or 'no name'}, called a test network)", said and all(any(r in x for r in right) and not any(w in x for w in wrong) for x in said),
                   f'{code} {said[:2]} {log[-400:]}')
+
+
+def closing():
+    """the program is closed, or goes to another network, while something runs"""
+    make_wallet()
+    rules = {'network': NET, 'minFee': 100000, 'feeHeight': 1, 'nameCommitHeight': 1, 'transferHeight': 1}
+    node = Node(lambda h, path, body: {'bos': True, 'fiyat': 100000000} if path.startswith('/name/') else {'/rules': rules, '/status': status(rulesHash='aa', kural=rules)}.get(path, {}))
+
+    def go(steps, *more, seconds=60):
+        return picture(node.port, '--takas-tam', 1, '--takas-dene', steps, *more, seconds=seconds)
+
+    asked = 'once soruluyor'
+    for wait, steps, times, what in [
+            (90, 'isim:abcde;oturum:0;kapat;bekle:700;kapan:473;bekle:700;kapat;bekle:700;kapan:474;cikti', 2, 'closed while a name is bought: asked, stays after a no, closes after a yes'),
+            (90, 'isim:abcde;aggec;bekle:700;kapan:473;bekle:700;kapan:0', 1, 'another network while a name is bought: asked, stays after a no'),
+            (6, 'isim:abcde;kapat;bekle:9000;kapan:0;kapat;cikti', 1, 'the name is bought while the question stands there: the question goes')]:
+        code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru')
+        check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times, f'{code} {log[-600:]}')
+    # money that is on its way: the same question, and it can be answered while the window waits for the wallet program. Windows itself is told why it should not end now
+    slow, address = wallet_that_says('ERROR: x', wait=50), wallet('address', '0').stdout.decode().strip()
+    for language, steps, times, what in [
+            ('tr', 'oturum:1;gonder:{};oturum:0;kapat;bekle:700;kapan:473;bekle:700;kapan:0;kapat;bekle:700;enter:474', 2, 'closed while a payment is sent: asked, stays after a no, closes after a yes'),
+            ('en', 'gonder:{};aggec;bekle:700;kapan:473;kapat;bekle:700;enter:474', 2, 'another network while a payment is sent: asked')]:
+        code, log = go(steps.format(address), '--dil', language, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', slow, '--onay-dene', 'dogru', seconds=40)
+        check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times and (work / 'jobs.txt').read_text().split()[-1] == 'send', f'{code} {log[-600:]}')
+    code, log = go('mesgul:50000;kapat;cikti', seconds=30)
+    check('closed while a job is waited for: the program ends, and not only when the job does', code == 0 and 'mesgul' in log and 'bekleme bitti' not in log, f'{code} {log[-600:]}')
 
 
 def a_name_that_moves():
@@ -505,11 +539,12 @@ def folders():
     shutil.copytree(far, odd, ignore=shutil.ignore_patterns('dugum.txt'))
     list_.write_text('[]')
     code, s, asked = go(1, '--klasor-dene', odd, '--sonuc', out, prog=exe)
-    # the node runs by now and writes its own key into the folder; between that and its note about it the folder counts as changed
-    end = time.time() + 30
-    while about_folder(odd)['whose'] != 'asked' and time.time() < end:
-        time.sleep(0.3)
-    check('a folder with a strange name is asked about, and the yes is for it', code == 0 and asked == 1 and about_folder(odd)['whose'] == 'asked' and about_folder(inside)['whose'] is None, f'{code} {asked} {noted.read_text()}')
+    # the node writes its own key into the folder and then notes the folder with it; between the two the folder counts as changed. Only a look after the key says that the yes still counts
+    end, still = time.time() + 30, None
+    while still != 'asked' and time.time() < end:
+        still = about_folder(odd)['whose'] if (odd / 'kimlik.json').exists() else None
+        time.sleep(0.1)
+    check('a folder with a strange name is asked about, and the yes is for it', code == 0 and asked == 1 and still == 'asked' and about_folder(inside)['whose'] is None, f'{code} {asked} {still} {noted.read_text()}')
     subprocess.run([str(exe), 'stop', '--data', str(odd), '--port', '9'], capture_output=True, creationflags=IDLE, timeout=120)
     shutil.rmtree(odd, ignore_errors=True)
     # the node that belongs to the picture lies in a folder from before there was a list: the picture asks when it opens, and does not only write it into the log
@@ -788,7 +823,7 @@ def planted_libraries():
 
 
 try:
-    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers):
+    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers, closing):
         if len(sys.argv) < 3 or attack.__name__ in sys.argv[2:]:
             attack()
 finally:

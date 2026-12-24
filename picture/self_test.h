@@ -218,6 +218,53 @@ static int kendiniDene(const std::wstring& yol) {
     bak("environment", say(a, L"JJ_INPUT=json") == 1 && say(a, L"JJ_INPUT=") == 1 && say(b, L"JJ_INPUT=") == 0);
     SetEnvironmentVariableW(L"JJ_INPUT", nullptr);
   }
+  // the last check of a swap: Enter on the button that goes back does not lock
+  {
+    HANDLE oku = nullptr, yaz = nullptr;
+    denemeKay = 30000;
+    takasAc();
+    bak("the window of the desk opens", takasPencere && CreatePipe(&oku, &yaz, nullptr, 4096));
+    TakasSart s{};
+    s.adim = "lock-jj";
+    s.ozet = std::string(64, 'a');
+    s.ver = {150000000, 8, "JJ"};
+    s.al = {100000, 5, "NIM-test"};
+    s.ucret = {100000, 8, "JJ"};
+    takasYaz = yaz;
+    auto enter = [&](int dugme) {
+      takasBekler = 0;
+      takasSartAc(s);
+      SetWindowTextW(takasA[0], L"1.5"); // read in both languages; a comma is refused in English
+      SendMessageW(takasPencere, WM_COMMAND, MAKEWPARAM(TK_A1, EN_CHANGE), (LPARAM)takasA[0]);
+      MSG m{};
+      m.hwnd = dugme ? GetDlgItem(takasPencere, dugme) : takasA[0];
+      m.message = WM_KEYDOWN;
+      m.wParam = VK_RETURN;
+      const bool tutar = takasTutuyor() && m.hwnd;
+      pencereIletisi(takasPencere, m);
+      MSG k;
+      while (PeekMessageW(&k, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&k);
+      DWORD n = 0;
+      PeekNamedPipe(oku, nullptr, 0, nullptr, &n, nullptr);
+      return tutar ? (int)n : -1;
+    };
+    const int geri = enter(TK_GERI);
+    bak("Enter on the way back of the last check of a swap", geri == 0 && takasG == TG_TAKASLAR);
+    bak("Enter in the field where the amount was typed", enter(0) > 0);
+    takasBekler = 0;
+    TakasAcik kilit{};
+    kilit.kilitli = true;
+    takasAcik.assign(1, kilit);
+    bak("a locked swap: Windows is asked not to end", kapanmaz() != nullptr && takasDurdurur() && takasG == TG_KAPAT && takasCikis);
+    takasKur(TG_TAKASLAR);
+    bak("the wish to close goes with the question", !takasCikis);
+    takasAcik.clear();
+    bak("no swap: it may", !kapanmaz());
+    takasYaz = nullptr;
+    DestroyWindow(takasPencere);
+    CloseHandle(yaz);
+    CloseHandle(oku);
+  }
   bak("an exception ends one piece of work, not the program", !korumali("test", [] { throw std::runtime_error("on purpose"); }));
   fprintf(f, kotu ? "%d BAD\n" : "all ok\n", kotu);
   fclose(f);

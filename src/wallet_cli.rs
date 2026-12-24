@@ -418,6 +418,8 @@ fn read_balances(node_: &str, addresses: &[&str]) -> Option<(Value, Option<Value
     }
 }
 // ---------------------------------------------------------------- name commit-reveal (rules `nameCommitHeight`)
+/// A line about work that is under way. Whoever started this program and read its lines may be gone; `println!` would end the work there, between the two steps of a name
+macro_rules! say { ($($x:tt)*) => {{ use std::io::Write; let _ = writeln!(std::io::stdout(), $($x)*); }} }
 /// Commitments waiting for their reveal are kept next to the keystore (name, salt, commitment signature), so a crash between the two steps loses nothing.
 fn commits_path(keystore: &Path) -> PathBuf {
     keystore.parent().map(|p| p.join("name-commits.json")).unwrap_or_else(|| PathBuf::from("name-commits.json"))
@@ -531,9 +533,9 @@ fn wait_for_commit(node_: &str, sig: &str, rules: &Config, pause: std::time::Dur
         let waits = mined.is_none() && in_pending(node_, sig);
         missing = if mined.is_some() || waits { 0 } else { missing + 1 };
         match mined {
-            Some(y) if tip + 1 - y >= min_age => { println!("commitment is {} blocks deep (block {})", tip + 1 - y, y); return Ok(()); }
-            Some(y) => if last != Some(tip) { println!("commitment mined in block {}; waiting for {} more block(s)...", y, min_age - (tip + 1 - y)); last = Some(tip); },
-            None if waits => if last != Some(tip) { println!("waiting for the commitment to be mined (chain height {})...", tip); last = Some(tip); },
+            Some(y) if tip + 1 - y >= min_age => { say!("commitment is {} blocks deep (block {})", tip + 1 - y, y); return Ok(()); }
+            Some(y) => if last != Some(tip) { say!("commitment mined in block {}; waiting for {} more block(s)...", y, min_age - (tip + 1 - y)); last = Some(tip); },
+            None if waits => if last != Some(tip) { say!("waiting for the commitment to be mined (chain height {})...", tip); last = Some(tip); },
             None if missing < 3 => {}
             None => return Err("the commitment is neither pending nor in a recent block (dropped, or lost in a reorg)".into()),
         }
@@ -938,15 +940,15 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                         write_commits(&path, &all)?;
                         if r["sonuc"].is_null() {
                             prepare_mailbox(&t, &h);
-                            println!("earlier commitment revealed for {}.jj (processed in the next block). If nobody registered it first it is yours ({} JJ burned); if someone registered it after your commitment, the deposit comes back.", name_, jj(name_price(&name_)));
+                            say!("earlier commitment revealed for {}.jj (processed in the next block). If nobody registered it first it is yours ({} JJ burned); if someone registered it after your commitment, the deposit comes back.", name_, jj(name_price(&name_)));
                             return Ok(());
                         }
-                        println!("the earlier commitment is no longer usable; starting again");
+                        say!("the earlier commitment is no longer usable; starting again");
                         resumed = None;
                     }
                 }
                 let (salt, sig) = match resumed {
-                    Some(e) => { println!("resuming the earlier commitment for {}.jj", name_); (e["tuz"].as_str().unwrap_or("").to_string(), e["imza"].as_str().unwrap_or("").to_string()) }
+                    Some(e) => { say!("resuming the earlier commitment for {}.jj", name_); (e["tuz"].as_str().unwrap_or("").to_string(), e["imza"].as_str().unwrap_or("").to_string()) }
                     None => {
                         // Deposit: locked with the commitment, counted toward the price at the reveal, any excess refunded; burned if never revealed.
                         // Default: the full price (at least 1 JJ). The deposit is public, so it hints at the price class (name length);
@@ -969,7 +971,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                             write_commits(&path, &all)?;
                             return Err(format!("node rejected the commitment: {}", if r["sonuc"] == "balance" { format!("insufficient balance ({} JJ deposit + {} JJ fee needed)", jj(deposit), jj(fee)) } else { r["sonuc"].to_string() }));
                         }
-                        println!("step 1/2: commitment for {}.jj sent (fee {} JJ, deposit {} JJ locked); the name stays hidden until it is {} blocks deep", name_, jj(fee), jj(deposit), rules_c.param("nameCommitMinAge", next));
+                        say!("step 1/2: commitment for {}.jj sent (fee {} JJ, deposit {} JJ locked); the name stays hidden until it is {} blocks deep", name_, jj(fee), jj(deposit), rules_c.param("nameCommitMinAge", next));
                         (salt, sig)
                     }
                 };
@@ -982,13 +984,13 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
                 write_commits(&path, &all)?;
                 if let Some(o) = taken { return Err(format!("{}.jj was registered first by {}; your deposit is refunded in the next block, since it was registered after your commitment (only the commitment fee is lost)", name_, short(&o))); }
                 prepare_mailbox(&t, &h);
-                println!("step 2/2: {}.jj revealed ({} JJ burned, processed in the next block; if another reveal for it enters a block first, your deposit comes back instead, as long as that registration came after your commitment). Your page: {}/s/{}", name_, jj(name_price(&name_)), node_, name_);
+                say!("step 2/2: {}.jj revealed ({} JJ burned, processed in the next block; if another reveal for it enters a block first, your deposit comes back instead, as long as that registration came after your commitment). Your page: {}/s/{}", name_, jj(name_price(&name_)), node_, name_);
                 return Ok(());
             }
             let r = give(&node_, "/tx", &json!({ "tx": name_tx(&h, &name_, seq_of(&h)?, network) }))?;
             if !r["sonuc"].is_null() { return Err(rejected(&r)); }
             prepare_mailbox(&t, &h);                       // so the name owner can receive mail and messages right away
-            println!("{}.jj {} ({} JJ burned; processed in the next block). Your page: {}/s/{}", name_, if k["sahip"].is_string() { "extended by one year" } else { "is yours" }, jj(name_price(&name_)), node_, name_);
+            say!("{}.jj {} ({} JJ burned; processed in the next block). Your page: {}/s/{}", name_, if k["sahip"].is_string() { "extended by one year" } else { "is yours" }, jj(name_price(&name_)), node_, name_);
         }
         "mailbox-open" => { let (t, h) = unlock(&mut input)?; prepare_mailbox(&t, &h); println!("your mailbox is open. Your mail address: {}", write_address(&h.address).unwrap_or_default()); }
         "msg-send" | "mail-send" => {

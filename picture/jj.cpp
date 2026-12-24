@@ -289,11 +289,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     }
     return 0;
   }
+  denemeParola = ozParolaDene;
   if (!ozDenePng.empty()) {
     denemeAlan[0] = ozA1;
     denemeAlan[1] = ozA2;
     denemeAlan[2] = ozA3;
-    denemeParola = ozParolaDene;
     denemeSonuc = sonucYolu;
   }
   if (!klasorDene.empty()) {
@@ -450,17 +450,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
 #endif
   MSG m;
   while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-    if ((kasaPencere && IsDialogMessageW(kasaPencere, &m)) || (ozPencere && IsDialogMessageW(ozPencere, &m)) ||
-        (kapiPencere && IsDialogMessageW(kapiPencere, &m)) || (durumPencere && IsDialogMessageW(durumPencere, &m)) ||
-        (kapanPencere && IsDialogMessageW(kapanPencere, &m)) || (takasPencere && IsDialogMessageW(takasPencere, &m)) ||
-        (tepsiPencere && IsDialogMessageW(tepsiPencere, &m)))
+    if (pencereIletisi(kasaPencere, m) || pencereIletisi(ozPencere, m) || pencereIletisi(kapiPencere, m) || pencereIletisi(durumPencere, m) || pencereIletisi(kapanPencere, m) ||
+        pencereIletisi(takasPencere, m) || pencereIletisi(tepsiPencere, m))
       continue;
     TranslateMessage(&m);
     DispatchMessageW(&m);
   }
-  calisiyor = false;
-  kayit("kapandi");
-  if (tekKopya) CloseHandle(tekKopya);
-  Gdiplus::GdiplusShutdown(gdi);
-  ExitProcess(0);
+  cik();
 }
