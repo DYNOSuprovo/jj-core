@@ -412,6 +412,92 @@ fn client_against_old_and_new_servers() {
 }
 fn jj_now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 }
 
+// ------------------------------------------------------------------ time: one end for a whole part of an exchange, not for one read
+/// A server for one connection that behaves until `stage` and from there on sends one byte every `gap`: "head" the upgrade answer, "handshake" its
+/// handshake message, "answer" the answer to the request. No single read of the client runs out; only an end for the whole part stops it.
+fn trickler(stage: &'static str, gap: Duration, l: Local) -> std::net::SocketAddr {
+    let lis = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = lis.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut s, _) = lis.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut head = Vec::new(); let mut one = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") { if s.read(&mut one).unwrap_or(0) == 0 { return; } head.push(one[0]); }
+        let slowly = |s: &mut TcpStream, bytes: &[u8]| for b in bytes { if s.write_all(&[*b]).is_err() { return; } std::thread::sleep(gap); };
+        if stage == "head" { return slowly(&mut s, p2p::UPGRADE_RESPONSE.as_bytes()); }
+        s.write_all(p2p::UPGRADE_RESPONSE.as_bytes()).unwrap();
+        if stage == "handshake" {
+            let _ = p2p::read_frame(&mut s, 1024);                  // the first message of the one who asks
+            let mut f = vec![1u8, 44];                              // a frame of 300 bytes is announced
+            f.extend([0u8; 300]);
+            return slowly(&mut s, &f);
+        }
+        let Ok((mut ch, _)) = p2p::respond(&mut s, &l) else { return };
+        if ch.recv_message(&mut s, 1 << 20, Instant::now() + Duration::from_secs(10)).is_err() { return; }
+        let mut f = vec![3u8, 232];                                 // a frame of 1000 bytes is announced
+        f.extend([0u8; 1000]);
+        slowly(&mut s, &f)
+    });
+    a
+}
+#[test]
+fn a_peer_that_sends_a_byte_now_and_then_does_not_hold_a_request() {
+    // one read would run out after 500 ms; a byte comes every 200 ms, so none ever does
+    let (d, gap) = (Duration::from_millis(500), Duration::from_millis(200));
+    let run = |stage: &'static str| std::thread::spawn(move || {
+        let c = ctx(Mode::Require, 1);
+        let a = trickler(stage, gap, local(&Identity::new_(), 5, ROOT));
+        let t0 = Instant::now();
+        let refused = matches!(p2p::request(&c, &a, &a.to_string(), &format!("http://{}", a), b"GET /tip HTTP/1.0\r\nHost: x\r\n\r\n", d), Outcome::Refused);
+        (stage, refused, t0.elapsed())
+    });
+    // The upgrade answer and the handshake have HANDSHAKE_TIMEOUT together, the answer twice the duration. With an end for single reads only, the three
+    // would take as long as their bytes: 16 s (80 bytes), 60 s (302 bytes) and 200 s (1002 bytes)
+    for t in ["head", "handshake", "answer"].map(run) {
+        let (stage, refused, took) = t.join().unwrap();
+        let most = if stage == "answer" { d * 2 } else { p2p::HANDSHAKE_TIMEOUT } + Duration::from_secs(2);
+        assert!(refused, "{stage}: no answer may come of it");
+        assert!(took < most, "{stage}: {took:?}, at most {most:?}");
+    }
+}
+#[test]
+fn a_timed_socket_carries_everything_and_ends_on_time() {
+    // a handshake and a message of several frames pass as over the socket itself
+    let (ia, ib) = (Identity::new_(), Identity::new_());
+    let (la, lb) = (local(&ia, 1, ROOT), local(&ib, 2, ROOT));
+    let (a, mut b) = pair();
+    let t = std::thread::spawn(move || {
+        let (mut cb, _) = p2p::respond(&mut b, &lb).unwrap();
+        let m = cb.recv_message(&mut b, 1 << 20, Instant::now() + Duration::from_secs(20)).unwrap();
+        cb.send_message(&mut b, &m).unwrap();
+    });
+    let mut a = p2p::Timed::new(a, Duration::from_secs(3), Instant::now() + Duration::from_secs(20));
+    let (mut ca, pa) = p2p::initiate(&mut a, &la).unwrap();
+    assert_eq!(pa.id, ib.address);
+    let m: Vec<u8> = (0..3 * MAX_PLAIN + 7).map(|i| (i % 251) as u8).collect();
+    ca.send_message(&mut a, &m).unwrap();
+    assert_eq!(ca.recv_message(&mut a, 1 << 20, Instant::now() + Duration::from_secs(20)).unwrap(), m);
+    t.join().unwrap();
+    // after its end nothing is read or written, although the other side is there; the next part has an end of its own
+    let (a, mut b) = pair();
+    let mut a = p2p::Timed::new(a, Duration::from_secs(3), Instant::now());
+    assert_eq!(a.write(b"x").map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::TimedOut));
+    assert_eq!(a.read(&mut [0u8; 1]).map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::TimedOut));
+    a.limit(Duration::from_secs(3), Instant::now() + Duration::from_secs(3));
+    a.write_all(b"x").unwrap();
+    let mut one = [0u8; 1];
+    b.read_exact(&mut one).unwrap();
+    assert_eq!(&one, b"x");
+    // the step bounds one read: nothing comes, and the read ends after the step, long before the end
+    a.limit(Duration::from_millis(200), Instant::now() + Duration::from_secs(30));
+    let t0 = Instant::now();
+    assert!(a.read(&mut one).is_err());
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    // sending something large gets more time, by the slowest line that is still served
+    let d = Duration::from_secs(4);
+    assert_eq!((p2p::time_to_send(0, d), p2p::time_to_send(8191, d), p2p::time_to_send(10 * 1024 * 1024, d)), (d, d, d + Duration::from_secs(1280)));
+}
+
 // ------------------------------------------------------------------ fast stand-in for fuzz/fuzz_targets/p2p_frames.rs
 #[test]
 fn parsers_survive_random_input() {
