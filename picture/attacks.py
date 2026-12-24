@@ -85,9 +85,11 @@ def wallet(*command, **record):
 
 def its_own_rules():
     out = work / 'self.txt'
-    code, _ = picture(1, '--kendini-dene', out)
-    text = out.read_text(encoding='utf-8', errors='replace') if out.exists() else 'the option does not exist'
-    check('its own rules', code == 0 and text.endswith('all ok\n'), f'{code} ' + '\n'.join(x for x in text.splitlines() if not x.startswith('ok')))
+    for language in ('tr', 'en'):  # whatever the language of this computer is
+        out.unlink(missing_ok=True)
+        code, _ = picture(1, '--dil', language, '--kendini-dene', out)
+        text = out.read_text(encoding='utf-8', errors='replace') if out.exists() else 'the option does not exist'
+        check(f'its own rules ({language})', code == 0 and text.endswith('all ok\n'), f'{code} ' + '\n'.join(x for x in text.splitlines() if not x.startswith('ok')))
 
 
 def sites():
@@ -261,7 +263,7 @@ def the_unnamed_chain():
                        '--sonuc', work / 'r.txt', '--kasa-yolu', own, '--cuzdan-programi', lost, *more)
 
     ways = {
-        'send': lambda: room(0, '--alan1', address, '--alan2', '1,5', '--onay-dene', 'bos'),
+        'send': lambda: room(0, '--alan1', address, '--alan2', '1.5', '--onay-dene', 'bos'),
         'buy a name': lambda: room(0, '--alan1', 'abcde', '--onay-dene', 'bos', colour=3),
         'a payment for a site': lambda: picture(node.port, '--kapi-dene', 8, '--kapi-anahtar', key, '--kasa-yolu', own, '--parola-dene', 'attack-pass-1', '--cuzdan-programi', lost, '--onay-dene', 'bos'),
         'a new wallet': lambda: picture(node.port, '--pencere-dene', work / 'w.png', '--kapi-pencere-tur', 'sec'),
@@ -296,10 +298,10 @@ def closing():
         check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times, f'{code} {log[-600:]}')
     # money that is on its way: the same question, and it can be answered while the window waits for the wallet program. Windows itself is told why it should not end now
     slow, address = wallet_that_says('ERROR: x', wait=50), wallet('address', '0').stdout.decode().strip()
-    for steps, times, what in [
-            ('oturum:1;gonder:{};oturum:0;kapat;bekle:700;kapan:473;bekle:700;kapan:0;kapat;bekle:700;enter:474', 2, 'closed while a payment is sent: asked, stays after a no, closes after a yes'),
-            ('gonder:{};aggec;bekle:700;kapan:473;kapat;bekle:700;enter:474', 2, 'another network while a payment is sent: asked')]:
-        code, log = go(steps.format(address), '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', slow, '--onay-dene', 'dogru', seconds=40)
+    for language, steps, times, what in [
+            ('tr', 'oturum:1;gonder:{};oturum:0;kapat;bekle:700;kapan:473;bekle:700;kapan:0;kapat;bekle:700;enter:474', 2, 'closed while a payment is sent: asked, stays after a no, closes after a yes'),
+            ('en', 'gonder:{};aggec;bekle:700;kapan:473;kapat;bekle:700;enter:474', 2, 'another network while a payment is sent: asked')]:
+        code, log = go(steps.format(address), '--dil', language, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', slow, '--onay-dene', 'dogru', seconds=40)
         check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times and (work / 'jobs.txt').read_text().split()[-1] == 'send', f'{code} {log[-600:]}')
     code, log = go('mesgul:50000;kapat;cikti', seconds=30)
     check('closed while a job is waited for: the program ends, and not only when the job does', code == 0 and 'mesgul' in log and 'bekleme bitti' not in log, f'{code} {log[-600:]}')

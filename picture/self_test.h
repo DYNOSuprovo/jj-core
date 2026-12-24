@@ -234,7 +234,7 @@ static int kendiniDene(const std::wstring& yol) {
     auto enter = [&](int dugme) {
       takasBekler = 0;
       takasSartAc(s);
-      SetWindowTextW(takasA[0], L"1,5");
+      SetWindowTextW(takasA[0], L"1.5"); // read in both languages; a comma is refused in English
       SendMessageW(takasPencere, WM_COMMAND, MAKEWPARAM(TK_A1, EN_CHANGE), (LPARAM)takasA[0]);
       MSG m{};
       m.hwnd = dugme ? GetDlgItem(takasPencere, dugme) : takasA[0];
