@@ -18,6 +18,7 @@ static bool odaAyarAcik = false, odaAlanAcik[3], odaParolaAcik = false, odaHesap
 static std::vector<RECT> odaIsikEski;
 static RECT odaNotYeri{0, 0, 0, 0}; // line of notes at the bottom
 static std::wstring odaIpucu;
+static std::wstring odaParolaSoz; // why the password field is empty again: stands until something is typed there
 static int odaIpucuX = 0, odaIpucuY = 0, odaIpucuUc = -1; // the tip under the mouse in the room: what on the network it shows
 static int ow(float v) { return (int)lroundf(v * penS); }
 // size of text: never below 12 points on the screen (12 pixels at 96 dpi); at a scale of 150% that is 18 pixels
@@ -1103,7 +1104,9 @@ static void odaStatikCiz() {
     }
   }
   // below the button: result of the last job, or what is missing (errors in light red); in the mining tab, if there is nothing, what was earned so far
-  if (const std::wstring& altYazi = odaDurumYazi.empty() && kazmaAcik ? kazmaOzet : odaDurumYazi; !altYazi.empty()) {
+  std::wstring altYazi = odaDurumYazi.empty() && kazmaAcik ? kazmaOzet : odaDurumYazi;
+  if (!odaParolaSoz.empty()) altYazi += (altYazi.empty() ? L"" : L"\n") + odaParolaSoz;
+  if (!altYazi.empty()) {
     bool hata = odaDurumYazi.rfind(L"HATA", 0) == 0;
     Gdiplus::SolidBrush db(hata ? Gdiplus::Color(255, 255, 198, 198) : Gdiplus::Color(238, 255, 255, 255));
     Gdiplus::StringFormat df;
@@ -2158,6 +2161,34 @@ static bool odakGeri(HWND h, UINT m, WPARAM w, HWND& tut) { // tut: where it was
   SetFocus(git);
   return true;
 }
+// A password that was typed does not wait in a room that nobody looks at: it goes when the session is locked, and after two minutes behind another program. While a question stands open it stays until that is answered
+enum { PAROLA_SAAT = 3 };
+static const ULONGLONG PAROLA_GERIDE = 120000;
+static ULONGLONG odaGerideAn = 0;  // since when another program is in front; 0: none is
+static bool odaKilitlendi = false; // the session was locked, and a question stood open
+static bool soruAcik();
+static void parolaBekci(ULONGLONG simdi, bool kilit) {
+  if (odaOnde() && !kilit) {
+    odaGerideAn = 0;
+    odaKilitlendi = false;
+    return;
+  }
+  if (!odaGerideAn) odaGerideAn = simdi;
+  if (kilit) odaKilitlendi = true;
+  if (!odaKilitlendi && simdi - odaGerideAn < PAROLA_GERIDE) return;
+  if (!ozParola || !GetWindowTextLengthW(ozParola) || soruAcik()) return;
+  const std::wstring y = odaKilitlendi ? D(L"Bilgisayar kilitlendiği için kasa parolası silindi. Yeniden yaz.") : D(L"Oda iki dakika arkada kaldığı için kasa parolası silindi. Yeniden yaz.");
+  SetWindowTextW(ozParola, L"");
+  odaParolaSoz = y;
+  odaYenile();
+}
+static void oturumDinle(HWND h, bool ac) { // Windows says when the session is locked
+  static const HMODULE k = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!k) return;
+  if (ac) {
+    if (const auto f = (BOOL(WINAPI*)(HWND, DWORD))GetProcAddress(k, "WTSRegisterSessionNotification")) f(h, 0 /* this session */);
+  } else if (const auto f = (BOOL(WINAPI*)(HWND))GetProcAddress(k, "WTSUnRegisterSessionNotification")) f(h);
+}
 static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE) odaGorulmedi = false;
   if (odakGeri(h, m, w, odaOdakTut)) return 0;
@@ -2173,7 +2204,11 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     odaIsikEski.clear();
     return 0;
   }
+  case WM_WTSSESSION_CHANGE:
+    if (w == WTS_SESSION_LOCK) parolaBekci(GetTickCount64(), true);
+    return 0;
   case WM_TIMER:
+    if (w == PAROLA_SAAT) parolaBekci(GetTickCount64(), false);
     if (w == 2) {
       HDC dc = GetDC(h);
       odaUstCiz(dc);
@@ -2288,6 +2323,10 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     } else if (kim == O_PAROLA) {
       if (ne == EN_CHANGE) {
         parolaYazildi();
+        if (!odaParolaSoz.empty() && GetWindowTextLengthW(ozParola)) {
+          odaParolaSoz.clear();
+          odaYenile();
+        }
         odaEksikBak();
       }
     } else if (kim >= O_ALAN && kim < O_ALAN + 3) {
@@ -2347,6 +2386,10 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     odaDurumYazi.clear();
     odaGorulmedi = false;
     odaOdakTut = nullptr;
+    oturumDinle(h, false);
+    odaParolaSoz.clear();
+    odaGerideAn = 0;
+    odaKilitlendi = false;
     odaIpucu.clear();
     odaIpucuUc = -1;
     return 0;
@@ -2461,6 +2504,8 @@ static void ozellikAc(int renk) {
   }
   ozParola = yaziAlani(L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, O_PAROLA, odaYazi);
   SendMessageW(ozParola, EM_SETPASSWORDCHAR, 0x25CF, 0);
+  oturumDinle(ozPencere, true);
+  SetTimer(ozPencere, PAROLA_SAAT, 2000, nullptr);
   ozHesap = yaziAlani(std::to_wstring(seciliHesap).c_str(), WS_TABSTOP | WS_VISIBLE | ES_NUMBER, O_HESAP, odaYazi);
   for (int i = 0; i < 3; i++)
     ozAyar[i] = ozRenk ? nullptr

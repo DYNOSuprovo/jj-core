@@ -3,6 +3,8 @@ static const struct { const wchar_t *tr, *en; } DIL_GENIS[] = {
   { L"Ağın ücreti yükseldi: JJ'leri almak {1} tutuyor, onayladığından fazla.", L"The network's fee has risen: taking the JJ costs {1}, more than you agreed to." },
   { L"Adresiyle açılan bir site", L"A site opened by its address" },
   { L"Uzun: tamamı aşağıda, metnin başında", L"Long: all of it is below, before the text" },
+  { L"Bilgisayar kilitlendiği için kasa parolası silindi. Yeniden yaz.", L"The keystore password was cleared because the computer was locked. Type it again." },
+  { L"Oda iki dakika arkada kaldığı için kasa parolası silindi. Yeniden yaz.", L"The keystore password was cleared because the room was behind another program for two minutes. Type it again." },
   { L"ilk açılışta bu klasörde oluşturulur", L"made in this folder at the first start" },
   { L"\n\nDİKKAT: Bu adresin anahtarı klasörün içinde geldi. Klasörü hazırlayan kişide de vardır; bu bilgisayarın kazdığı JJ'leri o kişi harcayabilir.", L"\n\nATTENTION: The key of this address came inside the folder. Whoever made the folder has it too and can spend the JJ that this computer mines." },
   { L"\n\nDİKKAT: Bu adres senin değilse bu bilgisayarın kazdığı JJ'ler başkasına gider.", L"\n\nATTENTION: If this address is not yours, the JJ that this computer mines go to somebody else." },

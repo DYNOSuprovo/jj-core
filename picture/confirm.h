@@ -645,6 +645,7 @@ static ULONGLONG onayAcildi = 0;
 // the sentences about fee and danger are never cut: each box is as high as its text (measured a little narrower, the letters differ from screen to screen)
 static float onayKutu(const std::wstring& y) { return std::max(46.f, yaziBoyu(y, L"Segoe UI", 16, 585) + 4); }
 static float onayEk() { return onayKutu(onayBu.ucret) + onayKutu(onayBu.uyari) - 92; }
+static bool soruAcik() { return onayPencere || ucretPencere; }
 static bool onayTutuyor() {
   if (GetTickCount64() - onayAcildi < DUR_SURE) return false;
   const std::string y = onayAlan ? alanOku(onayAlan) : "";

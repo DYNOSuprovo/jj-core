@@ -545,6 +545,52 @@ static int kendiniDene(const std::wstring& yol) {
     SetWindowTextW(ozAlan[1], L"yeni");
     gidenSil({"msg-send", kendi, "selam"});
     bak("sent: what was typed meanwhile stays", alanOku(ozAlan[1]) == "yeni");
+    // a password does not wait in a room that nobody looks at
+    {
+      auto dolu = [] { return GetWindowTextLengthW(ozParola) > 0; };
+      const std::wstring uzun = D(L"Oda iki dakika arkada kald\u0131\u011f\u0131 i\u00e7in kasa parolas\u0131 silindi. Yeniden yaz."), kilitli = D(L"Bilgisayar kilitlendi\u011fi i\u00e7in kasa parolas\u0131 silindi. Yeniden yaz.");
+      SetWindowTextW(ozParola, L"abc");
+      parolaBekci(1000, false);
+      parolaBekci(999000, false);
+      bak("the password stays while the room is in front", dolu());
+      denemeArkada = true;
+      parolaBekci(1000000, false);
+      parolaBekci(1119999, false);
+      const bool once = dolu();
+      denemeArkada = false;
+      parolaBekci(1119999, false);
+      denemeArkada = true;
+      parolaBekci(1120000, false);
+      parolaBekci(1239999, false);
+      bak("less than two minutes behind, and again: it stays", once && dolu());
+      Onay o;
+      o.komut = "send";
+      o.birim = 100000000;
+      onayPenceresi(1, o);
+      parolaBekci(1240000, false);
+      SendMessageW(ozPencere, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+      bak("a question stands open: it stays", onayPencere && dolu());
+      odaKilitlendi = false;
+      DestroyWindow(onayPencere);
+      SetWindowTextW(ozAlan[1], L"taslak");
+      parolaBekci(1240000, false);
+      bak("two minutes behind: the password goes, the text stays, and it says why", !dolu() && alanOku(ozAlan[1]) == "taslak" && odaParolaSoz == uzun && eksik(D(L"Kasa parolas\u0131")));
+      denemeArkada = false;
+      harf(ozParola, L"abc");
+      bak("the reason goes with the first letter", dolu() && odaParolaSoz.empty());
+      SendMessageW(ozPencere, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+      bak("the session is locked: the password goes at once", !dolu() && odaParolaSoz == kilitli);
+      harf(ozParola, L"abc");
+      onayPenceresi(1, o);
+      denemeArkada = true;
+      SendMessageW(ozPencere, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+      const bool durdu = dolu();
+      DestroyWindow(onayPencere);
+      SendMessageW(ozPencere, WM_TIMER, PAROLA_SAAT, 0);
+      bak("locked while a question stood open: it goes after that", durdu && !dolu() && odaParolaSoz == kilitli);
+      denemeArkada = false;
+      parolaBekci(0, false);
+    }
     // the moving lights never run under a text
     {
       int cizilen = 0;
