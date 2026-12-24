@@ -38,7 +38,8 @@ fn picture() {
     // the trial options; never in a program for users (picture/options.py proves it)
     if std::env::var("JJ_PICTURE_CHECK").as_deref() == Ok("1") { b.define("JJ_DENETIM", None); }
     b.compile("jj_picture");
-    for l in ["user32", "gdi32", "gdiplus", "shlwapi", "shell32", "winhttp", "ole32", "comdlg32", "uxtheme", "advapi32", "ws2_32", "bcrypt"] { println!("cargo:rustc-link-lib={}", l); }
+    // not advapi32: its functions are listed in src/services.rs, and the reason is there
+    for l in ["user32", "gdi32", "gdiplus", "shlwapi", "shell32", "winhttp", "ole32", "comdlg32", "uxtheme", "ws2_32", "bcrypt"] { println!("cargo:rustc-link-lib={}", l); }
     // icon, logo and manifest: only for jjnet, not for the other programs of this crate
     let out = std::env::var("OUT_DIR").unwrap() + "\\jjnet.res";
     let mut rc = resource_compiler();
@@ -107,6 +108,5 @@ fn main() {
     for f in c { b.file(root.join(f)); }
     b.compile("randomx_c");
 
-    if msvc { println!("cargo:rustc-link-lib=advapi32"); }
     println!("cargo:rerun-if-changed=build.rs");
 }

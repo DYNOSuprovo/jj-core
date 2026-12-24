@@ -77,6 +77,7 @@ jobs:
         run: |
           cargo build --release --locked --target-dir "$RUNNER_TEMP/check"
           python picture/attacks.py "$RUNNER_TEMP/check/release/jjnet.exe"
+          python picture/clicks.py "$RUNNER_TEMP/check/release/jjnet.exe"
 
       # no cache: a release is built from the sources and Cargo.lock only
       - name: Build twice and compare
@@ -95,7 +96,9 @@ jobs:
       - name: No trial paths in the program
         if: matrix.system == 'windows'
         shell: bash
-        run: python picture/options.py "$(ls dist/jjnet-*.exe)"
+        run: |
+          python picture/options.py "$(ls dist/jjnet-*.exe)"
+          python -X utf8 picture/clicks.py "$(ls dist/jjnet-*.exe)" --mouse
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
