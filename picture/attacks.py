@@ -505,6 +505,10 @@ def folders():
     shutil.copytree(far, odd, ignore=shutil.ignore_patterns('dugum.txt'))
     list_.write_text('[]')
     code, s, asked = go(1, '--klasor-dene', odd, '--sonuc', out, prog=exe)
+    # the node runs by now and writes its own key into the folder; between that and its note about it the folder counts as changed
+    end = time.time() + 30
+    while about_folder(odd)['whose'] != 'asked' and time.time() < end:
+        time.sleep(0.3)
     check('a folder with a strange name is asked about, and the yes is for it', code == 0 and asked == 1 and about_folder(odd)['whose'] == 'asked' and about_folder(inside)['whose'] is None, f'{code} {asked} {noted.read_text()}')
     subprocess.run([str(exe), 'stop', '--data', str(odd), '--port', '9'], capture_output=True, creationflags=IDLE, timeout=120)
     shutil.rmtree(odd, ignore_errors=True)

@@ -1,4 +1,5 @@
-# Two checks that are too slow for every push and too rare for a schedule (docs/LONG-RUNS.md). Started by hand, and by a pull request that changes them.
+# Two checks that are too slow for every push and too rare for a schedule (docs/LONG-RUNS.md). Started by hand, and by a pull request that changes them,
+# or the picture, or what is linked into jjnet.exe: only the finished file of a Windows computer shows whether a click ends it.
 name: Checks by hand
 
 on:
@@ -11,6 +12,12 @@ on:
     paths:
       - .github/workflows/by-hand.yml
       - scripts/repro-build.sh
+      - picture/**
+      - build.rs
+      - Cargo.toml
+      - Cargo.lock
+      - src/services.rs
+      - tests/delay_load.rs
       - tests/node_memory.rs
       - tests/e2e/two-versions-test.mjs
 
@@ -83,6 +90,14 @@ jobs:
         shell: bash
         run: python picture/options.py "$(ls "$RUNNER_TEMP"/dist/jjnet-*.exe)"
 
+      # the same file, clicked with the mouse on the screen of this computer
+      - name: Every click on the picture
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: python picture/clicks.py "$(ls "$RUNNER_TEMP"/dist/jjnet-*.exe)" --mouse
+
       # another program from the same sources, with the trial paths, in a folder of its own: a node that means harm is tried against it
       - name: The picture under attack
         if: matrix.name == 'windows-a'
@@ -93,6 +108,8 @@ jobs:
         run: |
           cargo build --release --locked --target-dir "$RUNNER_TEMP/check"
           python picture/attacks.py "$RUNNER_TEMP/check/release/jjnet.exe"
+          python picture/clicks.py "$RUNNER_TEMP/check/release/jjnet.exe"
+          cargo test --release --locked --target-dir "$RUNNER_TEMP/check" --test delay_load
 
       - name: What was built, with what
         run: mkdir info && cp "$RUNNER_TEMP"/dist/BUILD-INFO-* "info/${{ matrix.name }}.txt"
