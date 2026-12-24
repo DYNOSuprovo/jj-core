@@ -1816,9 +1816,14 @@ odaDugmeCiz(const DRAWITEMSTRUCT* di) { // tabs and "Dışarı çık" are plain 
   DeleteObject(bm);
 }
 static void yerineOtur();
-// The stage and the room lie above everything only during the passage; what the stage owns (the room and its panels) goes with it. Once inside the room is a window like any other, and another program can come to the front.
+// The stage and the room lie above everything only during the passage. Once inside the room is a window like any other, and another program can come to the front.
+// Each window by itself: with its owner and what it owns (SWP_NOOWNERZORDER left out) Windows now and then leaves the stage as it was and still answers that it was done
+static void odaKat(HWND h, bool ust) {
+  if (h) SetWindowPos(h, ust ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
 static void odaUstte(bool ust) {
-  if (sahne) SetWindowPos(sahne, ust ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  odaKat(sahne, ust);
+  odaKat(ozPencere, ust);
 }
 static bool denemeArkada = false; // check build: as if another program were in front; its windows are never in front themselves
 static bool odaOnde() { // the room is in front, or a window that belongs to it
@@ -1833,7 +1838,10 @@ static void odaPanelBirak() { // before the room is destroyed: Windows would des
       GetCurrentThreadId(),
       [](HWND h, LPARAM) -> BOOL {
         wchar_t sinif[16] = L"";
-        if (GetWindow(h, GW_OWNER) == ozPencere && GetClassNameW(h, sinif, 16) && !wcsncmp(sinif, L"JJ", 2)) SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
+        if (GetWindow(h, GW_OWNER) == ozPencere && GetClassNameW(h, sinif, 16) && !wcsncmp(sinif, L"JJ", 2)) {
+          SetWindowLongPtrW(h, GWLP_HWNDPARENT, 0);
+          odaKat(h, true); // above the stage of the passage
+        }
         return TRUE;
       },
       0);
@@ -1873,7 +1881,7 @@ static void odaKapat() { // leave: the fields vanish, the view draws back
   const bool geride = odaHazir && !odaOnde();
   odaNo++;
   odaCikisBas = simdiMs();
-  if (!geride) odaUstte(true); // first, so that an open panel stays above the stage
+  if (!geride) odaUstte(true); // before the panels are let go: they come to lie above it
   odaPanelBirak();
   if (geride) { // closed from the taskbar while another program is in front: no passage over that program
     gunluk("oda kapandi: onde degildi");
