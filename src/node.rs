@@ -2141,8 +2141,10 @@ fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, publi
 }
 /// The node-to-node side of the /p2p upgrade (p2p.rs): 101, the Noise XX handshake as responder, then one tunnelled HTTP request
 /// handled exactly like a plain one, and its response, encrypted.
-/// Each part has one end for all of it (`p2p::Timed`): the handshake, the request, and the answer, whose time grows with its size. A caller that sends
-/// a byte now and then, or takes the answer as slowly, does not keep the connection.
+/// Nobody who asks waits this long for an answer (the longest wait is twice 20 s), so none is sent for longer
+const ANSWER_MOST: Duration = Duration::from_secs(120);
+/// Each part has one end for all of it (`p2p::Timed`): the handshake, the request, and the answer, whose time grows with its size up to ANSWER_MOST. A caller
+/// that sends a byte now and then, or takes the answer as slowly, does not keep the connection.
 fn serve_noise(b: TcpStream, main_: &mpsc::Sender<Event>, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>) {
     let Some(ctx) = crate::p2p::context() else { return };
     let mut b = crate::p2p::Timed::new(b, crate::p2p::HANDSHAKE_TIMEOUT, Instant::now() + crate::p2p::HANDSHAKE_TIMEOUT);
@@ -2155,7 +2157,7 @@ fn serve_noise(b: TcpStream, main_: &mpsc::Sender<Event>, public: bool, clock_of
     let mut d = crate::p2p::Duplex::new(inner);
     serve_http(&mut d, main_, false, public, clock_offset, ready, bridge, who, false, false);
     let step = Duration::from_secs(if public { 10 } else { 60 });      // as for a plain answer (`connection`)
-    b.limit(step, Instant::now() + crate::p2p::time_to_send(d.output.len(), step));
+    b.limit(step, Instant::now() + crate::p2p::time_to_send(d.output.len(), step).min(ANSWER_MOST));
     if ch.send_message(&mut b, &d.output).is_ok() { ctx.encrypted.fetch_add(1, Ordering::Relaxed); }
 }
 /// Reads one HTTP request from `b` and writes the response. Returns true, having written nothing, when the request is a

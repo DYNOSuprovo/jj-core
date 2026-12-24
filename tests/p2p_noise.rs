@@ -413,52 +413,86 @@ fn client_against_old_and_new_servers() {
 fn jj_now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 }
 
 // ------------------------------------------------------------------ time: one end for a whole part of an exchange, not for one read
-/// A server for one connection that behaves until `stage` and from there on sends one byte every `gap`: "head" the upgrade answer, "handshake" its
-/// handshake message, "answer" the answer to the request. No single read of the client runs out; only an end for the whole part stops it.
-fn trickler(stage: &'static str, gap: Duration, l: Local) -> std::net::SocketAddr {
+/// A server for one connection that behaves until `stage` and then: "head", "handshake", "answer": sends one byte every `gap`, in the upgrade answer, in its
+/// handshake message, in its answer (no single read of the one who asks runs out; only an end for the whole part stops it) · "silent": says nothing after the
+/// request for the upgrade · "steady": an honest large answer, one of its ten frames every `gap` · "late": an honest peer on a slow line, whose upgrade
+/// answer comes after 3.5 s and whose handshake message 3 s after that. The flag: the stage was reached.
+struct Late(TcpStream, Duration);       // its first write comes that much later
+impl Read for Late { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) } }
+impl Write for Late {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { std::thread::sleep(std::mem::take(&mut self.1)); self.0.write(b) }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
+}
+fn stage_server(stage: &'static str, gap: Duration, l: Local) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let lis = TcpListener::bind("127.0.0.1:0").unwrap();
     let a = lis.local_addr().unwrap();
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = reached.clone();
     std::thread::spawn(move || {
         let (mut s, _) = lis.accept().unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut head = Vec::new(); let mut one = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") { if s.read(&mut one).unwrap_or(0) == 0 { return; } head.push(one[0]); }
-        let slowly = |s: &mut TcpStream, bytes: &[u8]| for b in bytes { if s.write_all(&[*b]).is_err() { return; } std::thread::sleep(gap); };
-        if stage == "head" { return slowly(&mut s, p2p::UPGRADE_RESPONSE.as_bytes()); }
+        let reach = || flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let slowly = |s: &mut dyn Write, bytes: &[u8]| for b in bytes { if s.write_all(&[*b]).is_err() { return; } std::thread::sleep(gap); };
+        if stage == "silent" { reach(); return std::thread::sleep(Duration::from_secs(8)); }
+        if stage == "head" { reach(); return slowly(&mut s, p2p::UPGRADE_RESPONSE.as_bytes()); }
+        if stage == "late" { std::thread::sleep(Duration::from_millis(3500)); }
         s.write_all(p2p::UPGRADE_RESPONSE.as_bytes()).unwrap();
         if stage == "handshake" {
             let _ = p2p::read_frame(&mut s, 1024);                  // the first message of the one who asks
             let mut f = vec![1u8, 44];                              // a frame of 300 bytes is announced
             f.extend([0u8; 300]);
+            reach();
             return slowly(&mut s, &f);
         }
+        let mut s = Late(s, Duration::from_secs(if stage == "late" { 3 } else { 0 }));
         let Ok((mut ch, _)) = p2p::respond(&mut s, &l) else { return };
         if ch.recv_message(&mut s, 1 << 20, Instant::now() + Duration::from_secs(10)).is_err() { return; }
+        reach();
+        if stage == "late" { let _ = ch.send_message(&mut s, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"); return; }
+        if stage == "steady" {
+            if ch.send_frame(&mut s, format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", 10 * 60_000).as_bytes()).is_err() { return; }
+            for _ in 0..10 { std::thread::sleep(gap); if ch.send_frame(&mut s, &[7u8; 60_000]).is_err() { return; } }
+            let _ = ch.send_frame(&mut s, &[]);
+            return;
+        }
         let mut f = vec![3u8, 232];                                 // a frame of 1000 bytes is announced
         f.extend([0u8; 1000]);
         slowly(&mut s, &f)
     });
-    a
+    (a, reached)
 }
 #[test]
-fn a_peer_that_sends_a_byte_now_and_then_does_not_hold_a_request() {
-    // one read would run out after 500 ms; a byte comes every 200 ms, so none ever does
-    let (d, gap) = (Duration::from_millis(500), Duration::from_millis(200));
-    let run = |stage: &'static str| std::thread::spawn(move || {
+fn each_part_of_a_request_has_one_end() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let run = |stage: &'static str, d: Duration, gap: Duration| std::thread::spawn(move || {
         let c = ctx(Mode::Require, 1);
-        let a = trickler(stage, gap, local(&Identity::new_(), 5, ROOT));
+        let (a, reached) = stage_server(stage, gap, local(&Identity::new_(), 5, ROOT));
         let t0 = Instant::now();
-        let refused = matches!(p2p::request(&c, &a, &a.to_string(), &format!("http://{}", a), b"GET /tip HTTP/1.0\r\nHost: x\r\n\r\n", d), Outcome::Refused);
-        (stage, refused, t0.elapsed())
+        let out = p2p::request(&c, &a, &a.to_string(), &format!("http://{}", a), b"GET /tip HTTP/1.0\r\nHost: x\r\n\r\n", d);
+        (out, t0.elapsed(), reached.load(SeqCst), c.refused.load(SeqCst))
     });
-    // The upgrade answer and the handshake have HANDSHAKE_TIMEOUT together, the answer twice the duration. With an end for single reads only, the three
-    // would take as long as their bytes: 16 s (80 bytes), 60 s (302 bytes) and 200 s (1002 bytes)
-    for t in ["head", "handshake", "answer"].map(run) {
-        let (stage, refused, took) = t.join().unwrap();
-        let most = if stage == "answer" { d * 2 } else { p2p::HANDSHAKE_TIMEOUT } + Duration::from_secs(2);
-        assert!(refused, "{stage}: no answer may come of it");
-        assert!(took < most, "{stage}: {took:?}, at most {most:?}");
+    // One read has a second; from the slow peers a byte comes every 150 ms, so no read ever runs out. The upgrade answer and the handshake have five seconds
+    // each, the answer twice the duration. With an end for single reads only they would take as long as their bytes: 12 s (80 bytes), 45 s (302), 150 s (1002).
+    // A peer that says nothing is given up after one read, long before the end of the part.
+    let (d, gap, five, ms) = (Duration::from_secs(1), Duration::from_millis(150), p2p::HANDSHAKE_TIMEOUT, Duration::from_millis);
+    // stage, at least, at most, refusals that are logged (a handshake that failed is one; an answer that did not come is none)
+    let slow = [("head", five - ms(1000), five + ms(2000), 1), ("handshake", five - ms(1000), five + ms(2000), 1), ("answer", d * 2 - ms(300), d * 2 + ms(2000), 0), ("silent", d - ms(300), d + ms(2000), 0)];
+    let running: Vec<_> = slow.iter().map(|x| run(x.0, d, gap)).collect();
+    // an honest large answer that takes longer than the duration, and less than twice: it comes whole
+    let steady = run("steady", Duration::from_secs(2), Duration::from_millis(250));
+    // an honest peer on a slow line: 3.5 s until its upgrade answer and 3 s more until its handshake message. Each has its own five seconds
+    let late = run("late", Duration::from_secs(4), gap);
+    for ((stage, least, most, logged), t) in slow.into_iter().zip(running) {
+        let (out, took, reached, refused) = t.join().unwrap();
+        assert!(reached, "{stage}: the peer never came to it");
+        assert!(matches!(out, Outcome::Refused), "{stage}: no answer may come of it");
+        assert!(took >= least && took < most, "{stage}: {took:?}, between {least:?} and {most:?}");
+        assert_eq!(refused, logged, "{stage}: it ended in another part");
     }
+    match late.join().unwrap() { (Outcome::Response(r), took, ..) => assert!(r.ends_with(b"{}") && took > Duration::from_secs(6), "{took:?}"), (_, took, ..) => panic!("a slow honest handshake was cut off after {took:?}") }
+    match steady.join().unwrap() { (Outcome::Response(r), took, _, _) => assert!(r.len() > 600_000 && took > Duration::from_secs(2), "{} bytes in {took:?}", r.len()), (_, took, ..) => panic!("the large answer was cut off after {took:?}") }
 }
 #[test]
 fn a_timed_socket_carries_everything_and_ends_on_time() {
@@ -496,6 +530,32 @@ fn a_timed_socket_carries_everything_and_ends_on_time() {
     // sending something large gets more time, by the slowest line that is still served
     let d = Duration::from_secs(4);
     assert_eq!((p2p::time_to_send(0, d), p2p::time_to_send(8191, d), p2p::time_to_send(10 * 1024 * 1024, d)), (d, d, d + Duration::from_secs(1280)));
+}
+#[test]
+fn a_timed_socket_stops_writing_to_a_peer_that_reads_too_little() {
+    // what became of the writing, and after how long. `reads`: how often the peer takes 16 KB; None: never
+    let write = |reads: Option<Duration>, step: Duration, end: Duration| {
+        let (a, mut b) = pair();
+        std::thread::spawn(move || match reads {
+            Some(every) => { let mut part = vec![0u8; 16 * 1024]; loop { std::thread::sleep(every); if b.read(&mut part).unwrap_or(0) == 0 { return; } } }
+            None => { std::thread::sleep(Duration::from_secs(20)); drop(b); }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut a = p2p::Timed::new(a, step, Instant::now() + end);
+            let (t0, block) = (Instant::now(), [0u8; 4096]);
+            let mut failed = false;
+            while !failed && t0.elapsed() < Duration::from_secs(12) { failed = a.write_all(&block).is_err(); }
+            let _ = tx.send((failed, t0.elapsed()));
+        });
+        rx.recv_timeout(Duration::from_secs(15)).expect("the writer is held")
+    };
+    // the peer reads nothing: once nothing more fits between the two, a write ends after its step
+    let (failed, took) = write(None, Duration::from_millis(500), Duration::from_secs(30));
+    assert!(failed && took < Duration::from_secs(6), "{failed} {took:?}");
+    // the peer takes a little all the time, so every write moves something within its step: only the end stops the writing
+    let (failed, took) = write(Some(Duration::from_millis(50)), Duration::from_secs(2), Duration::from_secs(3));
+    assert!(failed && took > Duration::from_millis(2500) && took < Duration::from_secs(8), "{failed} {took:?}");
 }
 
 // ------------------------------------------------------------------ fast stand-in for fuzz/fuzz_targets/p2p_frames.rs

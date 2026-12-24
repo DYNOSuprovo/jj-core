@@ -391,7 +391,8 @@ impl Write for Timed {
     }
     fn flush(&mut self) -> io::Result<()> { self.s.flush() }
 }
-/// The slowest line over which something large is still sent to its end, in bytes a second: the time for sending grows with the size
+/// The slowest line over which something large is still sent to its end, in bytes a second: the time for sending grows with the size. It is the end
+/// that grows; one write still has to move something within its step
 pub const SLOWEST_LINE: u64 = 8 * 1024;
 /// How long sending `bytes` may take at most, beyond `least`
 pub fn time_to_send(bytes: usize, least: Duration) -> Duration { least + Duration::from_secs(bytes as u64 / SLOWEST_LINE) }
@@ -412,8 +413,8 @@ pub fn classify_upgrade_answer(head: &str) -> Answer {
 }
 /// Sends one HTTP request to `url` (http://host:port) over Noise. Plain: the peer is an old node and the rules allow plain HTTP
 /// (the caller then sends it in plain); Refused: nothing may be sent to it now (logged and counted).
-/// Time: `duration` to connect; the upgrade answer and the handshake together HANDSHAKE_TIMEOUT; sending twice `duration` (more for a large request);
-/// the answer twice `duration`. Each is an end for the whole part (`Timed`), not for one read.
+/// Time: `duration` to connect; the upgrade answer HANDSHAKE_TIMEOUT and then the handshake HANDSHAKE_TIMEOUT; sending twice `duration` (more for a large
+/// request); the answer twice `duration`. Each is an end for the whole part (`Timed`), not for one read; one read has `duration`, 5 s at most before the request.
 pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, request_: &[u8], duration: Duration) -> Outcome {
     let refuse = |why: &str| { ctx.refused.fetch_add(1, Ordering::Relaxed); ctx.log(&format!("P2P REFUSED {} ({})", url, why)); Outcome::Refused };
     let Ok(s) = TcpStream::connect_timeout(address, duration) else { return Outcome::Refused };
@@ -435,6 +436,7 @@ pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, reque
         }
         Answer::Failed => if head.is_empty() { Outcome::Refused } else { refuse("bad upgrade answer") },
         Answer::Upgraded => {
+            s.limit(duration.min(HANDSHAKE_TIMEOUT), Instant::now() + HANDSHAKE_TIMEOUT);
             let (mut ch, peer) = match initiate(&mut s, &ctx.local) { Ok(x) => x, Err(e) => return refuse(e) };
             {
                 let mut pins = ctx.pins.lock().unwrap();
