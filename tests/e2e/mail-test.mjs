@@ -1,4 +1,4 @@
-// Mail reconciliation test (Rust nodes on this computer, ports 7951-7955, temporary folder; never touches a live network):
+// Mail reconciliation test (Rust nodes on this computer, free ports, temporary folder; never touches a live network):
 // does a node that was down fetch the mail and messages it missed from a peer, does the work stamp travel along, is a record that cannot be taken
 // not requested again and again, does an envelope's lifetime not restart as it passes from node to node, does a restarted node store the same envelope twice.
 // Usage: node tests/e2e/mail-test.mjs
@@ -11,6 +11,7 @@ import { randomBytes } from 'node:crypto';
 import { findStamp, MESSAGE_BITS, MAIL_BITS } from './lib/protocol.mjs';
 import { envelopeDigest } from './lib/mailbox.mjs';
 import { joinArgs } from './lib/rules.mjs';
+import { freePorts } from './lib/ports.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..', '..');
 const JJNET = join(ROOT, 'target', 'release', 'jjnet' + (process.platform === 'win32' ? '.exe' : ''));
@@ -36,7 +37,7 @@ const hasAll = async (port, mails, envelopes) => (await Promise.all([...mails.ma
 const fingerprint = (port) => get(u(port) + '/mail-summary');
 const traffic = async (port) => { const t = (await get(u(port) + '/status'))?.trafik; return t ? t.giden + t.gelen : 0; };
 const envelopeLines = (port, z) => readFileSync(join(dirOf(port), 'zarflar.jsonl'), 'utf8').split('\n').filter(Boolean).map((s) => JSON.parse(s)).filter((x) => x.z?.icerik === z.zarf.icerik);
-const [A, B, C, D, E] = [7951, 7952, 7953, 7954, 7955];
+const [A, B, C, D, E] = await freePorts(5);
 
 try {
   // ---------- part 1: a network with fees (stamps required). A's disk holds a large old mail without a stamp: B cannot take it.

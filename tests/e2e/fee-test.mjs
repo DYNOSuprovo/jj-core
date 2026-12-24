@@ -1,4 +1,4 @@
-// Fee and stake test (Rust node, on this machine, port 7951, temporary folder; does not touch the live network).
+// Fee and stake test (Rust node, on this machine, a free port, temporary folder; does not touch the live network).
 // Checks: (1) is the site stake required continuously: when the stake is withdrawn the site is suspended, when it returns
 //             the site reopens, and the files are not deleted;
 //         (2) with a full queue the higher payer gets in, the cheapest leaves, and an invalid tx cannot push anyone out;
@@ -11,6 +11,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { wallet, transferTx, nameTx, UNIT, MIN_FEE } from './lib/protocol.mjs';
 import { siteManifest } from './lib/mailbox.mjs';
+import { freePorts } from './lib/ports.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -22,9 +23,9 @@ const sleep = (ms) => new Promise((c) => setTimeout(c, ms));
 const get = async (p) => { try { const r = await fetch(U + p, { signal: AbortSignal.timeout(5000) }); return r.ok ? await r.json() : null; } catch { return null; } };
 const post = async (p, body) => { try { const r = await fetch(U + p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) }); return await r.json(); } catch { return null; } };
 const until = async (cond, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await cond()) return Date.now() - t; await sleep(300); } return -1; };
-const PORT = 7951, U = 'http://127.0.0.1:' + PORT;
+const [PORT] = await freePorts(1), U = 'http://127.0.0.1:' + PORT;
 const COMMON = ['--port', String(PORT), '--name', 'fee', '--data', data, '--difficulty', '8', '--rate', '4000', '--fee-height', '1', '--site-grace', '5', '--cleanup-interval', '1'];
-const start = async (extra) => { mkdirSync(data, { recursive: true }); proc = spawn(NODE, [...COMMON, ...extra], { stdio: 'ignore' }); await until(async () => !!(await get('/tip')), 60000); };
+const start = async (extra) => { mkdirSync(data, { recursive: true }); proc = spawn(NODE, [...COMMON, ...extra], { stdio: 'ignore' }); await until(async () => proc.exitCode !== null || !!(await get('/tip')), 60000); if (proc.exitCode !== null) throw new Error(`the node did not start (exit code ${proc.exitCode})`); };
 const stop = async () => { proc?.kill(); proc = null; await sleep(900); };
 const balance = async (w) => (await get('/status'))?.bakiye?.[w.address] || 0;
 const seq = async (w) => (await get('/seq/' + w.address))?.sira ?? 0;
