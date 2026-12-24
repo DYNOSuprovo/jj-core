@@ -238,6 +238,21 @@ fn the_explicit_option_starts_without_a_checkpoint() {
         assert!(n.log().contains("NO CHECKPOINT") && n.get("/status").unwrap().get("entryCheckpoint").is_none(), "{}", n.log());
     }
 }
+/// The first start writes the node's key into the folder. If the start then ends, because another program has the port, the yes of its user still counts for the next one
+#[test]
+fn a_yes_outlives_a_first_start_that_finds_its_port_taken() {
+    let d = Dir::new("taken");
+    let (dir, state, k) = (d.0.join("node"), d.0.join("state"), Key::throwaway());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut n = Node::known(&d, other.local_addr().unwrap().port(), &dir, &k, &[], None, &[("mine", "0"), ("check-entry", "1")]);
+    assert_eq!(n.exit(), Some(1), "{}", n.log());
+    assert!(dir.join("kimlik.json").exists() && n.log().contains("another program uses it"), "{}", n.log());
+    let list = state.join(if cfg!(windows) { "JJ" } else { "jj" }).join("folders.json");
+    assert_eq!(jj_core::own_folders::whose(&list, &dir), Some(jj_core::own_folders::Whose::Asked), "{}", std::fs::read_to_string(&list).unwrap());
+}
+
 /// A folder of somebody else brings a chain, and a chain means "not a first start". Whoever starts it with `--check-entry 1` gets the checks of a first start all the same
 #[test]
 fn a_chain_in_a_foreign_folder_does_not_skip_the_first_checks() {

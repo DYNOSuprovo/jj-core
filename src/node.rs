@@ -2312,6 +2312,9 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let identity = match &data { Some(v) => Identity::from_file(&v.join("kimlik.json")).expect("cannot read node identity"), None => Identity::new_() };
     // an identity made just now never voted: its empty vote log is marked as complete (votelog.rs)
     if new_identity { if let Some(v) = &data { crate::votelog::mark_new_identity(v, &identity.address).expect("cannot write the vote log marker"); } }
+    // the key is new in the folder, and the folder is still ours: noted now, not at the end of the start. Whatever stops the start in between (a port that is taken) would leave a
+    // folder that nobody said yes to, with a node's own files in it, and those are refused
+    if new_identity { if let (Some(f), Some(v)) = (&folder, &data) { crate::own_folders::renew_as(v, noted, &f.digest_with(Some(&identity.address))); } }
     // an address that is none stops the start: the rewards would go to the node's own address without a word
     let reward = match o.get("reward") {
         None => identity.address.clone(),
