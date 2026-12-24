@@ -2,6 +2,7 @@
 //! network with locked swaps. In memory only: after a start the node asks its peers. The same for what two people say to each other about an offer (`takes`
 //! module): `POST /take`, `GET /takes/<address>` for a wallet, `GET /takes-all` and `/takes-trace` for other nodes.
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 impl Node {
     fn swaps_open(&self) -> bool { self.z.config.swap_height.map_or(false, |s| self.height() + 1 >= s) }
@@ -39,21 +40,61 @@ impl Node {
         if path_ == "/takes-all" { return j(200, Value::Array(self.takes.all(&self.offers, now))); }
         let address = path_.strip_prefix("/takes/").unwrap_or("");
         if !crate::services::is_address(address) { return error("invalid"); }
+        WATCHED.store(now, Ordering::Relaxed);
         j(200, json!({ "time": now, "takes": self.takes.of(address, &self.offers, now), "declined": self.takes.declined_of(address, now) }))
     }
 }
-/// Asks one peer for the takes that this node missed, after its offers. They live for minutes and travel by themselves, so a difference is usual: once a
-/// minute for each peer is enough.
-pub(super) fn catch_up_takes(peer: &str, last: &mut HashMap<String, Instant>, own: &dyn Fn(&str, &str, Vec<u8>) -> Option<Value>) {
-    if last.get(peer).map_or(false, |t| t.elapsed() < Duration::from_secs(60)) { return; }
+/// When a wallet asked this node for its takes, in ms: somebody is waiting for a word
+static WATCHED: AtomicI64 = AtomicI64::new(0);
+const WATCH_MS: i64 = 20_000;
+/// how often a node with such a wallet asks a peer
+const LOOK: Duration = Duration::from_secs(3);
+/// A word that got no answer is sent again after these pauses. With 2 s for each answer that is about ten seconds
+pub(super) const AGAIN: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(1)];
+/// at most this many words wait to be sent again, for all peers together: a peer that is gone must not hold a thread for every word of a flood
+const WAITING: usize = 64;
+static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sends one word to one peer: once, and again after each pause while there is no answer. `send` gives the status of the answer. A refusal is an answer; "too many
+/// connections" and "still opening" are not.
+pub(super) fn send_word(send: impl Fn() -> Option<u16>, pauses: &[Duration]) -> bool {
+    let sent = || send().map_or(false, |code| code != 429 && code != 503);
+    if sent() { return true; }
+    let place = WAITS.fetch_add(1, Ordering::SeqCst) < WAITING;
+    let arrived = place && pauses.iter().any(|p| { std::thread::sleep(*p); sent() });
+    WAITS.fetch_sub(1, Ordering::SeqCst);
+    arrived
+}
+/// Until when a peer's takes are not fetched again. A short list costs little, and a word in it may be waited for; the longest list there can be (`takes::MOST`)
+/// is worth a minute. So a peer that changes its list all the time makes this node read no more than about 700 kB a second.
+fn pause_after(bytes: usize) -> Duration { Duration::from_millis((bytes / 700) as u64).clamp(LOOK, Duration::from_secs(60)) }
+/// The takes this node missed, from its peers. A word goes to every peer by itself, but nobody can call a node at home: it has to ask. While a wallet waits for
+/// a word (`WATCHED`) it asks every few seconds, otherwise as often as for everything else.
+pub(super) fn follow_takes(main_: mpsc::Sender<Event>, peers: Peers, interval: Duration) {
+    std::thread::spawn(move || {
+        let (mut r, mut last, mut asked) = (Rng::new_(), HashMap::new(), Instant::now());
+        let own = |m: &str, p: &str, b: Vec<u8>| make_request(&main_, m, p, b).and_then(|y| serde_json::from_slice(&y.body).ok());
+        loop {
+            std::thread::sleep(interval.min(LOOK));
+            if local_time() - WATCHED.load(Ordering::Relaxed) > WATCH_MS && asked.elapsed() < interval { continue; }
+            asked = Instant::now();
+            if let Some(peer) = pick(&peers, &mut r) { catch_up_takes(&peer, &mut last, &own); }
+        }
+    });
+}
+/// Asks one peer for the takes that this node missed. `last`: when the peer's list may be fetched again, and what it was the last time: a list that is different from
+/// ours and stays as it is brings nothing new, so a minute has to pass.
+fn catch_up_takes(peer: &str, last: &mut HashMap<String, (Instant, Instant, String)>, own: &dyn Fn(&str, &str, Vec<u8>) -> Option<Value>) {
+    if last.get(peer).map_or(false, |(_, next, _)| Instant::now() < *next) { return; }
     let trace = |v: Option<Value>| v.and_then(|v| v["trace"].as_str().map(String::from));
     let Some(ours) = trace(own("GET", "/takes-trace", Vec::new())) else { return };
     let Some(theirs) = trace(peer_json(&format!("{}/takes-trace", peer), 3000)) else { return };
-    if theirs == ours { return; }
-    if last.len() > 1000 { last.clear(); }
-    last.insert(peer.into(), Instant::now());
+    if theirs == ours || last.get(peer).map_or(false, |(when, _, t)| *t == theirs && when.elapsed() < Duration::from_secs(60)) { return; }
     let Some(Value::Array(l)) = peer_json(&format!("{}/takes-all", peer), 8000) else { return };
-    for mut x in l.into_iter().take(crate::takes::MOST + crate::takes::DECLINED).filter(|x| x.is_object()) { x["kimden"] = json!(peer); own("POST", "/take", x.to_string().into_bytes()); }
+    let mut bytes = 0;
+    for mut x in l.into_iter().take(crate::takes::MOST + crate::takes::DECLINED).filter(|x| x.is_object()) { x["kimden"] = json!(peer); let b = x.to_string().into_bytes(); bytes += b.len(); own("POST", "/take", b); }
+    if last.len() > 1000 { last.clear(); }
+    last.insert(peer.into(), (Instant::now(), Instant::now() + pause_after(bytes), theirs));
 }
 /// Asks one peer for the offers that this node missed. `seen`: the peer's board the last time, so that a lasting difference is not fetched again and again;
 /// and when to ask again all the same: a node that is still reading the chain does not see the makers' JJ yet
@@ -76,6 +117,25 @@ mod tests {
     use crate::offers::{Offer, OFFER_BITS};
     use crate::wallet::account_from_seed;
 
+    #[test]
+    fn a_word_without_an_answer_is_sent_again() {
+        let pauses = [Duration::from_millis(1); 3];
+        let run = |answers: &[Option<u16>]| { let n = std::cell::Cell::new(0); let r = send_word(|| { n.set(n.get() + 1); answers.get(n.get() - 1).copied().flatten() }, &pauses); (r, n.get()) };
+        assert_eq!(run(&[Some(200)]), (true, 1));
+        assert_eq!(run(&[None, Some(200)]), (true, 2), "one lost send");
+        assert_eq!(run(&[Some(429), Some(503), Some(200)]), (true, 3), "a busy node, and one that is still opening");
+        assert_eq!(run(&[Some(400)]), (true, 1), "a refusal is an answer");
+        assert_eq!(run(&[]), (false, 4), "a peer that is gone: an end");
+        assert!(AGAIN.iter().sum::<Duration>() + Duration::from_secs(2) * 4 < Duration::from_secs(11));
+        WAITS.fetch_add(WAITING, Ordering::SeqCst);
+        assert_eq!(run(&[None, Some(200)]), (false, 1), "enough of them wait already");
+        WAITS.fetch_sub(WAITING, Ordering::SeqCst);
+    }
+    #[test]
+    fn a_long_list_is_fetched_seldom() {
+        assert_eq!((pause_after(0), pause_after(1_000_000), pause_after(41_000_000).as_secs()), (LOOK, LOOK, 58));
+        assert_eq!((pause_after(7_000_000), pause_after(usize::MAX)), (Duration::from_secs(10), Duration::from_secs(60)));
+    }
     #[test]
     fn the_board_over_http() {
         let mut d = test_node(mpsc::channel().0);

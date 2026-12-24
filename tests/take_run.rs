@@ -167,6 +167,33 @@ fn an_offer_to_sell_against_xrp() { whole("XRP-test", true); }
 #[test]
 fn an_offer_to_buy_against_xrp() { whole("XRP-test", false); }
 
+/// The maker has two offers and says yes to a take of each, one right after the other. The taker's node is like one at home: it asks its peer, and the peer cannot call it. The second yes
+/// has to arrive as soon as the first, not with the minute that lies between two looks at a board that is no different.
+#[test]
+fn a_second_yes_arrives_as_soon_as_the_first() {
+    let s = setup("second-yes", "NIM-test", false);
+    for slot in ["0", "1"] { assert!(s.wallet(true, &["offer-post", "buy", "2", "NIM-test", "28", "--least", "1", "--slot", slot]).ended()); }
+    until("the offers at the other node", 30, || s.offers(1).len() == 2);
+    let address = jj_core::services::write_address(&s.maker.address).unwrap();
+    let mut maker = s.wallet(true, &["swaps", "--watch", "1"]);
+    maker.see("Waiting for somebody to take one", 30);
+    let mut takers = Vec::new();
+    for i in 0..2 {
+        let mut t = s.wallet(false, &["offer-take", &address, "2", "--slot", &i.to_string()]);
+        t.see("Type yes to take the offer", 30);
+        t.type_("yes");
+        t.see("on its way to the maker", 60);
+        maker.see(&format!("type: yes {}", i + 1), 60);
+        takers.push(t);
+    }
+    maker.type_("yes 1");
+    takers[0].see("type: yes 1", 100);
+    maker.type_("yes 2");
+    until("the maker's own node has the second yes", 10, || maker.text().matches("The seller is asked to lock the JJ").count() == 2);
+    // the wallet looks every 15 s, the node every 3
+    takers[0].see("type: yes 2", 30);
+}
+
 /// The maker changes the price while a take waits: its number is gone, and a yes to it locks nothing. And what `offer-take` itself refuses.
 #[test]
 fn a_yes_to_changed_terms_does_nothing() {
