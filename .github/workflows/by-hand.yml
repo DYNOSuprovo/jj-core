@@ -1,4 +1,5 @@
-# Two checks that are too slow for every push and too rare for a schedule (docs/LONG-RUNS.md). Started by hand, and by a pull request that changes them.
+# Two checks that are too slow for every push and too rare for a schedule (docs/LONG-RUNS.md). Started by hand, and by a pull request that changes them,
+# or the picture, or what is linked into jjnet.exe: only the finished file of a Windows computer shows whether a click ends it.
 name: Checks by hand
 
 on:
@@ -11,6 +12,12 @@ on:
     paths:
       - .github/workflows/by-hand.yml
       - scripts/repro-build.sh
+      - picture/**
+      - build.rs
+      - Cargo.toml
+      - Cargo.lock
+      - src/services.rs
+      - tests/delay_load.rs
       - tests/node_memory.rs
       - tests/e2e/two-versions-test.mjs
 
