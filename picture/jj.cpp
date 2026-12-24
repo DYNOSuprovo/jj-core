@@ -361,7 +361,9 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
 #endif
 
   const std::wstring tekAdi = agKlasor.empty() ? L"JJYasayanResim" : L"JJYasayanResimDeneme";
-  tekKopya = CreateMutexW(nullptr, TRUE, tekAdi.c_str());
+  // one picture at a time; in a check build one of each folder, so that trials that run side by side do not end each other
+  const std::wstring tekKilit = agKlasor.empty() ? tekAdi : tekAdi + std::to_wstring(std::hash<std::wstring>{}(agKlasor));
+  tekKopya = CreateMutexW(nullptr, TRUE, tekKilit.c_str());
   for (int i = 0; i < 25 && GetLastError() == ERROR_ALREADY_EXISTS; i++) {
     CloseHandle(tekKopya);
     if (const HWND eski = i == 7 ? FindWindowW(tekAdi.c_str(), nullptr) : nullptr) {
@@ -372,7 +374,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
       return 0;
     }
     Sleep(200);
-    tekKopya = CreateMutexW(nullptr, TRUE, tekAdi.c_str());
+    tekKopya = CreateMutexW(nullptr, TRUE, tekKilit.c_str());
   }
   if (GetLastError() == ERROR_ALREADY_EXISTS)
     return 0; // does not open twice: the one that is open shows the window of its icon (while changing the network it waits for the old one to close)

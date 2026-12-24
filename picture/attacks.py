@@ -759,6 +759,24 @@ def strangers():
     check('no key goes to a node without a folder', not any('anahtar' in b for _, b in node.asked + stranger.asked))
 
 
+def side_by_side():
+    """a picture that is open already sends the second one away, but only the second one of the same folder: a trial beside this one does not end it"""
+    other = work / 'other'
+    other.mkdir()
+    long = subprocess.Popen([str(exe), 'picture', '--ag', '9', '--ag-klasor', str(other), '--takas-tam', '1', '--takas-dene', 'bekle:90000', '--gunluk', str(other / 'log.txt')], creationflags=IDLE)
+    try:
+        end = time.time() + 60
+        while not (other / 'log.txt').exists() and time.time() < end:
+            time.sleep(0.2)
+        code, log = picture(9, '--takas-tam', 1, '--takas-dene', 'bekle:300')
+        check('a picture of another folder is open: this one opens too', code == 0 and log and long.poll() is None, f'{code} {log[-300:]}')
+        code, log = picture(9, '--ag-klasor', other, '--takas-tam', 1, '--takas-dene', 'bekle:300')
+        check('one of the same folder is open: the second one goes', code == 0 and not log and long.poll() is None, f'{code} {log[-300:]}')
+    finally:
+        long.kill()
+        long.wait()
+
+
 def bad_answers():
     def comes_back(first):
         seen = []
@@ -823,7 +841,7 @@ def planted_libraries():
 
 
 try:
-    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers, closing):
+    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, side_by_side, bad_answers, closing):
         if len(sys.argv) < 3 or attack.__name__ in sys.argv[2:]:
             attack()
 finally:
