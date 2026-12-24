@@ -268,7 +268,8 @@ impl Rng {
 ///
 /// A peer that names a block and does not give it is not asked for a block for a while. Its tip is still asked for in every round: so it goes on counting as
 /// one that answers, and what the node says of it stays true. If no other peer is of use, it is asked for the block all the same.
-struct Turns { round: Vec<String>, failing: HashMap<String, Failing>, longest: Duration }
+/// A peer that does not even name a tip is not asked at all during its pause, unless all are like that: then our own line is the likely cause.
+struct Turns { round: Vec<String>, failing: HashMap<String, Failing>, longest: Duration, all_mute: bool }
 /// times: how often in a row it gave nothing. mute: the last time it did not even name a tip
 struct Failing { times: usize, until: Instant, mute: bool }
 impl Turns {
@@ -277,12 +278,13 @@ impl Turns {
     /// After this long without another failure the next one is a first one again
     const FORGOTTEN: Duration = Duration::from_secs(600);
     /// a quarter of `--peer-drop` at most, so that a found peer is heard several times before it would be dropped
-    fn new(drop_after_ms: i64) -> Turns { Turns { round: Vec::new(), failing: HashMap::new(), longest: Duration::from_millis(drop_after_ms.max(0) as u64 / 4) } }
-    fn next_(&mut self, peers: &[String], r: &mut Rng) -> Option<String> {
+    fn new(drop_after_ms: i64) -> Turns { Turns { round: Vec::new(), failing: HashMap::new(), longest: Duration::from_millis(drop_after_ms.max(0) as u64 / 4), all_mute: false } }
+    fn next_(&mut self, peers: &[String], r: &mut Rng, now: Instant) -> Option<String> {
         self.failing.retain(|p, _| peers.contains(p));
         self.round.retain(|p| peers.contains(p));
         if self.round.is_empty() {
-            self.round = peers.to_vec();
+            self.all_mute = peers.iter().all(|p| self.failing.get(p).map_or(false, |f| f.mute));
+            self.round = peers.iter().filter(|p| self.all_mute || self.failing.get(*p).map_or(true, |f| !f.mute || f.until <= now)).cloned().collect();
             for i in (1..self.round.len()).rev() { self.round.swap(i, (r.next_() % (i as u64 + 1)) as usize); }
         }
         self.round.pop()
@@ -299,7 +301,11 @@ impl Turns {
         self.failing.insert(peer.into(), Failing { times: times + 1, until: now + pause, mute });
     }
     /// It named a tip. That alone ends no pause: anybody can name a block that we have
-    fn spoke(&mut self, peer: &str) { if let Some(f) = self.failing.get_mut(peer) { f.mute = false; } }
+    fn spoke(&mut self, peer: &str, now: Instant) {
+        if let Some(f) = self.failing.get_mut(peer) { f.mute = false; }
+        // the first one after a time without any: our line is back, and the others are asked at once
+        if std::mem::take(&mut self.all_mute) { for f in self.failing.values_mut().filter(|f| f.mute) { f.until = f.until.min(now); } }
+    }
     /// it gave a good block
     fn served(&mut self, peer: &str) { self.failing.remove(peer); }
 }
@@ -2679,9 +2685,9 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
                 let list = peers1.lock().unwrap().clone();
-                let peer = match turns.next_(&list, &mut r) { Some(e) => e, None => continue };
+                let peer = match turns.next_(&list, &mut r, Instant::now()) { Some(e) => e, None => continue };
                 let answer = peer_json(&format!("{}/tip", peer), 3000);
-                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); turns.spoke(&peer); t } None => { turns.unserved(&peer, true, Instant::now()); continue } };
+                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); turns.spoke(&peer, Instant::now()); t } None => { turns.unserved(&peer, true, Instant::now()); continue } };
                 // while blocks are being downloaded our own final is expected to be behind: no comparison
                 if v2_set && !busy1.load(Ordering::SeqCst) {
                     let id = crate::p2p::context().and_then(|c| c.pins.lock().unwrap().pinned_id(&peer).map(String::from));
@@ -3111,23 +3117,23 @@ mod tests {
     #[test]
     fn every_peer_is_asked_once_before_any_is_asked_again() {
         let (mut t, mut r) = (Turns::new(600_000), Rng(7));
-        assert_eq!(t.next_(&[], &mut r), None);
+        assert_eq!(t.next_(&[], &mut r, Instant::now()), None);
         let l: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
         let mut firsts = HashSet::new();
         for i in 0..200 {
             if i == 100 { for _ in 0..3 { t.unserved("a", false, Instant::now()); } }       // a pause is for blocks: the tip is asked for all the same
-            let round: Vec<String> = (0..3).map(|_| t.next_(&l, &mut r).unwrap()).collect();
+            let round: Vec<String> = (0..3).map(|_| t.next_(&l, &mut r, Instant::now()).unwrap()).collect();
             assert_eq!(round.iter().collect::<HashSet<_>>().len(), 3, "{:?}", round);
             firsts.insert(round[0].clone());
         }
         assert_eq!(firsts.len(), 3, "the order is made by chance");
         // a peer that left is not asked; a new one comes with the next round
-        t.next_(&l, &mut r);
-        assert!((0..20).all(|_| t.next_(&l[..1], &mut r).as_deref() == Some("a")));
+        t.next_(&l, &mut r, Instant::now());
+        assert!((0..20).all(|_| t.next_(&l[..1], &mut r, Instant::now()).as_deref() == Some("a")));
         let two = [l[0].clone(), "d".to_string()];
-        assert!((0..2).map(|_| t.next_(&two, &mut r).unwrap()).collect::<Vec<_>>().contains(&two[1]));
+        assert!((0..2).map(|_| t.next_(&two, &mut r, Instant::now()).unwrap()).collect::<Vec<_>>().contains(&two[1]));
         assert!(t.failing.contains_key("a"));
-        t.next_(&two[1..], &mut r);
+        t.next_(&two[1..], &mut r, Instant::now());
         assert!(!t.failing.contains_key("a"), "a peer that left the list is forgotten");
     }
     #[test]
@@ -3141,7 +3147,7 @@ mod tests {
             for pause in pauses {
                 assert!(t.may_fetch(&l, "x", at(s)));
                 t.unserved("x", false, at(s));
-                t.spoke("x");       // naming a tip ends no pause
+                t.spoke("x", at(s));       // naming a tip ends no pause
                 assert!(t.may_fetch(&l, "good", at(s)) && (pause == 0 || !t.may_fetch(&l, "x", at(s + pause) - Duration::from_millis(1))), "{drop_after} {pause}");
                 s += pause;
                 assert!(t.may_fetch(&l, "x", at(s)), "{drop_after} {pause}");
@@ -3171,8 +3177,25 @@ mod tests {
         t.unserved("liar", false, now + Duration::from_secs(1));
         assert!(t.may_fetch(&l, "useful", now + Duration::from_secs(1)) && !t.may_fetch(&l, "liar", now + Duration::from_secs(1)));
         // it speaks again
-        t.spoke("dead");
+        t.spoke("dead", now);
         assert!(!t.may_fetch(&l[..2], "useful", now));
+    }
+    #[test]
+    fn a_mute_peer_is_left_out_unless_all_are_mute() {
+        let (mut t, mut r, now) = (Turns::new(600_000), Rng(7), Instant::now());
+        let l: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let mut round = |t: &mut Turns, s: u64| { t.round.clear(); let mut x = Vec::new(); loop { x.push(t.next_(&l, &mut r, now + Duration::from_secs(s)).unwrap()); if t.round.is_empty() { x.sort(); return x.concat(); } } };
+        t.unserved("a", true, now);
+        assert_eq!(round(&mut t, 0), "abc", "one failure is forgiven");
+        t.unserved("a", true, now);
+        assert_eq!((round(&mut t, 59), round(&mut t, 60)), ("bc".into(), "abc".into()));
+        for p in ["b", "c"] { for _ in 0..2 { t.unserved(p, true, now); } }
+        assert_eq!(round(&mut t, 0), "abc", "all are mute");
+        t.spoke("b", now);
+        assert_eq!(round(&mut t, 0), "abc", "the line is back: nobody waits for the end of a pause");
+        for _ in 0..2 { t.unserved("a", true, now); }
+        t.spoke("b", now);
+        assert_eq!(round(&mut t, 0), "bc", "one that speaks ends no pause of another");
     }
     #[test]
     fn the_limit_for_pushed_blocks_follows_the_rules() {
