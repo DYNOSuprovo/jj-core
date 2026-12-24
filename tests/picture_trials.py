@@ -1,0 +1,825 @@
+"""picture_trials.py <jjnet.exe> --mouse --windows tr|en: the finished file as its user meets it, with a real node, a real wallet, the mouse and the keyboard.
+
+picture/clicks.py opens every window once; here they are used. The node and the picture are two programs, as when the node was started by hand; the chain is a
+throwaway one on a free port, its coins are worth nothing. Tried are: the picture beside a node it did not start; every tab, field and button in the four rooms; the
+desk for swaps; closing by the menu and by the icon, with a node of the picture's own and without; starting with Windows. --windows: the number format that Windows
+has meanwhile, and the language in which the program is used. After every step the program must still run and answer; what a job should have done is read from the node.
+It uses the mouse, the profile and the Run entry of whoever is signed in: only where CI=true is set, and not where a JJ folder with more than settings exists.
+Exit code 0: all of it went well.
+"""
+import ctypes
+import ctypes.wintypes as w
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+import winreg
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / 'picture'))
+import clicks as c  # noqa: E402  (it reads the same command line)
+
+assert c.mouse and not c.check_build, 'the finished file, with --mouse'
+language = sys.argv[sys.argv.index('--windows') + 1]
+assert language in ('tr', 'en')
+home, RUN = pathlib.Path(os.environ['USERPROFILE']) / 'JJ', r'Software\Microsoft\Windows\CurrentVersion\Run'
+if home.exists() and any(x.name != 'yasayan-resim.ini' for x in home.iterdir()):
+    sys.exit(f'{home} is in use: not on this computer')
+NET, PASSWORD, NO_WINDOW = f'room-test-{language}', 'trial pass 1', 0x08000000
+user, work = c.user, pathlib.Path(os.path.realpath(c.work))
+c.work = work
+os.environ['LOCALAPPDATA'] = str(work / 'state')
+(work / 'JJ program').mkdir()  # a path with a space, as most have
+exe = c.exe = pathlib.Path(shutil.copy(c.exe, work / 'JJ program' / 'jjnet.exe'))
+log = exe.with_name('jj-gunluk.txt')
+
+user.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, ctypes.c_void_p]
+user.GetMenuStringW.argtypes = [w.HMENU, w.UINT, w.LPWSTR, ctypes.c_int, w.UINT]
+user.GetMenuItemRect.argtypes = [w.HWND, w.HMENU, w.UINT, ctypes.c_void_p]
+user.GetMenuItemCount.argtypes = [w.HMENU]
+user.IsWindowEnabled.argtypes = user.IsWindowVisible.argtypes = user.IsWindow.argtypes = [w.HWND]
+user.IsChild.argtypes = [w.HWND, w.HWND]
+user.GetWindowLongPtrW.argtypes, user.GetWindowLongPtrW.restype = [w.HWND, ctypes.c_int], ctypes.c_ssize_t
+user.FindWindowExW.argtypes, user.FindWindowExW.restype = [w.HWND, w.HWND, w.LPCWSTR, w.LPCWSTR], w.HWND
+user.SendInput.argtypes = [w.UINT, ctypes.c_void_p, ctypes.c_int]
+EACH = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+user.EnumChildWindows.argtypes = [w.HWND, EACH, w.LPARAM]
+text_of = ctypes.WinDLL('user32').SendMessageW
+text_of.argtypes, text_of.restype = [w.HWND, w.UINT, w.WPARAM, ctypes.c_void_p], ctypes.c_ssize_t
+
+# what stands in the windows: confirm.h, jobs.h, network_window.h, swaps.h, tray.h, wallet.h
+FIELD, PASS, TAB, MAIN, SETTING, LEAVE = 201, 210, 220, 230, 240, 2
+STATE_OK, STATE_NET, YES_NO, YES_DO, YES_FIELD = 451, 454, 501, 502, 503
+KEEP_NODE, STOP_NODE, NOT_NOW = 471, 472, 473
+SWAP = dict(offers=601, swaps=602, new=603, main=604, hide=605, desk=606, back=607, way=608, coin=609, a1=612, a2=613, a3=614)
+WALLET = dict(choose=101, p1=102, p2=103, show=104, main=105, cancel=106, word=107)
+ICON = 600
+ROOM, WALLET_WINDOW, YES, CLOSING, DESK, DIALOG = 'JJOda', 'JJKasa', 'JJOnay', 'JJKapanis', 'JJTakas', '#32770'
+TITLES = {'tr': ['Kehribar', 'Turkuaz', 'Yeşil', 'Menekşe'], 'en': ['Amber', 'Turquoise', 'Green', 'Violet']}[language]
+
+
+def watch():
+    """a program that takes no message any more also stops this one, inside of Windows: that is red too, and not for the runner's time limit to find"""
+    while time.time() - watch.last < 400:
+        time.sleep(5)
+    c.said(False, 'something goes on', 'nothing for 400 s: a window of the program takes no messages')
+    shot()
+    os._exit(1)
+
+
+def said(*all_, _said=c.said):
+    watch.last = time.time()
+    return _said(*all_)
+
+
+c.said, watch.last = said, time.time()
+
+
+class Red(Exception):
+    """the rest of this trial needs what just went wrong"""
+
+
+# ---- looking
+def text(h):
+    b = ctypes.create_unicode_buffer(300)
+    text_of(h, 0xD, 300, b)
+    return b.value
+
+
+def written():
+    return log.read_text(encoding='utf-8', errors='replace') if log.exists() else ''
+
+
+def inside(p):
+    """what the parts of its windows say: beside a red trial it tells what the program answered"""
+    out = []
+
+    def one(h, _):
+        if user.IsWindowVisible(h) and (t := text(h).strip()) and not user.GetWindowLongPtrW(h, -16) & 0x20:  # ES_PASSWORD
+            out.append(t)
+        return True
+    for h in c.windows(p.pid).values():
+        user.EnumChildWindows(h, EACH(one), 0)
+    return ' | '.join(out)[-900:]
+
+
+def shot(n=[0]):
+    n[0] += 1
+    out = pathlib.Path(os.environ.get('RUNNER_TEMP', work)) / 'shots'
+    out.mkdir(exist_ok=True)
+    subprocess.run(['powershell', '-NoProfile', '-Command', 'Add-Type -A System.Windows.Forms,System.Drawing;$s=[Windows.Forms.Screen]::PrimaryScreen.Bounds;$b=New-Object Drawing.Bitmap $s.Width,$s.Height;'
+                    f"[Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size);$b.Save('{out / f'{language}-{n[0]}.png'}')"], capture_output=True, timeout=60)
+
+
+def step(p, what, good, seconds=20):
+    """good() must become true while the program runs"""
+    x = c.until(p, good, seconds)
+    ended = p.ended()
+    if not c.said(bool(x) and ended is None, what, f'ended with {ended:#x}' if ended is not None else f'not within {seconds} s; windows: '
+                  + ', '.join(f'{k} "{text(h)}"' for k, h in c.windows(p.pid).items()) + '; its log: ' + ' / '.join(written().splitlines()[-6:])):
+        print('    it says:', inside(p) if ended is None else '', flush=True)
+        shot()
+        raise Red
+    return x
+
+
+def main_window(p):
+    """also while it is hidden: an open room takes the place of the picture"""
+    h, pid = None, w.DWORD()
+    while h := user.FindWindowExW(None, h, c.main, None):
+        user.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value == p.pid:
+            return h
+
+
+def answers(p, what):
+    """it did not end, and its windows take messages"""
+    h = main_window(p)
+    assert h, 'the program has no main window'
+    out = ctypes.c_size_t()
+    step(p, what, lambda: user.SendMessageTimeoutW(h, 0, 0, 0, 2, 10000, ctypes.byref(out)), 60)
+
+
+def window(p, name, seconds=20):
+    return step(p, f'  {name} is there', lambda: c.windows(p.pid).get(name), seconds)
+
+
+def gone(p, name, seconds=20):
+    step(p, f'  {name} is closed', lambda: name not in c.windows(p.pid), seconds)
+
+
+# ---- mouse and keyboard
+def middle(h):
+    r = w.RECT()
+    user.GetWindowRect(h, ctypes.byref(r))
+    return (r.left + r.right) // 2, (r.top + r.bottom) // 2
+
+
+def press_at(x, y):
+    user.SetCursorPos(x, y)
+    time.sleep(0.15)
+    for flag in (2, 4):
+        user.mouse_event(flag, 0, 0, 0, None)
+        time.sleep(0.05)
+    time.sleep(0.15)
+
+
+def control(p, h, no, what='', seconds=30):
+    """a part of a window, once it can be pressed: seen, not grey, nothing lies above it, and it stands still (a new sentence in a room moves what is below it)"""
+    stood = [None, 0]
+
+    def ready():
+        d = user.GetDlgItem(h, no)
+        if not (d and user.IsWindowVisible(d) and user.IsWindowEnabled(d) and user.WindowFromPoint(w.POINT(*middle(d))) == d):
+            return stood.__setitem__(0, None)
+        if stood[0] != (at := middle(d)):
+            stood[:] = at, time.time()
+        return time.time() - stood[1] > 0.35 and d
+    return step(p, f'  {what or no} can be pressed', ready, seconds)
+
+
+def press(p, h, no, what='', seconds=30):
+    press_at(*middle(control(p, h, no, what, seconds)))
+
+
+class INPUT(ctypes.Structure):  # the keyboard's part of it, with the size of the whole (40)
+    _fields_ = [('type', w.DWORD), ('gap', w.DWORD), ('vk', w.WORD), ('scan', w.WORD), ('flags', w.DWORD), ('time', w.DWORD), ('gap2', w.DWORD), ('more', ctypes.c_size_t), ('rest', ctypes.c_byte * 8)]
+
+
+def key(vk=0, letter=0):
+    for up in (0, 2):
+        i = INPUT(type=1, vk=vk, scan=letter, flags=up | (4 if letter else 0))
+        assert user.SendInput(1, ctypes.byref(i), ctypes.sizeof(i)) == 1, ctypes.get_last_error()
+        time.sleep(0.006)
+
+
+def write(t):
+    for x in t:
+        key(0x0D) if x == '\n' else key(letter=ord(x))
+
+
+def fill(p, h, no, t, what=''):
+    d = control(p, h, no, what)
+    press_at(*middle(d))
+    user.SendMessageW(d, 0xB1, 0, -1)  # what stands in it is replaced
+    write(t)
+    step(p, f'  {what or no} takes what is typed', lambda: text_of(d, 0xE, 0, None) == len(t.replace('\n', '\r\n')))
+
+
+# ---- node and wallet
+def free_port():
+    while True:  # a node opens its sites ten ports higher
+        with socket.socket() as a, socket.socket() as b:
+            a.bind(('127.0.0.1', 0))
+            port = a.getsockname()[1]
+            try:
+                b.bind(('127.0.0.1', port + 10))
+                return port
+            except (OSError, OverflowError):
+                pass
+
+
+def ask(port, path):
+    try:
+        return json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}{path}', timeout=5).read())
+    except (OSError, ValueError):
+        return {}
+
+
+def jjnet(*command, record=None, good=True):
+    more = {'JJ_INPUT': 'json'} if record is not None else {}
+    r = subprocess.run([str(exe), *map(str, command)], input=json.dumps(record).encode() if record is not None else None, stdin=None if record is not None else subprocess.DEVNULL, capture_output=True,
+                       timeout=120, creationflags=NO_WINDOW, env={**os.environ, **more})
+    assert not good or r.returncode == 0, (command, r.returncode, r.stderr[-500:])
+    return r.stdout.decode()
+
+
+raw = {}  # a jj1 address, as the picture shows and takes it: the same as the node keeps it
+
+
+class Node:
+    def __init__(self, folder, port, *options):
+        self.folder, self.port = folder, port
+        self.out = open(work / f'node-{port}.txt', 'ab')
+        self.p = subprocess.Popen([str(exe), 'node', '--port', str(port), '--data', str(folder), '--name', 'trial', '--discovery', '0', '--rate', '4000', *options], stdout=self.out, stderr=self.out,
+                                  stdin=subprocess.DEVNULL, creationflags=NO_WINDOW | c.IDLE)
+        end = time.time() + 90
+        while not self.status():
+            assert self.p.poll() is None and time.time() < end, f'the node: {self.p.poll()} {(work / f"node-{port}.txt").read_text(errors="replace")[-1500:]}'
+            time.sleep(0.3)
+
+    def status(self):
+        return ask(self.port, '/status')
+
+    def height(self):
+        return self.status().get('yukseklik', 0)
+
+    def has(self, address):
+        return ask(self.port, '/balance/' + raw[address]).get('bakiye', 0)
+
+    def stop(self):
+        self.p.kill()
+        self.p.wait()
+
+
+# ---- the picture
+opened = []
+
+
+def picture(*options, line=None):
+    p = c.run(line or [str(exe), 'picture', *map(str, options)])
+    opened.append(p)
+    step(p, 'the picture opens', lambda: c.windows(p.pid).get(c.main))
+    time.sleep(1.5)
+    return p
+
+
+def body(p):
+    return step(p, '  the picture is there', lambda: c.windows(p.pid).get(c.main))
+
+
+def clicked(p, click, name):
+    """the picture is made of pixels that move, and a click between them goes to the desktop: whoever sees that clicks again"""
+    for _ in range(3):
+        click()
+        if h := c.until(p, lambda: c.windows(p.pid).get(name), 4):
+            return h
+        print(f'    clicked again: no {name} yet', flush=True)
+    return window(p, name, 1)
+
+
+def menu(p):
+    """the menu of the right button: its window's handle for Windows, and its lines"""
+    at = clicked(p, lambda: c.click(body(p), True, True), c.MENU)
+    m = user.SendMessageW(at, 0x1E1, 0, 0)
+    lines, b = [], ctypes.create_unicode_buffer(300)
+    for i in range(user.GetMenuItemCount(m)):
+        user.GetMenuStringW(m, i, b, 300, 0x400)
+        lines.append(b.value)
+    return m, lines
+
+
+def choose(m, i):
+    r = w.RECT()
+    assert user.GetMenuItemRect(None, m, i, ctypes.byref(r)), ctypes.get_last_error()
+    press_at((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+
+
+def icon(p):
+    time.sleep(0.5)
+    if 'JJTepsi' not in c.windows(p.pid):
+        c.icon(c.LEFT)(body(p))
+    return window(p, 'JJTepsi')
+
+
+def room(p, n):
+    """the mouse on a line of this colour: its room, by its title"""
+    import math
+    h = body(p)
+    c.place(h, True)
+    width, height = user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+    first = int(70 * height / c.units()) + 8
+
+    def point():
+        for r in range(first, height // 2 - 4):
+            for a in (12, 25, 38, 51, 64, 77):
+                x, y = width // 2 + int(r * math.cos(math.radians(90 * n + a))), height // 2 + int(r * math.sin(math.radians(90 * n + a)))
+                if user.WindowFromPoint(w.POINT(x, y)) == h:
+                    return x, y
+    o = clicked(p, lambda: press_at(*step(p, f'  a point of {TITLES[n]}', point)), ROOM)
+    step(p, f'the room of {TITLES[n]} opens', lambda: text(o).startswith(TITLES[n]))
+    control(p, o, MAIN, 'its main button')
+    time.sleep(1.2)
+    return o
+
+
+def leave(p, o):
+    press(p, o, LEAVE, 'the way out')
+    gone(p, ROOM)
+    answers(p, '  and the picture goes on')
+
+
+def tab(p, o, n, name):
+    press(p, o, TAB + n, f'the tab {name}')
+    time.sleep(0.6)
+
+
+def main_button(p, o, name):
+    press(p, o, MAIN, f'the main button of {name}')
+    answers(p, f'the main button of {name}')
+
+
+def ended(p, what, seconds=30):
+    code = p.ended(seconds * 1000)
+    c.said(code == 0, what, f'still runs after {seconds} s; windows: {list(c.windows(p.pid))}' if code is None else f'ended with {code:#x}')
+    if code is None:
+        shot()
+        p.stop()
+
+
+def agree(p, o, typed, yes=True, wrong=None):
+    """the last check before something is sent: the button is grey until the same is typed again"""
+    h = window(p, YES, 60)
+    if wrong:
+        fill(p, h, YES_FIELD, wrong, 'the field with another text')
+        time.sleep(1.3)
+        c.said(not user.IsWindowEnabled(user.GetDlgItem(h, YES_DO)), f'  "{wrong}" is no yes')
+    fill(p, h, YES_FIELD, typed, 'the field of the last check')
+    control(p, h, YES_DO, 'the yes')
+    press(p, h, YES_DO if yes else YES_NO, 'the yes' if yes else 'the no')
+    gone(p, YES)
+
+
+# ---- the trials
+def language_of_the_program():
+    """in its own window, as a user changes it. What Windows itself says about its language is that of the runner's image"""
+    p = picture('--ag', free_port())
+    line, wanted = ICON + 13, {'tr': 'Türkçe', 'en': 'English'}[language]
+    t = icon(p)
+    if not text(control(p, t, line)).endswith(wanted):
+        press(p, t, line, 'the line for the language')
+        time.sleep(1)
+    step(p, f'the program speaks {wanted}', lambda: text(user.GetDlgItem(icon(p), line)).endswith(wanted))
+    press(p, icon(p), ICON + 9, 'close')
+    ended(p, 'closed by the icon, without a node')
+
+
+def a_new_wallet(p, words, keystore):
+    """from the amber room of a network without a wallet: new words, and going back; then the 24 words of a file"""
+    o = room(p, 0)
+    press(p, o, MAIN, 'make a wallet')
+    k = window(p, WALLET_WINDOW)
+    press(p, k, WALLET['main'], 'a new wallet')
+    time.sleep(2)
+    press(p, k, WALLET['main'], 'written down')
+    for i in range(3):
+        fill(p, k, WALLET['word'] + i, 'wrong', f'word {i + 1}')
+    press(p, k, WALLET['main'], 'go on')
+    answers(p, 'three wrong words')
+    press(p, k, WALLET['cancel'], 'back to the words')
+    time.sleep(0.5)
+    press(p, k, WALLET['cancel'], 'give up')
+    gone(p, WALLET_WINDOW)
+    c.said(not keystore.exists(), 'and no wallet was made')
+    press(p, o, MAIN, 'make a wallet')
+    k = window(p, WALLET_WINDOW)
+    press(p, k, WALLET['choose'], 'I have 24 words')
+    time.sleep(0.5)
+    press(p, k, WALLET['choose'], 'choose a file')
+    window(p, DIALOG)
+    time.sleep(1.5)
+    write(str(words) + '\n')
+    gone(p, DIALOG)
+    fill(p, k, WALLET['p1'], PASSWORD, 'the password')
+    fill(p, k, WALLET['p2'], PASSWORD, 'the password again')
+    press(p, k, WALLET['show'], 'show it')
+    press(p, k, WALLET['show'], 'hide it')
+    press(p, k, WALLET['main'], 'make the wallet')
+    step(p, 'the wallet of the 24 words is made', keystore.exists, 60)
+    press(p, k, WALLET['main'], 'done')
+    gone(p, WALLET_WINDOW)
+    leave(p, o)
+
+
+def beside_a_node(p, node, address):
+    """what the picture says about a node that it did not start is what the node says"""
+    step(p, 'it hears the node', lambda: re.search(rf'(?:kapi|port) {node.port}\b', written()))
+
+    def said_now():
+        before = node.height()
+        m, lines = menu(p)
+        after = node.height()
+        key(0x1B)
+        gone(p, c.MENU)
+        n = re.match(r'(\d+)', lines[0])
+        whole = '\n'.join(lines)
+        seen[:] = f'{before}..{after}', *lines[:7]
+        good = n and before - 3 <= int(n[1]) <= after and NET in whole and address[:12] in whole and any(x in whole for x in ('Öbür bilgisayar', 'The other computer'))
+        return good or time.sleep(1)
+    seen = []
+    try:
+        step(p, 'height, network, reward address and the watched address stand in the menu', said_now, 60)
+    except Red:
+        print('    the menu:', ' | '.join(seen), flush=True)
+        raise
+    before = node.height()
+    step(p, 'blocks go on, and so does the picture', lambda: node.height() >= before + 5, 60)
+    c.click(body(p), False, True)
+    s = window(p, c.NETWORK)
+    press(p, s, STATE_NET, 'choose a network')
+    window(p, c.MENU)
+    key(0x1B)
+    gone(p, c.MENU)
+    press(p, s, STATE_OK, 'ok')
+    gone(p, c.NETWORK)
+
+
+def amber(p, node, mine, other):
+    o = room(p, 0)
+    main_button(p, o, 'send, with nothing typed')
+    # the decimal mark is that of the language, whatever Windows has; what could be read in two ways is refused
+    amount, unclear = {'tr': ('1,5', '1.500'), 'en': ('1.5', '1,5')}[language]
+
+    def send(a):
+        fill(p, o, FIELD, other, 'recipient')
+        fill(p, o, FIELD + 1, a, 'amount')
+        fill(p, o, PASS, PASSWORD, 'password')
+        press(p, o, MAIN, 'send')
+    send(unclear)
+    time.sleep(5)
+    if c.windows(p.pid).get(YES):
+        c.said(False, f'"{unclear}" is refused as an amount', 'it was taken')
+        press(p, c.windows(p.pid)[YES], YES_NO, 'the no')
+        gone(p, YES)
+    else:
+        c.said(True, f'"{unclear}" is refused as an amount')
+    answers(p, 'an amount that is refused')
+    send(amount)
+    agree(p, o, amount, yes=False, wrong='1')
+    time.sleep(3)
+    c.said(node.has(other) == 0, 'after a no nothing is sent', f'{node.has(other)}')
+    send(amount)
+    agree(p, o, amount)
+    step(p, f'after a yes {amount} JJ are at the recipient', lambda: node.has(other) == 150000000, 90)
+    for n, name in ((1, 'balance'), (2, 'history')):
+        tab(p, o, n, name)
+        main_button(p, o, name)
+        time.sleep(4)
+        r = w.RECT()
+        user.GetWindowRect(o, ctypes.byref(r))
+        s = min((r.right - r.left) / 1920, (r.bottom - r.top) / 1080)
+        for down in (20, 60, 100):  # the lines of the list are drawn, they are no windows
+            press_at(r.left + int((154 + 80) * s), r.top + int((448 + down) * s))
+        answers(p, f'the lines of the {name}')
+    tab(p, o, 3, 'mining')
+    mines = lambda: node.status().get('mining')  # noqa: E731
+    c.said(mines() is True, 'the node mines', f'{mines()}')
+    time.sleep(13)  # the picture looks for the folders of its nodes every twelve seconds: from there it has the key
+    stop, start, yes = {'tr': ('Kazmayı durdur', 'Kazmaya başla', 'Evet, başla'), 'en': ('Stop mining', 'Start mining', 'Yes, start')}[language]
+
+    def says(t):
+        step(p, f'the button says "{t}"', lambda: text(user.GetDlgItem(o, MAIN)) == t)
+    says(stop)
+    press(p, o, MAIN, stop)
+    step(p, 'the node stops mining', lambda: mines() is False)
+    says(start)
+    press(p, o, MAIN, start)
+    says(yes)
+    time.sleep(2)
+    c.said(mines() is False, 'the first press only says what will happen')
+    press(p, o, MAIN, yes)
+    step(p, 'the node mines again', lambda: mines() is True)
+    if c.until(p, lambda: user.IsWindowVisible(user.GetDlgItem(o, SETTING)), 5):
+        for n in (1, 0, 0, 1, 2, 2):
+            press(p, o, SETTING + n, f'setting {n}')
+            time.sleep(1)
+        answers(p, 'the settings of mining')
+    else:
+        c.said(False, 'the settings of mining are there')
+    tab(p, o, 4, 'swaps')
+    press(p, o, MAIN, 'the desk')
+    swaps(p, node)
+    leave(p, o)
+
+
+def swaps(p, node):
+    t = window(p, DESK)
+    for x in ('swaps', 'offers', 'new'):
+        press(p, t, SWAP[x], f'{x} of the desk')
+        time.sleep(0.5)
+    for x in ('way', 'coin', 'coin', 'way'):
+        press(p, t, SWAP[x], f'{x} of an offer')
+    press(p, t, SWAP['main'], 'an offer with nothing typed')
+    answers(p, 'an offer with nothing typed')
+    fill(p, t, SWAP['a1'], '1', 'JJ of the offer')
+    fill(p, t, SWAP['a2'], '10', 'the other coins of the offer')
+    press(p, t, SWAP['back'], 'back')
+    press(p, t, SWAP['main'], 'open the desk, without the password')
+    answers(p, 'the desk without the password')
+    fill(p, t, SWAP['a1'], PASSWORD, 'the password of the desk')
+    press(p, t, SWAP['main'], 'open the desk')
+    control(p, t, SWAP['desk'], 'close the desk', 90)
+    press(p, t, SWAP['hide'], 'hide')
+    gone(p, DESK)
+    press(p, c.windows(p.pid)[ROOM], MAIN, 'the desk')
+    t = window(p, DESK)
+    press(p, t, SWAP['desk'], 'close the desk')
+    control(p, t, SWAP['a1'], 'the password again')
+    press(p, t, SWAP['hide'], 'close the window')
+    gone(p, DESK)
+
+
+def letters(p, node, n, mine, count, fields):
+    """messages (1) and mail (2): the box is read first, so that the network knows it; then something is sent to oneself and read"""
+    o = room(p, n)
+    main_button(p, o, 'write, with nothing typed')
+
+    def read():
+        tab(p, o, 1, 'inbox')
+        fill(p, o, PASS, PASSWORD, 'password')
+        press(p, o, MAIN, 'read')
+        d = user.GetDlgItem(o, PASS)
+        step(p, 'the inbox is read, and the password is gone from its field', lambda: text_of(d, 0xE, 0, None) == 0, 90)
+        answers(p, 'the inbox')
+    tab(p, o, 1, 'inbox')
+    main_button(p, o, 'the inbox, without the password')
+    read()
+    before = node.status()[count]
+    tab(p, o, 0, 'write')
+    for i, t in enumerate([mine, *fields]):
+        fill(p, o, FIELD + i, t, f'field {i + 1}')
+    fill(p, o, PASS, PASSWORD, 'password')
+    press(p, o, MAIN, 'send')
+    step(p, 'the node has it', lambda: node.status().get(count, 0) > before, 90)
+    answers(p, 'after sending')
+    time.sleep(3)
+    read()
+    r = w.RECT()
+    user.GetWindowRect(o, ctypes.byref(r))
+    s = min((r.right - r.left) / 1920, (r.bottom - r.top) / 1080)
+    press_at(r.left + int(234 * s), r.top + int(470 * s))
+    answers(p, 'opening it')
+    leave(p, o)
+
+
+def violet(p, node, mine, other):
+    o = room(p, 3)
+    name = 'trial-name'
+    owner = lambda: ask(node.port, '/name/' + name).get('sahip')  # noqa: E731
+    main_button(p, o, 'a name, with nothing typed')
+    fill(p, o, FIELD, name, 'name')
+    fill(p, o, PASS, PASSWORD, 'password')
+    press(p, o, MAIN, 'take the name')
+    agree(p, o, name)
+    step(p, 'the name is ours', lambda: owner(), 180)
+    first = owner()
+    time.sleep(3)
+    tab(p, o, 1, 'page')
+    main_button(p, o, 'a page, with nothing typed')
+    fill(p, o, FIELD + 1, 'Deneme ığüşöç', 'title')
+    fill(p, o, FIELD + 2, 'first line\nsecond line', 'text')
+    fill(p, o, PASS, PASSWORD, 'password')
+    press(p, o, MAIN, 'publish')
+    step(p, 'the node has the page', lambda: any(x.get('sahip') == first for x in ask(node.port, '/sites') or []), 90)
+    answers(p, 'after publishing')
+    tab(p, o, 2, 'folder')
+    main_button(p, o, 'a folder, without the password')
+    fill(p, o, PASS, PASSWORD, 'password')
+    press(p, o, MAIN, 'choose a folder')
+    window(p, DIALOG)
+    time.sleep(1)
+    key(0x1B)
+    gone(p, DIALOG)
+    answers(p, 'no folder chosen')
+    tab(p, o, 4, 'hand over')
+    main_button(p, o, 'handing over, with nothing typed')
+    fill(p, o, FIELD, name, 'name')
+    fill(p, o, FIELD + 1, other, 'new owner')
+    fill(p, o, PASS, PASSWORD, 'password')
+    press(p, o, MAIN, 'hand over')
+    agree(p, o, name)
+    step(p, 'the name has another owner', lambda: owner() not in (None, first), 90)
+    tab(p, o, 3, 'open my site')
+    main_button(p, o, 'open my site')  # a browser opens
+    time.sleep(6)
+    subprocess.run(['taskkill', '/f', '/im', 'msedge.exe'], capture_output=True)
+    leave(p, o)
+
+
+def setting(name, value, part='ag'):
+    ctypes.windll.kernel32.WritePrivateProfileStringW(part, name, value, str(home / 'yasayan-resim.ini'))
+
+
+def closing(node, keystore):
+    """by the menu and by the icon. A node that somebody else started is left alone; about its own the picture asks"""
+    p = picture('--ag', node.port)
+    step(p, 'it hears the node', lambda: node.port and NET in '\n'.join(menu_once(p)), 60)
+    m, lines = menu(p)
+    choose(m, len(lines) - 1)
+    ended(p, 'closed by the menu, beside a node that is not its own')
+    c.said(bool(node.status()), 'and that node goes on')
+    p = picture('--ag', free_port())
+    m, lines = menu(p)
+    c.said(lines[-1] == {'tr': 'Kapat', 'en': 'Close'}[language], 'the last line of the menu closes', lines[-1])
+    choose(m, len(lines) - 1)
+    ended(p, 'closed by the menu, without a node')
+
+    # a folder as the setup makes it: the picture starts its node and asks about it at the end
+    own, port = home / 'own', free_port()
+    own.mkdir()
+    shutil.copy(node.folder / 'rules.json', own)
+    (own / 'join.json').write_text(json.dumps({'fromGenesis': True, 'node': {'port': str(port), 'discovery': '0', 'mine': '0', 'name': 'own'}}))
+    about = json.loads(jjnet('folder', '--data', own))
+    known = work / 'state' / 'JJ' / 'folders.json'
+    known.parent.mkdir(parents=True, exist_ok=True)
+    known.write_text(json.dumps({'\\\\?\\' + os.path.realpath(own): {'by': 'setup', 'at': str(own), 'digest': about['digest']}}))
+    setting('kapi', str(port))
+    setting('baslattigim', str(own))
+    runs = lambda: bool(ask(port, '/status'))  # noqa: E731
+
+    def open_with_own():
+        p = picture()
+        step(p, 'its own node runs', runs, 90)
+        time.sleep(16)  # and it knows that this is the one (the list is read every twelve seconds)
+        return p
+
+    def ask_by(p, way):
+        if way == 'the menu':
+            m, lines = menu(p)
+            choose(m, len(lines) - 1)
+        else:
+            press(p, icon(p), ICON + 9, 'close')
+        return window(p, CLOSING)
+    try:
+        p = open_with_own()
+        for way in ('the menu', 'the icon'):
+            press(p, ask_by(p, way), NOT_NOW, 'not now')
+            gone(p, CLOSING)
+            answers(p, f'{way}, not now: it goes on')
+        press(p, ask_by(p, 'the menu'), KEEP_NODE, 'the node stays')
+        ended(p, 'closed by the menu, its own node stays')
+        time.sleep(2)
+        c.said(runs(), 'and the node goes on')
+        p = open_with_own()
+        press(p, ask_by(p, 'the icon'), STOP_NODE, 'the node stops too')
+        ended(p, 'closed by the icon, its own node stops', 60)
+        c.said(c.until(p, lambda: True, 0) is None and not runs(), 'and the node has stopped')
+    finally:
+        if runs():
+            jjnet('stop', '--data', own, '--port', port, good=False)
+        setting('baslattigim', None)
+
+
+def menu_once(p):
+    lines = menu(p)[1]
+    key(0x1B)
+    gone(p, c.MENU)
+    return lines
+
+
+def run_entry():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN) as k:
+            return winreg.QueryValueEx(k, 'JJ')
+    except FileNotFoundError:
+        return None
+
+
+def with_windows(node):
+    """switched on, read back, started by exactly the command that Windows would run, switched off"""
+    setting('kapi', str(node.port))
+    c.said(run_entry() is None, 'it is off at first', f'{run_entry()}')
+    try:
+        p = picture()
+        press(p, icon(p), ICON + 7, 'swaying')  # a setting that is kept, and saves the place
+        time.sleep(0.5)
+        press(p, icon(p), ICON + 10, 'start with Windows')
+        step(p, 'Windows has the entry', run_entry)
+        line, kind = run_entry()
+        c.said(kind == winreg.REG_SZ and line == f'"{exe}" picture', 'the entry is this program and nothing else', f'{kind} {line}')
+
+        def looks():
+            r = w.RECT()
+            user.GetWindowRect(body(p), ctypes.byref(r))
+            t = icon(p)
+            kinds = [user.GetWindowLongPtrW(user.GetDlgItem(t, ICON + n), -21) for n in (2, 7, 10)]
+            return (r.left, r.top, r.right, r.bottom), kinds, [text(user.GetDlgItem(t, ICON + n)) for n in (4, 9, 10, 13)]
+        step(p, 'it hears the node', lambda: NET in '\n'.join(menu_once(p)), 60)
+        before = looks()
+        press(p, icon(p), ICON + 9, 'close')
+        ended(p, 'closed by the icon')
+        p = picture(line=line)
+        step(p, 'started by that command it hears the same node', lambda: NET in '\n'.join(menu_once(p)), 60)
+        after = looks()
+        c.said(before == after, 'and looks the same', f'{before} {after}')
+        press(p, icon(p), ICON + 10, 'start with Windows')
+        step(p, 'the entry is gone', lambda: run_entry() is None)
+        press(p, icon(p), ICON + 9, 'close')
+        ended(p, 'closed by the icon')
+    finally:
+        if run_entry():
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, 'JJ')
+
+
+def trial(what, f, *args):
+    t = time.time()
+    print(f'--- {what}', flush=True)
+    try:
+        f(*args)
+        return True
+    except Red:
+        pass
+    except Exception:  # the trial itself broke: red too
+        c.said(False, what, traceback.format_exc()[-1500:])
+        shot()
+    finally:
+        print(f'    {time.time() - t:.0f} s', flush=True)
+
+
+def rooms(node, words, keystore, mine, other):
+    """one picture for all of it, while blocks come: what an earlier window leaves behind meets the next one"""
+    p = picture('--ag', node.port, '--izle-adres', mine)
+    try:
+        went = trial('beside a node', beside_a_node, p, node, mine)
+        for what, f, *more in (('a new wallet', a_new_wallet, words, keystore), ('amber', amber, node, mine, other), ('turquoise', letters, node, 1, mine, 'zarf', ['hello ğüş']),
+                               ('green', letters, node, 2, mine, 'mailSayisi', ['subject', 'one\ntwo']), ('violet', violet, node, mine, other)):
+            if not went:  # what a red one left open is not in the way of the next
+                p.stop()
+                p = picture('--ag', node.port, '--izle-adres', mine)
+            went = trial(what, f, p, *more)
+        if went:
+            press(p, icon(p), ICON + 9, 'close')
+            ended(p, 'after all rooms it closes as at first')
+    except Red:
+        pass
+    finally:
+        p.stop()
+
+
+def all_trials():
+    subprocess.run(['powershell', '-NoProfile', '-Command', f"Set-Culture {({'tr': 'tr-TR', 'en': 'en-US'})[language]}"], check=True, timeout=120)
+    mark = subprocess.run(['powershell', '-NoProfile', '-Command', '(Get-Culture).NumberFormat.NumberDecimalSeparator'], capture_output=True, text=True, timeout=120).stdout.strip()
+    threading.Thread(target=watch, daemon=True).start()
+    c.said(mark == {'tr': ',', 'en': '.'}[language], 'the number format of Windows', mark)
+    trial('the language', language_of_the_program)
+    trial('every click', c.clicks)
+    words, aside = work / 'words.txt', work / 'aside.json'
+    words.write_text(jjnet(record={'parola': '', 'kalan': ['words'], 'sec': {}}))
+    jjnet(record={'parola': PASSWORD, 'kalan': ['restore'], 'sec': {'file': str(words), 'keystore': str(aside), 'network': NET}})
+    mine, other = (jjnet(record={'parola': '', 'kalan': ['address', n], 'sec': {'keystore': str(aside)}}).strip() for n in '01')
+    raw.update(zip((mine, other), json.loads(aside.read_text())['adresler']))
+    folder, keystore = home / 'by-hand', home / 'cuzdanlar' / f'{NET}.json'
+    folder.mkdir(parents=True)
+    rules = dict(network=NET, timedHeight=1, blockTime=1000, window=20, initialWork=256, scoreHeight=1, feeHeight=1, networkSigHeight=1, strictBlockHeight=1, transferHeight=1, nameCommitHeight=1, blockLimitHeight=1, p2pEncryption='require')
+    (folder / 'rules.json').write_text(json.dumps(rules))
+    node = Node(folder, free_port(), '--reward', mine)
+    try:
+        for what, f, *more in (('the rooms', rooms, words, keystore, mine, other), ('closing', closing, keystore), ('start with Windows', with_windows)):
+            trial(what, f, node, *more)
+            for p in opened:  # a red trial leaves its own
+                if p.ended() is None:
+                    p.stop()
+        c.said(node.p.poll() is None, 'the node ran all the time', f'{node.p.poll()}')
+    finally:
+        node.stop()
+    odd = [x for x in written().splitlines() if 'beklenmeyen hata' in x or 'unexpected error' in x]  # an exception that the program caught
+    c.said(not odd, 'no error was swallowed', ' / '.join(odd[:5]))
+
+
+if __name__ == '__main__':
+    begun = time.time()
+    try:
+        trial('all', all_trials)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
+    print(f'all went well in {time.time() - begun:.0f} s' if not c.bad else f'{c.bad} did not')
+    sys.exit(bool(c.bad))

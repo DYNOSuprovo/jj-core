@@ -42,6 +42,7 @@ A node's folder decides which network it joins, whom it calls and who is paid fo
     python attacks.py <check build of jjnet.exe>   a node that means harm, from outside; `JJ_PICTURE_CHECK=1 cargo build --release` makes that build
     python -X utf8 clicks.py <check build of jjnet.exe>   every click on the picture and on its icon, on the whole program, on a desktop of its own; in CI also the
                                  program for users, with the mouse itself
+    ../tests/picture_trials.py   that program beside a real node: every room used, closing, starting with Windows. In CI only (`windows.yml`): it takes the mouse and the profile
 
 **Give people only what `scripts/repro-build.sh` made** (`docs/RELEASING.md`): it builds a commit, never a changed folder, and never with the trial options. A file from
 `build.bat` or a plain `cargo build` is for the one who built it.
