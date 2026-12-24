@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 #[path = "models/ledger.rs"]
@@ -102,9 +103,11 @@ impl Setup {
     fn offers(&self, i: usize) -> Vec<Value> { get_json(&format!("{}/offers", self.url(i))).and_then(|v| v["offers"].as_array().cloned()).unwrap_or_default() }
     /// the maker is at node 0, the taker at node 1
     fn wallet(&self, maker: bool, args: &[&str]) -> Wallet {
-        let node = self.url(usize::from(!maker));
+        self.wallet_at(&self.url(usize::from(!maker)), maker, args)
+    }
+    fn wallet_at(&self, node: &str, maker: bool, args: &[&str]) -> Wallet {
         let mut c = program(if maker { &self.maker.dir } else { &self.taker.dir });
-        let mut p = c.args(args).args(["--node", &node, if self.coin == "NIM-test" { "--nimiq" } else { "--xrp" }, &self.other]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+        let mut p = c.args(args).args(["--node", node, if self.coin == "NIM-test" { "--nimiq" } else { "--xrp" }, &self.other]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
         let (text, mut out) = (Arc::new(Mutex::new(String::new())), BufReader::new(p.stdout.take().unwrap()));
         let t2 = text.clone();
         std::thread::spawn(move || loop { let mut l = String::new(); match out.read_line(&mut l) { Ok(n) if n > 0 => t2.lock().unwrap().push_str(&l), _ => return } });
@@ -192,6 +195,75 @@ fn a_second_yes_arrives_as_soon_as_the_first() {
     until("the maker's own node has the second yes", 10, || maker.text().matches("The seller is asked to lock the JJ").count() == 2);
     // the wallet looks every 15 s, the node every 3
     takers[0].see("type: yes 2", 30);
+}
+
+/// A node that hears of the maker's new offer before the yes holds neither the take nor the answer for a moment. The taker's program goes on waiting: the
+/// answer comes. Between the program and its node is a relay that shows this moment for as long as it is told to.
+#[test]
+fn a_take_that_is_gone_for_a_moment_is_still_waited_for() {
+    let s = setup("gone", "NIM-test", false);
+    assert!(s.wallet(true, &["offer-post", "buy", "5", "NIM-test", "70", "--least", "2"]).ended());
+    until("the offer at the other node", 30, || s.offers(1).len() == 1);
+    let address = jj_core::services::write_address(&s.maker.address).unwrap();
+    let mut maker = s.wallet(true, &["swaps", "--watch", "1"]);
+    maker.see("Waiting for somebody to take it", 30);
+    let hides = Arc::new(Hides::default());
+    let mut taker = s.wallet_at(&relay(s.ports[1], hides.clone()), false, &["offer-take", &address, "3"]);
+    taker.see("Type yes to take the offer", 30);
+    taker.type_("yes");
+    taker.see("waiting for the answer of", 60);
+    maker.see("type: yes 1", 60);
+    hides.on.store(true, SeqCst);
+    until("the program has asked for its takes and got none", 40, || hides.times.load(SeqCst) > 0);
+    maker.type_("yes 1");
+    maker.see("The seller is asked to lock the JJ", 30);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(taker.p.try_wait().unwrap().is_none(), "it ended while somebody was answering:\n{}", taker.text());
+    hides.on.store(false, SeqCst);
+    taker.see("type: yes 1", 60);
+    assert!(!taker.text().contains("No swap is open"), "{}", taker.text());
+}
+/// And when the offer is really gone, it says so and ends
+#[test]
+fn a_take_whose_offer_is_taken_back_ends_with_a_word() {
+    let s = setup("back", "NIM-test", false);
+    assert!(s.wallet(true, &["offer-post", "buy", "5", "NIM-test", "70", "--least", "2"]).ended());
+    until("the offer at the other node", 30, || s.offers(1).len() == 1);
+    let address = jj_core::services::write_address(&s.maker.address).unwrap();
+    let mut taker = s.wallet(false, &["offer-take", &address, "3"]);
+    taker.see("Type yes to take the offer", 30);
+    taker.type_("yes");
+    taker.see("waiting for the answer of", 60);
+    assert!(s.wallet(true, &["offer-cancel"]).ended());
+    taker.see("The offer was changed or taken back, and no answer came. Nothing of yours is locked.", 150);
+    assert!(taker.ended(), "{}", taker.text());
+}
+#[derive(Default)]
+struct Hides { on: AtomicBool, times: AtomicUsize }
+/// passes every request on to the node; while `on`, the list of takes is empty
+fn relay(port: u16, h: Arc<Hides>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || for s in l.incoming().flatten() { let h = h.clone(); std::thread::spawn(move || pass(s, port, &h)); });
+    url
+}
+fn pass(mut s: TcpStream, port: u16, h: &Hides) -> Option<()> {
+    let mut r = BufReader::new(s.try_clone().ok()?);
+    let (mut head, mut length) = (String::new(), 0);
+    loop { let at = head.len(); if r.read_line(&mut head).ok()? == 0 { return None; } let l = head[at..].to_lowercase(); if l.trim().is_empty() { break; } if let Some(n) = l.strip_prefix("content-length:") { length = n.trim().parse().ok()?; } }
+    let mut b = vec![0; length];
+    r.read_exact(&mut b).ok()?;
+    if h.on.load(SeqCst) && head.starts_with("GET /takes/") {
+        let v = json!({ "time": now(), "takes": [], "declined": [] }).to_string();
+        h.times.fetch_add(1, SeqCst);
+        return write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", v.len(), v).ok();
+    }
+    let mut n = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    // the node closes after its answer, whatever the program asked for: so the end of the answer is seen
+    let head: String = head.split_inclusive("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:") && *l != "\r\n").collect();
+    write!(n, "{}Connection: close\r\n\r\n", head).ok()?;
+    n.write_all(&b).ok()?;
+    std::io::copy(&mut n, &mut s).ok().map(|_| ())
 }
 
 /// The maker changes the price while a take waits: its number is gone, and a yes to it locks nothing. And what `offer-take` itself refuses.

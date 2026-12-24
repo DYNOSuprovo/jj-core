@@ -84,7 +84,14 @@ pub(super) struct Talk {
     holder: HashMap<String, String>,
     /// request -> when its address was looked at, and whether the coins were there
     looks: HashMap<String, (Instant, Option<bool>)>,
+    /// own takes of offers to buy that wait for the maker's first word. The wallet has no file for them yet, only this
+    waits: HashMap<String, Waits>,
 }
+/// `gone`: since when the node does not hold it any more
+struct Waits { name: String, maker: String, until: i64, item: Option<Value>, gone: Option<Instant> }
+/// A take that the maker has not answered leaves a node together with its offer, and the maker's yes changes the offer: a node that hears of the new offer
+/// before the yes has neither for a while. It asks its peers for the yes every few seconds, and the wallet looks every 15 s.
+const GONE: Duration = Duration::from_secs(60);
 enum Judged { Fine, Later, Declined }
 impl Talk {
     pub fn for_data() -> Talk { Talk { data: true, ..Default::default() } }
@@ -174,6 +181,18 @@ impl Desk<'_> {
         talk.holder.retain(|_, a| asks.contains(a));
         talk.looks.retain(|a, _| asks.contains(a));
         let mut looks = LOOKS_PER_ROUND;
+        // a take that is answered has its question or its file; one that is not there, and was not answered, may come back with the answer
+        for t in &list { if t.answered() { talk.waits.remove(&t.id()); } }
+        let held: HashSet<String> = list.iter().map(|t| t.id()).collect();
+        for (id, mut w) in std::mem::take(&mut talk.waits) {
+            if held.contains(&id) { talk.waits.insert(id, w); continue; }
+            if nos.iter().any(|v| declined(v, &id, &w.maker)) { talk.say(&id, &w.name, "The maker of the offer has declined. Nothing of yours is locked."); continue; }
+            if w.until <= now { talk.say(&id, &w.name, "The maker has not answered in time. Nothing of yours is locked."); continue; }
+            if w.gone.get_or_insert_with(Instant::now).elapsed() >= GONE { talk.say(&id, &w.name, "The offer was changed or taken back, and no answer came. Nothing of yours is locked."); continue; }
+            open += 1;
+            talk.open.extend(w.item.clone());
+            talk.waits.insert(id, w);
+        }
         for t in list {
             let id = t.id();
             match t.turn(me) {
@@ -183,7 +202,9 @@ impl Desk<'_> {
                     let (a, b) = self.amounts(t.jj(), t.other(), &t.offer.offer.coin)?;
                     // a request of one's own that has its file already is listed from there, below
                     let filed = kept.iter().any(|k| self.before_payment(k) && (t.ask().as_ref() == Some(&k.ask) || k.notes.get("take") == Some(&json!(id))));
-                    if self.data && !filed { talk.open.push(item(&id, t.buyer() == me, t.jj(), t.other(), &t.offer.offer.coin, "waiting-for-answer", t.until())?); }
+                    let shown = if self.data && !filed { Some(item(&id, t.buyer() == me, t.jj(), t.other(), &t.offer.offer.coin, "waiting-for-answer", t.until())?) } else { None };
+                    talk.open.extend(shown.clone());
+                    if t.taker() == me && !t.offer.offer.sells && !t.answered() { talk.waits.insert(id.clone(), Waits { name: format!("{} against {}", a, b), maker: t.maker().into(), until: t.until(), item: shown, gone: None }); }
                     talk.say(&id, &format!("{} against {}", a, b), &format!("waiting for the answer of {} until {}. Nothing of yours is locked for this yet.", address_text(if t.maker() == me { t.taker() } else { t.maker() }), date_text(t.until())));
                 }
                 // the answer comes into the swap's file: from here on the lock on the chain counts, not the board
