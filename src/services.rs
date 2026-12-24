@@ -230,10 +230,21 @@ pub fn parse_percent(s: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------- node identity (hot key; holds no funds, unrelated to the wallet mnemonic)
+// Everything that jjnet calls in advapi32.dll itself; all but the first are called by the C++ code (picture/tray.h and RandomX), which
+// is why they are here without a caller. All of it goes through "raw-dylib", as in windows-sys, and not through the advapi32.lib of the Windows SDK: that one
+// writes the library's name in capitals, the linker then makes two tables for the one library that is loaded late (build.rs), and drops one. A call of a
+// function in the dropped one ends the program. A function that is missing here is an error of the linker (tests/delay_load.rs reads the finished file).
 #[cfg(windows)]
-#[link(name = "advapi32")]
+#[link(name = "advapi32", kind = "raw-dylib")]
+#[allow(dead_code)]
 extern "system" {
     fn SystemFunction036(buffer: *mut u8, height: u32) -> u8;
+    fn RegGetValueW(key: isize, sub: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
+    fn RegSetKeyValueW(key: isize, sub: *const u16, name: *const u16, kind: u32, data: *const u8, size: u32) -> i32;
+    fn RegDeleteKeyValueW(key: isize, sub: *const u16, name: *const u16) -> i32;
+    fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+    fn LookupPrivilegeValueA(system: *const u8, name: *const u8, id: *mut u8) -> i32;
+    fn AdjustTokenPrivileges(token: isize, none: i32, new: *const u8, size: u32, old: *mut u8, needed: *mut u32) -> i32;
 }
 #[cfg(windows)]
 #[link(name = "kernel32")]
