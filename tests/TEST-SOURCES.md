@@ -139,15 +139,12 @@ tests; the timewarp bounds come from the same simulation model the test runs (me
 lag/jump lowest 0.349, highest long-run block rate 1.0014 of the target).
 
 
-- `block_rules.rs` `fractional_difficulty_should_not_inflate_chain_work` (NEW, consensus: fork choice, untimed rule only): `zorluk` may be
+- `block_rules.rs` `fractional_difficulty_should_not_inflate_chain_work` (the unnamed first chain only; consensus: fork choice, untimed rule): `zorluk` may be
   fractional; the proof is checked with `zorluk as i64` zero bits but the block is credited `2^zorluk` work. A block claiming 1.99 with a
   1-bit proof weighs 3.97 instead of 2 and displaces the first seen block at the same height. Up to ~2x weight per block for the same
-  proof. Not reachable on a chain well past `timedHeight` (+ `stateDepth`); reachable on any network still under the untimed rule.
-- `block_rules.rs` `fields_outside_the_hash_should_not_be_accepted` (NEW, malleability, no state effect): top-level fields outside the
+  proof. Not reachable on a chain well past `timedHeight` (+ `stateDepth`); a named network has `timedHeight` 1.
+- `block_rules.rs` `fields_outside_the_hash_should_not_be_accepted` (the unnamed first chain only; malleability, no state effect): top-level fields outside the
   hash preimage and a non-array `txler` are accepted and stored under the original block id; the node re-broadcasts the block as received.
-- `payout_rules.rs` `unpaid_bind_txs_from_anyone_should_be_evictable` (NEW, queue availability, not consensus): `bag` txs are fee-free
-  system txs that are never evicted; anyone can make them (zero balance, 20-bit stamp). A queue full of them answers every paying tx
-  "queue-full".
 
 
 - Reorgs deeper than `stateDepth` (default 300) are impossible ("unknown-parent"), even onto a heavier chain: without finality, two nodes

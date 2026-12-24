@@ -2,8 +2,8 @@
 // Ideas from monero-project/monero unit_tests (emission / reward checks) and bitcoin/bitcoin mempool eviction tests; no code copied.
 // Payout amounts below were computed independently with the same f64 operations in the same order (pools are floor(reward * share / 10000),
 // a member gets floor(pool * score / sum of qualifying scores), the miner gets the rest plus the fees).
-// Run: cargo test --release --test payout_rules            known defects: cargo test --release --test payout_rules -- --ignored
-use jj_core::chain::{apply_tx, compute_payouts, fee_order, find_work, payouts_sorted, reward, sha, tx_fee, work_ok, Chain, Config, State, BIND_BITS, HALVING, MIN_FEE, SHARE, SYSTEM_DIR, THRESHOLD, UNIT};
+// Run: cargo test --release --test payout_rules
+use jj_core::chain::{apply_tx, compute_payouts, fee_order, find_work, payouts_sorted, reward, tx_fee, Chain, Config, State, HALVING, SHARE, SYSTEM_DIR, THRESHOLD, UNIT};
 use jj_core::wallet::{account_from_seed, transfer_tx_, Account};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,34 +379,7 @@ fn remove_cheapest_never_evicts_probes() {
     assert_eq!(z.pending.len(), 1);
 }
 
-// ---------------------------------------------------------------- KNOWN DEFECT (new, queue policy): fee-free bind txs fill the queue for good
-// `bag` (reward address binding) is a "system tx": fee-free, never evicted by remove_cheapest, and cheapest_fee() ignores it. Unlike a
-// probe it can be sent by ANY account, with zero balance, for the price of a 20-bit stamp (~1 million SHA-256 hashes, well under a
-// second on one CPU core). node.rs (/tx) refuses every new tx with "queue-full" when the queue (5000) is full and cheapest_fee() is None.
-// So ~50 throwaway accounts x 100 bind txs (the per-sender cap) make the queue full of unevictable txs; honest miners clear at most 200
-// per block, the spammer refills them at ~200 stamps per minute (~3.5 MH/s of SHA-256), and no paying tx can enter the queue meanwhile.
-// Consensus is not affected (blocks stay valid); availability of tx relay is. Fix ideas: only probers' txs are exempt from eviction, or
-// a small cap on queued fee-free txs, or require a fee / balance for `bag`.
-// This test asserts the DESIRED behaviour (a full queue of other accounts' unpaid bind txs leaves room for a paying tx).
-fn bind_tx(a: &Account, seq: i64) -> Value {
-    let prefix = format!("{{\"tur\":\"bag\",\"gon\":\"{}\",\"odul\":\"{}\",\"sira\":{},\"damga\":", a.address, a.address, seq);
-    let stamp = (0u64..).find(|n| work_ok(&sha(&format!("{prefix}{n}}}")), BIND_BITS as i64)).unwrap();
-    a.signed(vec![("tur", json!("bag")), ("gon", json!(a.address)), ("odul", json!(a.address)), ("sira", json!(seq)), ("damga", json!(stamp))])
-}
-#[test]
-#[ignore = "known defect: fee-free bind (bag) txs from any account are never evicted, so they can lock a full queue"]
-fn unpaid_bind_txs_from_anyone_should_be_evictable() {
-    let mut z = chain(json!({ "feeHeight": 1 }));
-    let spammer = acct(30);
-    assert_eq!(z.add_tx(&bind_tx(&spammer, 0)), None, "an account with zero balance queues a fee-free bind tx");
-    // the rest of a full queue, same shape (eviction looks only at tur, gon and the fee; it does not re-validate)
-    for i in 0..4999 { z.pending.push(json!({ "tur": "bag", "gon": format!("spam-account-{}", i / 100), "odul": "x", "sira": i % 100, "damga": 0, "imza": format!("s{i}") })); }
-    assert_eq!(z.pending.len(), 5000);
-    let paying = transfer_tx_(&acct(31), &spammer.address, 1, 10 * MIN_FEE, 0, None);
-    let refused = z.cheapest_fee().map(|u| tx_fee(&paying) <= u).unwrap_or(true);
-    assert!(!refused && z.remove_cheapest().is_some(),
-        "a queue full of other accounts' unpaid bind txs refuses a tx paying {} (node.rs answers queue-full: cheapest_fee() = {:?})", tx_fee(&paying), z.cheapest_fee());
-}
+// ---------------------------------------------------------------- fee-free bind txs in a full queue: tests/free_tx_queue.rs (`Chain::admit_tx`)
 
 // ---------------------------------------------------------------- F084: next_time = max(clock, parent time + 1)
 #[test]

@@ -34,7 +34,9 @@ export async function pinFinalityStart({ ports, members, get, url, dataDir, stop
   await stop(ports);
   for (const p of ports) {
     const f = join(dataDir(p), 'rules.json');
-    writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, 'utf8')), strictBlockHeight: H, finalityV2Height: H, finalityV2Start: { height: at, hash } }));
+    // a network with a name has the strict form from block 1 already
+    const rules = JSON.parse(readFileSync(f, 'utf8'));
+    writeFileSync(f, JSON.stringify({ ...rules, strictBlockHeight: rules.strictBlockHeight || H, finalityV2Height: H, finalityV2Start: { height: at, hash } }));
   }
   for (const p of ports) start(p);
   return await until(async () => (await Promise.all(ports.map((p) => get(url(p) + '/status')))).every(Boolean), 30) ? { H, S: { height: at, hash } } : null;

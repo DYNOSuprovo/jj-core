@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
-fn rules() -> Value { json!({ "timedHeight": 1, "blockTime": 200, "window": 20, "initialWork": 256, "p2pEncryption": "require", "network": "join-1" }) }
+fn rules() -> Value { json!({ "timedHeight": 1, "blockTime": 200, "window": 20, "initialWork": 256, "p2pEncryption": "require", "network": "join-1", "strictBlockHeight": 1, "feeHeight": 1 }) }
 fn id(b: &Value) -> &str { b["hash"].as_str().unwrap() }
 /// a port whose gateway port (10 above) is free too
 fn free_port() -> u16 {
@@ -276,13 +276,49 @@ fn a_chain_in_a_foreign_folder_does_not_skip_the_first_checks() {
     let n = Node::known(&d, port, &dir, &k, &[], None, &[("mine", "0")]);
     until("running", 20, || n.height() > 0);
 }
+/// a named network has times, the strict block form and the fee rule from block 1: a new one gets them, and rules without them start nothing
+#[test]
+fn a_named_network_starts_only_with_the_three_rules() {
+    let d = Dir::new("three");
+    let start = |dir: &Path, more: &[&str]| {
+        let port = free_port().to_string();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+        c.args(["node", "--port", &port, "--discovery", "0", "--mine", "0", "--data"]).arg(dir).args(more).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        c
+    };
+    let refused = |c: &mut Command, why: &str| { let o = ends(c); let t = String::from_utf8_lossy(&o.stdout).into_owned(); assert!(o.status.code() == Some(3) && t.contains("RULES INVALID") && t.contains(why), "{t}"); };
+    // a new network from the options
+    let made = d.0.join("made");
+    let mut p = start(&made, &["--network", "three-1", "--block-time", "1"]).spawn().unwrap();
+    let t = Instant::now();
+    while !made.join("rules.json").exists() && t.elapsed() < Duration::from_secs(20) { std::thread::sleep(Duration::from_millis(50)); }
+    std::thread::sleep(Duration::from_millis(500));
+    let runs = p.try_wait().unwrap().is_none();
+    let _ = p.kill(); let _ = p.wait();
+    assert!(runs, "the new network runs");
+    let r: Value = serde_json::from_slice(&std::fs::read(made.join("rules.json")).unwrap()).unwrap();
+    for k in ["timedHeight", "strictBlockHeight", "feeHeight"] { assert_eq!(r[k], 1, "{k}"); }
+    // options that contradict it: refused, and no rules file stays that would stop the next start too
+    let not = d.0.join("not");
+    refused(&mut start(&not, &["--network", "three-1", "--block-time", "1", "--fee-height", "5"]), "needs feeHeight 1 (it is 5)");
+    assert!(!not.join("rules.json").exists());
+    // a rules file without one of them
+    for k in ["timedHeight", "strictBlockHeight", "feeHeight"] {
+        let dir = d.0.join(k);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old = r.clone();
+        old.as_object_mut().unwrap().remove(k);
+        std::fs::write(dir.join("rules.json"), old.to_string()).unwrap();
+        refused(&mut start(&dir, &[]), &format!("needs {k} 1 (it is not set)"));
+    }
+}
 /// `finality-halt.json` can hold a decision, and the block in it limits the chain like a checkpoint. In a folder of somebody else it is not our decision
 #[test]
 fn a_decided_halt_in_a_foreign_folder_decides_nothing() {
     let d = Dir::new("halt");
     let (port, dir, k) = (free_port(), d.0.join("n"), Key::throwaway());
     let mut r = rules();
-    for (n, v) in [("probers", json!([])), ("stateDepth", json!(7)), ("strictBlockHeight", json!(8)), ("finalityV2Height", json!(8)), ("finalityV2Start", json!({ "height": 2, "hash": "0".repeat(64) }))] { r[n] = v; }
+    for (n, v) in [("probers", json!([])), ("stateDepth", json!(7)), ("finalityV2Height", json!(8)), ("finalityV2Start", json!({ "height": 2, "hash": "0".repeat(64) }))] { r[n] = v; }
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("rules.json"), r.to_string()).unwrap();
     std::fs::write(dir.join("finality-halt.json"), json!({ "reason": "conflicting finals", "fork": 3, "time": 5, "resolved": "c".repeat(64) }).to_string()).unwrap();

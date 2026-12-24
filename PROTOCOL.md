@@ -570,7 +570,7 @@ A node starts with, in this order:
 3. A new data directory with `--block-time`: the options make the rules of a new chain. No peer is asked.
 
 Otherwise a node given `--network`, or whose peers serve the rules of a network made by this software, does not start
-(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A `rules.json` with a malformed value does not start (`RULES INVALID`, with the key and what it needs). A data directory that has a chain but no
+(`RULES MISSING`). `--network` alone is not enough: it fixes the network root, not the rules. A `rules.json` with a malformed value does not start (`RULES INVALID`, with the key and what it needs), nor do the rules of a named network without `timedHeight`, `strictBlockHeight` and `feeHeight` 1. A data directory that has a chain but no
 `rules.json` does not start either, whatever a peer serves, unless `--rules-hash` is given.
 
 **Canonical form and hash.** The canonical form is the rules object as compact JSON (specification, 2.2): no spaces, keys in the order the file carries them, non-ASCII characters as UTF-8, integers in plain decimal. It is

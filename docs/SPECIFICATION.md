@@ -595,6 +595,7 @@ Not consensus, but known keys: `finalityMin`, an integer from 0 on (section 15);
 A rules file is refused, at any height and not only at the present one, unless:
 
 - every parameter value is in its range, and `finalityCheckpointEvery` is 1;
+- with a `network` name: `timedHeight`, `strictBlockHeight` and `feeHeight` are 1. The forms without them exist only on the unnamed first chain;
 - at height 0 and at the height of every entry of `params`, `nameCommitMinAge` < `nameCommitMaxAge`; and **the largest `nameCommitMaxAge` is below the smallest `nameGraceBlocks`**, where the defaults and every entry count, also those that never
   apply together. Lowering the grace below 1441 is therefore impossible;
 - with H: H >= 1; `finalityV2Start` is absent if H = 1, and otherwise there with exactly its two keys, 1 <= S < H and 64 lower-case hexadecimal characters; `strictBlockHeight` <= H; every `finalityEpochBlocks` (default

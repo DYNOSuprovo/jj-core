@@ -6,6 +6,9 @@ preparation. For people who only want to take part: [`TESTNET-JOIN.md`](TESTNET-
 - Its coins have no value, now or later. The network can be reset at any time; then everything on it is gone.
 - It is a network of its own, with its own name. Nothing of it can be used on another network, and nothing is carried over.
 - Every rule is active from block 1, except finality v2 and bonds. Finality v2 comes when at least 5 members are scored, bonds after that.
+- **Known limit until then:** finality before v2 does not hold against members that contradict themselves. A second final block at the same height is
+  taken, and a final block on another branch can replace an earlier one, also if every member followed its own node. So do not treat a block as
+  irrevocable. `jj-fable-test-1` has no finality v2 (`finalityV2Height` is not in its rules).
 - Each node and each prober gets a machine that does nothing else. `setup.sh` refuses a machine on which something else listens.
 
 **At first the project runs everything: all nodes, all finality members, all three probers. So the first test shows no independence.** It

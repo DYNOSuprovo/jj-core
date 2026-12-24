@@ -143,7 +143,7 @@ fn tx_checks() -> Value {
     case("unknown kind", &on, 1, &[], &changed(&a, &p0, "tur", Some(json!("pay"))), Some("kind"));
     case("a network name on the unnamed network, from feeHeight on", &on, 1, &[], &named(&a, &p0, "vectors"), Some("format"));
     case("a network name on the unnamed network, below feeHeight", &off, 1, &[], &named(&a, &p0, "vectors"), Some("network"));
-    let net = merged(all_on(), json!({ "network": "vectors", "networkSigHeight": 5 }));
+    let net = merged(all_on(), json!({ "network": "vectors", "networkSigHeight": 5, "timedHeight": 1, "strictBlockHeight": 1 }));
     case("the network's name", &net, 5, &[], &named(&a, &p0, "vectors"), None);
     case("another network's name", &net, 1, &[], &named(&a, &p0, "other"), Some("network"));
     case("no name at networkSigHeight", &net, 5, &[], &p0, Some("network"));
@@ -1181,6 +1181,7 @@ fn rules_files() -> Value {
     let p = |values: Value| json!([{ "height": 0, "values": values }]);
     let keys = |l: &[&str]| l.iter().map(|n| addr(n)).collect::<Vec<_>>();
     let v2 = |extra: Value| merged(json!({ "strictBlockHeight": 2000, "finalityV2Height": 2000, "finalityV2Start": { "height": 1999, "hash": hash } }), extra);
+    let named = |v: Value| merged(json!({ "network": "vectors", "timedHeight": 1, "strictBlockHeight": 1, "feeHeight": 1 }), v);
     let swaps = |v: Value| merged(json!({ "timedHeight": 5, "feeHeight": 5, "strictBlockHeight": 5, "swapHeight": 5 }), v);
     let records = |extra: Value| merged(json!({ "scoreHeight": 1, "proberSetHeight": 5, "proberRecordHeight": 9 }), extra);
     let list: Vec<(&str, Value, bool)> = vec![
@@ -1211,7 +1212,8 @@ fn rules_files() -> Value {
         ("bonds that return before 4 epochs are over", v2(json!({ "bondHeight": 2000, "params": p(json!({ "bondUnbondBlocks": 2879 })) })), false), ("bondGraceEpochs above bondGraceMax", v2(json!({ "bondHeight": 2000, "params": p(json!({ "bondGraceEpochs": 9, "bondGraceMax": 8 })) })), false),
         ("locked swaps", swaps(json!({})), true), ("locked swaps without times", swaps(json!({ "timedHeight": 6 })), false), ("locked swaps before feeHeight", swaps(json!({ "feeHeight": 6 })), false), ("locked swaps without the strict form", swaps(json!({ "strictBlockHeight": null })), false),
         ("swapMinBlocks above swapMaxBlocks", swaps(json!({ "params": p(json!({ "swapMinBlocks": 11, "swapMaxBlocks": 10 })) })), false), ("the same at one height only, before swapHeight", swaps(json!({ "params": [{ "height": 0, "values": { "swapMinBlocks": 11, "swapMaxBlocks": 10 } }, { "height": 5, "values": { "swapMinBlocks": 10 } }] })), true),
-        ("locked swaps with a network name of 32 characters", swaps(json!({ "network": "n".repeat(32) })), true), ("locked swaps with a longer one", swaps(json!({ "network": "n".repeat(33) })), false),
+        ("locked swaps with a network name of 32 characters", swaps(json!({ "network": "n".repeat(32), "timedHeight": 1, "strictBlockHeight": 1, "feeHeight": 1 })), true), ("locked swaps with a longer one", swaps(json!({ "network": "n".repeat(33), "timedHeight": 1, "strictBlockHeight": 1, "feeHeight": 1 })), false),
+        ("a name, with times, the strict form and the fee rule from block 1", named(json!({})), true), ("a name without times", named(json!({ "timedHeight": null })), false), ("a name with times from block 2", named(json!({ "timedHeight": 2 })), false), ("a name without the strict form", named(json!({ "strictBlockHeight": null })), false), ("a name without the fee rule", named(json!({ "feeHeight": null })), false), ("an empty name is none", json!({ "network": "" }), true),
         ("swapMin below minFee", swaps(json!({ "params": p(json!({ "swapMin": 99_999 })) })), false), ("swapMin below a higher minFee", swaps(json!({ "minFee": 100_000_001 })), false), ("the same numbers without swapHeight", json!({ "minFee": 100_000_001 }), true),
         ("one score per prober before scores start at 0.5", json!({ "scoreHeight": 6, "proberSetHeight": 5 }), false), ("at the same height", json!({ "scoreHeight": 5, "proberSetHeight": 5 }), true),
         ("records", records(json!({})), true), ("records before one score per prober", records(json!({ "proberSetHeight": 10 })), false), ("records of all probers in a quarter of a block", records(json!({ "blockLimitHeight": 1, "probers": keys(&["prober-1", "prober-2"]), "params": p(json!({ "blockMaxBytes": 50_000 })) })), false),
