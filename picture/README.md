@@ -8,6 +8,8 @@ on this computer. A click on a colour opens its room: amber wallet, mining and s
 - It holds no key. Everything that needs the wallet is done by `jjnet`, started for one job at a time; the password goes to it through a pipe, never on a command line,
   and is wiped after use. Only `jjnet` opens the keystore.
 - Before anything is sent the full terms are shown and the amount (or the name) has to be typed again (`confirm.h`, `swaps.h`). What is signed is what was shown.
+- What others can see: while a swap or an offer is open in the room, the node asks its peers for new words every few seconds. A peer can tell from this that somebody
+  at this node waits for a word about an offer, but not for which address (`src/node/offers.rs`).
 - Text from the network, from a site or from another program is shown as plain text at most; an error sentence it does not know goes to the log, not to the screen.
 - It talks to the node on this computer (`127.0.0.1`) and to nobody else. An answer that points elsewhere is not followed; one that is broken, too large or too slow is
   not read (`data.h`). JSON with a key that stands twice, or that is written with an escape, is refused: another program could read it differently.
