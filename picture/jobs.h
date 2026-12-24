@@ -536,6 +536,7 @@ static const wchar_t* anaDugmeYazisi();
 static bool kazmaSekmesi(const char* k) { return k && !strcmp(k, "#kazma"); }
 static void takasAc();
 static bool takasDurdurur();
+static bool isimDurdurur(const AgSecenek* ag);
 static std::wstring takasNotu();
 static bool takasSekmesi(const char* k) { return k && !strcmp(k, "#takas"); }
 static const wchar_t* kazmaDugme() { return agMaden == 1 ? D(L"Kazmayı durdur") : kazmaEvet ? D(L"Evet, başla") : D(L"Kazmaya başla"); }
@@ -722,7 +723,7 @@ static std::string sayfaYayinla(const std::string& baslik, const std::string& ya
 }
 static std::atomic<bool> isimSuruyor{false};
 static std::mutex isimKilit;
-static std::string isimSonuc;
+static std::string isimSonuc, isimAdi; // isimAdi: the name that is being bought
 static DWORD isimKod = 0;
 static std::wstring baskaKazan();
 // Whose name it is, the node says. So a message or mail to a name goes in two steps: the full address is shown and the password asked for only then; what goes out goes to the address shown.
@@ -899,6 +900,10 @@ static void ozCalistir(int i) {
     if (isimSuruyor.exchange(true)) {
       if (no == odaNo) odaDurum(D(L"Bir isim zaten alınıyor; bitince burada yazar."));
       return;
+    }
+    {
+      std::lock_guard<std::mutex> kl(isimKilit);
+      isimAdi = kalan[1];
     }
     if (no == odaNo) odaDurum(D(L"İsim alınıyor. Ağın kuralına göre birkaç saniye ya da birkaç dakika sürer; pencereyi kapatsan da iş arkada tamamlanır."));
     const auto g = std::make_shared<std::string>(cuzdanGirdi(kalan, parola, ek, yer)); // one copy, whoever holds the work

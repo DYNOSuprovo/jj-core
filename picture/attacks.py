@@ -125,7 +125,7 @@ def make_wallet():
 
 
 def wallet_that_says(*lines, wait=0, old=False):
-    """a wallet program of our own making: finds every recipient, answers a job with these lines. old: it does not know --expect-network"""
+    """a wallet program of our own making: finds every recipient, answers a job with these lines, a list that is read at once and the rest after `wait` seconds. old: it does not know --expect-network"""
     address = wallet('address', '0').stdout.decode().strip()
     py, cmd = work / 'wallet.py', work / 'wallet.cmd'
     py.write_text(f"""import json, sys, time
@@ -140,7 +140,7 @@ else:
     open({str(work / 'sec.txt')!r}, 'a').write(json.dumps(record['sec']) + '\\n')
     open({str(work / 'jobs.txt')!r}, 'a').write(job[0] + '\\n')
     open({str(work / 'whole.txt')!r}, 'a').write(json.dumps(job) + '\\n')
-    time.sleep({wait})
+    time.sleep(0 if job[0] in ('swaps', 'offers', 'names') else {wait})
     print({chr(10).join(lines)!r})
     sys.exit(1)
 """)
@@ -208,6 +208,11 @@ def requests():
     code, g, done = run({'is': 'ode', 'kime': wallet('address', '0').stdout.decode().strip(), 'miktar': '1.5'}, wallet=lost, sites=['a' * 62], more=('--onay-dene', 'dogru', '--onay-resim', work / 'pay.png'))
     check('a payment whose answer was lost', code == 0 and [x.get('red') for x in g] == ['bilinmiyor'] and len(done) == 1, f'{code} {g} {done}')
 
+    # the key Enter in the last check: on "Vazgeç" it goes back, in the field where the amount was typed it is the yes
+    for where, sent in (('vazgec', 0), ('alan', 1)):
+        code, g, done = run({'is': 'ode', 'kime': wallet('address', '0').stdout.decode().strip(), 'miktar': '1.5'}, wallet=lost, more=('--onay-dene', where))
+        check(f'Enter in the last check of a payment ({where})', code == 0 and len(done) == sent and len(g) == 1, f'{code} {g} {done}')
+
     # the site has been told that its request is over: a yes that comes later does nothing, or the site asks again and it is done twice
     address = wallet('address', '0').stdout.decode().strip()
     pay, typed = {'is': 'ode', 'kime': address, 'miktar': '1.5'}, ('--onay-dene', 'dogru')
@@ -271,6 +276,26 @@ def the_unnamed_chain():
             said = [x for x in log.splitlines() if 'ag yazisi:' in x]
             check(f"{what}: the window names the network as it is ({network or 'no name'}, called a test network)", said and all(any(r in x for r in right) and not any(w in x for w in wrong) for x in said),
                   f'{code} {said[:2]} {log[-400:]}')
+
+
+def closing():
+    """the program is closed, or goes to another network, while something runs"""
+    make_wallet()
+    rules = {'network': NET, 'minFee': 100000, 'feeHeight': 1, 'nameCommitHeight': 1, 'transferHeight': 1}
+    node = Node(lambda h, path, body: {'bos': True, 'fiyat': 100000000} if path.startswith('/name/') else {'/rules': rules, '/status': status(rulesHash='aa', kural=rules)}.get(path, {}))
+
+    def go(steps, *more, seconds=60):
+        return picture(node.port, '--takas-tam', 1, '--takas-dene', steps, *more, seconds=seconds)
+
+    asked = 'kapanmadan once soruluyor'
+    for wait, steps, times, what in [
+            (90, 'isim:abcde;kapat;bekle:700;kapan:473;bekle:700;kapat;bekle:700;kapan:474;cikti', 2, 'closed while a name is bought: asked, stays after a no, closes after a yes'),
+            (90, 'isim:abcde;aggec;bekle:700;kapan:473;bekle:700;kapan:0', 1, 'another network while a name is bought: asked, stays after a no'),
+            (6, 'isim:abcde;kapat;bekle:9000;kapan:0;kapat;cikti', 1, 'the name is bought while the question stands there: the question goes')]:
+        code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru')
+        check(what, code == 0 and (log.count(asked) or log.count('asked before closing')) == times, f'{code} {log[-600:]}')
+    code, log = go('mesgul:50000;kapat;cikti', seconds=30)
+    check('closed while a job is waited for: the program ends, and not only when the job does', code == 0, f'{code} {log[-600:]}')
 
 
 def a_name_that_moves():
@@ -788,7 +813,7 @@ def planted_libraries():
 
 
 try:
-    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers):
+    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers, closing):
         if len(sys.argv) < 3 or attack.__name__ in sys.argv[2:]:
             attack()
 finally:

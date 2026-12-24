@@ -1296,6 +1296,7 @@ static void takasDongu() {
 #ifdef JJ_DENETIM
 // check build: opens the window outside the screen and does the steps in order, separated by ';': ilan | masa | soru | bitti (wait) · dugme:<id> · yaz:<field>:<text> · resim:<png> · besle:<file> (sample lines) · bekle:<ms>
 // --takas-tam 1: while the whole picture runs outside the screen · kapat: as if the picture were closed · agdegis: as if another network were chosen in the menu (only with a locked swap) · uyari: waits for the warning · ag:<name>: as if another network were chosen · zaman: the timer · yazili:<field>: how much is typed there · soz: which place and which sentence the window has · cikti: waits for the end of the picture
+// isim:<name>: buys that name in the room (--parola-dene, --onay-dene dogru) · kapan:<id>: presses a button of the window that asks before closing, 0: there must be none · aggec: another network, without a locked swap · mesgul:<ms>: a job is waited for
 static int takasDene(const std::wstring& adimlar) {
   denemeKay = 30000;
   denetim = true;
@@ -1332,6 +1333,29 @@ static int takasDene(const std::wstring& adimlar) {
       b.acik = true;
       agGec(b);
       if (takasG != TG_KAPAT) return 7;
+    } else if (ne == L"aggec") {
+      AgSecenek b{};
+      b.kapi = 1;
+      b.acik = true;
+      agGec(b);
+    } else if (ne == L"mesgul") {
+      denemeMesgul = _wtoi(v.c_str());
+      PostMessageW(ana, WM_APP + 6, 0, 0);
+    } else if (ne == L"isim") {
+      ozellikAc(3);
+      don(1500);
+      if (!ozPencere || !ozAna) return 8;
+      SetWindowTextW(ozAlan[0], v.c_str());
+      SetWindowTextW(ozParola, denemeParola.c_str());
+      SendMessageW(ozPencere, WM_COMMAND, GetDlgCtrlID(ozAna), (LPARAM)ozAna);
+      if (!isimSuruyor) return 9;
+    } else if (ne == L"kapan") {
+      HWND p = nullptr;
+      DWORD kim = 0;
+      while ((p = FindWindowExW(nullptr, p, L"JJKapanis", nullptr)) != nullptr && (GetWindowThreadProcessId(p, &kim), kim != GetCurrentProcessId())) {}
+      const int no = _wtoi(v.c_str());
+      if (!p != !no) return 10;
+      if (p) SendMessageW(GetDlgItem(p, no), BM_CLICK, 0, 0);
     } else if (ne == L"ag") { // as if another network were chosen, or the node named another one
       std::lock_guard<std::mutex> kl(agKilit);
       agAgi = dar(v);

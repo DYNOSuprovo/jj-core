@@ -516,6 +516,7 @@ static void kurulumAc() {
 }
 static void agGec(const AgSecenek& a) {
   if (a.kapi == agKapi && a.acik) return;
+  if (isimDurdurur(&a)) return;
   if (!a.acik && !klasorIzni(yolu(a.klasor))) return;
   if (takasDurdurur()) return;
   const std::wstring benim = baslattigim();
@@ -2379,7 +2380,7 @@ static int ozellikDene(int renk, const std::wstring& png,
   DWORD bit = GetTickCount() + (DWORD)bekle;
   while (GetTickCount() < bit) {
     while (GetTickCount() < bit && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
-      if (ozPencere && IsDialogMessageW(ozPencere, &m)) continue;
+      if (pencereIletisi(ozPencere, m)) continue;
       TranslateMessage(&m);
       DispatchMessageW(&m);
     }
