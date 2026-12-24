@@ -1113,7 +1113,7 @@ static void odaStatikCiz() {
     df.SetTrimming(Gdiplus::StringTrimmingEllipsisWord);
     Gdiplus::Font fDurum(&aile, (float)oyazi(17), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     float y = (float)(odaAnaYeri.bottom + ow(28));
-    g.DrawString(gorunen(altYazi).c_str(), -1, &fDurum, Gdiplus::RectF((float)sx, y, (float)(sag - sx), std::max((float)ow(30), penH - ow(84) - y)),
+    g.DrawString(gorunen(altYazi).c_str(), -1, &fDurum, Gdiplus::RectF((float)sx, y, (float)(sag - sx), std::max((float)ow(80), penH - ow(84) - y)),
                  &df, &db);
   }
   if (!odaIpucu.empty()) { // the tip under the mouse: a ring around it, what it is next to it
