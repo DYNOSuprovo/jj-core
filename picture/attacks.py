@@ -505,11 +505,12 @@ def folders():
     shutil.copytree(far, odd, ignore=shutil.ignore_patterns('dugum.txt'))
     list_.write_text('[]')
     code, s, asked = go(1, '--klasor-dene', odd, '--sonuc', out, prog=exe)
-    # the node runs by now and writes its own key into the folder; between that and its note about it the folder counts as changed
-    end = time.time() + 30
-    while about_folder(odd)['whose'] != 'asked' and time.time() < end:
-        time.sleep(0.3)
-    check('a folder with a strange name is asked about, and the yes is for it', code == 0 and asked == 1 and about_folder(odd)['whose'] == 'asked' and about_folder(inside)['whose'] is None, f'{code} {asked} {noted.read_text()}')
+    # the node writes its own key into the folder and then notes the folder with it; between the two the folder counts as changed. Only a look after the key says that the yes still counts
+    end, still = time.time() + 30, None
+    while still != 'asked' and time.time() < end:
+        still = about_folder(odd)['whose'] if (odd / 'kimlik.json').exists() else None
+        time.sleep(0.1)
+    check('a folder with a strange name is asked about, and the yes is for it', code == 0 and asked == 1 and still == 'asked' and about_folder(inside)['whose'] is None, f'{code} {asked} {still} {noted.read_text()}')
     subprocess.run([str(exe), 'stop', '--data', str(odd), '--port', '9'], capture_output=True, creationflags=IDLE, timeout=120)
     shutil.rmtree(odd, ignore_errors=True)
     # the node that belongs to the picture lies in a folder from before there was a list: the picture asks when it opens, and does not only write it into the log
