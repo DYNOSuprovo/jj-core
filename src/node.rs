@@ -263,6 +263,21 @@ impl Rng {
     fn next_(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
 }
 
+/// Whom to ask next for the tip: every peer once, in an order made by chance, then all of them again. By chance alone, a peer that lies about its tip and never
+/// serves the block (six seconds each time) could be asked many times in a row while an honest one waits.
+#[derive(Default)]
+struct Turns(Vec<String>);
+impl Turns {
+    fn next_(&mut self, peers: &[String], r: &mut Rng) -> Option<String> {
+        self.0.retain(|p| peers.contains(p));
+        if self.0.is_empty() {
+            self.0 = peers.to_vec();
+            for i in (1..self.0.len()).rev() { self.0.swap(i, (r.next_() % (i as u64 + 1)) as usize); }
+        }
+        self.0.pop()
+    }
+}
+
 // ---------------------------------------------------------------- HTTP (client)
 fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
     let (mut o, mut i) = (Vec::new(), 0usize);
@@ -2629,10 +2644,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         std::thread::spawn(move || {
             let mut r = Rng::new_();
-            let mut behind = handover::Behind::default();
+            let (mut behind, mut turns) = (handover::Behind::default(), Turns::default());
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
-                let peer = match pick(&peers1, &mut r) { Some(e) => e, None => continue };
+                let list = peers1.lock().unwrap().clone();
+                let peer = match turns.next_(&list, &mut r) { Some(e) => e, None => continue };
                 let answer = peer_json(&format!("{}/tip", peer), 3000);
                 let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); t } None => continue };
                 // while blocks are being downloaded our own final is expected to be behind: no comparison
@@ -3036,6 +3052,24 @@ mod tests {
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
             vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, stopping: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
+    }
+    #[test]
+    fn every_peer_is_asked_once_before_any_is_asked_again() {
+        let (mut t, mut r) = (Turns::default(), Rng(7));
+        assert_eq!(t.next_(&[], &mut r), None);
+        let l: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let mut firsts = HashSet::new();
+        for _ in 0..200 {
+            let round: Vec<String> = (0..3).map(|_| t.next_(&l, &mut r).unwrap()).collect();
+            assert_eq!(round.iter().collect::<HashSet<_>>().len(), 3, "{:?}", round);
+            firsts.insert(round[0].clone());
+        }
+        assert_eq!(firsts.len(), 3, "the order is made by chance");
+        // a peer that left is not asked; a new one comes with the next round
+        t.next_(&l, &mut r);
+        assert!((0..20).all(|_| t.next_(&l[..1], &mut r).as_deref() == Some("a")));
+        let two = [l[0].clone(), "d".to_string()];
+        assert!((0..2).map(|_| t.next_(&two, &mut r).unwrap()).collect::<Vec<_>>().contains(&two[1]));
     }
     #[test]
     fn the_limit_for_pushed_blocks_follows_the_rules() {
