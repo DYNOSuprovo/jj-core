@@ -29,9 +29,13 @@ user.FindWindowW.argtypes, user.FindWindowW.restype = [w.LPCWSTR, w.LPCWSTR], w.
 user.SetThreadDesktop.argtypes = [w.HANDLE]
 user.PostMessageW.argtypes = user.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 user.WindowFromPoint.argtypes, user.WindowFromPoint.restype = [w.POINT], w.HWND
+user.GetAncestor.argtypes, user.GetAncestor.restype = [w.HWND, w.UINT], w.HWND
+user.GetClassNameW.argtypes = user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+user.ShowWindowAsync.argtypes, user.IsIconic.argtypes = [w.HWND, ctypes.c_int], [w.HWND]
 FOUND = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 user.EnumDesktopWindows.argtypes = [w.HANDLE, FOUND, w.LPARAM]
 kernel.SetErrorMode(3)
+user.SetProcessDPIAware()
 
 mouse = '--mouse' in sys.argv
 exe = pathlib.Path([a for a in sys.argv[1:] if a != '--mouse'][0]).resolve()
@@ -114,11 +118,33 @@ def place(h, middle):
     cx, cy, size = (r.left + r.right) // 2, (r.top + r.bottom) // 2, min(r.right - r.left, r.bottom - r.top)
     if not mouse:
         return (cx, cy) if middle else (cx + size // 4, cy + size // 4)
-    for k in range(0, size // 2):  # the program is where a pixel of it lies
-        for dx, dy in ((k, 0), (0, k), (-k, 0), (0, -k), (k, k), (-k, k), (k, -k), (-k, -k)):
-            if (middle or k > size // 6) and user.WindowFromPoint(w.POINT(cx + dx, cy + dy)) == h:
-                return cx + dx, cy + dy
-    raise SystemExit('BAD the mouse finds no point of the picture')
+    # the program is only where a pixel of it lies, and the pixels move: look again for a while. The JJ is in the middle of the screen; the program counts up to 70 units
+    # from there as the JJ (window.h, WM_LBUTTONUP), and a unit is the height of the screen divided by GH
+    width, height = user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+    cx, cy, jj = width // 2, height // 2, int(70 * height / units())
+    end, others = time.time() + 20, set()
+    while time.time() < end:
+        for k in range(0, jj - 3) if middle else range(jj + 8, height // 2):
+            for dx, dy in ((k, 0), (0, k), (-k, 0), (0, -k)):
+                at = user.WindowFromPoint(w.POINT(cx + dx, cy + dy))
+                if at == h:
+                    return cx + dx, cy + dy
+                others.add(user.GetAncestor(at, 2))
+        for x in others:  # whatever the computer has open lies above the picture, which is always at the bottom
+            text, title = ctypes.create_unicode_buffer(80), ctypes.create_unicode_buffer(80)
+            user.GetClassNameW(x, text, 80)
+            user.GetWindowTextW(x, title, 80)
+            if x and text.value not in ('Progman', 'WorkerW', 'Shell_TrayWnd') and user.IsWindowVisible(x) and not user.IsIconic(x):
+                print(f'    out of the way: {text.value} "{title.value}"', flush=True)
+                user.ShowWindowAsync(x, 6)
+        others.clear()
+        time.sleep(0.3)
+    raise SystemExit(f'BAD the mouse finds no point of the picture; the picture is at {r.left},{r.top},{r.right},{r.bottom}, the screen {width}x{height}')
+
+
+def units():
+    text = ''.join(f.read_text(encoding='utf-8') for f in pathlib.Path(__file__).parent.glob('*.h'))
+    return int(re.search(r'\bGH = (\d+)', text)[1])
 
 
 def click(h, right, middle=False):
