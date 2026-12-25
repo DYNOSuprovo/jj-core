@@ -81,6 +81,7 @@ try {
   const results = await txs(A, (t) => t.tur === 'deneme' || t.tur === 'denemeler');
   check('below H2 only single results of the first prober', results.some((x) => x.height < H2) && results.filter((x) => x.height < H2).every((x) => x.t.tur === 'deneme' && x.t.gon === probers[0]));
   check('from H2 on only records, of all three probers', results.filter((x) => x.height >= H2).every((x) => x.t.tur === 'denemeler') && new Set(results.filter((x) => x.height >= H2).map((x) => x.t.gon)).size === 3, JSON.stringify([...new Set(results.filter((x) => x.height >= H2).map((x) => x.t.tur + x.t.gon.slice(-6)))]));
+  check('each prober says once that it starts over there', (log.match(/the height for records is here; given up/g) ?? []).length === 3, log.split('\n').filter((l) => /height for records/.test(l)).join(' | '));
   const all = await Promise.all(ALL.map(status));
   check('all nodes on one chain with one version', await same(ALL, 30) && all.every((s) => s?.version === all[0]?.version), '');
   await stop(B); start(B);

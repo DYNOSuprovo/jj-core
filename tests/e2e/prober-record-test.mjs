@@ -1,6 +1,7 @@
 // Compact prober records (rules key proberRecordHeight) on two real nodes (ports 8220, 8221) with the real prober, which runs across the
-// height H without a restart. It reaches the second node through a small proxy (port 8225) that answers some rounds wrongly, in a pattern
-// of its own. So the results that must stand in the chain for that node are known: every round once, in order, across H.
+// height H without being started again. It reaches the second node through a small proxy (port 8225) that answers some rounds wrongly, in a pattern
+// of its own. So the results that must stand in the chain for that node are known: every round once and in order. Only at H those may be missing
+// that the prober says it has given up.
 // A temporary folder; never touches a live network. Usage: node tests/e2e/prober-record-test.mjs
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer, request } from 'node:http';
@@ -44,11 +45,12 @@ const proxy = createServer((q, a) => {
 try {
   const address = spawnSync(JJNET, ['prober', '--key', key, '--address'], { encoding: 'utf8' }).stdout.trim();
   const rules = { network: 'prober-record-test', networkSigHeight: 1, timedHeight: 1, blockTime: 1000, window: 20, initialWork: 3000, scoreHeight: 1, probers: [address], proberSetHeight: 1, proberRecordHeight: H, feeHeight: 1, minFee: 100000, blockLimitHeight: 1, strictBlockHeight: 1 };
+  // Only A mines: a reorg over H may take results with it, and then nobody could say which. Reorgs are tried in tests/prober_outbox.rs
   for (const [port, peer] of [[A, B], [B, A]]) {
     const data = join(temp, 'd' + port);
     mkdirSync(data);
     writeFileSync(join(data, 'rules.json'), JSON.stringify(rules));
-    run(NODE, ['--port', String(port), '--name', 'r' + port, '--peers', u(peer), '--rate', '3000', '--reward', wallet().address, '--data', data, '--discovery', '0']);
+    run(NODE, ['--port', String(port), '--name', 'r' + port, '--peers', u(peer), '--rate', '3000', '--reward', wallet().address, '--data', data, '--discovery', '0', ...(port === B ? ['--mine', '0'] : [])]);
   }
   await new Promise((r) => proxy.listen(PROXY, '127.0.0.1', r));
   check('both nodes start with the rules', await until(async () => (await get(u(A) + '/status')) && (await get(u(B) + '/status')), 30), log.slice(-1500));
@@ -79,8 +81,13 @@ try {
   }
   const message = (id) => results.filter(([n, w]) => n === id && w === 'mesaj').map((x) => x[2]);
   const got = message(ids[1]), text = (l) => l.map((x) => (x ? '+' : '-')).join('');
-  // the last rounds may not be in the chain when the prober is stopped
-  check(`every round once and in order, across H (${got.length} of ${expected.length} rounds)`, got.length >= expected.length - 4 && got.length > 8 && text(got) === text(expected).slice(0, got.length), `${text(got)} / ${text(expected)}`);
+  // At H the prober gives up what is in no block, and says how many rounds that touches. The oldest of them can be in the chain in part, with or without its message result.
+  // The last rounds may not be in the chain when the prober is stopped
+  const said = [...log.matchAll(/given up, because not in a block: (\d+) results of (\d+) rounds/g)], givenUp = Number(said[0]?.[2] ?? -1);
+  check(`the prober says once that it starts over at H (${said[0]?.[1]} results of ${givenUp} rounds given up)`, said.length === 1 && givenUp < 10, JSON.stringify(said.map((x) => x[0])));
+  const below = single.filter((x) => x.t.dugum === ids[1] && x.t.is === 'mesaj').length;
+  const without = [givenUp, givenUp - 1].filter((n) => n >= 0).map((n) => text(expected.slice(0, below).concat(expected.slice(below + n))));
+  check(`every round once and in order, but for those given up (${below} below H, ${got.length - below} from H on, of ${expected.length} rounds)`, below > 4 && got.length - below > 4 && without.some((l) => got.length >= l.length - 4 && text(got) === l.slice(0, got.length)), `${text(got)} / ${text(expected)}`);
   check('the first node has one message result for each of these rounds', message(ids[0]).length === got.length, String(message(ids[0]).length));
   check('the records name the two nodes by number', [...list].sort().join() === [...ids].sort().join(), JSON.stringify(list));
 

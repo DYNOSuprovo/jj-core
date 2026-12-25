@@ -111,7 +111,7 @@ From `bondHeight` on finality members put up a bond. Consensus: `uye-ol`, `uye-c
 
 Consensus: scores, single results (`deneme`), compact records (`denemeler`) and the nodes a prober has given up are in the [specification](docs/SPECIFICATION.md), section 7.
 
-There is no transition at `proberRecordHeight`: single results that wait in a queue at that point can enter no block any more. The prober notices and sends their content in a record.
+There is no transition at `proberRecordHeight`: single results that wait in a queue at that point can enter no block any more. The prober gives them up and goes on with records; it does not go back to single results in the same run.
 
 **Limits.** With the default of 5000 nodes a record has at most 12,000 bytes: 5000 numbered nodes (10,349 bytes), or about 129 new ones. A prober that starts
 with more new nodes needs several blocks for its first round. The lists hold at most `proberNodesMax` entries per allowed prober.
