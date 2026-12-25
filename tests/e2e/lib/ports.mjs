@@ -6,11 +6,12 @@ import { randomInt } from 'node:crypto';
 const take = (port) => new Promise((done) => { const s = createServer(); s.once('error', () => done(null)); s.listen(port, '127.0.0.1', () => done(s)); });
 
 /** `n` ports at which nobody listens now. A node opens its sites ten ports higher, so that one is free too, and no two nodes meet there. They lie above those that
- *  the setup gives to users, and below those that a system gives to connections: one of these can be taken at any moment */
+ *  the setup gives to users, and below those that a system gives to connections: one of these can be taken at any moment.
+ *  Not 10080, for its sites neither: fetch and browsers refuse it */
 export async function freePorts(n) {
   const ports = [], held = [];
   while (ports.length < n) {
-    const port = randomInt(10000, 30000), node = await take(port);
+    const port = randomInt(10100, 30000), node = await take(port);
     if (!node) continue;
     held.push(node);          // kept until the end, so that no two are the same
     const sites = await take(port + 10);
@@ -20,7 +21,8 @@ export async function freePorts(n) {
   return ports;
 }
 
-/** waits until the node answers; an error if its program ended, by itself or by a signal, or if it says nothing for so long. What answers then is that node */
+/** waits until the node answers; an error if its program ended, by itself or by a signal, or if it says nothing for so long. 
+ *  The port was free just before, so what answers is that node; if somebody took it meanwhile, this is not noticed here */
 export async function started(program, port, answers, ms = 30000) {
   const ended = () => program.exitCode !== null || program.signalCode !== null, end = Date.now() + ms;
   while (!ended() && Date.now() < end) {

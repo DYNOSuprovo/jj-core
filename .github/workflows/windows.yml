@@ -177,9 +177,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # one name for all of it. A job that was skipped or cancelled is no success, although GitHub shows it without red
+  # one name for all of it. A job that was skipped or ran out of time is no success, although GitHub shows a skipped one without red.
+  # Not in a run that was cancelled: with always() the old run would keep the new one of the same branch waiting until this job has found a computer (27 minutes
+  # once). A run that somebody cancelled by hand therefore leaves this check skipped, and GitHub lets that pass: start it again before merging
   windows:
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [texts, file, alone, suite, libraries, picture]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

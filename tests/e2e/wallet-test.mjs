@@ -134,9 +134,9 @@ try {
   const brokenFile = join(temp, 'words-broken.txt'); writeFileSync(brokenFile, brokenWords(kw));
   check('no keystore is made from a missing or broken word file', refused(rc('restore-broken.json', 'restore', '--file', brokenFile).code) && refused(rc('restore-broken.json', 'address').code));
   const kr1 = rc('restore-k1.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'rust.json')), kr2 = rc('restore-k2.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'restore-b.json'));
-  check('comparing with an old keystore: no keystore from another wallet\'s words, one from the same wallet\'s words', kr1.code !== 0 && /do not give the address in the old keystore/.test(kr1.output) && kr2.code === 0 && /same wallet/.test(kr2.output), (kr1.output + kr2.output).slice(0, 240));
+  check('comparing with an old keystore: no keystore from another wallet\'s words, one from the same wallet\'s words', refused(kr1.code) && /do not give the address in the old keystore/.test(kr1.output) && kr2.code === 0 && /same wallet/.test(kr2.output), (kr1.output + kr2.output).slice(0, 240));
   const mn = rc('restore-b.json', 'mnemonic');
-  check('the mnemonic command does not run from a pipe and does not print the words', mn.code !== 0 && leaked(mn.output, w.filter((x) => !own.has(x))) < 3, mn.output.slice(0, 160));
+  check('the mnemonic command does not run from a pipe and does not print the words', refused(mn.code) && leaked(mn.output, w.filter((x) => !own.has(x))) < 3, mn.output.slice(0, 160));
   // name transfer
   const nt = rc('rust.json', 'name-transfer', 'rustwallet', jjN);
   const nts = await until(async () => (await get(D + '/name/rustwallet'))?.sahip === inN, 30000);

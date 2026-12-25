@@ -1,11 +1,12 @@
 """picture_trials.py <jjnet.exe> --mouse --language tr|en: the finished file as its user meets it, with a real node, a real wallet, the mouse and the keyboard.
 
 picture/clicks.py opens every window once; here they are used. The node and the picture are two programs, as when the node was started by hand; the chain is a
-throwaway one on a free port, its coins are worth nothing. Tried are: the picture beside a node it did not start; the 17 tabs of the four rooms, each main button without
-what it needs and then with it; mining and its settings; the desk for swaps; a wallet from 24 words; closing by the menu and by the icon, with a node of the picture's
+throwaway one on a free port, its coins are worth nothing. Tried are: the picture beside a node it did not start; the 14 tabs of the four rooms, each main button that
+needs something first without it; mining and its settings; the desk for swaps with its 3 tabs; a wallet from 24 words; closing by the menu and by the icon, with a node of the picture's
 own and without; starting with Windows. After every step the program must still run and answer, and what a job should have done is read where it was done: from the
-node, the list in the room, the clipboard, the page as a browser gets it.
-Not tried here: a wallet from new words to its end; an offer that is placed; a page from a folder (the choice is given up); the box for the account, "Answer", "Back to
+node, the list in the room, the clipboard, the page as a browser gets it. Of the wallet's program the picture logs the exit code only when a name is bought: that it broke
+down after it had sent, written or published something is not seen here.
+Not tried here: the icon itself (the message that Windows sends for it is posted); a wallet from new words to its end; an offer that is placed; a page from a folder (the choice is given up); the box for the account, "Answer", "Back to
 the list" and the wheel in a room; the icon's lines for size, place, log and the network. The program uses the language, Windows the number format of the other one: a
 number that is read or written by what Windows says stands out.
 It uses the mouse, the profile, the number format and the Run entry of whoever is signed in, and puts back what it finds. So it runs only on a computer that GitHub lends
@@ -25,6 +26,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.request
 import winreg
 
@@ -85,9 +87,11 @@ def watch():
     try:
         c.said(False, 'something goes on', 'nothing for 400 s: a window of the program takes no messages')
         shot()
-        tidy()
     finally:  # nothing above may keep it: this is the only way out
-        os._exit(1)
+        try:
+            tidy()
+        finally:
+            os._exit(1)
 
 
 def said(*all_, _said=c.said):
@@ -136,8 +140,11 @@ def shots():
 def shot(n=[0]):
     n[0] += 1
     out = shots()
-    subprocess.run(['powershell', '-NoProfile', '-Command', 'Add-Type -A System.Windows.Forms,System.Drawing;$s=[Windows.Forms.Screen]::PrimaryScreen.Bounds;$b=New-Object Drawing.Bitmap $s.Width,$s.Height;'
-                    f"[Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size);$b.Save('{out / f'{language}-{n[0]}.png'}')"], capture_output=True, timeout=60)
+    try:
+        subprocess.run(['powershell', '-NoProfile', '-Command', 'Add-Type -A System.Windows.Forms,System.Drawing;$s=[Windows.Forms.Screen]::PrimaryScreen.Bounds;$b=New-Object Drawing.Bitmap $s.Width,$s.Height;'
+                        f"[Drawing.Graphics]::FromImage($b).CopyFromScreen(0,0,0,0,$b.Size);$b.Save('{out / f'{language}-{n[0]}.png'}')"], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:  # a picture less; what is red stays red for its own reason
+        print('    no picture of the screen:', repr(e)[:200], flush=True)
 
 
 def reader(o):
@@ -221,6 +228,10 @@ def middle(h):
 def press_at(x, y):
     user.SetCursorPos(x, y)
     time.sleep(0.15)
+    press_here()
+
+
+def press_here():
     for flag in (2, 4):
         user.mouse_event(flag, 0, 0, 0, None)
         time.sleep(0.05)
@@ -273,7 +284,7 @@ def fill(p, h, no, t, what=''):
 def free_port(given=set()):
     """above the ports that the setup gives to users, below those that Windows gives to connections; a node opens its sites ten ports higher"""
     while True:
-        port = random.randrange(10000, 30000)
+        port = random.randrange(10100, 30000)  # not 10080, for its sites neither: browsers refuse it
         if port in given or port + 10 in given:
             continue
         with socket.socket() as a, socket.socket() as b:
@@ -352,13 +363,18 @@ def body(p):
     return step(p, '  the picture is there', lambda: c.windows(p.pid).get(c.main))
 
 
-def clicked(p, click, name):
+def clicked(p, click, name, times=3):
     """the picture is made of pixels that move, and a click between them goes to the desktop: whoever sees that clicks again"""
-    for _ in range(3):
+    for _ in range(times):
         click()
         if h := c.until(p, lambda: c.windows(p.pid).get(name), 4):
             return h
-        print(f'    clicked again: no {name} yet', flush=True)
+        at, of = w.POINT(), ctypes.create_unicode_buffer(80)
+        user.GetCursorPos(ctypes.byref(at))
+        under, h = user.WindowFromPoint(at), main_window(p)
+        user.GetClassNameW(under, of, 80)
+        print(f'    no {name} yet. Under the mouse at {at.x},{at.y}: {of.value} "{text(under) if under else ""}"; the picture is '
+              + ('gone' if not h else f'{"seen" if user.IsWindowVisible(h) else "hidden"}, {"enabled" if user.IsWindowEnabled(h) else "disabled"}'), flush=True)
     return window(p, name, 1)
 
 
@@ -400,10 +416,21 @@ def room(p, n):
                 x, y = width // 2 + int(r * math.cos(math.radians(90 * n + a))), height // 2 + int(r * math.sin(math.radians(90 * n + a)))
                 if user.WindowFromPoint(w.POINT(x, y)) == h:
                     return x, y
-    o = clicked(p, lambda: press_at(*step(p, f'  a point of {TITLES[n]}', point)), ROOM)
+
+    def click():
+        for _ in range(20):
+            at = c.until(p, lambda: ROOM in c.windows(p.pid) or point(), 10)
+            if at in (None, True):  # no point of it, or the room of the click before has come after all
+                return
+            user.SetCursorPos(*at)
+            time.sleep(0.15)
+            if user.WindowFromPoint(w.POINT(*at)) == h:  # the pixel is still there
+                return press_here()
+    o = clicked(p, click, ROOM, 6)
     step(p, f'the room of {TITLES[n]} opens', lambda: text(o).startswith(TITLES[n]))
     control(p, o, MAIN, 'its main button')
     time.sleep(1.2)
+    tab.at = 0
     return o
 
 
@@ -414,7 +441,15 @@ def leave(p, o):
 
 
 def tab(p, o, n, name):
-    press(p, o, TAB + n, f'the tab {name}')
+    """each tab has its own words on the main button. The room takes no click while the wallet's program works for it: then it is pressed again"""
+    words = lambda: text(user.GetDlgItem(o, MAIN))  # noqa: E731
+    before = words()
+    for _ in range(5):
+        press(p, o, TAB + n, f'the tab {name}')
+        if tab.at == n or c.until(p, lambda: words() != before, 4):
+            break
+    c.said(tab.at == n or words() != before, f'the tab {name} is open', words())
+    tab.at = n
     time.sleep(0.6)
 
 
@@ -536,6 +571,20 @@ def line_of_the_list(o, down):
     press_at(r.left + int((154 + 80) * s), r.top + int((448 + down) * s))
 
 
+def copies(p, o, what, lines, address):
+    """a click on one of these lines copies this address. The picture takes no click while the wallet's program works for it, so it is clicked again"""
+    c.said(clipboard() != address, '  the address is not in the clipboard yet')
+    for _ in range(5):
+        for down in lines:
+            line_of_the_list(o, down)
+            if c.until(p, lambda: clipboard() == address, 3 / len(lines)):
+                break
+        else:
+            continue
+        break
+    step(p, what, lambda: clipboard() == address, 5)
+
+
 def amber(p, node, mine, other):
     o = room(p, 0)
     main_button(p, o, 'send, with nothing typed')
@@ -566,13 +615,11 @@ def amber(p, node, mine, other):
     for n, name in ((1, 'balance'), (2, 'history')):
         tab(p, o, n, name)
         main_button(p, o, name)
-        list_has_lines(p, o, f'the {name} has lines')
         if name == 'balance':
-            c.said(clipboard() != mine, '  the address is not in the clipboard yet')
-            line_of_the_list(o, 20)
-            step(p, 'a click on the first account copies its address', lambda: clipboard() == mine)
-        for down in (20, 60, 100):
-            line_of_the_list(o, down)
+            list_has_lines(p, o, 'the balance has lines')
+            copies(p, o, 'a click on the first account copies its address', [20], mine)
+        else:  # the lines of the balance stand there until those of the history come. The recipient is in no line of the balance; which line has the payment is not certain
+            copies(p, o, 'the history has the payment: a click on it copies the address of the recipient', [41, 123, 205, 287], other)
         answers(p, f'the lines of the {name}')
     tab(p, o, 3, 'mining')
     mines = lambda: node.status().get('mining')  # noqa: E731
@@ -679,7 +726,8 @@ def violet(p, node, mine, other):
     agree(p, o, name)
     step(p, 'the name is ours', lambda: owner(), 180)
     first = owner()
-    time.sleep(3)
+    step(p, 'and the program that bought it ended well', lambda: re.search(r'(?:isim alma bitti, kod|registering a name ended, code) 0\b', written()), 60)
+    list_has_lines(p, o, 'the name stands in the list')
     tab(p, o, 1, 'page')
     main_button(p, o, 'a page, with nothing typed')
     fill(p, o, FIELD + 1, 'Deneme ığüşöç', 'title')
@@ -688,6 +736,13 @@ def violet(p, node, mine, other):
     press(p, o, MAIN, 'publish')
     step(p, 'the node has the page', lambda: any(x.get('sahip') == first for x in ask(node.port, '/sites') or []), 90)
     answers(p, 'after publishing')
+    by_name, by_address = (f'{x}.localhost:{node.port + 10}' for x in (f'{name}.jj', mine))
+    typed = lambda site: all(x in page(node, site) for x in ('Deneme ığüşöç', 'second line'))  # noqa: E731
+    c.said(typed(by_name), 'under the name stands what was typed', page(node, by_name)[:300])
+    c.said(typed(by_address), 'under the address too', page(node, by_address)[:300])
+    tab(p, o, 3, 'open my site')
+    fill(p, o, FIELD, name, 'name')
+    opens(p, o, by_name)
     tab(p, o, 2, 'folder')
     main_button(p, o, 'a folder, without the password')
     fill(p, o, PASS, PASSWORD, 'password')
@@ -705,15 +760,21 @@ def violet(p, node, mine, other):
     press(p, o, MAIN, 'hand over')
     agree(p, o, name)
     step(p, 'the name has another owner', lambda: owner() not in (None, first), 90)
+    c.said(typed(by_address) and not typed(by_name), 'the page stays with its address and does not go with the name', page(node, by_name)[:300])
     tab(p, o, 3, 'open my site')
-    site = f'{mine}.localhost:{node.port + 10}'
-    page = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{node.port + 10}/', headers={'Host': site}), timeout=10).read().decode()
-    c.said('Deneme ığüşöç' in page and 'second line' in page, 'the page is what was typed', page[:300])
-    fill(p, o, FIELD, name, 'name')
-    opens(p, o, f'{name}.jj.localhost:{node.port + 10}')
     fill(p, o, FIELD, '', 'name')
-    opens(p, o, site)
+    opens(p, o, by_address)
     leave(p, o)
+
+
+def page(node, site):
+    """what a browser gets that opens this address"""
+    try:
+        return urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{node.port + 10}/', headers={'Host': site}), timeout=10).read().decode()
+    except urllib.error.HTTPError as e:  # "no page yet" is said with 404
+        return e.read().decode(errors='replace')
+    except OSError as e:
+        return repr(e)
 
 
 BROWSERS = 'msedge.exe', 'chrome.exe', 'firefox.exe', 'iexplore.exe'
@@ -733,7 +794,7 @@ def opens(p, o, site):
     try:
         main_button(p, o, 'open my site')
         try:
-            step(p, f'a browser opens {site[:20]}', lambda: any(site in x for x in new().values()), 60)
+            step(p, f'a browser opens {site[:20]}', lambda: any(site in x and x.lower().startswith(BROWSERS) for x in new().values()), 60)
         except Red:
             c.said(False, '  what started instead', ' / '.join(x[:160] for x in new().values()))
             raise
@@ -920,6 +981,7 @@ def windows_says(command):
 
 
 culture_before = windows_says('(Get-Culture).Name')
+assert culture_before, 'Windows does not say its number format: it could not be put back'
 
 
 def kept():
@@ -929,7 +991,7 @@ def kept():
 
 def nothing_swallowed():
     """errors that nobody sees: caught by the program, said by the wallet's program and not understood, or of a node that went on"""
-    odd = re.compile('beklenmeyen hata|unexpected error|cuzdan: .*taninmayan |wallet: .*unknown |program cevap vermedi|program did not answer|panicked at')
+    odd = re.compile('beklenmeyen hata|unexpected error|cuzdan: .*taninmayan |wallet: .*unknown |program cevap vermedi|program did not answer|panicked at|isim alma bitti, kod [1-9]|registering a name ended, code [1-9]')
     lines = [f'{f.name}: {x}' for f in kept() for x in f.read_text(encoding='utf-8', errors='replace').splitlines() if odd.search(x)]
     c.said(not lines, 'no error was swallowed', ' / '.join(lines[:8]))
 
@@ -946,8 +1008,11 @@ def tidy():
         if ini_before is not None:
             home.mkdir(exist_ok=True)
             ini.write_bytes(ini_before)
+    def culture():
+        windows_says(f'Set-Culture {culture_before}')
+        assert (now := windows_says('(Get-Culture).Name')) == culture_before, f'the number format is {now}, it was {culture_before}'
     for f in (close_all, lambda: [x.kill() for x in nodes], lambda: [jjnet('stop', '--data', d, '--port', n, good=False) for d, n in own_nodes if ask(n, '/status')], keep,
-              lambda: put_entry(entry_before), lambda: windows_says(f'Set-Culture {culture_before}'), back, lambda: shutil.rmtree(work, ignore_errors=True)):
+              lambda: put_entry(entry_before), culture, back, lambda: shutil.rmtree(work, ignore_errors=True)):
         try:
             f()
         except Exception as e:
@@ -962,11 +1027,16 @@ def all_trials():
     trial('the language', language_of_the_program)
     close_all()
     trial('every click', c.clicks)
-    words, aside = work / 'words.txt', work / 'aside.json'
-    words.write_text(jjnet(record={'parola': '', 'kalan': ['words'], 'sec': {}}))
-    jjnet(record={'parola': PASSWORD, 'kalan': ['restore'], 'sec': {'file': str(words), 'keystore': str(aside), 'network': NET}})
-    mine, other = (jjnet(record={'parola': '', 'kalan': ['address', n], 'sec': {'keystore': str(aside)}}).strip() for n in '01')
-    raw.update(zip((mine, other), json.loads(aside.read_text())['adresler']))
+
+    def somebody(who):
+        """24 words in a file, and the first address of the wallet that they make"""
+        words, aside = work / f'{who}.txt', work / f'{who}.json'
+        words.write_text(jjnet(record={'parola': '', 'kalan': ['words'], 'sec': {}}))
+        jjnet(record={'parola': PASSWORD, 'kalan': ['restore'], 'sec': {'file': str(words), 'keystore': str(aside), 'network': NET}})
+        address = jjnet(record={'parola': '', 'kalan': ['address', '0'], 'sec': {'keystore': str(aside)}}).strip()
+        raw[address] = json.loads(aside.read_text())['adresler'][0]
+        return words, address
+    (words, mine), (_, other) = somebody('words'), somebody('recipient')  # two wallets: in no list of the first one does the second address stand by itself
     folder, keystore = home / 'by-hand', home / 'cuzdanlar' / f'{NET}.json'
     folder.mkdir(parents=True)
     rules = dict(network=NET, timedHeight=1, blockTime=1000, window=20, initialWork=256, scoreHeight=1, feeHeight=1, networkSigHeight=1, strictBlockHeight=1, transferHeight=1, nameCommitHeight=1, blockLimitHeight=1, p2pEncryption='require')
