@@ -727,7 +727,7 @@ static int kendiniDene(const std::wstring& yol) {
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
       bak("a name that ended while a folder was chosen: both results stand there", !site.empty() && site != L"HATA: isim 2" && odaDurumYazi == L"HATA: isim 2\n" + site);
     }
-    // the room is left while its list is read again after the work: the wallet program that is not there answers at once, so the room is left by a message that waits
+    // the room is left while its list is read again after the work, or it is not
     kapa();
     temiz();
     odaKalan.clear();
@@ -736,13 +736,13 @@ static int kendiniDene(const std::wstring& yol) {
     if (girdi) {
       const std::wstring p0 = denemeCuzdan;
       denemeCuzdan = L"C:\\Windows\\System32\\timeout.exe";
-      const TIMERPROC birak = [](HWND, UINT, UINT_PTR no, DWORD) {
-        KillTimer(nullptr, no);
+      odaBitti(odaNo, "send", "kaldi", 0, simdikiKasa());
+      bak("not left: the result stands in the room", ozPencere && (odaDurumYazi + L"\n").rfind(L"kaldi\n", 0) == 0 && odaKalan.empty());
+      denemeBeklerken = [] {
         if (sahne) DestroyWindow(sahne);
         if (ozPencere) DestroyWindow(ozPencere);
         odaNo++;
       };
-      PostMessageW(nullptr, WM_TIMER, SetTimer(nullptr, 0, 3600000, birak), (LPARAM)birak); // waits already when the reading begins: a timer that runs out can come after the program has ended
       odaBitti(odaNo, "send", "gitti", 0, simdikiKasa());
       denemeCuzdan = p0;
       bak("left while its list is read again: a notice", !ozPencere && hedef() == 0 && odaKalan.size() == 1 && odaKalan[0].oda == 0 && odaKalan[0].yazi == L"gitti");
@@ -755,11 +755,7 @@ static int kendiniDene(const std::wstring& yol) {
       odaBitti(odaNo, "send", "ilk", 1, simdikiKasa());
       const std::wstring p0 = denemeCuzdan;
       denemeCuzdan = L"C:\\Windows\\System32\\timeout.exe";
-      const TIMERPROC gec = [](HWND, UINT, UINT_PTR no, DWORD) {
-        KillTimer(nullptr, no);
-        ozellikAc(1);
-      };
-      PostMessageW(nullptr, WM_TIMER, SetTimer(nullptr, 0, 3600000, gec), (LPARAM)gec);
+      denemeBeklerken = [] { ozellikAc(1); };
       odaBitti(odaNo, "send", "gitti", 0, simdikiKasa());
       denemeCuzdan = p0;
       bak("another room is opened while the list is read again: both results wait, each once", ozRenk == 1 && odaKalan.size() == 1 && odaKalan[0].oda == 0 && odaKalan[0].yazi == L"gitti\nilk");
