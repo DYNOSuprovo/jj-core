@@ -174,6 +174,7 @@ static std::wstring sorYazi;
 static void sorBak();
 static std::wstring sorSonra; // came while another one stood open
 static int sorTeker = 0; // of the wheel: what was not a whole line yet
+static bool sorVar() { return sorPencere != nullptr; }
 static bool sorAcik() { return sorPencere && sorEvetYazi; } // a question stands open, not only a word
 static float sorKutu() { return (float)pw(sorPan, sorYuk); }
 static bool sorSonda() { return sorKay + sorKutu() >= sorTam; }

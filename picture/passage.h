@@ -60,11 +60,19 @@ static bool kendiMasasi() { // on a desktop of its own, as clicks.py makes one: 
   DWORD n = 0;
   return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, ad, sizeof ad, &n) && _wcsicmp(ad, L"Default");
 }
+static int gercekSimge = 0; // how often Windows was really asked for something about the icon
 #else
 static bool kosucu() { return true; }
+static bool kendiMasasi() { return true; }
 #endif
+static bool ekranaAcilir() { return kosucu() || kendiMasasi(); }
 static bool tepsiGonder(DWORD ne, NOTIFYICONDATAW* t) {
-  if (!denetim && !denemeKay && kosucu()) return Shell_NotifyIconW(ne, t) != 0; // the taskbar is that of the user also when the picture is on another desktop
+  if (!denetim && !denemeKay && kosucu()) {
+#ifdef JJ_DENETIM
+    gercekSimge++;
+#endif
+    return Shell_NotifyIconW(ne, t) != 0;
+  } // the taskbar is that of the user also when the picture is on another desktop
   static bool var = false; // check build: no icon, only what Windows would say; a second one of the same name is refused
   if (ne == NIM_DELETE) return std::exchange(var, false);
   if (denemeHaberYok || (ne == NIM_ADD && var)) return false;

@@ -132,7 +132,7 @@ CONSENT = {
     'confirm.h': 'kapiCizim kapiYerYazi kapiPenceresiAc kapiIslem onayHazirla onayGecerli onayCizim onayPenceresi onaySor onayIslem ucretCizim ucretPenceresi ucretIslem ucretSor',
     'wallet_window.h': 'kasaCizim kasaAdim kasaKurBas kasaIslem',
     'swaps.h': 'takasCizim takasKur takasSartAc takasMasaAc takasIlanIsi takasAnaDugme takasGeldi takasKomut takasIslem',
-    'network_window.h': 'klasorOzeti klasorIzni agSecMenusu sorCizim sorIslem sorBak sorPenceresi sorSor sorKaydir sorKutu sorSonda sorTus sorAcik',
+    'network_window.h': 'klasorOzeti klasorIzni agSecMenusu sorCizim sorIslem sorBak sorPenceresi sorSor sorKaydir sorKutu sorSonda sorTus sorAcik sorVar',
     'room.h': 'kendiSor',
     'tray.h': 'kapanCizim kapanIslem kapanPenceresi',
 }

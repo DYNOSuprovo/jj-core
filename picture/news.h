@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------- notices of Windows
 // Every notice of the program goes through haberVer: a message or mail, work that has ended behind another program, the swap desk, the first start. Windows is given one at a time,
-// the next when that one is over; and a click is taken for the one that was given last. Not tried on Windows yet: whether an older one that is still to be seen in its list can be clicked. Those of messages, mails and work never say who wrote, an amount or a name; those of the swap desk can say the amounts of the swap.
+// the next when that one is over; and a click is taken for the one that was given last. Not tried on Windows yet: whether an older one that is still to be seen in its list can be clicked. None says who wrote, an amount or a name: whoever stands beside the computer reads it too. Only the one about an open swap says an hour.
 struct Haber {
   int oda = -1;  // the room that a click opens; -1: the window of the icon
   int kutu = 0;  // what it is about: HB_MESAJ, HB_MAIL, HB_SONUC, HB_SORU, HB_TAKAS; 0: it is not taken back
@@ -58,7 +58,13 @@ static void haberBak(ULONGLONG simdi) { // Windows does not always say that a no
   if (!tepsiVar && !haberSira.empty() && calisiyor) tepsiKoy();
   haberIleri();
 }
+static bool haberDuruyor(int kutu, int oda) { // one of these waits, or was given and can still be clicked
+  auto bu = [&](const Haber& h) { return (h.kutu & kutu) && h.oda == oda; };
+  return (haberVar && bu(haberBu)) || std::any_of(haberSira.begin(), haberSira.end(), bu);
+}
 static void haberKoy(const Haber& h) {
+  auto ayni = [&](const Haber& o) { return o.kutu == h.kutu && o.oda == h.oda && o.ust == h.ust && o.yazi == h.yazi; };
+  if (takasMi(h) && ((haberVerildi && haberVar && ayni(haberBu)) || std::any_of(haberSira.begin(), haberSira.end(), ayni))) return; // two swaps ask: one sentence, not the same one twice in a row
   haberSira.insert(takasMi(h) ? std::find_if_not(haberSira.begin(), haberSira.end(), takasMi) : haberSira.end(), h); // money that waits for its user comes before a message of a stranger
   haberIleri();
   static UINT_PTR saat = 0; // a timer of its own: nobody else has to know about it
@@ -85,7 +91,15 @@ static void haberGeldi() { // WM_APP + 14
 }
 // The texts: the title is JJ, and below it stands one short sentence that says what has happened. No second one, and nothing about what to do or to click
 static const wchar_t* kutuYazi(int ne) { return ne == 3 ? D(L"Yeni mesaj ve mail var.") : ne == 1 ? D(L"Yeni mesaj var.") : D(L"Yeni mail var."); }
-static void ilkHaber() { haberVer(-1, L"JJ", D(L"Ayarlar saatin yanındaki simgede.")); } // once, at the very first start
+static void ilkAcilisHaberi() { // once, at the very first start. An icon that Windows does not take yet does not matter: the notice waits for it (haberBak)
+  if (!ilkAcilis) return;
+  ilkAcilis = false;
+  ayarYaz(); // first: what cannot be written down would be said at every start
+  if (GetFileAttributesW(ayarYolu().c_str()) == INVALID_FILE_ATTRIBUTES) return;
+  gunluk("ilk haber");
+  haberVer(-1, L"JJ", D(L"Ayarlar saatin yanındaki simgede."));
+}
+static void takasAc();
 static bool haberGeri(int kutu, int oda) { // true: there was one. It was read, or belongs to another wallet: its notice goes. oda: only a notice for this room; -1: any
   for (int n = 0; n < 2; n++)
     if (kutu & (1 << n)) kutuDendi[n] = 0;
@@ -192,7 +206,7 @@ static void haberAc(const Haber& h) {
   ozellikAc(h.oda);
   if (!denemeKay && sahne) SetForegroundWindow(sahne);
 }
-static bool haberTiklandi(UINT ne) { // true: a room was opened or brought to the front. A notice without a room opens the window of the icon
+static bool haberTiklandi(UINT ne) { // true: a room or the swap desk was opened or brought to the front. Any other notice opens the window of the icon
   if (ne == NIN_BALLOONSHOW) haberGoruldu = true;
   if ((ne == NIN_BALLOONTIMEOUT || ne == NIN_BALLOONHIDE) && haberGoruldu) { // one that was not shown yet is not over: this is said about the one before it
     haberVerildi = false;
@@ -202,6 +216,10 @@ static bool haberTiklandi(UINT ne) { // true: a room was opened or brought to th
   const Haber h = haberVar ? haberBu : Haber{};
   haberVar = haberVerildi = false;
   if (h.oda >= 0) haberAc(h);
+  else if (takasMi(h)) {
+    if (!denemeKay) SetForegroundWindow(ana); // while the click counts
+    takasAc();
+  }
   haberIleri();
-  return h.oda >= 0;
+  return h.oda >= 0 || takasMi(h);
 }

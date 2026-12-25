@@ -6,7 +6,7 @@ use crate::own_console;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-extern "C" { fn jj_picture(folder: *const u16, port: i32, fresh: i32) -> i32; }
+extern "C" { fn jj_picture(folder: *const u16, port: i32, fresh: i32) -> i32; fn jj_picture_opens() -> i32; }
 
 /// `jjnet picture [options]`
 pub fn run() -> ! { if std::env::args().nth(2).as_deref() == Some(SET_UP) { set_up() } show(None, false) }
@@ -25,6 +25,9 @@ pub fn open() -> ! {
 }
 fn set_up() -> ! {
     own_console::leave_if_own();
+    // a build with the trial options opens nothing on the screen of whoever uses this computer, the browser included
+    // SAFETY: it only looks at the environment and at the desktop of this thread
+    if unsafe { jj_picture_opens() } == 0 { eprintln!("this is a check build of the picture: it does not open on this screen"); std::process::exit(3) }
     let Some(dir) = crate::setup::ask_in_browser(&crate::join::Trust::shipped()) else { std::process::exit(0) };
     let made = list().and_then(|l| whose(&l, &dir)).and_then(|w| Known::at(&dir, w));
     show(made.as_ref().and_then(place), true)

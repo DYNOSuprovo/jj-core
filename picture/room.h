@@ -421,7 +421,7 @@ static void agListeBak() {
 static std::string klasorKimin(const std::wstring& y) { return harfRakam(klasorBilgisi(y, true), "whose"); }
 enum class Yanit { hayir, evet, sorulmadi }; // to a question in a window. sorulmadi: another one stood open; nobody has said no
 static Yanit klasorIzni(const std::wstring& y, bool* acilmaz = nullptr);
-static bool sorAcik();
+static bool sorVar();
 // The folder that jjnet opened the picture with (double-click), as long as its user has not said yes to it: until then nothing of it is written into the settings.
 // Set before the threads begin, taken away in the thread of the windows
 static std::wstring ilkKlasor;
@@ -473,7 +473,7 @@ static void kendiSor() {
     return;
   }
 #endif
-  if (beklenen > 0 || !IsWindowEnabled(ana) || sorAcik()) { // a job is being waited for, or another window asks something: the question comes after it
+  if (beklenen > 0 || !IsWindowEnabled(ana) || sorVar()) { // a job is being waited for, or another window asks or says something: the question comes after it. A refusal too: the setup that follows closes the picture
     kendiSonra();
     return;
   }
@@ -1601,6 +1601,7 @@ static void odaDurumSil() { // for a list; a result that came while it was read 
 }
 static bool odaOnde();
 static void isHaberi(int renk);
+static bool haberDuruyor(int kutu, int oda);
 static void odaKalanGoster() { // called again when the room has been entered and its list was read (WM_APP + 2)
   if (odaKalan.empty() || !ozPencere || odaSonuyor || odaAciliyor) return;
   std::wstring y;
@@ -1642,6 +1643,7 @@ static std::mutex odaYineKilit;
 static YineCevap odaYineCevap;
 static std::atomic<bool> odaYineOkunuyor{false};
 static int odaYineBoy = 0; // the height at the last reading
+static bool odaIsimHata = false; // where the names belong stands why they could not be read
 static void odaYineKur() { // the list was read once: go on with the next blocks, if there is something to wait for
   if (!ozPencere || ozRenk != 3) return;
   if (odaYine.empty()) KillTimer(ozPencere, LISTE_SAAT);
@@ -1657,7 +1659,8 @@ static void odaYineOku() { // LISTE_SAAT
   if (c.var && c.oda == odaNo && c.liste == odaListeNo && c.yer == simdikiKasa()) {
     for (OdaYine& y : odaYine) y.kac--;
     if (!c.kod) { // an answer that is none leaves the list as it is
-      const bool baska = c.l != odaIsimListe;
+      const bool baska = odaIsimHata || c.l != odaIsimListe;
+      odaIsimHata = false;
       odaYineBak(c.l);
       if (baska) {
         const std::wstring duran = odaDurumYazi; // what stands below the button stays as it is
@@ -1684,14 +1687,19 @@ static void odaYineOku() { // LISTE_SAAT
   });
 }
 // result of a job: list commands to the left, others below the button; if it was done the list on the left is renewed
-static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer) {
+// arkadan: it was done in the background, while keys and clicks were taken; the list is read there too · dendi: a notice was given for it already
+static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer, bool arkadan, bool dendi) {
   if (odaListeIsi(komut)) {
     odaDurumSil();
     odaListeKur(komut, c, yer);
   } else {
     const std::wstring bu = odaSozu(c, kod);
     odaSonucYaz(bu);
-    if (!kod && OZELLIK[ozRenk].acilis) {
+    if (!kod && arkadan) {
+      odaYineBoy = -1; // now, and not only with the next block
+      odaYineKur();
+      odaYineOku();
+    } else if (!kod && OZELLIK[ozRenk].acilis) {
       DWORD k2;
       const int renk = ozRenk;
       const int no = odaNo;
@@ -1701,7 +1709,10 @@ static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, 
       const std::string l = cuzdanKomutu({OZELLIK[ozRenk].acilis}, "", k2, "", simdi);
       if (no == odaNo && (!k2 || !isimler)) odaListeKur(OZELLIK[ozRenk].acilis, l, simdi); // names that could not be read are not gone
       if (no == odaNo && isimler) {
-        if (!k2) odaYineBak(l);
+        if (!k2) {
+          odaIsimHata = false;
+          odaYineBak(l);
+        }
         odaYineKur();
       }
       if (no != odaNo) {
@@ -1712,8 +1723,8 @@ static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, 
       odaDurumYazi = odaSonucSoz; // with those that came meanwhile
     }
     odaGorulmedi = !odaOnde();
-    if (odaGorulmedi) isHaberi(ozRenk);
-    else haberGeri(HB_SONUC, ozRenk);
+    if (!odaGorulmedi) haberGeri(HB_SONUC, ozRenk);
+    else if (!dendi || !haberDuruyor(HB_SONUC, ozRenk)) isHaberi(ozRenk);
   }
   odaYenile();
 }
@@ -2489,7 +2500,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       }
       return 0;
     }
-    isimDendi = false;
+    const bool dendi = std::exchange(isimDendi, false);
     std::string c;
     DWORD k;
     OdaYine biten;
@@ -2500,7 +2511,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       std::swap(biten, isimBiten);
     }
     if (!c.empty() && !k && !biten.ad.empty()) odaYineEkle(biten);
-    if (!c.empty() && ozRenk == 3) odaSonuc("name-register", c, k, simdikiKasa());
+    if (!c.empty() && ozRenk == 3) odaSonuc("name-register", c, k, simdikiKasa(), true, dendi);
     return 0;
   }                  // the name bought in the background is done
   case WM_APP + 2: { // what is shown at the start (balance, names); asked for after the room is visible
@@ -2516,6 +2527,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       if (ozCikti) odaListeKur(o.acilis, c, yer);
       if (no != odaNo) return 0;
       if (ozRenk == 3) {
+        odaIsimHata = kod != 0;
         if (!kod) odaYineBak(c);
         odaYineKur();
       }
@@ -2726,7 +2738,7 @@ static void ozellikAc(int renk) {
   odaBmp = odaYuzey(odaDC, penW, penH, &odaPx);
   odaYazi = CreateFontW(-ow(23), 0, 0, 0, FW_LIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Light");
   odaCiktiYazi = CreateFontW(-oyazi(17), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-  ozPencere = CreateWindowExW(WS_EX_LAYERED | WS_EX_CONTROLPARENT | WS_EX_TOPMOST | WS_EX_APPWINDOW, L"JJOda", o.baslik, WS_POPUP | WS_CLIPCHILDREN,
+  ozPencere = CreateWindowExW(WS_EX_LAYERED | WS_EX_CONTROLPARENT | WS_EX_TOPMOST | (denemeKay ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW), L"JJOda", o.baslik, WS_POPUP | WS_CLIPCHILDREN,
                               penX + denemeKay, penY, penW, penH, sahne, nullptr, ornek, nullptr);
   SetLayeredWindowAttributes(ozPencere, 0, 0, LWA_ALPHA);
   auto koy = [&](const wchar_t* sinif, const wchar_t* yazi, DWORD st, int kimlik, HFONT f) {

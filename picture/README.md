@@ -43,8 +43,8 @@ A node's folder decides which network it joins, whom it calls and who is paid fo
     python -X utf8 clicks.py <check build of jjnet.exe>   every click on the picture and on its icon, on the whole program, on a desktop of its own; in CI also the
                                  program for users, with the mouse itself
 
-**A trial shows nothing on the screen of whoever uses the computer.** A check build puts no icon and no notice beside the clock and does not open as a whole picture, unless it runs
-on a runner (`CI=true`) or, for the picture, on a desktop of its own. The program sees to that itself, whatever script starts it. What `attacks.py` starts ends with it.
+**A trial shows nothing on the screen of whoever uses the computer.** A check build puts no icon and no notice beside the clock and does not open as a whole picture or a setup, unless it runs
+on a runner (`CI=true`) or, for the picture, on a desktop of its own. The windows of a trial stand far outside the screen and have no button in the taskbar. The program sees to that itself, whatever script starts it. What `attacks.py` starts ends with it.
 
 **Give people only what `scripts/repro-build.sh` made** (`docs/RELEASING.md`): it builds a commit, never a changed folder, and never with the trial options. A file from
 `build.bat` or a plain `cargo build` is for the one who built it.

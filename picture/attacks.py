@@ -107,6 +107,16 @@ def nothing_on_the_screen():
     finally:
         if ci is not None:
             os.environ['CI'] = ci
+    if ci is not None:
+        os.environ.pop('CI')
+    try:
+        set_up = subprocess.run([str(exe), 'picture', '--setup'], capture_output=True, creationflags=IDLE, timeout=20, env={**os.environ, 'JJ_DATA': str(work / 'none')}).returncode
+    except subprocess.TimeoutExpired:
+        set_up = 'hangs'
+    finally:
+        if ci is not None:
+            os.environ['CI'] = ci
+    check('nor does its setup, in the browser', set_up == 3, set_up)
     check('a check build that is just started does not open', code == 3 and 'deneme yapisi bu ekranda acilmaz' in log and 'basladi: ' not in log, f'{code} {log[-300:]}')
 
 
@@ -990,6 +1000,8 @@ def news():
     check('and the keystore was read while it was empty', 'kutu: cuzdan okunamadi' in log, log[-700:])
     check('and what is found after the date has jumped is no news', len(set(jumped)) > 0 and rounds[0] > max(jumped) + 1 and log.count('kutu: tarih atladi') == 3 and said[3:] in ([], ['2']), f'{said} {jumped} {rounds} {log[-700:]}')
     check('nor is an old mail that the node gets later, on a computer that never saw this box', late and rounds[0] > late[0] and said[3:] in ([], ['2']), f'{said} {late} {rounds} {log[-700:]}')
+    counted = [x.rsplit('artti ', 1)[-1].strip() for x in log.splitlines() if 'kutu: artti ' in x]
+    check('and the old one is not even counted as new', counted == ['1', '2', '1', '2'], f'{counted} {log[-700:]}')
     check('but a new mail is, also when the date lay ahead at the first look', len(ahead) == 2 and ahead[1] >= ahead[0] + 2 and rounds[0] > ahead[1] + 1 and said[3:] == ['2'], f'{said} {ahead} {rounds} {log[-700:]}')
 
 
@@ -1030,11 +1042,14 @@ def planted_libraries():
     p = subprocess.run([str(d / 'jjnet.exe'), '--version'], capture_output=True, creationflags=IDLE, timeout=60)
     check('libraries beside the program are not loaded: it starts', p.returncode == 0, hex(p.returncode & 0xFFFFFFFF))
     shown = work / 'planted.png'
-    try:
-        code = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag-klasor', str(work), '--izle', '3', '--sonuc', str(shown)], creationflags=IDLE, timeout=120).returncode
-    except subprocess.TimeoutExpired:
-        code = -1
-    check('and shows its picture', code == 0 and shown.exists() and shown.stat().st_size > 10000, hex(code & 0xFFFFFFFF))
+    # off the screen: the whole picture with its icon, the swap desk and its text fields, and the watcher of the session; then a room
+    for what, options in [('the picture and the swap desk', ('--takas-tam', '1', '--takas-dene', f'bekle:3000;resim:{shown}')), ('a room', ('--ozellik-dene', shown, '--renk', '0', '--bekle', '1500'))]:
+        shown.unlink(missing_ok=True)
+        try:
+            code = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag', '9', '--ag-klasor', str(work), *map(str, options)], creationflags=IDLE, timeout=120).returncode
+        except subprocess.TimeoutExpired:
+            code = -1
+        check(f'nor when it opens {what}', code == 0 and shown.exists() and shown.stat().st_size > 10000, hex(code & 0xFFFFFFFF))
 
 
 try:

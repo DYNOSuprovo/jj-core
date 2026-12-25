@@ -79,6 +79,7 @@ using std::max;
 
 #ifdef JJ_IN_JJNET
 // src/picture.rs. klasor, kapi: folder and port of the node to begin with (nullptr: none is known); yeni: the setup has just made it, otherwise the network chosen last stays
+extern "C" int jj_picture_opens() { return ekranaAcilir(); }
 extern "C" int jj_picture(const wchar_t* klasor, int kapi, int yeni) {
   const HINSTANCE h = GetModuleHandleW(nullptr);
 #else
@@ -378,7 +379,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
 #endif
 
 #ifdef JJ_DENETIM
-  if (!takasTam && !kosucu() && !kendiMasasi()) {
+  if (!takasTam && !ekranaAcilir()) {
     kayit("deneme yapisi bu ekranda acilmaz");
     return 3;
   }
@@ -451,12 +452,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   yerineOtur();
   bekciKur(ana);
   tepsiKoy();
-  if (ilkAcilis && tepsiVar) {
-    ayarYaz(); // first: what cannot be written down would be said at every start
-#ifndef JJ_DENETIM
-    if (GetFileAttributesW(ayarYolu().c_str()) != INVALID_FILE_ATTRIBUTES) ilkHaber();
-#endif
-  }
+  ilkAcilisHaberi();
   kayit("basladi: merkez %d,%d · olcek %.3f · kaynak %s", merkezX, merkezY, ol, demo ? D("taklit (--demo)") : D("dugum"));
   surekli("saat", zamanDongu);
   if (agKapi) {

@@ -387,7 +387,10 @@ static void kutuDongu() {
     }
     const int e0 = yeniKutu[0], e1 = yeniKutu[1];
     kutuSay();
-    if (const int ne = kutuArtan(ilk, enEski)) PostMessageW(ana, WM_APP + 12, ne, 0);
+    if (const int ne = kutuArtan(ilk, enEski)) {
+      gunluk("kutu: artti %d", ne);
+      PostMessageW(ana, WM_APP + 12, ne, 0);
+    }
     ilk = false;
     if (e0 != yeniKutu[0] || e1 != yeniKutu[1]) kayit(D("kutu: okunmamis %d mesaj, %d mail"), yeniKutu[0].load(), yeniKutu[1].load());
   }
@@ -539,7 +542,7 @@ static std::string kapiAnahtari(int kapi);
 static const wchar_t* odaAlanEtiketi(int i);
 static void odaDurum(const std::wstring& y);
 static void odaSonucYaz(const std::wstring& y);
-static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer);
+static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer, bool arkadan = false, bool dendi = false);
 static void odaBitti(int no, const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer);
 // Work that sends out JJ or a name (send, buy a name, hand over a name): the full terms are shown and the amount (for a name, the name) is typed again (onayAl). If the jjnet next to us does not know "resolve" and "fee-exact"
 // (onayHazirla looks) none of it is done: only with them is it certain that the address and fee shown are the ones signed.
@@ -806,6 +809,13 @@ static std::string isimSatiri(const std::string& liste, const std::string& ad) {
   }
   return "";
 }
+static int isimGunu(const std::string& satir) { // how many days the name has left; -1: the line does not say it
+  const size_t j = satir.find(" days left");
+  if (j == std::string::npos) return -1;
+  size_t i = j;
+  while (i && isdigit((unsigned char)satir[i - 1])) i--;
+  return j - i > 0 && j - i < 7 ? atoi(satir.c_str() + i) : -1;
+}
 static void odaYineEkle(const OdaYine& y) {
   odaYine.erase(std::remove_if(odaYine.begin(), odaYine.end(), [&](const OdaYine& o) { return o.ad == y.ad; }), odaYine.end());
   odaYine.push_back(y);
@@ -815,7 +825,7 @@ static void odaYineBak(const std::string& liste) { // the list was read: what ca
   odaYine.erase(std::remove_if(odaYine.begin(), odaYine.end(),
                                [&](const OdaYine& o) {
                                  const std::string s = isimSatiri(liste, o.ad);
-                                 return o.gider ? s.empty() : !s.empty() && s != o.eski;
+                                 return o.gider ? s.empty() : !s.empty() && (o.eski.empty() || isimGunu(s) > isimGunu(o.eski)); // a line without its days, or with one less, is the old one
                                }),
                 odaYine.end());
 }
@@ -1059,7 +1069,7 @@ static void ozCalistir(int i) {
     const auto g = std::make_shared<std::string>(cuzdanGirdi(kalan, parola, ek, yer)); // one copy, whoever holds the work
     if (no == odaNo) SetWindowTextW(ozParola, L"");
     const std::string ad = isimSade(kalan[1]);
-    isci("isim", [g, biten = OdaYine{ad, isimSatiri(odaIsimListe, ad), false, 5}] {
+    isci("isim", [g, biten = OdaYine{ad, isimSatiri(odaIsimListe, ad), false, 6}] /* the first time at once, then with five blocks */ {
       Silen gSil(*g);
       struct Bit {
         ~Bit() { isimSuruyor = false; }

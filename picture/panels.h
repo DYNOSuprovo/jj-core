@@ -422,7 +422,7 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   // opened from a room: the room owns it, so that it stays above the room and goes back with it; without an owner it is above everything. It is let go before the room is destroyed (odaPanelBirak).
   // The window of a site's request belongs to no room: it comes while the user is in the browser
   const HWND sahip = wcscmp(sinif, L"JJKapi") && odaOnde() ? ozPencere : nullptr;
-  P.p = CreateWindowExW(WS_EX_CONTROLPARENT | (sahip ? 0 : WS_EX_TOPMOST) | WS_EX_APPWINDOW | WS_EX_LAYERED, sinif, baslik, WS_POPUP | WS_CLIPCHILDREN,
+  P.p = CreateWindowExW(WS_EX_CONTROLPARENT | (sahip ? 0 : WS_EX_TOPMOST) | (denemeKay ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW) | WS_EX_LAYERED, sinif, baslik, WS_POPUP | WS_CLIPCHILDREN,
                         x + denemeKay, y, P.g, P.y, sahip, nullptr, ornek, nullptr);
   if (P.p) SetLayeredWindowAttributes(P.p, 0, 255, LWA_ALPHA);
   if (!P.p) {
