@@ -72,11 +72,15 @@ pub fn group_of(url: &str) -> String {
 
 /// So many merely announced addresses of one host are looked at in a round
 pub const PER_HOST: usize = 2;
+/// So many of the others are kept for the next round
+pub const LEFT: usize = 100;
 /// The addresses to look at in one round, each once, with the ways it could come in. Those that this node found come first, and one that is announced as well
 /// stays one that was found: whoever announces an address must not be able to keep it out of the outgoing places. Of one host only the first `PER_HOST` that were
-/// merely announced: nobody can send this node to fifty ports of a third one. A test network on one machine is not squeezed.
-pub fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str) -> bool) -> Vec<(String, Vec<Origin>)> {
-    let mut out: Vec<(String, Vec<Origin>)> = Vec::new();
+/// merely announced: that makes it harder to send this node to many ports of a third one. The host is taken as it is written, so somebody who has many names for one
+/// machine is not held up by this. A test network on one machine is not squeezed. Second: those that have to wait for another round, `LEFT` at most; an
+/// honest node may announce itself only once.
+pub fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str) -> bool) -> (Vec<(String, Vec<Origin>)>, Vec<String>) {
+    let (mut out, mut left): (Vec<(String, Vec<Origin>)>, Vec<String>) = Default::default();
     let mut at: HashMap<(String, u16), usize> = HashMap::new();
     let mut of_host: HashMap<String, usize> = HashMap::new();
     let local = |host: &str| host == "localhost" || host.parse::<IpAddr>().map_or(false, |ip| group_of_ip(&ip, 0).starts_with("local:"));
@@ -88,11 +92,13 @@ pub fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str)
         match at.entry((host.clone(), port)) {
             std::collections::hash_map::Entry::Occupied(i) => { let l = &mut out[*i.get()].1; if !l.contains(&origin) { l.push(origin); } }
             std::collections::hash_map::Entry::Vacant(v) => {
-                if origin == Origin::Incoming && !local(&host) { let n = of_host.entry(host).or_default(); if *n >= PER_HOST { continue; } *n += 1; }
-                v.insert(out.len()); out.push((url, vec![origin])); }
+                if origin == Origin::Incoming && !local(&host) { let n = of_host.entry(host).or_default(); if *n >= PER_HOST { if left.len() < LEFT && !left.contains(&url) { left.push(url); } continue; } *n += 1; }
+                v.insert(out.len());
+                out.push((url, vec![origin]));
+            }
         }
     }
-    out
+    (out, left)
 }
 
 #[derive(Clone, Debug)]
@@ -293,7 +299,7 @@ mod tests {
     #[test]
     fn an_announced_address_stays_one_that_was_found() {
         let v = |l: &[&str]| l.iter().map(|u| u.to_string()).collect::<Vec<_>>();
-        let l = once_each(v(&["http://seed.example:80", "http://b.example:1", "http://seed.example:80"]), v(&["http://c.example:1", "http://SEED.example:080", "bad"]), |u| u != "bad");
+        let l = once_each(v(&["http://seed.example:80", "http://b.example:1", "http://seed.example:80"]), v(&["http://c.example:1", "http://SEED.example:080", "bad"]), |u| u != "bad").0;
         assert_eq!(l, vec![("http://seed.example:80".to_string(), vec![Origin::Outgoing, Origin::Incoming]), ("http://b.example:1".into(), vec![Origin::Outgoing]), ("http://c.example:1".into(), vec![Origin::Incoming])]);
         let (seed, both) = (&l[0].0, &l[0].1);
         let mut s = PeerSet::new(PeerSettings { max_incoming: 1, max_outgoing: 1, ..Default::default() });
@@ -301,11 +307,15 @@ mod tests {
         assert_eq!((s.place(seed, both, "g"), s.place(&l[2].0, &l[2].1, "g")), (Some(Origin::Outgoing), None), "the incoming places are taken");
         // of one host two that were only announced; those that were found, and a network on one machine, have no such limit
         let many = |host: &str| (1..=5).map(|p| format!("http://{host}:{p}")).collect::<Vec<_>>();
-        let n = |found: Vec<String>, announced: Vec<String>| once_each(found, announced, |_| true).len();
+        let n = |found: Vec<String>, announced: Vec<String>| once_each(found, announced, |_| true).0.len();
         assert_eq!((n(vec![], many("h.example")), n(vec![], many("8.8.8.8")), n(many("h.example"), vec![]), n(vec![], many("127.0.0.1"))), (2, 2, 5, 5));
         assert_eq!(n(many("h.example")[..3].to_vec(), many("h.example")), 5, "the found ones do not count");
+        // the others wait, and are not kept without end
+        assert_eq!(once_each(vec![], many("h.example"), |_| true).1, many("h.example")[2..]);
+        let flood: Vec<String> = (1..=500).map(|p| format!("http://h.example:{p}")).collect();
+        assert_eq!(once_each(vec![], flood, |_| true).1.len(), LEFT);
         // a spelling that nobody can use does not stand for the good one
-        assert_eq!(once_each(vec![], v(&["http://[c.example]:1", "http://c.example:1"]), |_| true), vec![("http://c.example:1".to_string(), vec![Origin::Incoming])]);
+        assert_eq!(once_each(vec![], v(&["http://[c.example]:1", "http://c.example:1"]), |_| true).0, vec![("http://c.example:1".to_string(), vec![Origin::Incoming])]);
         // a seed that announced itself is still tried
         let mut s = PeerSet::new(PeerSettings::default());
         s.admit(seed, Origin::Incoming, "g".into(), 0).unwrap();

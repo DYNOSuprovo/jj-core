@@ -1363,12 +1363,12 @@ impl Chain {
         }
         Ok((hash, height_field, text(b.get("onceki")).ok_or("unknown-parent")?.to_string(), records))
     }
-    /// What a block says about its place after `prev` (a known block): height, time, required work and the proof of work. `known`: the
-    /// proof of work was checked before (our own stored blocks), so the RandomX value is not computed again. Returns time and work.
     /// How far the time of a block at this height may be ahead of the clock
-    pub fn ahead_limit(&self, height_field: i64) -> i64 {
+    pub(crate) fn ahead_limit(&self, height_field: i64) -> i64 {
         if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT }
     }
+    /// What a block says about its place after `prev` (a known block): height, time, required work and the proof of work. `known`: the
+    /// proof of work was checked before (our own stored blocks), so the RandomX value is not computed again. Returns time and work.
     fn check_place(&self, b: &Value, hash: &str, height_field: i64, prev: &str, now_: i64, known: bool) -> Result<(Option<i64>, Option<i64>), &'static str> {
         if height_field != self.height_at(prev) + 1 { return Err("height"); }
         if !self.timed(height_field) { return Ok((None, None)); }

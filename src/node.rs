@@ -320,11 +320,12 @@ impl Turns {
     /// What came of asking for the block `tip`. None: it did not come. Some(None): taken; Some(Some(why)): what the node said to it (`serve_block`)
     fn asked(&mut self, peer: &str, tip: &str, came: Option<Option<&str>>, now: Instant) {
         match came {
-            Some(None) | Some(Some("exists")) => self.served(peer, now),
+            Some(None) => self.served(peer, now),
             // the blocks before it are being fetched: when it is here, it was a good one
             Some(Some("unknown-parent")) => self.about.entry(peer.into()).or_default().awaited = Some(tip.into()),
-            // this node ends, or its clock is behind the one of the miner: that says nothing about the peer
-            Some(Some("closed" | "time-ahead")) => {}
+            // This node ends, or its clock is behind the one of the miner, or the block came from somebody else in the meantime (then only the hash in the
+            // answer was looked at, and anybody can write that): it says nothing about the peer
+            Some(Some("closed" | "time-ahead" | "exists")) => {}
             _ => {
                 let a = self.about.entry(peer.into()).or_default();
                 if a.last_miss.map_or(true, |t| now.saturating_duration_since(t) >= Self::FORGOTTEN) { a.missed = 0; }
@@ -2897,19 +2898,20 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             let report = |peer: &str| { peer_http("POST", &format!("{}/peer", peer), Some(&json!({ "kimden": self_addr5 }).to_string()), 2000); };
             let beginning = peers5.lock().unwrap().clone();
             for peer in beginning { report(&peer); }
-            let mut first_ = true;
+            let (mut first_, mut left) = (true, Vec::new());
             loop {
                 std::thread::sleep(Duration::from_secs(if first_ { 1 } else { interval5 }));
                 first_ = false;
                 // announced addresses are incoming; addresses from a peer's /peers, the known ones and the seeds (both only while
                 // outgoing peers are too few) are outgoing. Each is checked against the peer set (slots, groups) before it is probed.
-                let mut announced: Vec<String> = candidates5.lock().unwrap().drain(..).collect();
+                let mut announced: Vec<String> = candidates5.lock().unwrap().drain(..).chain(left.drain(..)).collect();
+                { let set = set5.lock().unwrap(); announced.retain(|u| !set.contains(u)); }
                 let peer = pick(&peers5, &mut r);
                 let theirs: Vec<String> = peer.as_ref().and_then(|peer| peer_json(&format!("{}/peers", peer), 3000)).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).take(20).collect();
                 let mut found = { let set = set5.lock().unwrap(); let mut l = known.to_try(&set, local_time(), crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64); l.extend(set.seed_fallback(&seeds5)); l };
                 found.extend(theirs);
-                for i in (1..announced.len()).rev() { announced.swap(i, (r.next_() % (i as u64 + 1)) as usize); }      // of many of one host some are left out: not always the same
-                let to_check = crate::peers::once_each(found, announced, |u| is_peer_address(u) && u != self_addr5);
+                for i in (1..announced.len()).rev() { announced.swap(i, (r.next_() % (i as u64 + 1)) as usize); }      // of many of one host some have to wait: not always the same
+                let to_check; (to_check, left) = crate::peers::once_each(found, announced, |u| is_peer_address(u) && u != self_addr5);
                 // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them. Looking up a name has no time limit
                 // of ours, so that is done there too
                 let look = |u: &str, origins: &[Origin], group: Option<String>| {
@@ -3228,8 +3230,8 @@ mod tests {
         let paused = |came: Option<Option<&str>>| { let mut t = Turns::new(600_000); t.served("good", now); t.asked("x", "h", None, now); t.asked("x", "h", came, now); (!t.may_fetch(&l, "x", now), t.about["x"].missed) };
         assert_eq!(paused(None), (true, 2), "it did not come");
         for why in ["hash", "bad-pow", "settled", "time-far-ahead"] { assert_eq!(paused(Some(Some(why))), (true, 2), "refused: {why}"); }
-        assert_eq!((paused(Some(None)), paused(Some(Some("exists")))), ((false, 0), (false, 0)), "a good one starts anew");
-        for why in ["time-ahead", "closed", "unknown-parent"] { assert_eq!(paused(Some(Some(why))), (false, 1), "{why} says nothing about the peer"); }
+        assert_eq!(paused(Some(None)), (false, 0), "a good one starts anew");
+        for why in ["time-ahead", "closed", "exists", "unknown-parent"] { assert_eq!(paused(Some(Some(why))), (false, 1), "{why} says nothing about the peer"); }
         // the chain below it is fetched: its block is remembered, and when it is here, the peer has served it
         let mut t = Turns::new(600_000);
         t.asked("x", "h", None, now);
@@ -3245,7 +3247,7 @@ mod tests {
         assert!(t.may_fetch(&l, "paused", now), "of the other one nothing is known");
         t.spoke("other");
         assert!(t.may_fetch(&l, "paused", now), "it names a tip");
-        for why in ["unknown-parent", "time-ahead"] { t.asked("other", "h", Some(Some(why)), now); }
+        for why in ["unknown-parent", "time-ahead", "exists"] { t.asked("other", "h", Some(Some(why)), now); }
         assert!(t.may_fetch(&l, "paused", now), "it names new blocks that nobody can take");
         t.served("other", now);
         assert!(!t.may_fetch(&l, "paused", now), "it gave a good one");
