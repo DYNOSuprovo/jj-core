@@ -65,6 +65,23 @@ pub fn group_of(url: &str) -> String {
     match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) { Some(a) => group_of_ip(&a.ip(), port), None => format!("name:{}:{}", host, port) }
 }
 
+/// The addresses to look at in one round, each once, with the ways it could come in. Those that this node found come first, and one that is announced as well
+/// stays one that was found: whoever announces an address must not be able to keep it out of the outgoing places.
+pub fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str) -> bool) -> Vec<(String, Vec<Origin>)> {
+    let mut out: Vec<(String, Vec<Origin>)> = Vec::new();
+    let mut at: HashMap<(String, u16), usize> = HashMap::new();
+    for (url, origin) in found.into_iter().map(|u| (u, Origin::Outgoing)).chain(announced.into_iter().map(|u| (u, Origin::Incoming))) {
+        if !good(&url) { continue; }
+        // the same address can be written in several ways
+        let Some((host, port)) = host_port(&url) else { continue };
+        match at.entry((host.to_ascii_lowercase(), port)) {
+            std::collections::hash_map::Entry::Occupied(i) => { let l = &mut out[*i.get()].1; if !l.contains(&origin) { l.push(origin); } }
+            std::collections::hash_map::Entry::Vacant(v) => { v.insert(out.len()); out.push((url, vec![origin])); }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Entry { pub url: String, pub origin: Origin, pub group: String, pub added_ms: i64, pub last_ok_ms: Option<i64> }
 
@@ -107,6 +124,8 @@ impl PeerSet {
         }
         Ok(())
     }
+    /// the first of `origins` with which it could be admitted
+    pub fn place(&self, url: &str, origins: &[Origin], group: &str) -> Option<Origin> { origins.iter().copied().find(|o| self.check(url, *o, group).is_ok()) }
     pub fn admit(&mut self, url: &str, origin: Origin, group: String, now_ms: i64) -> Result<(), &'static str> {
         self.check(url, origin, &group)?;
         self.entries.retain(|e| e.url != url);          // it was incoming until now
@@ -252,5 +271,24 @@ impl GroupCache {
     pub fn keep(&mut self, url: &str, group: &str) {
         if self.0.len() > 10_000 { self.0.clear(); }
         self.0.insert(url.to_string(), group.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_announced_address_stays_one_that_was_found() {
+        let v = |l: &[&str]| l.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        let l = once_each(v(&["http://seed.example:80", "http://b.example:1", "http://seed.example:80"]), v(&["http://c.example:1", "http://SEED.example:080", "bad"]), |u| u != "bad");
+        assert_eq!(l, vec![("http://seed.example:80".to_string(), vec![Origin::Outgoing, Origin::Incoming]), ("http://b.example:1".into(), vec![Origin::Outgoing]), ("http://c.example:1".into(), vec![Origin::Incoming])]);
+        let (seed, both) = (&l[0].0, &l[0].1);
+        let mut s = PeerSet::new(PeerSettings { max_incoming: 1, max_outgoing: 1, ..Default::default() });
+        s.admit("http://x.example:1", Origin::Incoming, "x".into(), 0).unwrap();
+        assert_eq!((s.place(seed, both, "g"), s.place(&l[2].0, &l[2].1, "g")), (Some(Origin::Outgoing), None), "the incoming places are taken");
+        // no outgoing place, but an incoming one: it comes in as announced
+        let mut s = PeerSet::new(PeerSettings { max_outgoing: 1, ..Default::default() });
+        s.admit("http://y.example:1", Origin::Outgoing, "y".into(), 0).unwrap();
+        assert_eq!(s.place(seed, both, "g"), Some(Origin::Incoming));
     }
 }

@@ -6,17 +6,19 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TIP: &str = "ab";
 /// when this one was asked for the block of its tip; how often for its votes, and for a block of a vote
 #[derive(Default)]
-struct Asked { tip_block: Mutex<Vec<Instant>>, votes: AtomicUsize, vote_block: AtomicUsize }
+struct Asked { tips: Mutex<Vec<Instant>>, refused: bool, tip_block: Mutex<Vec<Instant>>, votes: AtomicUsize, vote_block: AtomicUsize }
 impl Asked { fn times(&self) -> Vec<Instant> { self.tip_block.lock().unwrap().clone() } }
-fn liar() -> (String, Arc<Asked>) {
-    let asked = Arc::new(Asked::default());
+fn liar() -> (String, Arc<Asked>) { liar_(false) }
+/// `refused`: it gives something for the block of its tip at once, which no node takes
+fn liar_(refused: bool) -> (String, Arc<Asked>) {
+    let asked = Arc::new(Asked { refused, ..Default::default() });
     let a = asked.clone();
     (fake(move |s| { answer(s, &a); }), asked)
 }
@@ -30,22 +32,38 @@ fn answer(mut s: TcpStream, a: &Asked) -> Option<()> {
     let mut first = String::new();
     BufReader::new(s.try_clone().ok()?).read_line(&mut first).ok()?;
     let path = first.split(' ').nth(1)?.to_string();
-    let v = if path == "/tip" { json!({ "tepe": TIP.repeat(32), "yukseklik": 10_000_000 }) }
+    let v = if path == "/tip" { a.tips.lock().unwrap().push(Instant::now()); json!({ "tepe": TIP.repeat(32), "yukseklik": 10_000_000 }) }
         else if path.starts_with("/finality-votes") { a.votes.fetch_add(1, Ordering::SeqCst); Value::Array((0..50).map(|i| json!({ "ozet": format!("{i:064x}"), "imzalar": [] })).collect()) }
         else if path.starts_with("/block/") {
-            if path.contains(TIP) { a.tip_block.lock().unwrap().push(Instant::now()); } else { a.vote_block.fetch_add(1, Ordering::SeqCst); }
+            if path.contains(TIP) { a.tip_block.lock().unwrap().push(Instant::now()); if a.refused { return give(&mut s, &json!({ "hash": TIP.repeat(32) }).to_string()); } } else { a.vote_block.fetch_add(1, Ordering::SeqCst); }
             std::thread::sleep(Duration::from_secs(30)); // the connection stays open, and nothing comes
             return None;
         } else { return write!(s, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").ok(); }.to_string();
-    write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", v.len(), v).ok()
+    give(&mut s, &v)
 }
+fn give(s: &mut TcpStream, v: &str) -> Option<()> { write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", v.len(), v).ok() }
+/// A peer that names a tip of its own and the rules `rules`, and has no blocks; nothing at all while `on` is false
+fn talker(rules: String, on: Arc<AtomicBool>) -> String {
+    fake(move |mut s| {
+        let mut first = String::new();
+        let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut first);
+        let v = if first.contains(" /tip ") { json!({ "tepe": TIP.repeat(32), "yukseklik": 10_000_000 }).to_string() } else if first.contains(" /rules ") { rules.clone() } else { String::new() };
+        if v.is_empty() || !on.load(Ordering::SeqCst) { let _ = write!(s, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); } else { give(&mut s, &v); }
+    })
+}
+fn rules_of(node: &str) -> String { get_json(&format!("{node}/rules")).expect("the node's rules").to_string() }
+fn has(node: &str, peer: &str) -> bool { get_json(&format!("{node}/peers")).and_then(|l| l.as_array().cloned()).unwrap_or_default().iter().any(|p| p == peer) }
+fn announce(node: &str, url: &str) { jj_core::client::request("POST", &format!("{node}/peer"), Some(&json!({ "kimden": url }).to_string()), 10_000).expect("the node answers"); }
 /// Below the range from which the system gives out ports by itself, and another part of it for each process; the gateway takes the port ten above
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    loop {
-        let p = 12_000 + (std::process::id() % 400) as u16 * 20 + NEXT.fetch_add(1, Ordering::SeqCst) % 10;
+    let base = 12_000 + (std::process::id() % 200) as u16 * 40;
+    for _ in 0..20 {
+        let i = NEXT.fetch_add(1, Ordering::SeqCst) % 20;
+        let p = base + i % 10 + i / 10 * 20;
         if [p, p + 10].iter().all(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok()) { return p; }
     }
+    panic!("no free port from {base} to {}", base + 39)
 }
 struct Net { dir: PathBuf, nodes: Vec<Child> }
 impl Drop for Net {
@@ -88,7 +106,7 @@ fn several_liars_do_not_keep_a_node_from_the_honest_chain() {
     until("the honest node has blocks", 60, || height(&honest) >= Some(5));
     std::fs::create_dir_all(n.dir.join("v")).unwrap();
     std::fs::copy(n.dir.join("h").join("rules.json"), n.dir.join("v").join("rules.json")).unwrap();
-    let liars: Vec<_> = (0..4).map(|_| liar()).collect();
+    let liars: Vec<_> = (0..4).map(|i| liar_(i == 0)).collect();
     let peers = liars.iter().map(|l| l.0.clone()).chain([honest.clone()]).collect::<Vec<_>>().join(",");
     // nobody knows the address of this node, so blocks come to it only when it asks
     let node = n.start("v", &["--discovery", "0", "--peers", &peers, "--mine", "0"]);
@@ -108,6 +126,8 @@ fn several_liars_do_not_keep_a_node_from_the_honest_chain() {
     for (_, a) in &liars {
         let t = a.times();
         // the first failure is forgiven, the second one is not
+        // its tip is asked for all the same: it goes on counting as one that answers
+        assert!(t.len() >= 2 && a.tips.lock().unwrap().iter().any(|x| *x > t[1] + Duration::from_secs(5)), "not asked for its tip any more");
         assert!(t.windows(2).skip(1).all(|w| w[1] - w[0] >= Duration::from_secs(55)), "asked again after {:?}", t.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
     }
     // votes: after the first block that does not come, the others of that list are not asked for
@@ -120,7 +140,9 @@ fn several_liars_do_not_keep_a_node_from_the_honest_chain() {
 fn the_only_useful_peer_is_asked_again_in_the_next_round() {
     let mut n = Net::new("useful");
     let (useful, asked) = liar();
-    let dead = { let l = TcpListener::bind("127.0.0.1:0").unwrap(); format!("http://{}", l.local_addr().unwrap()) };
+    // it takes the connection and says nothing; kept to the end, so that nobody else gets its port
+    let mute = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", mute.local_addr().unwrap());
     let node = n.start("n", &["--discovery", "0", "--block-time", "1", "--mine", "0", "--peers", &format!("{useful},{dead}")]);
     until("the node opens", 30, || height(&node).is_some());
     until("asked four times", 90, || asked.times().len() >= 4);
@@ -136,13 +158,12 @@ fn addresses_that_do_not_answer_do_not_hold_up_the_next_one() {
     let mut n = Net::new("announced");
     let node = n.start("n", &["--block-time", "1", "--mine", "0", "--discovery-interval", "2"]);
     until("the node opens", 30, || height(&node).is_some());
-    let announce = |url: &str| jj_core::client::request("POST", &format!("{node}/peer"), Some(&json!({ "kimden": url }).to_string()), 10_000).expect("the node answers");
     // they take the connection and say nothing
     let mute: Vec<TcpListener> = (0..40).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-    for m in &mute { announce(&format!("http://{}", m.local_addr().unwrap())); }
+    for m in &mute { announce(&node, &format!("http://{}", m.local_addr().unwrap())); }
     let last = TcpListener::bind("127.0.0.1:0").unwrap();
     last.set_nonblocking(true).unwrap();
-    announce(&format!("http://{}", last.local_addr().unwrap()));
+    announce(&node, &format!("http://{}", last.local_addr().unwrap()));
     until("the address announced last is asked", 30, || last.accept().is_ok());
 }
 
@@ -165,4 +186,48 @@ fn an_address_named_many_times_is_asked_once() {
     std::thread::sleep(Duration::from_secs(2));
     let t = asked.lock().unwrap().clone();
     assert_eq!(t.iter().filter(|x| **x - t[0] < Duration::from_millis(1000)).count(), 1);
+}
+
+/// All places for announced peers are taken, and somebody announces the seed again and again: it still comes in, as one that the node chose itself
+#[test]
+fn an_announced_seed_still_comes_in() {
+    let mut n = Net::new("seed");
+    // the seed needs the node's rules, and the node is told the seed at its start
+    let (rules, on) = (Arc::new(Mutex::new(String::new())), Arc::new(AtomicBool::new(false)));
+    let (r, o) = (rules.clone(), on.clone());
+    let seed = fake(move |mut s| {
+        let mut first = String::new();
+        let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut first);
+        let v = if first.contains(" /tip ") { json!({ "tepe": TIP.repeat(32), "yukseklik": 1 }).to_string() } else if first.contains(" /rules ") { r.lock().unwrap().clone() } else { String::new() };
+        if v.is_empty() || !o.load(Ordering::SeqCst) { let _ = write!(s, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); } else { give(&mut s, &v); }
+    });
+    let node = n.start("n", &["--block-time", "1", "--mine", "0", "--discovery-interval", "3", "--max-incoming", "1", "--seeds", &seed]);
+    until("the node opens", 30, || height(&node).is_some());
+    *rules.lock().unwrap() = rules_of(&node);
+    let first = talker(rules_of(&node), Arc::new(AtomicBool::new(true)));
+    announce(&node, &first);
+    until("the place for announced peers is taken", 30, || has(&node, &first));
+    // it stands in the list of announced addresses in every round
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(4) { announce(&node, &seed); std::thread::sleep(Duration::from_millis(200)); }
+    on.store(true, Ordering::SeqCst);
+    until("the seed is a peer", 30, || { announce(&node, &seed); has(&node, &seed) });
+    assert!(has(&node, &first), "and not in the place of the other one");
+}
+
+/// A peer that names a tip and has no blocks is still one that answers: it is not dropped
+#[test]
+fn a_peer_without_blocks_is_not_dropped() {
+    let mut n = Net::new("kept");
+    let node = n.start("n", &["--block-time", "1", "--mine", "0", "--discovery-interval", "1", "--peer-drop", "8"]);
+    until("the node opens", 30, || height(&node).is_some());
+    let on = Arc::new(AtomicBool::new(true));
+    let peer = talker(rules_of(&node), on.clone());
+    announce(&node, &peer);
+    until("it is a peer", 30, || has(&node, &peer));
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(20) { assert!(has(&node, &peer), "dropped after {:?}", t.elapsed()); std::thread::sleep(Duration::from_millis(500)); }
+    // and one that says nothing is
+    on.store(false, Ordering::SeqCst);
+    until("it is dropped", 40, || !has(&node, &peer));
 }
