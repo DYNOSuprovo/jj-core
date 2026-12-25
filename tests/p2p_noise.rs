@@ -522,6 +522,8 @@ fn a_timed_socket_carries_everything_and_ends_on_time() {
     let mut one = [0u8; 1];
     b.read_exact(&mut one).unwrap();
     assert_eq!(&one, b"x");
+    // however much there is to write, the system gets no more at once than the slowest line takes in a second
+    assert_eq!(a.write(&vec![0; 1 << 20]).unwrap() as u64, p2p::SLOWEST_LINE);
     // the step bounds one read: nothing comes, and the read ends after the step, long before the end
     a.limit(Duration::from_millis(200), Instant::now() + Duration::from_secs(30));
     let t0 = Instant::now();

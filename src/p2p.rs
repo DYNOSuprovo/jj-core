@@ -372,6 +372,8 @@ impl Timed {
     pub fn new(s: TcpStream, step: Duration, until: Instant) -> Timed { Timed { s, step, until, read: None, write: None } }
     /// the next part of the exchange, with a step and an end of its own
     pub fn limit(&mut self, step: Duration, until: Instant) { self.step = step; self.until = until; }
+    /// the socket, with the timeouts of its last read and write
+    pub fn into_inner(self) -> TcpStream { self.s }
     fn left(&self) -> io::Result<Duration> {
         match self.until.checked_duration_since(Instant::now()).map(|l| l.min(self.step)) { Some(l) if !l.is_zero() => Ok(l), _ => Err(io::Error::new(io::ErrorKind::TimedOut, "the time for this exchange is over")) }
     }
@@ -383,16 +385,21 @@ impl Read for Timed {
         self.s.read(b)
     }
 }
+/// So much is given to the system at once: what the slowest line takes in one second. Windows takes a write of any size as a whole, whether the other side
+/// reads or not: the answer would lie in the memory of the system for as long as a slow reader likes, and no end would apply to it. And once its buffer is
+/// full, it returns only when the whole piece has gone out, so a piece must need less than the shortest step we use (2 s, when a block is passed on)
+const PIECE: usize = SLOWEST_LINE as usize;
 impl Write for Timed {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let l = self.left()?;
         if self.write != Some(l) { self.s.set_write_timeout(Some(l))?; self.write = Some(l); }
-        self.s.write(b)
+        self.s.write(&b[..b.len().min(PIECE)])
     }
     fn flush(&mut self) -> io::Result<()> { self.s.flush() }
 }
 /// The slowest line over which something large is still sent to its end, in bytes a second: the time for sending grows with the size. It is the end
-/// that grows; one write still has to move something within its step
+/// that grows; one write still has to move something within its step. It holds for the sending only: when the last piece is with the system, the time for
+/// the answer begins, and what the system still holds has to go out within that time
 pub const SLOWEST_LINE: u64 = 8 * 1024;
 /// How long sending `bytes` may take at most, beyond `least`
 pub fn time_to_send(bytes: usize, least: Duration) -> Duration { least + Duration::from_secs(bytes as u64 / SLOWEST_LINE) }
