@@ -324,6 +324,21 @@ mod tests {
             assert_eq!(Take::read(&done.json()), Ok(done));
         }
     }
+    /// An offer to buy: the maker's yes changes the offer too. A node that hears of the changed offer first has nothing until the yes comes, and then all
+    #[test]
+    fn a_yes_that_comes_after_the_changed_offer_is_taken() {
+        let p = offer(1, false);
+        let take = Take::new(&p, 3 * UNIT, String::new(), String::new(), &who(2), NOW).unwrap();
+        let a = ask(&p, 1, 3 * UNIT, NOW + 1 + TAKE_MS);
+        let yes = take.answer(a.text(&who(1)), proof(&a, 1), &who(1), NOW + 1);
+        let (mut b, mut t) = (board(&p), Takes::default());
+        t.put(&take.json(), &b, "t", NOW, rich).unwrap();
+        let mut o = p.offer.clone();
+        (o.jj, o.other, o.made) = (2 * UNIT, 28, NOW + 1);
+        b.put(&o.post(&who(1), OFFER_BITS).json(), "t", NOW + 1, rich).unwrap();
+        assert!(t.of(&who(2).address, &b, NOW + 1).is_empty());
+        assert_eq!(t.put(&yes.json(), &b, "t", NOW + 1, rich), Ok(Some(yes.json())));
+    }
     #[test]
     fn a_changed_offer_voids_the_take_and_an_answered_one_stays() {
         let p = offer(1, true);
