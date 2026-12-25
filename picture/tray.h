@@ -134,7 +134,7 @@ static LRESULT CALLBACK tepsiIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (is <= 0 || is >= 100) return 0;
     POINT p{merkezX, merkezY};
-    if (is == 2 || is == 3 || is == 4 || is == 5 || is == 7 || is == 10) {
+    if (is == 2 || is == 3 || is == 4 || is == 5 || is == 7 || is == 10 || is == 14) {
       menuYap(is, p);
       tepsiYenile();
       return 0;

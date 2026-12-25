@@ -444,9 +444,9 @@ static void takasYenile() {
   takasOkut();
 }
 // notice from the icon next to the clock: when a decision is awaited or a swap has ended while the window is hidden
-static void takasHaber(const wchar_t* ust, const std::wstring& y) {
+static void takasHaber(const wchar_t* ust, const std::wstring& y, int kutu = HB_TAKAS) { // taken back when the desk is opened (takasAc)
   kayit("takas haberi: %s", dar(ust).c_str()); // no amounts in the log
-  haberVer(-1, ust, y);
+  haberVer(-1, ust, y, kutu);
 }
 static bool takasOnde() { return takasPencere && IsWindowVisible(takasPencere); }
 
@@ -827,9 +827,10 @@ static void takasGeldi(const std::string& s) {
         if (e.takas == q.takas && e.adim == q.adim) yeni = false;
       if (yeni) {
         kayit("takas: karar bekliyor (%s)", q.adim.c_str());
-        if (!takasOnde()) takasHaber(D(L"Takas kararını bekliyor"), soruYazi(q));
+        if (!takasOnde()) takasHaber(D(L"Takas kararını bekliyor"), soruYazi(q), HB_SORU);
       }
     }
+    if (takasSoru.empty() && !eskiSoru.empty()) haberGeri(HB_SORU); // answered, or no longer asked
     if (takasG == TG_ONAY && takasSart.adim != "take-offer" && !takasBekler) { // are the terms on the screen still the same
       const TakasSart* yeni = nullptr;
       bool ayni = false;
@@ -1210,6 +1211,7 @@ static LRESULT CALLBACK takasIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 static void takasAc() {
+  haberGeri(HB_SORU | HB_TAKAS);
   if (takasPencere) {
     ShowWindow(takasPencere, denemeKay ? SW_SHOWNA : SW_SHOW);
     if (!denemeKay) SetForegroundWindow(takasPencere);
@@ -1296,7 +1298,7 @@ static void takasDongu() {
 }
 #ifdef JJ_DENETIM
 // check build: opens the window outside the screen and does the steps in order, separated by ';': ilan | masa | soru | bitti (wait) · dugme:<id> · yaz:<field>:<text> · resim:<png> · besle:<file> (sample lines) · bekle:<ms>
-// --takas-tam 1: while the whole picture runs outside the screen · kapat: as if the picture were closed · agdegis: as if another network were chosen in the menu (only with a locked swap) · uyari: waits for the warning · ag:<name>: as if another network were chosen · zaman: the timer · yazili:<field>: how much is typed there · soz: which place and which sentence the window has · cikti: waits for the end of the picture
+// --takas-tam 1: while the whole picture runs outside the screen · kapat: as if the picture were closed · agdegis: as if another network were chosen in the menu (only with a locked swap) · uyari: waits for the warning · ag:<name>: as if another network were chosen · zaman: the timer · gun:<n>: the date of the computer jumps by so many days · yazili:<field>: how much is typed there · soz: which place and which sentence the window has · cikti: waits for the end of the picture
 // isim:<name>: buys that name in the room (--parola-dene, --onay-dene dogru) · kapan:<id>: presses a button of the window that asks before closing, 0: there must be none, <id>:<png>: an image of it first · aggec: another network, without a locked swap · mesgul:<ms>: a job is waited for
 // gonder:<address>: sends 1.5 there in the room, as isim:; the steps after it are done while that is waited for · enter:<id>: the last step after gonder: the key Enter on a button of the window that asks, for the loop that waits · oturum:<0|1>: what Windows hears when it wants to end
 static HWND kapanisPenceresi() {
@@ -1416,6 +1418,7 @@ static int takasAdimlar(const std::wstring& adimlar) {
       SetWindowTextW(takasA[n], v.substr(2).c_str());
       SendMessageW(takasPencere, WM_COMMAND, MAKEWPARAM(TK_A1 + n, EN_CHANGE), (LPARAM)takasA[n]);
     } else if (ne == L"resim") panelGoruntu(takasPencere, v);
+    else if (ne == L"gun") denemeGun = _wtoi(v.c_str());
     else if (ne == L"bekle") don((DWORD)_wtoi(v.c_str()));
     else if (ne == L"besle") {
       std::string b = dosyaOku(v);

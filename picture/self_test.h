@@ -241,6 +241,7 @@ static int kendiniDene(const std::wstring& yol) {
       haberSira.clear();
       haberVar = haberVerildi = false;
       kutuDendi[0] = kutuDendi[1] = 0;
+      kutuBorc = 0;
     };
     auto hedef = [] { return haberVar ? haberBu.oda : -1; };
     MSG m;
@@ -268,12 +269,22 @@ static int kendiniDene(const std::wstring& yol) {
       const bool bos = kutuArtan(false) == 0;
       koy(0, {1, 2, 3});
       bak("news: gone from the node and back again is no news", bos && kutuArtan(false) == 0);
+      const HWND a0 = ana;
+      ana = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, ornek, nullptr);
       kutuOkundu(0);
+      MSG o{};
+      bak("news: the box was read, and its notice is told to go", ana && PeekMessageW(&o, ana, WM_APP + 12, WM_APP + 12, PM_REMOVE) && o.wParam == 0 && o.lParam == 1);
+      if (ana) DestroyWindow(ana);
+      ana = a0;
       koy(0, {1, 2, 3, 4});
       const bool sus = kutuSuskun() && kutuArtan(false) == 0 && !kutuSuskun();
       koy(0, {1, 2, 3, 4, 5});
       bak("news: not what came while the box was read, but what comes after it", sus && kutuArtan(false) == 1);
       bak("news: the date of the computer was put right", tarihAtladi(400, 60000) && tarihAtladi(-3, 60000) && !tarihAtladi(1, 60000) && !tarihAtladi(3, 3 * 86400000ull) && !tarihAtladi(0, 1000));
+      koy(0, {1, 2, 3, 4, 5, 6});
+      const bool eskiyeni = kutuArtan(false, 2) == 0;
+      kutuVar[0][7] = 2;
+      bak("news: not what is older than the box on this computer", eskiyeni && kutuArtan(false, 2) == 1);
       for (int n = 0; n < 2; n++) {
         kutuVar[n].clear();
         kutuBilinen[n].clear();
@@ -282,14 +293,36 @@ static int kendiniDene(const std::wstring& yol) {
     }
     say(3, 2);
     temiz();
+    const NOTIFYICONDATAW simge = tepsi;
+    tepsi.cbSize = sizeof tepsi;
+    tepsi.hWnd = GetDesktopWindow();
+    tepsi.uID = 7;
     ileti(WM_APP + 12, 1, 0);
     bak("news of a message: a click opens the messages", hedef() == 1);
+    bak("the notice belongs to the icon", haberSon.cbSize == sizeof tepsi && haberSon.hWnd == GetDesktopWindow() && haberSon.uID == 7);
+    tepsi = simge;
     bak("the notice itself", haberSon.uFlags == NIF_INFO && haberSon.dwInfoFlags == NIIF_USER && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mesaj")) && haberSon.szInfo == std::wstring(D(L"Açmak için tıkla.")));
     ileti(WM_APP + 12, 1, 0);
+    haberBak(GetTickCount64());
     bak("the same is not said again", haberSira.empty());
     kutuDendi[0] -= KUTU_ARA;
+    haberBak(GetTickCount64());
+    const bool borc = haberSira.size() == 1;
+    haberSira.clear();
+    kutuDendi[0] -= KUTU_ARA;
+    haberBak(GetTickCount64());
+    bak("but when ten minutes have passed, once", borc && haberSira.empty());
     ileti(WM_APP + 12, 1, 0);
-    bak("but after ten minutes", haberSira.size() == 1);
+    bak("and what comes later at once", haberSira.size() == 1);
+    kutuDendi[0] -= KUTU_ARA;
+    ileti(WM_APP + 12, 1, 0);
+    bak("not twice in the queue", haberSira.size() == 1);
+    haberSira.clear();
+    kutuDendi[0] = GetTickCount64();
+    ileti(WM_APP + 12, 1, 0);
+    ileti(WM_APP + 12, 0, 1);
+    haberBak(GetTickCount64() + KUTU_ARA);
+    bak("read within that time: nothing more is said", !haberVar && haberSira.empty());
     haberSira.clear();
     kutuDendi[0] = GetTickCount64();
     ileti(WM_APP + 12, 1, 1);
@@ -310,18 +343,98 @@ static int kendiniDene(const std::wstring& yol) {
     tikla();
     bak("a click on another notice opens the window of the icon", !ozPencere && tepsiPencere);
     kapa();
+    for (const bool once : {true, false}) { // a click while others wait, in both orders
+      temiz();
+      ileti(WM_APP + 12, once ? 1 : 2, 0);
+      ileti(WM_APP + 12, once ? 2 : 1, 0);
+      haberVer(-1, L"x", L"y");
+      tikla();
+      const bool bir = ozPencere && ozRenk == (once ? 1 : 2) && hedef() == (once ? 2 : 1) && haberSira.size() == 1;
+      tikla();
+      bak("a click while another notice waits: each opens its own room", bir && ozPencere && ozRenk == (once ? 2 : 1) && haberVar && hedef() == -1 && haberSira.empty());
+      kapa();
+    }
+    temiz();
+    // the swap desk: before the others, and gone when the desk is opened or the question is
+    ileti(WM_APP + 12, 1, 0);
+    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
+    ileti(WM_APP + 12, 2, 0);
+    haberVer(-1, L"desk", L"x", HB_TAKAS);
+    haberVer(-1, L"question", L"x", HB_SORU);
+    bak("the swap desk comes before the other notices, in its own order", haberSira.size() == 3 && haberSira[0].kutu == HB_TAKAS && haberSira[1].kutu == HB_SORU && haberSira[2].kutu == HB_MAIL);
+    haberBak(haberAn + 29000);
+    const bool dur30 = haberBu.kutu == HB_MESAJ;
+    haberBak(haberAn + 31000);
+    bak("and is not held up for long by one whose end Windows does not say", dur30 && haberBu.kutu == HB_TAKAS);
+    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
+    haberSira.erase(haberSira.begin());
+    haberBak(haberAn + 299000);
+    const bool dur300 = haberBu.kutu == HB_TAKAS;
+    haberBak(haberAn + 301000);
+    bak("the others wait five minutes for that", dur300 && haberBu.kutu == HB_MAIL);
+    temiz();
+    haberVer(-1, L"question", L"x", HB_SORU);
+    haberVer(-1, L"desk", L"x", HB_TAKAS);
+    takasSoru.assign(1, TakasSart{});
+    takasGeldi("{\"type\":\"state\",\"questions\":[],\"swaps\":[],\"ended\":[],\"offers\":[]}");
+    bak("the question is gone: its notice goes, the other stays", haberVar && haberBu.kutu == HB_TAKAS && haberSira.empty());
+    takasAc();
+    bak("the desk is opened: its notices go", takasPencere && !haberVar && haberSira.empty());
+    if (takasPencere) DestroyWindow(takasPencere);
+    takasKapat();
+    // the taskbar is gone for a while
+    temiz();
+    denemeHaberYok = true;
+    haberVer(3, L"a", L"x");
+    haberVer(-1, L"b", L"x");
+    bak("Windows takes no notice: they wait", !haberVar && haberSira.size() == 2);
+    denemeHaberYok = false;
+    for (const ULONGLONG son = GetTickCount64() + 15000; !haberVar && GetTickCount64() < son; Sleep(20))
+      while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    bak("and are tried again by themselves", hedef() == 3 && haberSira.size() == 1);
+    haberYeniden();
+    bak("the icon was put there again: the next one at once", haberVar && hedef() == -1 && haberSira.empty());
     temiz();
     // taken back
     ileti(WM_APP + 12, 3, 0);
     bak("a message and a mail", hedef() == 1 && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mesaj ve mail")));
     ileti(WM_APP + 12, 0, 1);
-    bak("the message was read: the click goes to the mail", hedef() == 2 && *haberSon.szInfoTitle);
+    bak("the message was read: the click goes to the mail", hedef() == 2);
+    temiz();
+    haberVer(-1, L"x", L"y");
+    ileti(WM_APP + 12, 3, 0);
+    ileti(WM_APP + 12, 0, 1);
+    haberVerildi = false;
+    haberIleri();
+    bak("one that waits says what is left", hedef() == 2 && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mail")));
     ileti(WM_APP + 12, 0, 2);
     bak("both were read, or another wallet: the notice is taken back", !haberVar && haberSon.uFlags == NIF_INFO && !*haberSon.szInfo && !*haberSon.szInfoTitle);
-    haberAcik = false;
     ileti(WM_APP + 12, 3, 0);
-    bak("switched off: nothing", !haberVar && haberSira.empty());
+    const bool once14 = haberVar;
+    tepsiPenceresiAc(POINT{0, 0});
+    auto bas14 = [&] { SendMessageW(tepsiPencere, WM_COMMAND, KT_BAS + 14, 0); };
+    if (tepsiPencere) bas14();
+    bak("switched off in the window of the icon: it stays open, and the notice goes", once14 && tepsiPencere && !haberAcik && !haberVar);
+    ileti(WM_APP + 12, 3, 0);
+    bak("switched off: nothing", !haberVar && haberSira.empty() && !kutuBorc);
+    if (tepsiPencere) bas14();
+    bak("and on again", haberAcik);
     haberAcik = true;
+    if (tepsiPencere) DestroyWindow(tepsiPencere);
+    { // 1366x768 at 150 %: 352 units of a button at 0.94, letters of 18 px
+      Gdiplus::Bitmap b(8, 8);
+      Gdiplus::Graphics g(&b);
+      Gdiplus::FontFamily aile(L"Segoe UI");
+      Gdiplus::Font f(&aile, 18, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+      bool sigar = true;
+      for (const TepsiSatir& s : tepsiSatirlari())
+        if (s.tur == 5 || s.tur == 6) {
+          Gdiplus::RectF o;
+          g.MeasureString(s.yazi.c_str(), -1, &f, Gdiplus::PointF(0, 0), &o);
+          sigar &= o.Width < 276 * 0.94f;
+        }
+      bak("the names of the switches fit on a small screen", sigar);
+    }
     bak("the row that switches it off", [] {
       for (const TepsiSatir& s : tepsiSatirlari())
         if (s.is == 14) return s.yazi == D(L"Yeni mesaj ve maili bildir") && s.tur == 6;
@@ -350,16 +463,54 @@ static int kendiniDene(const std::wstring& yol) {
     SetWindowTextW(ozAlan[1], L"taslak");
     ileti(WM_APP + 12, 1, 0);
     tikla();
-    bak("its room is open behind another program: it stays, with what is written there", ozPencere == oda && alanOku(ozAlan[1]) == "taslak" && odaBaskaSoz.empty());
+    bak("its room is open behind another program: it stays, with what is written there", ozPencere == oda && alanOku(ozAlan[1]) == "taslak" && odaBaskaYazi().empty());
+    SetWindowTextW(ozHesap, L"3");
+    temiz();
+    ileti(WM_APP + 12, 1, 0);
+    tikla();
+    bak("with another account it says where the new one is", ozPencere == oda && alanOku(ozAlan[1]) == "taslak" && alanOku(ozHesap) == "3" && odaBaskaYazi() == D(L"Yeni gelen, ana hesabının kutusunda (hesap 0).") && odaBaskaYeri.right);
+    SetWindowTextW(ozHesap, L"0");
+    bak("until that one is chosen", odaBaskaYazi().empty() && !odaBaskaYeri.right);
     auto kalir = [&] {
       temiz();
       ileti(WM_APP + 12, 2, 0);
       tikla();
-      const bool k = ozPencere == oda && IsWindow(oda) && odaBaskaSoz == yerKoy(D(L"Yeni bir şey var: {1} odası."), OZELLIK[2].baslik);
-      odaBaskaSoz.clear();
+      const bool k = ozPencere == oda && IsWindow(oda) && odaBaskaYazi() == yerKoy(D(L"Yeni bir şey var: {1} odası."), OZELLIK[2].baslik) && odaBaskaYeri.right;
+      odaBaska = 0;
       return k;
     };
     bak("another room with a text in it: it stays, and says where the news is", kalir() && alanOku(ozAlan[1]) == "taslak");
+    odaBaska = 1;
+    haberAc(Haber{3, HB_SONUC});
+    bak("two notices: both rooms are named", odaBaska == 9 && odaBaskaYazi().find(OZELLIK[0].baslik) != std::wstring::npos && odaBaskaYazi().find(OZELLIK[3].baslik) != std::wstring::npos);
+    odaBaska = 0;
+    // the rows of the icon
+    auto satir = [&](int r) { menuYap(20 + r, POINT{}); };
+    satir(1);
+    bak("the row of the room that is open: it stays as it is", ozPencere == oda && alanOku(ozAlan[1]) == "taslak" && odaBaskaYazi().empty());
+    satir(2);
+    bak("the row of another room: the text is not lost without a word", ozPencere == oda && alanOku(ozAlan[1]) == "taslak" && odaBaskaYazi() == yerKoy(D(L"Buradan çıkarsan yazdıkların silinir. Yine de {1} odasına geçmek için onu bir daha seç."), OZELLIK[2].baslik));
+    satir(3);
+    bak("yet another one: asked again", ozPencere == oda && odaSecilen == 3);
+    SetWindowTextW(ozAlan[1], L"taslak 2");
+    SendMessageW(ozPencere, WM_COMMAND, MAKEWPARAM(O_ALAN + 1, EN_CHANGE), (LPARAM)ozAlan[1]); // a field of several lines says it only when it is typed in
+    satir(3);
+    bak("written on meanwhile: asked again", ozPencere == oda && odaSecilen == 3);
+    satir(3);
+    bak("chosen twice: it opens", ozPencere && ozRenk == 3 && odaSecilen < 0);
+    satir(0);
+    bak("nothing written: it opens at once", ozPencere && ozRenk == 0);
+    bak("back in the messages", gir(1));
+    oda = ozPencere;
+    { // the question over the room
+      const HWND soru = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, denemeKay, 0, 10, 10, ozPencere, nullptr, ornek, nullptr);
+      ShowWindow(soru, SW_SHOWNA);
+      const bool acikken = odaUstu() == ozPencere;
+      EnableWindow(ozPencere, FALSE);
+      bak("a question over the room takes the keys, not the room below it", soru && acikken && odaUstu() == soru);
+      EnableWindow(ozPencere, TRUE);
+      DestroyWindow(soru);
+    }
     SetWindowTextW(ozAlan[1], L"");
     SetWindowTextW(ozParola, L"abc");
     bak("or a password", kalir());
@@ -395,6 +546,15 @@ static int kendiniDene(const std::wstring& yol) {
     for (const ULONGLONG son = GetTickCount64() + 20000; !(odaHazir && odaYaziBitti && odaKalan.empty()) && GetTickCount64() < son; Sleep(2))
       while (GetTickCount64() < son && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     bak("that room says it when it is there", !haberVar && odaKalan.empty() && odaDurumYazi.rfind(L"v", 0) == 0);
+    kapa();
+    temiz();
+    ozellikAc(3);
+    odaBitti(odaNo - 1, "send", "v2", 1, simdikiKasa());
+    kapa();
+    bak("the room is left before it could say it: a notice, for the room of that work", hedef() == 0 && odaKalan.size() == 1 && odaKalan[0].oda == 0 && !odaKalan[0].buraya);
+    odaKalan.clear();
+    temiz();
+    bak("the wallet again", gir(0));
     odaBitti(odaNo, "msg-send", "x", 1, simdikiKasa());
     bak("work ends in the room in front: no notice", odaHazir && !haberVar);
     denemeArkada = true;
@@ -406,7 +566,12 @@ static int kendiniDene(const std::wstring& yol) {
     SendMessageW(ozPencere, WM_ACTIVATE, WA_ACTIVE, 0);
     bak("and is taken back when the room is looked at", !haberVar);
     odaBitti(odaNo - 1, "mail-send", "y", 1, simdikiKasa());
-    bak("work of a room that was left: the room that is open says it", hedef() == 0 && odaDurumYazi == L"y");
+    bak("work of a room that was left: the room that is open says it, below what nobody has seen", hedef() == 0 && odaDurumYazi == L"x\nHATA: 5 JJ ayse\ny");
+    odaBitti(odaNo, "history", "x", 0, simdikiKasa());
+    bak("a list that was read does not wipe a result that came meanwhile", odaDurumYazi.rfind(L"x\nHATA: 5 JJ ayse\ny", 0) == 0);
+    odaDurum(L"...");
+    odaBitti(odaNo, "send", "son", 1, simdikiKasa());
+    bak("a button was pressed since: only the new result", odaDurumYazi == L"son");
     temiz();
     denemeArkada = false;
     kapa();
@@ -443,11 +608,24 @@ static int kendiniDene(const std::wstring& yol) {
       return g ? hedef() : -2;
     };
     bak("a name was bought: a notice only if its room is behind another program", isim(3, true) == 3 && isim(3, false) == -1 && isim(0, true) == -1);
+    // the result of a name comes a moment after another one was shown there
+    kapa();
+    temiz();
+    odaKalan.assign(1, {3, L"site"});
+    {
+      std::lock_guard<std::mutex> kl(isimKilit);
+      isimSonuc = "HATA: isim";
+      isimKod = 1;
+    }
+    bak("the violet room", gir(3));
+    bak("both results stand there", odaDurumYazi == L"site\nHATA: isim" && odaKalan.empty());
     // the room is left while its list is read again after the work: the wallet program that is not there answers at once, so the room is left by a message that waits
     kapa();
     temiz();
     odaKalan.clear();
-    if (gir(0)) {
+    const bool girdi = gir(0);
+    bak("the wallet, to be left while it reads", girdi);
+    if (girdi) {
       const std::wstring p0 = denemeCuzdan;
       denemeCuzdan = L"C:\\Windows\\System32\\timeout.exe";
       SetTimer(nullptr, 0, 1, [](HWND, UINT, UINT_PTR no, DWORD) {
@@ -988,7 +1166,7 @@ static int kendiniDene(const std::wstring& yol) {
       SetWindowTextW(ozAlan[0], L"mehmet");
       bak("another recipient: its address comes first, no password yet", eksik(L""));
       SetWindowTextW(ozAlan[0], L"ayse-yilmaz.jj");
-      bool sigar = true;
+      bool sigar = true, ustSigar = true;
       std::string olmaz;
       for (int oda : {2, 1}) {
         if (oda == 1) ac(1);
@@ -1008,6 +1186,14 @@ static int kendiniDene(const std::wstring& yol) {
           const bool iyi = o.Height <= y.Height + 1 && y.GetBottom() <= penH - ow(72) && odaAlanYeri[oda].bottom - odaAlanYeri[oda].top >= ow(36);
           if (!iyi) olmaz += " " + std::to_string(oda) + ":" + std::to_string(e[0]) + "@" + std::to_string(e[2]) + " " + std::to_string((int)o.Height) + ">" + std::to_string((int)y.Height);
           sigar &= iyi || (oda == 2 && e[1] == 768 && e[2] == 144); // there is no room for all of it there
+          odaBaska = 1;
+          odaAnaKutu = true;
+          odaSecilen = 0;
+          g.MeasureString(odaBaskaYazi().c_str(), -1, &f, Gdiplus::RectF(0, 0, (float)ow(894), 5000), &o);
+          odaBaska = 0;
+          odaAnaKutu = false;
+          odaSecilen = -1;
+          ustSigar &= o.Height <= ow(178) + 1;
         }
         penW = w0;
         penH = h0;
@@ -1017,6 +1203,7 @@ static int kendiniDene(const std::wstring& yol) {
         odaYerlesim();
       }
       bak(("the address to be compared stands there to its end" + olmaz).c_str(), sigar);
+      bak("what stands above the tabs is there to its end", ustSigar);
       ac(2);
     }
     // every tab: something is missing, the button is grey; the way out and the wallet's own room are no form

@@ -241,11 +241,11 @@ static bool kutuGetir(const char* yol, const std::string& etiket, long long gun,
   return true;
 }
 // 1 a message, 2 a mail has come. With the lock held, after a count. The first count after a start, or for another wallet, is no news; nor is the one after a box was read
-static int kutuArtan(bool ilk) {
+static int kutuArtan(bool ilk, long long enEski = 0) { // enEski: what is older than this day is no news
   int ne = 0;
   for (int n = 0; n < 2; n++) {
     for (const auto& v : kutuVar[n])
-      if (kutuBilinen[n].insert(v.first).second && !ilk && !kutuSus[n] && !kutuOkunan[n].count(v.first)) ne |= 1 << n;
+      if (kutuBilinen[n].insert(v.first).second && !ilk && v.second >= enEski && !kutuSus[n] && !kutuOkunan[n].count(v.first)) ne |= 1 << n;
     kutuSus[n] = false;
   }
   return ne;
@@ -255,8 +255,11 @@ static bool kutuSuskun() {
   std::lock_guard<std::mutex> k(kutuKilit);
   return kutuSus[0] || kutuSus[1];
 }
+static std::atomic<int> denemeGun{0}; // check build: the date of the computer is this many days off
 static void kutuDongu() {
   std::string onceki;
+  std::wstring oncekiKasa;
+  long long enEski = 0;
   bool ilk = true;
   int zarf = -1, mail = -1;
   long long sonGun = 0;
@@ -278,11 +281,16 @@ static void kutuDongu() {
       sil(k);
     } // only an address that is plainly written there is read
     son = GetTickCount64();
-    const long long gun = _time64(nullptr) / 86400;
+    const long long gun = _time64(nullptr) / 86400 + denemeGun;
     const std::string bu = ad + "|" + adres;
-    if (adres.size() != 88 && !onceki.compare(0, ad.size() + 1, ad + "|") && GetFileAttributesW(kasa.c_str()) != INVALID_FILE_ATTRIBUTES) continue; // it could not be read just now: it is still the same wallet
+    if (adres.size() != 88 && kasa == oncekiKasa && !onceki.compare(0, ad.size() + 1, ad + "|") && GetFileAttributesW(kasa.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      gunluk("kutu: cuzdan okunamadi");
+      continue;
+    } // it could not be read just now: it is still the same wallet
     if (bu != onceki) {
       onceki = bu;
+      oncekiKasa = kasa;
+      enEski = gun - 1; // on a computer that never saw this box, what the node still gets from the days before is no news
       ilk = true;
       zarf = mail = -1;
       hepsi = 0;
@@ -302,6 +310,7 @@ static void kutuDongu() {
       if (adres.size() == 88 && !ay.empty()) {
         kutuDosya = ay.substr(0, ay.find_last_of(L'\\')) + L"\\jj-okunan-" + genis(kutuOzet(bu).substr(0, 8)) + L".txt";
         if (FILE* f = _wfopen(kutuDosya.c_str(), L"rb")) {
+          enEski = 0;
           char t[600];
           while (fgets(t, sizeof t, f)) {
             int n;
@@ -374,7 +383,7 @@ static void kutuDongu() {
     }
     const int e0 = yeniKutu[0], e1 = yeniKutu[1];
     kutuSay();
-    if (const int ne = kutuArtan(ilk)) PostMessageW(ana, WM_APP + 12, ne, 0);
+    if (const int ne = kutuArtan(ilk, enEski)) PostMessageW(ana, WM_APP + 12, ne, 0);
     ilk = false;
     if (e0 != yeniKutu[0] || e1 != yeniKutu[1]) kayit(D("kutu: okunmamis %d mesaj, %d mail"), yeniKutu[0].load(), yeniKutu[1].load());
   }

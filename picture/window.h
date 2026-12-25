@@ -339,6 +339,7 @@ static void tepsiYaz() {
     Shell_NotifyIconW(NIM_MODIFY, &tepsi);
   }
 }
+static void haberYeniden();
 static void tepsiKoy() {
   tepsi = NOTIFYICONDATAW{};
   tepsi.cbSize = sizeof tepsi;
@@ -351,6 +352,7 @@ static void tepsiKoy() {
   tepsiVar = Shell_NotifyIconW(NIM_ADD, &tepsi) != 0;
   if (!tepsiYeniden) tepsiYeniden = RegisterWindowMessageW(L"TaskbarCreated");
   kayit(tepsiVar ? D("bildirim alani simgesi kondu") : D("bildirim alani simgesi KONAMADI (hata %lu)"), GetLastError());
+  haberYeniden();
 }
 static void kare() {
   double simdi = simdiMs();
@@ -382,10 +384,11 @@ static void odaKapat();
 static void kendiSor();
 static void kapiPenceresiAc();
 static void kutuHaber(int ne);
-enum { HB_MESAJ = 1, HB_MAIL = 2, HB_SONUC = 4 }; // news.h
+enum { HB_MESAJ = 1, HB_MAIL = 2, HB_SONUC = 4, HB_SORU = 8, HB_TAKAS = 16 }; // news.h: a message, a mail, work that has ended, a question of the swap desk, anything else of that desk
 static void haberVer(int oda, const wchar_t* ust, const std::wstring& y, int kutu = 0);
 static void haberGeri(int kutu, int oda = -1);
 static void haberGeldi();
+static void odaSec(int renk);
 static bool haberTiklandi(UINT ne);
 enum { PAROLA_SAAT = 3 }; // timer of the main window: watch.h
 static void parolaBekci(ULONGLONG simdi, bool ayrildi);
@@ -522,7 +525,7 @@ static void menuYap(int c, POINT p) { // the right-click menu and the window of 
   } // towards the point where the menu was opened; gorusGuncelle moves smoothly
   if (c == 6) kasaPenceresiAc();
   if (c == 8) durumPenceresiAc();
-  if (c >= 20 && c <= 23) ozellikAc(c - 20);
+  if (c >= 20 && c <= 23) odaSec(c - 20);
   if (c == 24) takasAc();
   if (c == 11 || c == 12)
     ShellExecuteW(nullptr, L"open", (sistemKlasoru() + L"\\notepad.exe").c_str(), Komut({c == 11 ? kayitYolu() : dugumGunlugu()}).satir().c_str(), nullptr, SW_SHOWNORMAL);
@@ -648,7 +651,7 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
         } else if (hypotf(ux, uy) > 70) {
           float a = atan2f(uy, ux);
           if (a < 0) a += 2 * PI;
-          ozellikAc(std::min(3, (int)(a / (PI / 2))));
+          odaSec(std::min(3, (int)(a / (PI / 2))));
         } else durumPenceresiAc(); // the JJ in the middle: the window of the network (which one, its state, choosing one)
 
       } else {

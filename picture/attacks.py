@@ -837,8 +837,12 @@ def news():
     asked, rounds = [0], [0]  # how often the first mailbox was asked for; how many counts are finished
     last = hashlib.sha256(('jj-mail|' + 'B' * 88).encode()).hexdigest()[:24]  # the last thing a count asks for
 
+    today = int(time.time()) // 86400
+    long_ago = {hashlib.sha256(f"jj-mesaj|{'B' * 88}|{d}".encode()).hexdigest()[:24] for d in range(today - 12, today - 8)}
+    jumped = []  # the date was moved back, and the box of those days was asked for
+
     def read_again():
-        time.sleep(10)
+        time.sleep(14)
         wallet_of('A')
 
     def answers(h, path, body):
@@ -847,6 +851,9 @@ def news():
             asked[0] += 1
             return {'hata': 'none'} if asked[0] < 3 else {'govde': json.dumps({'kutu': 'B' * 88})}  # this node gets the mailbox later
         if path.startswith('/envelope/'):
+            if path[10:] in long_ago:
+                jumped.append(path)
+                return [{'gecici': 'from long ago'}]
             return [{'gecici': f'message {i}'} for i in ([0], [0, 1], [0, 1], [5, 6, 7], [5, 6, 7, 8])[min(n, 4)]]
         if path.startswith('/mail/'):
             if path.endswith(last):
@@ -859,9 +866,11 @@ def news():
             return [{'gecici': f'mail {i}'} for i in ([0], [0], [0, 1], [7, 8], [7, 8])[min(n, 4)]]
         return {'/rules': {'network': NET}, '/status': status(zarf=rounds[0], kural={'network': NET})}.get(path, {})
 
-    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:95000', '--kasa-yolu', keys, seconds=150)
+    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:100000;gun:-5;bekle:25000', '--kasa-yolu', keys, seconds=190)
     said = [line.split('] haber: ')[-1].split(' haber: ')[-1].strip() for line in log.splitlines() if ' haber: ' in line and 'takas' not in line]
     check('news: a message, then a mail, then a message for another wallet; not what was there before', code == 0 and rounds[0] >= 5 and said == ['1', '2', '1'], f'{code} {asked} {rounds} {said} {log[-700:]}')
+    check('and the keystore was read while it was empty', 'kutu: cuzdan okunamadi' in log, log[-700:])
+    check('and what is found after the date has jumped is no news', bool(jumped), f'{rounds} {log[-700:]}')
 
 
 def planted_libraries():
