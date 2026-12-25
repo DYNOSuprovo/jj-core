@@ -43,6 +43,9 @@ A node's folder decides which network it joins, whom it calls and who is paid fo
     python -X utf8 clicks.py <check build of jjnet.exe>   every click on the picture and on its icon, on the whole program, on a desktop of its own; in CI also the
                                  program for users, with the mouse itself
 
+**A trial shows nothing on the screen of whoever uses the computer.** A check build puts no icon and no notice beside the clock and does not open as a whole picture, unless it runs
+on a runner (`CI=true`) or, for the picture, on a desktop of its own. The program sees to that itself, whatever script starts it. What `attacks.py` starts ends with it.
+
 **Give people only what `scripts/repro-build.sh` made** (`docs/RELEASING.md`): it builds a commit, never a changed folder, and never with the trial options. A file from
 `build.bat` or a plain `cargo build` is for the one who built it.
 
@@ -67,7 +70,7 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `gateway.h` | requests of sites to the wallet, warnings of the node |
 | `records.h` | real records at the tips |
 | `passage.h`, `room.h` | going into a colour, the room, choosing a network |
-| `news.h` | notices of Windows: one way for all of them, one at a time |
+| `news.h` | notices of Windows: one way for all of them, one at a time; the title is JJ, the text one short sentence that says what has happened |
 | `panels.h` | look and parts of the small windows |
 | `wallet_window.h` | making a wallet, the 24 words |
 | `confirm.h` | request of a site, fee, last check before sending |

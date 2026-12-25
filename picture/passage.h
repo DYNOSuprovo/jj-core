@@ -48,8 +48,23 @@ static void ornekMasaustu(uint32_t* px, int w, int h) {
 }
 static bool sahneCizgiYalniz = false;
 static int denemeKay = 0, denemeSekme = 0, denemeUc = 0, denemeTikla = 0;
+#ifdef JJ_DENETIM
+// A check build on a computer that somebody uses puts nothing on its screen, whatever started it: no icon, no notice, no picture. The runners say CI=true
+static bool kosucu() {
+  wchar_t c[8];
+  const DWORD n = GetEnvironmentVariableW(L"CI", c, 8);
+  return n && n < 8 && !wcscmp(c, L"true");
+}
+static bool kendiMasasi() { // on a desktop of its own, as clicks.py makes one: nobody sees it
+  wchar_t ad[64]{};
+  DWORD n = 0;
+  return GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, ad, sizeof ad, &n) && _wcsicmp(ad, L"Default");
+}
+#else
+static bool kosucu() { return true; }
+#endif
 static bool tepsiGonder(DWORD ne, NOTIFYICONDATAW* t) {
-  if (!denetim && !denemeKay) return Shell_NotifyIconW(ne, t) != 0;
+  if (!denetim && !denemeKay && kosucu()) return Shell_NotifyIconW(ne, t) != 0; // the taskbar is that of the user also when the picture is on another desktop
   static bool var = false; // check build: no icon, only what Windows would say; a second one of the same name is refused
   if (ne == NIM_DELETE) return std::exchange(var, false);
   if (denemeHaberYok || (ne == NIM_ADD && var)) return false;

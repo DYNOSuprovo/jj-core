@@ -377,6 +377,12 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   }
 #endif
 
+#ifdef JJ_DENETIM
+  if (!takasTam && !kosucu() && !kendiMasasi()) {
+    kayit("deneme yapisi bu ekranda acilmaz");
+    return 3;
+  }
+#endif
   const std::wstring tekAdi = agKlasor.empty() ? L"JJYasayanResim" : L"JJYasayanResimDeneme";
   // one picture at a time; in a check build one of each folder, so that trials that run side by side do not end each other
   std::wstring tekKilit = tekAdi;
@@ -445,9 +451,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   yerineOtur();
   bekciKur(ana);
   tepsiKoy();
-  if (ilkAcilis && tepsiVar && !denetim) {
-    haberVer(-1, D(L"JJ çalışıyor"), D(L"Resimdeki bir renge tıklayınca o bölüm açılır. Bütün ayarlar saatin yanındaki JJ simgesinde: ona tıkla."));
-    ayarYaz();
+  if (ilkAcilis && tepsiVar) {
+    ayarYaz(); // first: what cannot be written down would be said at every start
+#ifndef JJ_DENETIM
+    if (GetFileAttributesW(ayarYolu().c_str()) != INVALID_FILE_ATTRIBUTES) ilkHaber();
+#endif
   }
   kayit("basladi: merkez %d,%d · olcek %.3f · kaynak %s", merkezX, merkezY, ol, demo ? D("taklit (--demo)") : D("dugum"));
   surekli("saat", zamanDongu);

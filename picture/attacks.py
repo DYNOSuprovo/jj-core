@@ -24,6 +24,21 @@ os.environ['LOCALAPPDATA'] = str(work / 'state')  # the list of the user's own f
 bad = 0
 
 
+def end_with_this_script():
+    """Whatever is started here, and what that starts, ends when this script does, also when somebody stops it"""
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = ctypes.c_void_p
+    job = k.CreateJobObjectW(None, None)
+    limits = (ctypes.c_uint32 * 36)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes; LimitFlags stand at byte 16
+    limits[4] = 0x2000  # kill on close: Windows closes the handle when this script ends
+    k.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    assert ctypes.sizeof(ctypes.c_void_p) == 8 and k.SetInformationJobObject(job, 9, limits, 144) and k.AssignProcessToJobObject(job, k.GetCurrentProcess()), ctypes.get_last_error()
+
+
+end_with_this_script()
+
+
 def check(what, good, more=''):
     global bad
     bad += not good
@@ -82,6 +97,17 @@ def picture(port, *options, seconds=60):
 def wallet(*command, **record):
     r = {'parola': 'attack-pass-1', 'kalan': list(command), 'sec': {'keystore': str(work / 'k.json'), 'network': NET}, **record}
     return subprocess.run([str(exe)], input=json.dumps(r).encode(), capture_output=True, creationflags=IDLE, timeout=120, env={**os.environ, 'JJ_INPUT': 'json', 'JJ_DATA': str(work)})
+
+
+def nothing_on_the_screen():
+    """a check build never opens on the screen of somebody who uses the computer: no picture, no icon, no notice"""
+    ci = os.environ.pop('CI', None)
+    try:
+        code, log = picture(9, '--dil', 'tr', seconds=20)
+    finally:
+        if ci is not None:
+            os.environ['CI'] = ci
+    check('a check build that is just started does not open', code == 3 and 'deneme yapisi bu ekranda acilmaz' in log and 'basladi: ' not in log, f'{code} {log[-300:]}')
 
 
 def its_own_rules():
@@ -1012,7 +1038,7 @@ def planted_libraries():
 
 
 try:
-    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, side_by_side, bad_answers, news, closing):
+    for attack in (nothing_on_the_screen, planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, side_by_side, bad_answers, news, closing):
         if len(sys.argv) < 3 or attack.__name__ in sys.argv[2:]:
             attack()
 finally:

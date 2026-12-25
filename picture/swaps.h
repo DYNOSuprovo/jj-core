@@ -448,9 +448,9 @@ static void takasYenile() {
   takasOkut();
 }
 // notice from the icon next to the clock: when a decision is awaited or a swap has ended while the window is hidden
-static void takasHaber(const wchar_t* ust, const std::wstring& y, int kutu = HB_TAKAS) { // taken back when the desk is opened (takasAc)
-  kayit("takas haberi: %s", dar(ust).c_str()); // no amounts in the log
-  haberVer(-1, ust, y, kutu);
+static void takasHaber(const char* ne, const std::wstring& y, int kutu = HB_TAKAS) { // taken back when the desk is opened (takasAc)
+  kayit("takas haberi: %s", ne); // no amounts in the log
+  haberVer(-1, L"JJ", y, kutu);
 }
 static bool takasOnde() { return takasPencere && IsWindowVisible(takasPencere); }
 
@@ -477,6 +477,10 @@ static std::wstring ilanYazi(const TakasIlan& i) {
          L"  ·  " + tutarYaz(i.oteki);
 }
 static std::wstring soruYazi(const TakasSart& s) { return yerKoy(D(L"Kararını bekliyor: {1}"), tutarYaz(s.ver) + L" \u2192 " + tutarYaz(s.al)); }
+static std::wstring takasSoruHaberi(const TakasSart& s) { return yerKoy(D(L"Bir takas kararını bekliyor: {1}."), tutarYaz(s.ver) + L" \u2192 " + tutarYaz(s.al)); }
+static std::wstring takasAcikHaberi(long long donus) { // a swap is open and the desk is not
+  return donus > 0 ? yerKoy(D(L"Takas masası {1} olmadan açılmazsa paranı kaybedebilirsin."), takasSaat(donus)) : std::wstring(D(L"Takas masası kapalı olduğu için açık takasın ilerlemiyor."));
+}
 static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::FontFamily aile(L"Segoe UI"), hafif(L"Segoe UI Light"), sabitYazi(L"Consolas");
   auto F = [&](float v) { return (float)pw(P, v); };
@@ -816,7 +820,7 @@ static void takasGeldi(const std::string& s) {
         if (yeni) {
           takasSoz.clear();
           kayit("takas bitti: %s", takasDurumu(t.durum) ? t.durum.c_str() : "?");
-          if (!takasOnde()) takasHaber(D(L"Takas bitti"), takasAnlat(t));
+          if (!takasOnde()) takasHaber("bitti", D(L"Bir takas bitti."));
         }
       }
     }
@@ -835,7 +839,7 @@ static void takasGeldi(const std::string& s) {
     for (const TakasSart& q : takasSoru) {
       const bool yeni = !var(eskiSoru, q);
       if (yeni) kayit("takas: karar bekliyor (%s)", q.adim.c_str());
-      if ((yeni || yine) && !takasOnde()) takasHaber(D(L"Takas kararını bekliyor"), soruYazi(q), HB_SORU);
+      if ((yeni || yine) && !takasOnde()) takasHaber("soru", takasSoruHaberi(q), HB_SORU);
     }
     if (takasG == TG_ONAY && takasSart.adim != "take-offer" && !takasBekler) { // are the terms on the screen still the same
       const TakasSart* yeni = nullptr;
@@ -921,7 +925,7 @@ static void takasBitti(const std::string& hata) { // the process ended by itself
   }
   takasSoz = !e.empty() ? genis(e) : std::wstring(D(L"Masa kapandı. Açık takasın varsa yeniden aç."));
   kayit("takas masasi kendi kapandi");
-  if (!takasOnde()) takasHaber(D(L"Takas masası kapandı"), takasSoz);
+  if (!takasOnde()) takasHaber("masa kapandi", D(L"Takas masası kapandı."));
   takasKur(TG_ILANLAR);
   takasOkut();
 }
@@ -1302,9 +1306,7 @@ static void takasDongu() {
     if (ilk && (son || !yakin)) continue;
     ilk = true;
     if (yakin) son = true;
-    takasHaber(D(L"Açık bir takasın var"), once->donus > 0
-                                               ? yerKoy(D(L"{1} olmadan takas masasını aç; yoksa paranı kaybedebilirsin."), takasSaat(once->donus))
-                                               : std::wstring(D(L"Takas masasını aç; açılmazsa takas ilerlemez.")));
+    takasHaber("acik takas", takasAcikHaberi(once->donus));
   }
 }
 #ifdef JJ_DENETIM

@@ -83,7 +83,9 @@ static void haberGeldi() { // WM_APP + 14
   }
   for (const Haber& h : l) haberKoy(h);
 }
-static const wchar_t* kutuBaslik(int ne) { return ne == 3 ? D(L"JJ: yeni mesaj ve mail") : ne == 1 ? D(L"JJ: yeni mesaj") : D(L"JJ: yeni mail"); }
+// The texts: the title is JJ, and below it stands one short sentence that says what has happened. No second one, and nothing about what to do or to click
+static const wchar_t* kutuYazi(int ne) { return ne == 3 ? D(L"Yeni mesaj ve mail var.") : ne == 1 ? D(L"Yeni mesaj var.") : D(L"Yeni mail var."); }
+static void ilkHaber() { haberVer(-1, L"JJ", D(L"Ayarlar saatin yanındaki simgede.")); } // once, at the very first start
 static bool haberGeri(int kutu, int oda) { // true: there was one. It was read, or belongs to another wallet: its notice goes. oda: only a notice for this room; -1: any
   for (int n = 0; n < 2; n++)
     if (kutu & (1 << n)) kutuDendi[n] = 0;
@@ -95,7 +97,7 @@ static bool haberGeri(int kutu, int oda) { // true: there was one. It was read, 
     h.kutu &= ~kutu;
     if (h.kutu & 3) { // a message and a mail, one of them read: the other is left
       h.oda = h.kutu;
-      h.ust = kutuBaslik(h.kutu);
+      h.yazi = kutuYazi(h.kutu);
     }
     return !h.kutu;
   };
@@ -127,10 +129,10 @@ static void kutuHaber(int ne) { // thread of the windows (WM_APP + 12)
   for (int n = 0; n < 2; n++)
     if (ne & (1 << n)) kutuDendi[n] = simdi;
   gunluk("haber: %d", ne & 3);
-  haberVer(ne & 1 ? 1 : 2, kutuBaslik(ne & 3), D(L"Açmak için tıkla."), ne & 3);
+  haberVer(ne & 1 ? 1 : 2, L"JJ", kutuYazi(ne & 3), ne & 3);
 }
 // A piece of work has ended and nobody looks at its room: that there is something to see, and where; not what it was, nor how it ended
-static std::wstring isHaberYazi(int renk) { return yerKoy(D(L"Görmek için {1} odasını aç."), OZELLIK[renk].baslik); }
+static std::wstring isHaberYazi(int renk) { return yerKoy(D(L"Cüzdandan haber var: {1} odası."), OZELLIK[renk].baslik); }
 static void isHaberi(int renk) {
   if (odaAciliyor) { // a room is just being entered: it says it (WM_APP + 2)
     odaHaberBekler = true;
@@ -138,7 +140,7 @@ static void isHaberi(int renk) {
   }
   gunluk("is haberi: %d", renk);
   haberGeri(HB_SONUC, renk); // one for each room
-  haberVer(renk, D(L"JJ: cüzdandan haber var"), isHaberYazi(renk), HB_SONUC);
+  haberVer(renk, L"JJ", isHaberYazi(renk), HB_SONUC);
 }
 static bool odaYazili() { // a text or a password that is lost with the room
   for (HWND a : {ozAlan[0], ozAlan[1], ozAlan[2], ozParola})

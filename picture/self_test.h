@@ -304,7 +304,24 @@ static int kendiniDene(const std::wstring& yol) {
     bak("news of a message: a click opens the messages", hedef() == 1);
     bak("the notice belongs to the icon", haberSon.cbSize == sizeof tepsi && haberSon.hWnd == GetDesktopWindow() && haberSon.uID == 7);
     tepsi = simge;
-    bak("the notice itself", haberSon.uFlags == NIF_INFO && haberSon.dwInfoFlags == NIIF_USER && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mesaj")) && haberSon.szInfo == std::wstring(D(L"Açmak için tıkla.")));
+    bak("the notice itself", haberSon.uFlags == NIF_INFO && haberSon.dwInfoFlags == NIIF_USER && haberSon.szInfoTitle == std::wstring(L"JJ") && haberSon.szInfo == std::wstring(kutuYazi(1)));
+    {
+      TakasSart s;
+      std::vector<std::wstring> l{kutuYazi(1), kutuYazi(2), kutuYazi(3), isHaberYazi(0), isHaberYazi(1), isHaberYazi(2), isHaberYazi(3), D(L"Bir takas bitti."), D(L"Takas masası kapandı."), takasSoruHaberi(s), takasAcikHaberi(0), takasAcikHaberi(1766700000000)};
+      temiz();
+      ilkHaber();
+      l.push_back(haberSon.szInfo);
+      for (std::wstring y : l) {
+        const std::wstring tam = y;
+        for (wchar_t& c : y) c = (wchar_t)towlower(c);
+        bool iyi = y.size() > 5 && y.size() < 90 && y.back() == L'.' && y.find(L"{1}") == std::wstring::npos;
+        for (const wchar_t* k : {L". ", L";", L"!", L"tıkla", L" aç.", L"click", L"open the"}) iyi = iyi && y.find(k) == std::wstring::npos;
+        bak(("one short sentence, and nothing to do: " + dar(tam)).c_str(), iyi);
+      }
+      bak("the first start: where the settings are", haberSon.szInfoTitle == std::wstring(L"JJ") && haberSon.szInfo == std::wstring(ingilizce ? L"The settings are in the icon beside the clock." : L"Ayarlar saatin yanındaki simgede."));
+      temiz();
+      ileti(WM_APP + 12, 1, 0);
+    }
     ileti(WM_APP + 12, 1, 0);
     haberBak(GetTickCount64());
     bak("the same is not said again", haberSira.empty());
@@ -336,7 +353,7 @@ static int kendiniDene(const std::wstring& yol) {
     haberVer(-1, L"swap", L"x");
     bak("a second notice waits", hedef() == 1 && haberSira.size() == 2);
     ileti(WM_APP + 7, 0, NIN_BALLOONTIMEOUT);
-    bak("the next one, when that is over", hedef() == 2 && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mail")));
+    bak("the next one, when that is over", hedef() == 2 && haberSon.szInfo == std::wstring(kutuYazi(2)));
     ileti(WM_APP + 7, 0, NIN_BALLOONHIDE);
     bak("a late word about the one before it does not end it", hedef() == 2 && haberSira.size() == 1);
     haberBak(haberAn + 19000);
@@ -446,7 +463,7 @@ static int kendiniDene(const std::wstring& yol) {
     temiz();
     // taken back
     ileti(WM_APP + 12, 3, 0);
-    bak("a message and a mail", hedef() == 1 && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mesaj ve mail")));
+    bak("a message and a mail", hedef() == 1 && haberSon.szInfo == std::wstring(kutuYazi(3)));
     ileti(WM_APP + 12, 0, 1);
     bak("the message was read: the click goes to the mail", hedef() == 2);
     temiz();
@@ -455,7 +472,7 @@ static int kendiniDene(const std::wstring& yol) {
     ileti(WM_APP + 12, 0, 1);
     haberVerildi = false;
     haberIleri();
-    bak("one that waits says what is left", hedef() == 2 && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mail")));
+    bak("one that waits says what is left", hedef() == 2 && haberSon.szInfo == std::wstring(kutuYazi(2)));
     ileti(WM_APP + 12, 0, 2);
     bak("both were read, or another wallet: the notice is taken back", !haberVar && haberSon.uFlags == NIF_INFO && !*haberSon.szInfo && !*haberSon.szInfoTitle);
     ileti(WM_APP + 12, 3, 0);
@@ -641,7 +658,7 @@ static int kendiniDene(const std::wstring& yol) {
     bak("a list that was read behind: no notice", !haberVar);
     odaBitti(odaNo, "send", "HATA: 5 JJ ayse", 1, simdikiKasa());
     bak("work ends behind another program: a notice, for that room", hedef() == 0);
-    bak("which says no more than where", haberSon.szInfoTitle == std::wstring(D(L"JJ: cüzdandan haber var")) && haberSon.szInfo == isHaberYazi(0));
+    bak("which says no more than where", haberSon.szInfoTitle == std::wstring(L"JJ") && haberSon.szInfo == isHaberYazi(0));
     SendMessageW(ozPencere, WM_ACTIVATE, WA_ACTIVE, 0);
     bak("and is taken back when the room is looked at", !haberVar);
     odaBitti(odaNo - 1, "mail-send", "y", 1, simdikiKasa());
