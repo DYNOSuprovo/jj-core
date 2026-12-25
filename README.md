@@ -18,6 +18,7 @@ consensus rules, the node, the wallet and the end-to-end tests.
   [`tests/vectors/spec`](tests/vectors/spec). [`PROTOCOL.md`](PROTOCOL.md) is the entry point and the list of names.
 - [`THREAT_MODEL.md`](THREAT_MODEL.md): what JJ protects, against whom, what it does not protect, and the accepted risks.
 - [`SECURITY.md`](SECURITY.md): how to report a vulnerability privately.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): build, test, and project habits for contributors.
 
 ## What is in here
 
