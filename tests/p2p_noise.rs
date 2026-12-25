@@ -583,3 +583,25 @@ fn parsers_survive_random_input() {
         let _ = p2p::classify_upgrade_answer(&String::from_utf8_lossy(&data));
     }
 }
+/// An old answer to a request under another spelling is a downgrade as well; as a plain peer the operator's own entry would be dropped
+#[test]
+fn a_pin_holds_in_whatever_letters_the_address_is_written() {
+    let (id, now) = (Identity::new_().address, 1_000_000);
+    let mut s = PinStore::new(None);
+    s.record("http://peer.example:7803", &id, &[7; 32], now);
+    for u in ["http://PEER.example:7803", "http://peer.example:07803"] {
+        assert!(matches!(s.on_old_peer(u, Mode::Require, now), Action::Refuse("downgrade")), "{u}");
+        assert!(s.refused_plain().is_empty() && s.pinned_id(u) == Some(id.as_str()));
+    }
+    // one without a pin, and its handshake under the other spelling
+    assert!(matches!(s.on_old_peer("http://OLD.example:1", Mode::Require, now), Action::Refuse("plain-peer")));
+    s.record("http://old.example:1", &id, &[7; 32], now);
+    assert!(s.refused_plain().is_empty());
+    // a file with two spellings: the later contact counts
+    let f = std::env::temp_dir().join(format!("jj-pins-{}.json", std::process::id()));
+    let other = Identity::new_().address;
+    std::fs::write(&f, serde_json::json!({ "pins": { "http://A.example:1": { "id": id, "seen": now }, "http://a.example:1": { "id": other, "seen": now - 1 } }, "keys": {} }).to_string()).unwrap();
+    let (s, broken) = PinStore::load(Some(f.clone()), now);
+    let _ = std::fs::remove_file(&f);
+    assert!(broken.is_none() && s.pinned_id("http://a.example:1") == Some(id.as_str()));
+}

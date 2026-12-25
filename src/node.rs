@@ -832,7 +832,7 @@ impl Node {
     }
     /// an unknown node announced itself: not added immediately; the discovery thread probes it first (is it up, is it on the same network)
     fn add_candidate(&self, u: &str) {
-        if !is_peer_address(u) || u == self.self_addr || self.peers.lock().unwrap().iter().any(|e| crate::peers::same(e, u)) { return; }
+        if !is_peer_address(u) || crate::peers::same(u, &self.self_addr) || self.peers.lock().unwrap().iter().any(|e| crate::peers::same(e, u)) { return; }
         if PUBLIC_MODE.load(Ordering::SeqCst) && !trusted(u) {            // public port open: an address clearly pointing to a private network does not even become a candidate (those given by name are checked when connecting)
             let server = u.trim_start_matches("http://"); let host = server.rsplit_once(':').map(|(e, _)| e).unwrap_or(server).trim_matches(|c| c == '[' || c == ']');
             if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().map(|ip| private_address(&ip)).unwrap_or(false) { return; }
@@ -2454,7 +2454,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let mut peer_set = PeerSet::new(peer_settings, names.clone());
     // an anchor given by its name has to be looked up first: that is for the discovery, which tries it until the name has an address
     let saved = anchors_file.as_ref().filter(|_| discovery_on).map(|f| crate::peers::load_anchors(f)).unwrap_or_default();
-    let (anchors, anchors_named) = crate::peers::split_anchors(saved, |a| a == self_addr || peers.iter().any(|p| crate::peers::same(p, a)));
+    let (anchors, anchors_named) = crate::peers::split_anchors(saved, |a| crate::peers::same(a, &self_addr) || peers.iter().any(|p| crate::peers::same(p, a)));
     for a in &anchors { peer_set.add_anchor(a, crate::peers::group_of(a), local_time()); }
     for e in &peers {
         let group = names.look_up(e.trim_start_matches("http://"), crate::names::WAIT).map_or_else(|_| crate::peers::group_of(e), |a| crate::peers::group_at(e, &a));
@@ -3222,6 +3222,13 @@ mod tests {
         while x.is_empty() || !t.round.is_empty() { x.push(t.next_(l, r, now).unwrap()); }
         x.sort();
         x.join(" ")
+    }
+    #[test]
+    fn the_own_address_in_other_letters_is_no_candidate() {
+        let mut d = test_node(mpsc::channel().0);
+        d.self_addr = "http://own.example:1".into();
+        for u in ["http://OWN.example:1", "http://own.example:01", "http://other.example:1"] { d.add_candidate(u); }
+        assert_eq!(*d.candidates.lock().unwrap(), ["http://other.example:1"]);
     }
     #[test]
     fn every_peer_is_asked_once_before_any_is_asked_again() {

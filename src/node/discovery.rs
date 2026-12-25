@@ -3,7 +3,7 @@
 use super::{is_peer_address, peer_http::{json_at, peer_address}};
 use crate::names::Missing;
 use crate::p2p::Context;
-use crate::peers::{group_at, group_before, next_round, Known, Origin, PeerSet};
+use crate::peers::{group_at, group_before, next_round, same, Known, Origin, PeerSet};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -47,16 +47,19 @@ impl Discovery {
             found.extend(set.seed_fallback(a.seeds));
             found.extend(theirs.into_iter().filter(|u| !moved.contains(u)));
             found.extend(moved);
-            (next_round(found, announced, &mut self.waiting, |u| set.contains(u), chance, |u| is_peer_address(u) && u != a.own), set.fixed_named())
+            (next_round(found, announced, &mut self.waiting, |u| set.contains(u), chance, |u| is_peer_address(u) && !same(u, a.own)), set.fixed_named())
         };
         // the tip poll asks for these names all the time, so the answer is here if there is one
         for u in fixed { if let Ok(address) = peer_address(&a.ctx.names, &u, HERE) { a.set.lock().unwrap().set_group(&u, group_at(&u, &address)); } }
         let mut late = HashMap::new();
+        // the own address may have a second name: then the handshake shows the own identity
+        let itself = |u: &str| { let mut pins = a.ctx.pins.lock().unwrap(); let own = pins.pinned_id(u) == Some(a.ctx.local.id.as_str()); if own { pins.forget(u); pins.save(); } own };
         let look = |u: &str, origins: &[Origin]| {
             let address = match peer_address(&a.ctx.names, u, NAME) { Ok(x) => x, Err(why) => return Seen::Without(why) };
             Seen::At(address, place(u, origins, &group_at(u, &address))
                 && json_at(a.ctx, address, &format!("{}/tip", u), QUESTION_MS).map_or(false, |t| t["tepe"].is_string())
-                && json_at(a.ctx, address, &format!("{}/rules", u), QUESTION_MS).map_or(false, |k| (a.fits)(&k)))
+                && json_at(a.ctx, address, &format!("{}/rules", u), QUESTION_MS).map_or(false, |k| (a.fits)(&k))
+                && !itself(u))
         };
         // ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them
         for some in to_check.chunks(10) {
@@ -85,13 +88,24 @@ impl Discovery {
         self.late.retain(|u, _| self.waiting.contains(u));
         self.late.extend(late);
     }
-    /// Peers that fell silent and whose names have another address by now leave, and are judged at the new one in this round. Those that were outgoing are given
-    /// back, the others are put to the announced ones. The lookup is begun here, and its answer may be used in the next round only: nobody waits for it
+    /// Peers that fell silent and whose names have another address by now leave, and are judged at the new one in this round. One that still
+    /// answers at the address it is held to stays: it was only not asked in the meantime, or its name has several addresses. Those that were outgoing are given
+    /// back, the others are put to the announced ones. A name that takes longer than `NAME` is not noticed to have moved, unless its answer is still kept in the next round
     fn moved(&self, a: &Around, now_ms: i64, announced: &mut Vec<String>) -> Vec<String> {
         let mut out = Vec::new();
         let quiet = a.set.lock().unwrap().quiet(now_ms);
-        for (u, origin, held) in quiet {
-            if !a.ctx.names.look_past(&crate::names::server(&u), HERE).map_or(false, |x| x != held) { continue; }
+        let (ctx, set) = (a.ctx, a.set);
+        let gone = |u: &str, held: SocketAddr| {
+            if ctx.names.look_past(&crate::names::server(u), NAME).map_or(true, |x| x == held) { return false; }
+            let here = json_at(ctx, held, &format!("{}/tip", u), QUESTION_MS).map_or(false, |t| t["tepe"].is_string());
+            if here { set.lock().unwrap().mark_ok(u, now_ms); }
+            !here
+        };
+        let gone: Vec<bool> = std::thread::scope(|s| {
+            let l: Vec<_> = quiet.iter().map(|(u, _, held)| std::thread::Builder::new().spawn_scoped(s, || gone(u, *held)).ok()).collect();
+            l.into_iter().map(|t| t.and_then(|t| t.join().ok()).unwrap_or(false)).collect()
+        });
+        for ((u, origin, _), _) in quiet.into_iter().zip(gone).filter(|x| x.1) {
             a.set.lock().unwrap().remove(&u);
             if origin == Origin::Outgoing { out.push(u); } else { announced.push(u); }
         }
@@ -113,11 +127,13 @@ mod tests {
 
     const NAMED: &str = "http://peer.example:7803";
     /// a node that writes down what it is asked
-    fn node() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    fn node() -> (SocketAddr, Arc<Mutex<Vec<String>>>) { node_until(Default::default()) }
+    fn node_until(silent: Arc<AtomicBool>) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let (address, asked) = (l.local_addr().unwrap(), Arc::new(Mutex::new(Vec::new())));
         let a = asked.clone();
         std::thread::spawn(move || for mut c in l.incoming().flatten() {
+            if silent.load(Ordering::SeqCst) { continue; }
             let mut lines = BufReader::new(c.try_clone().unwrap()).lines().map_while(|l| l.ok());
             let path = lines.next().and_then(|l| l.split(' ').nth(1).map(String::from)).unwrap_or_default();
             for l in lines { if l.is_empty() { break; } }
@@ -208,25 +224,55 @@ mod tests {
         set(&a).remove("http://PEER.example:7803");
         assert!(set(&a).all().is_empty() && set(&a).fixed.is_empty());
     }
-    /// The name of a peer has another address. After two minutes of silence it is judged there; one that is silent at its old address stays
+    /// The name of a peer has another address. After two minutes without an answer it is judged there, unless it answers at the old one
     #[test]
     fn a_silent_peer_whose_name_has_moved_is_judged_at_its_new_address() {
-        let ((first, _), (second, asked2), moved) = (node(), node(), Arc::new(AtomicBool::new(false)));
+        let (second, asked2) = node();
         for announced in [false, true] {
-            moved.store(false, Ordering::SeqCst);
+            let (moved, silent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let first = node_until(silent.clone()).0;
             let m = moved.clone();
-            let a = around(Names::new(move |_| Some(if m.load(Ordering::SeqCst) { second } else { first }), Duration::from_millis(500)));
+            let a = around(Names::new(move |_| { std::thread::sleep(Duration::from_millis(300)); Some(if m.load(Ordering::SeqCst) { second } else { first }) }, Duration::ZERO));
             let mut d = Discovery::default();
             assert_eq!(if announced { go(&mut d, &a, &[], &[NAMED], 0) } else { go(&mut d, &a, &[NAMED], &[], 0) }, [NAMED]);
-            for _ in 0..3 { assert!(go(&mut d, &a, &[], &[], 300_000).is_empty()); std::thread::sleep(Duration::from_millis(200)); }
-            assert_eq!(set(&a).all(), [NAMED]);
+            silent.store(true, Ordering::SeqCst);
+            assert!(go(&mut d, &a, &[], &[], 120_000).is_empty() && set(&a).all() == [NAMED], "silent, and its name has not moved");
+            silent.store(false, Ordering::SeqCst);
             moved.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(600));
-            assert!(go(&mut d, &a, &[], &[], 119_999).is_empty(), "silent for less than two minutes");
-            let (t, before) = (std::time::Instant::now(), asked2.lock().unwrap().len());
-            while go(&mut d, &a, &[], &[], 120_000).is_empty() { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+            let before = asked2.lock().unwrap().len();
+            assert!(go(&mut d, &a, &[], &[], 120_000).is_empty(), "it was only not asked");
+            assert_eq!(a.0.names.pinned(NAMED), Some(first));
+            silent.store(true, Ordering::SeqCst);
+            assert!(go(&mut d, &a, &[], &[], 239_999).is_empty(), "silent for less than two minutes");
+            // in this very round, though the name service takes a while
+            assert_eq!(go(&mut d, &a, &[], &[], 240_000), [NAMED]);
             assert_eq!((a.0.names.pinned(NAMED), asked2.lock().unwrap().len() - before), (Some(second), 2));
-            assert_eq!(set(&a).entries.iter().map(|e| (e.origin, e.added_ms)).collect::<Vec<_>>(), [(if announced { Origin::Incoming } else { Origin::Outgoing }, 120_000)]);
+            assert_eq!(set(&a).entries.iter().map(|e| (e.origin, e.added_ms)).collect::<Vec<_>>(), [(if announced { Origin::Incoming } else { Origin::Outgoing }, 240_000)]);
+        }
+    }
+    /// Its own address in other letters, or a second name for it: then the handshake shows its own identity
+    #[test]
+    fn a_node_is_no_peer_of_itself() {
+        let (address, asked) = node();
+        let a = around(Names::new(move |_| Some(address), Duration::ZERO));
+        for own in ["http://OWN.example:1", "http://own.example:01"] { assert!(go(&mut Discovery::default(), &a, &[own], &[own], 0).is_empty()); }
+        assert!(asked.lock().unwrap().is_empty());
+        for own in [true, false] {
+            let (id, stranger) = (Identity::new_(), Identity::new_());
+            let other = Local::new(if own { &id } else { &stranger }, [2; 32], "0");
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = l.local_addr().unwrap();
+            std::thread::spawn(move || for mut c in l.incoming().flatten() {
+                let (mut head, mut one) = (Vec::new(), [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") { if std::io::Read::read(&mut c, &mut one).unwrap_or(0) == 0 { break; } head.push(one[0]); }
+                let _ = c.write_all(crate::p2p::UPGRADE_RESPONSE.as_bytes());
+                let Ok((mut ch, _)) = crate::p2p::respond(&mut c, &other) else { continue };
+                if ch.recv_message(&mut c, 1 << 16, std::time::Instant::now() + Duration::from_secs(5)).is_ok() { let _ = ch.send_message(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\n{\"tepe\":\"x\"}"); }
+            });
+            let mut a = around(Names::new(move |_| Some(address), Duration::ZERO));
+            (a.0.mode, a.0.local) = (Mode::Require, Local::new(&id, [1; 32], "0"));
+            assert_eq!(go(&mut Discovery::default(), &a, &[NAMED], &[], 0).len(), if own { 0 } else { 1 });
+            assert_eq!(a.0.pins.lock().unwrap().pinned_id(NAMED).is_none(), own);
         }
     }
     /// A round can take long: a peer counts as heard from the moment it was taken in
