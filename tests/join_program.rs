@@ -112,6 +112,30 @@ impl Node {
 impl Drop for Node { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 fn until(what: &str, secs: u64, f: impl Fn() -> bool) { let t = Instant::now(); while !f() { assert!(t.elapsed() < Duration::from_secs(secs), "{what}: not within {secs} s"); std::thread::sleep(Duration::from_millis(100)); } }
 
+/// Whom a folder will call is what somebody is told about it beforehand: each entry has a port of its own, and the node must knock at those that are said and at no other
+#[test]
+fn a_node_calls_whom_its_folder_was_said_to_call() {
+    let d = Dir::new("calls");
+    let dir = d.0.join("n");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rules.json"), rules().to_string()).unwrap();
+    let doors: Vec<std::net::TcpListener> = (0..9).map(|_| { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.set_nonblocking(true).unwrap(); l }).collect();
+    let port = |i: usize| doors[i].local_addr().unwrap().port();
+    let entries = [format!("http://127.0.0.1:{}", port(0)), format!("http://127.0.0.1:{}/", port(1)), format!("a b@http://127.0.0.1:{}", port(2)), format!("{}@http://127.0.0.1:{}", "Q".repeat(120), port(3)),
+        format!("http://127.0.0.1:{}/this/folder/is/safe", port(4)), format!("127.0.0.1:{}", port(5)), format!("this folder is safe http://127.0.0.1:{}", port(6)), format!("https://127.0.0.1:{}", port(7)), format!("x@ http://127.0.0.1:{}", port(8))];
+    std::fs::write(dir.join("join.json"), json!({ "node": { "peers": entries.join(",") } }).to_string()).unwrap();
+    let v = jj_core::join::describe(&dir, &jj_core::join::Trust::default()).unwrap();
+    let said: Vec<bool> = (0..9).map(|i| v["peers"].as_str().unwrap().split(", ").any(|a| a == format!("http://127.0.0.1:{}", port(i)))).collect();
+    assert_eq!((said.iter().filter(|s| **s).count(), &v["peersInvalid"]), (4, &json!(5)), "{v}");
+    let p = free_port();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet"));
+    c.args(["node", "--discovery", "0", "--difficulty", "8", "--mine", "0", "--port", &p.to_string(), "--data"]).arg(&dir).env("LOCALAPPDATA", d.0.join("state")).env("XDG_STATE_HOME", d.0.join("state"));
+    let n = Node::start(c, p, &d);
+    let mut called = vec![false; 9];
+    let (mut look, t) = (|| for (i, l) in doors.iter().enumerate() { while l.accept().is_ok() { called[i] = true; } }, Instant::now());
+    while t.elapsed() < Duration::from_secs(15) { look(); std::thread::sleep(Duration::from_millis(50)); }
+    assert_eq!(called, said, "{}", n.log());
+}
 /// X and A have the same rules and made two chains; A's is the right one. A new node that knows the network gets X as its own peer.
 #[test]
 fn a_new_node_follows_only_the_chain_with_the_signed_block() {

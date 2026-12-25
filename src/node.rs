@@ -172,6 +172,24 @@ pub(crate) fn is_peer_address(u: &str) -> bool {
     match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false) && crate::peers::host_port(u).is_some(), None => false }
 }
 
+/// An entry of `--peers`, `http://host:port` or `<identity>@http://host:port`: the identity to be pinned, and the address that is called. None: no address, nobody is called.
+/// The node starts with this, and `join::describe` tells with it whom a folder will call, so that both say the same. An underscore: names in container networks have it
+pub(crate) fn peer_entry(entry: &str) -> Option<(Option<String>, String)> {
+    let (id, url) = match entry.split_once("@http://") { Some((id, rest)) => (Some(id.to_string()), format!("http://{}", rest)), None => (None, entry.to_string()) };
+    let url = url.trim_end_matches('/');
+    let plain = url.len() <= 300 && url.strip_prefix("http://").map_or(false, |k| k.bytes().all(|c| c.is_ascii_alphanumeric() || b".:-_[]".contains(&c) || (c == b'%' && k.starts_with('['))));
+    (plain && crate::peers::host_port(url).map_or(false, |(host, _)| !host.is_empty())).then(|| (id, url.to_string()))
+}
+/// all entries of a `--peers` text: those that are called, each address once, and those that are no address. If an address stands there twice, the last identity counts
+pub(crate) fn peer_entries(text: &str) -> (Vec<(Option<String>, String)>, Vec<&str>) {
+    let (mut called, mut none): (Vec<(Option<String>, String)>, _) = (Vec::new(), Vec::new());
+    for e in text.split(',').filter(|e| !e.is_empty()) {
+        let Some((id, url)) = peer_entry(e) else { none.push(e); continue };
+        match called.iter_mut().find(|c: &&mut (Option<String>, String)| c.1 == url) { Some(c) => if id.is_some() { c.0 = id }, None => called.push((id, url)) }
+    }
+    (called, none)
+}
+
 // ---------------------------------------------------------------- network clock
 /// Default largest correction this node takes from its peers' clocks: 10 min. A node setting (--clock-max-correction <seconds>),
 /// not a consensus parameter: it only decides how far this node trusts its peers over its own clock; blocks are judged by the same
@@ -2439,7 +2457,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let port = number("port", 7803) as u16;
     let name = o.get("name").cloned().unwrap_or_else(|| format!("r{}", port));
     // --peers url,... ; an entry may pin the peer's identity: <identity address>@http://host:port (p2p.rs)
-    let peer_entries: Vec<(Option<String>, String)> = o.get("peers").map(|e| e.split(',').filter(|x| !x.is_empty()).map(|x| match x.split_once("@http://") { Some((id, rest)) => (Some(id.to_string()), format!("http://{}", rest.trim_end_matches('/'))), None => (None, x.trim_end_matches('/').to_string()) }).collect()).unwrap_or_default();
+    let (peer_entries, no_address) = peer_entries(o.get("peers").map_or("", |p| p));
+    for e in no_address { println!("{} --peers: '{}' is no address of a computer (http://host:port); nobody is called for it", clock_text(), e.escape_default()); }
     let peers: Vec<String> = peer_entries.iter().map(|(_, u)| u.clone()).collect();
     let self_addr = o.get("address").filter(|a| is_peer_address(a)).cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", port));
     if let Some(a) = o.get("address").filter(|a| is_peer_address(a)) { let _ = OWN_HOST.set(host_of(&a["http://".len()..]).to_ascii_lowercase()); }
@@ -3418,6 +3437,9 @@ mod tests {
     }
     #[test]
     fn only_an_ipv6_address_stands_in_brackets() {
+        // the last identity of an address is the one that is pinned, and a word without one takes none away
+        let id = |p: &str| super::peer_entries(p).0.into_iter().map(|(i, u)| (i.unwrap_or_default(), u)).collect::<Vec<_>>();
+        assert_eq!(id("http://a:1,A@http://a:1,B@http://a:1/,http://a:1,C@http://b:1"), [("B".to_string(), "http://a:1".to_string()), ("C".into(), "http://b:1".into())]);
         for u in ["http://1.2.3.4:80", "http://node.example:80", "http://[2001:db8::1]:80"] { assert!(is_peer_address(u), "{u}"); }
         for u in ["http://[1.2.3.4]:80", "http://[node.example]:80", "http://[2001:db8::1:80", "http://a]b:80", "http://[[2001:db8::1]]:80"] { assert!(!is_peer_address(u), "{u}"); }
     }

@@ -6,8 +6,9 @@ consensus rules, the node, the wallet and the end-to-end tests.
 
 ## Status
 
-- **Experimental.** There is no public network. A private chain run by the author exists and its history is intended to
-  continue as the main network, which is why the data formats are frozen. It has only ever run on private machines.
+- **Experimental.** There is no public network. A private chain run by the author exists and has only ever run on private
+  machines. Its coins and those of the test network are test coins without value. A main network, if there is one, starts from
+  its own first block, announced beforehand, and nothing of the earlier chains is carried over to it.
 - A public test network is being prepared: [`docs/TESTNET.md`](docs/TESTNET.md). It does not run yet.
 - The code runs on Windows and Linux.
 - Some field names are Turkish, because the project started in Turkish and existing data

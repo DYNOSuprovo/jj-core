@@ -192,7 +192,8 @@ fn a_second_yes_arrives_as_soon_as_the_first() {
     maker.type_("yes 1");
     takers[0].see("type: yes 1", 100);
     maker.type_("yes 2");
-    until("the maker's own node has the second yes", 10, || maker.text().matches("The seller is asked to lock the JJ").count() == 2);
+    // a yes is sent with a proof of work: some seconds, and by chance several times that. Only the way after it is measured here
+    until("the maker's own node has the second yes", 90, || maker.text().matches("The seller is asked to lock the JJ").count() == 2);
     // the wallet looks every 15 s, the node every 3
     takers[0].see("type: yes 2", 30);
 }

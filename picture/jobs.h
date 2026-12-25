@@ -326,7 +326,11 @@ static void kutuDongu() {
       }
     }
     if (adres.size() != 88) continue;
-    if (sonGun && tarihAtladi(gun - sonGun, GetTickCount64() - gunAn)) ilk = true; // other days are looked at now, and what is there is not new
+    if (sonGun && tarihAtladi(gun - sonGun, GetTickCount64() - gunAn)) { // other days are looked at now, and what is there is not new
+      ilk = true;
+      gunluk("kutu: tarih atladi");
+    }
+    enEski = std::min(enEski, gun - 1); // the day of the first look may lie ahead, and the date be put right before the first count has ended
     const bool tam = !hepsi || gun != sonGun || GetTickCount64() - hepsi > 600000;
     if (!tam && !tekrar && !okundu && zarf == agZarf && mail == agMail) continue;
     const int z = agZarf, m = agMail;
@@ -383,7 +387,10 @@ static void kutuDongu() {
     }
     const int e0 = yeniKutu[0], e1 = yeniKutu[1];
     kutuSay();
-    if (const int ne = kutuArtan(ilk, enEski)) PostMessageW(ana, WM_APP + 12, ne, 0);
+    if (const int ne = kutuArtan(ilk, enEski)) {
+      gunluk("kutu: artti %d", ne);
+      PostMessageW(ana, WM_APP + 12, ne, 0);
+    }
     ilk = false;
     if (e0 != yeniKutu[0] || e1 != yeniKutu[1]) kayit(D("kutu: okunmamis %d mesaj, %d mail"), yeniKutu[0].load(), yeniKutu[1].load());
   }
@@ -534,7 +541,8 @@ static std::string agIstek(const wchar_t* yontem, const std::wstring& yol, const
 static std::string kapiAnahtari(int kapi);
 static const wchar_t* odaAlanEtiketi(int i);
 static void odaDurum(const std::wstring& y);
-static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer);
+static void odaSonucYaz(const std::wstring& y);
+static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer, bool arkadan = false, bool dendi = false);
 static void odaBitti(int no, const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer);
 // Work that sends out JJ or a name (send, buy a name, hand over a name): the full terms are shown and the amount (for a name, the name) is typed again (onayAl). If the jjnet next to us does not know "resolve" and "fee-exact"
 // (onayHazirla looks) none of it is done: only with them is it certain that the address and fee shown are the ones signed.
@@ -623,17 +631,19 @@ static void kazmaBas() {
   }
   const bool ac = agMaden != 1;
   DWORD kod = 0;
+  if (ac && !kazmaEvet) {
+    kazmaYer = simdikiKasa();
+    if (kasasiYok(kazmaYer)) { // first a wallet is made for the reward to go to, whoever mines
+      kasaPenceresiAc();
+      return;
+    }
+  }
   if (ac)
     if (const std::wstring o = baskaKazan(); !o.empty()) {
       odaDurum(D(L"HATA: Bu bilgisayar şu an ") + o + D(L" ağında kazıyor. Aynı anda iki ağda kazılmaz; önce orayı durdur."));
       return;
     }
   if (ac && !kazmaEvet) {
-    kazmaYer = simdikiKasa();
-    if (kasasiYok(kazmaYer)) { // first a wallet is made for the reward to go to
-      kasaPenceresiAc();
-      return;
-    }
     const int no = odaNo;
     std::string adres = cuzdanKomutu({"address", std::to_string(kazmaYer.hesap)}, "", kod, "", kazmaYer);
     if (no != odaNo) return;
@@ -779,6 +789,46 @@ static std::string sayfaYayinla(const std::string& baslik, const std::string& ya
 static std::atomic<bool> isimSuruyor{false};
 static std::mutex isimKilit;
 static std::string isimSonuc, isimAdi; // isimAdi: the name that is being bought
+// A name that was bought or handed over is in the list of names only after the next block, or the one after it: until then the list is read again with every new block, five times at most.
+// This belongs to the name and not to a window: whoever leaves the room and comes back still sees it come. Only the thread of the windows touches it
+struct OdaYine {
+  std::string ad, eski; // its line in the list before, if there was one: a name that is bought again gets a longer time
+  bool gider;           // it was handed over: its line goes
+  int kac;              // how often the list may still be read for it
+};
+static std::vector<OdaYine> odaYine;
+static std::string isimSade(const std::string& t);
+static OdaYine isimBiten; // the name whose purchase has ended (isimKilit)
+static std::string odaIsimListe; // the names as the wallet said them last
+static std::string isimSatiri(const std::string& liste, const std::string& ad) {
+  for (size_t a = 0; a < liste.size();) {
+    size_t j = liste.find('\n', a);
+    if (j == std::string::npos) j = liste.size();
+    if (!liste.compare(a, ad.size() + 4, ad + ".jj ")) return liste.substr(a, j - a);
+    a = j + 1;
+  }
+  return "";
+}
+static int isimGunu(const std::string& satir) { // how many days the name has left; -1: the line does not say it
+  const size_t j = satir.find(" days left");
+  if (j == std::string::npos) return -1;
+  size_t i = j;
+  while (i && isdigit((unsigned char)satir[i - 1])) i--;
+  return j - i > 0 && j - i < 7 ? atoi(satir.c_str() + i) : -1;
+}
+static void odaYineEkle(const OdaYine& y) {
+  odaYine.erase(std::remove_if(odaYine.begin(), odaYine.end(), [&](const OdaYine& o) { return o.ad == y.ad; }), odaYine.end());
+  odaYine.push_back(y);
+}
+static void odaYineBak(const std::string& liste) { // the list was read: what came or went is not waited for any more
+  odaIsimListe = liste;
+  odaYine.erase(std::remove_if(odaYine.begin(), odaYine.end(),
+                               [&](const OdaYine& o) {
+                                 const std::string s = isimSatiri(liste, o.ad);
+                                 return o.gider ? s.empty() : !s.empty() && (o.eski.empty() || isimGunu(s) > isimGunu(o.eski)); // a line without its days, or with one less, is the old one
+                               }),
+                odaYine.end());
+}
 static DWORD isimKod = 0;
 static std::wstring baskaKazan();
 // Whose name it is, the node says. So a message or mail to a name goes in two steps: the full address is shown and the password asked for only then; what goes out goes to the address shown.
@@ -998,7 +1048,10 @@ static void ozCalistir(int i) {
     odaDurum(D(L"Şartlar düğümden okunuyor…"));
     if (!onayAl(kalan, ek, hata, ozPencere, ozRenk, yer)) {
       if (hata != D(L"Vazgeçildi. Hiçbir şey gönderilmedi.")) odaBitti(no, komut, dar(hata), 1, yer); // refused after the yes: said like any other result, wherever the user is by now
-      else if (no == odaNo) odaDurum(hata);
+      else if (no == odaNo) {
+        odaSonucYaz(hata); // a name whose purchase ended meanwhile is said above it, and does not take its place
+        odaYenile();
+      }
       return;
     }
   }
@@ -1015,7 +1068,8 @@ static void ozCalistir(int i) {
     if (no == odaNo) odaDurum(D(L"İsim alınıyor. Ağın kuralına göre birkaç saniye ya da birkaç dakika sürer; pencereyi kapatsan da iş arkada tamamlanır."));
     const auto g = std::make_shared<std::string>(cuzdanGirdi(kalan, parola, ek, yer)); // one copy, whoever holds the work
     if (no == odaNo) SetWindowTextW(ozParola, L"");
-    isci("isim", [g] {
+    const std::string ad = isimSade(kalan[1]);
+    isci("isim", [g, biten = OdaYine{ad, isimSatiri(odaIsimListe, ad), false, 6}] /* the first time at once, then with five blocks */ {
       Silen gSil(*g);
       struct Bit {
         ~Bit() { isimSuruyor = false; }
@@ -1024,8 +1078,9 @@ static void ozCalistir(int i) {
       std::string ham = cuzdanUcretli(*g, k, [](const std::wstring&) { return false; }), c = turkceCikti("name-register", ham, k);
       {
         std::lock_guard<std::mutex> kl(isimKilit);
-        isimSonuc = c;
+        isimSonuc = c.empty() ? "\n" : c; // it has ended, with a sentence that this program does not know (odaSozu)
         isimKod = k;
+        isimBiten = biten;
       }
       kayit("isim alma bitti, kod %lu", k);
       HWND p = ozPencere;
@@ -1043,5 +1098,6 @@ static void ozCalistir(int i) {
     if (no == odaNo) gidenSil(kalan);
   }
   if (kod && (komut == "msg-send" || komut == "mail-send")) c = gonderiSozu(c);
+  if (!kod && komut == "name-transfer") odaYineEkle({isimSade(kalan[1]), "", true, 5});
   odaBitti(no, komut, c, kod, yer);
 }

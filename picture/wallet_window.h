@@ -21,7 +21,7 @@ static void kelimeSil() {
 }
 static void kasaCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::FontFamily aile(L"Segoe UI");
-  Gdiplus::SolidBrush soluk(Gdiplus::Color(168, 255, 255, 255)), acik(Gdiplus::Color(236, 255, 255, 255));
+  Gdiplus::SolidBrush soluk(Gdiplus::Color(212, 255, 255, 255)), acik(Gdiplus::Color(236, 255, 255, 255));
   Gdiplus::StringFormat sf;
   Gdiplus::Font fMetin(&aile, (float)pyazi(P, 17), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel),
       fDurum(&aile, (float)pyazi(P, 15), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
@@ -63,14 +63,14 @@ static void kasaCizim(Panel& P, Gdiplus::Graphics& g) {
     yaz(D(L"Kâğıdına bak ve bu üç kelimeyi yaz."), 152, 40);
     for (int i = 0; i < 3; i++) {
       panelEtiket(P, g, yerlestir(D(L"{1}. KELİME"), {std::to_wstring(sinaNo[i] + 1)}), 212 + 88.f * i);
-      panelAltCizgi(P, g, 56, 664, 270 + 88.f * i);
+      panelGirdiKutu(P, g, 56, 664, 234 + 88.f * i);
     }
     break;
   case 3: yaz(D(L"Parola cüzdanını yalnız bu bilgisayarda kilitler. Unutursan cüzdanını 24 kelimenle yeniden kurarsın."), 152, 76); break;
   case 4:
     yaz(D(L"24 kelimen ekrana yazılmaz; seçtiğin dosyadan okunur ve yeni parolanla kilitlenir. Cüzdan ") + ag + D(L" için kurulur."), 144, 60);
     panelEtiket(P, g, D(L"24 KELİMENİN YAZILI OLDUĞU DOSYA"), 212);
-    panelAltCizgi(P, g, 56, 526, 270);
+    panelGirdiKutu(P, g, 56, 526, 234);
     break;
   default:
     yaz(kasaSonuc, 152, 330);
@@ -79,11 +79,11 @@ static void kasaCizim(Panel& P, Gdiplus::Graphics& g) {
   }
   if (kasaAdimi == 3 || kasaAdimi == 4) {
     panelEtiket(P, g, D(L"YENİ PAROLA (EN AZ 8 KARAKTER)"), 300);
-    panelAltCizgi(P, g, 56, 664, 358);
+    panelGirdiKutu(P, g, 56, 664, 322);
     panelEtiket(P, g, D(L"PAROLAYI BİR DAHA YAZ"), 388);
-    panelAltCizgi(P, g, 56, 664, 446);
+    panelGirdiKutu(P, g, 56, 664, 410);
   }
-  g.DrawString(P.durum.c_str(), -1, &fDurum, Gdiplus::RectF(F(56), F(kasaAdimi == 1 ? 546.f : 514.f), F(608), F(52)), &sf, &acik);
+  g.DrawString(P.durum.c_str(), -1, &fDurum, Gdiplus::RectF(F(56), F(kasaAdimi == 1 ? 546.f : 514.f), F(608), F(kasaAdimi == 1 ? 52.f : 66.f)), &sf, &acik);
 }
 static void kasaDurum() {
   if (!kasaPencere || (kasaAdimi != 2 && kasaAdimi != 3 && kasaAdimi != 4)) return;
@@ -197,6 +197,7 @@ static void kasaBittiGoster(const std::wstring& sonuc) { // the result stands in
     }
     odaYenile();
   } // the wallet room behind it shows the new wallet
+  if (ozPencere && odaHazir) odaBosBak();
 }
 static void kasaKurBas() {
   wchar_t a[300] = L"", yol[MAX_PATH] = L"";
@@ -347,16 +348,16 @@ static void kasaPenceresiAc() {
   kasaPencere = kasaPan.p;
   Panel& P = kasaPan;
   DragAcceptFiles(kasaPencere, TRUE); // a file can be dropped on the window
-  kDosya = panelAlan(P, tohumDosyasi, ES_AUTOHSCROLL | ES_READONLY, 0, P.metin, 52, 238, 474, 26);
+  kDosya = panelAlan(P, tohumDosyasi, ES_AUTOHSCROLL | ES_READONLY, 0, P.metin, 62, 243, 458, 26);
   for (int i = 0; i < 3; i++) {
-    kS[i] = panelAlan(P, L"", WS_TABSTOP | ES_AUTOHSCROLL, K_SINA + i, P.yazi, 50, 234 + 88.f * i, 614, 32);
+    kS[i] = panelGirdi(P, WS_TABSTOP, K_SINA + i, 56, 664, 234 + 88.f * i);
     SendMessageW(kS[i], EM_LIMITTEXT, 20, 0);
   }
-  kP1 = panelAlan(P, L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, K_P1, P.yazi, 50, 322, 614, 32);
-  kP2 = panelAlan(P, L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, K_P2, P.yazi, 50, 410, 614, 32);
+  kP1 = panelGirdi(P, WS_TABSTOP | ES_PASSWORD, K_P1, 56, 664, 322);
+  kP2 = panelGirdi(P, WS_TABSTOP | ES_PASSWORD, K_P2, 56, 664, 410);
   kGoster = panelDugme(P, D(L"Yazdığımı göster"), K_GOSTER, 2, 56, 466, 230, 30);
   kKur = panelDugme(P, L"", K_KUR, 1, 56, 584, 230, 52);
-  kSec = panelDugme(P, L"", K_SEC, 0, 544, 228, 120, 40);
+  kSec = panelDugme(P, L"", K_SEC, 0, 544, 235, 120, 40);
   kVazgec = panelDugme(P, L"", K_VAZGEC, 0, 306, 584, 132, 52);
   SendMessageW(kP1, EM_SETPASSWORDCHAR, 0x25CF, 0);
   SendMessageW(kP2, EM_SETPASSWORDCHAR, 0x25CF, 0);

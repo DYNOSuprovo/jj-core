@@ -55,7 +55,13 @@ pub(crate) fn host_port(url: &str) -> Option<(String, u16)> {
     let server = url.strip_prefix("http://")?.split('/').next()?;
     let (host, port) = server.rsplit_once(':')?;
     let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        Some(inner) => { inner.parse::<std::net::Ipv6Addr>().ok()?; inner }
+        Some(inner) => {
+            // of a link-local address: the number of the network card, `fe80::1%5`
+            let (ip, zone) = match inner.split_once('%') { Some((ip, zone)) => (ip, Some(zone)), None => (inner, None) };
+            ip.parse::<std::net::Ipv6Addr>().ok()?;
+            if zone.map_or(false, |z| z.is_empty() || z.len() > 9 || !z.bytes().all(|c| c.is_ascii_digit())) { return None; }
+            inner
+        }
         None if host.contains(|c| c == '[' || c == ']') => return None,
         None => host,
     };

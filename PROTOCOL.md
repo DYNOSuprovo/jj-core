@@ -111,7 +111,7 @@ From `bondHeight` on finality members put up a bond. Consensus: `uye-ol`, `uye-c
 
 Consensus: scores, single results (`deneme`), compact records (`denemeler`) and the nodes a prober has given up are in the [specification](docs/SPECIFICATION.md), section 7.
 
-There is no transition at `proberRecordHeight`: single results that wait in a queue at that point can enter no block any more. The prober notices and sends their content in a record.
+There is no transition at `proberRecordHeight`: single results that wait in a queue at that point can enter no block any more. The prober gives them up and goes on with records; it does not go back to single results in the same run.
 
 **Limits.** With the default of 5000 nodes a record has at most 12,000 bytes: 5000 numbered nodes (10,349 bytes), or about 129 new ones. A prober that starts
 with more new nodes needs several blocks for its first round. The lists hold at most `proberNodesMax` entries per allowed prober.
@@ -593,9 +593,9 @@ diverge by design: every operator must upgrade before H.** A node that has not i
 nodes drop it. A change that also adds or alters a key without a height (for example `minFee`, `futureLimit` or
 `randomxVersion`) is in force at once and drops peers at once, whatever height goes with it.
 
-**The legacy network is the weaker mode.** There is no public network. A private chain run by the author exists and its history is
-intended to continue as the main network, which is why the data formats are frozen. It has only ever run on private machines. It is
-from before named networks and has neither `network` nor `p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
+**The legacy network is the weaker mode.** There is no public network. A private chain run by the author exists and has only ever
+run on private machines. Its coins and those of the test network are test coins without value. A main network, if there is one, starts
+from its own first block, announced beforehand, and nothing of the earlier chains is carried over to it. The private chain is from before named networks and has neither `network` nor `p2pEncryption` in its rules. It works as before: its nodes run in `prefer`, a new one may join with `--peers` alone and then
 takes rules of that shape from a peer over plain HTTP, unchecked. Between two legacy nodes only keys with a height of
 their own are compared, as above (a warning before the height, dropped from it on); a difference in any other key goes unnoticed, and a node without rules yet is not judged. Someone on the path can give such a joining node other legacy-shaped rules. `--rules-hash` or a rules file closes this
 there too. A node given `--network` never takes this path.
