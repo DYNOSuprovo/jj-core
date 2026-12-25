@@ -2133,11 +2133,27 @@ fn page_refused(method: &str, route: &str, host: Option<&str>, origin: Option<&s
     let same = |x: &str| host.map(|h| host_is_ours(h) && x.strip_prefix("http://").and_then(|r| r.split('/').next()).map(|r| r.eq_ignore_ascii_case(h)).unwrap_or(false)).unwrap_or(false);
     !(route == "/bind" && origin.map(same).unwrap_or(false) && referer.map(same).unwrap_or(true))
 }
-fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: Arc<AtomicBool>, bridge: Arc<BridgeConfig>) {
-    let _ = b.set_read_timeout(Some(Duration::from_secs(if public { 5 } else { 10 })));
-    let _ = b.set_write_timeout(Some(Duration::from_secs(if public { 10 } else { 60 })));
-    let who = if public { b.peer_addr().ok().map(|a| public_key_of(&a.ip())) } else { None };
-    if serve_http(&mut b, &main_, gateway, public, clock_offset, &ready, &bridge, who, true, !gateway) { serve_noise(b, &main_, public, clock_offset, &ready, &bridge, who); }
+/// What an answer is written to. `answer`: so many bytes are to follow; from here on they have a time of their own
+trait Caller: Read + Write { fn answer(&mut self, bytes: usize); }
+/// a request that came encrypted: its answer is collected first, and `serve_noise` gives it its time
+impl Caller for crate::p2p::Duplex { fn answer(&mut self, _: usize) {} }
+/// A plain connection. `step`: for one write; `most`: for a whole answer, however large it is
+struct Plain { s: crate::p2p::Timed, step: Duration, most: Duration }
+impl Read for Plain { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.s.read(b) } }
+impl Write for Plain { fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.s.write(b) } fn flush(&mut self) -> std::io::Result<()> { self.s.flush() } }
+impl Caller for Plain { fn answer(&mut self, bytes: usize) { self.s.limit(self.step, Instant::now() + crate::p2p::time_to_send(bytes, self.step).min(self.most)); } }
+/// The longest time for a plain answer. Longer than between nodes (ANSWER_MOST): whoever fetches a page or a file over a slow line does wait
+const PLAIN_MOST: Duration = Duration::from_secs(600);
+fn connection(b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: Arc<AtomicBool>, bridge: Arc<BridgeConfig>) {
+    connection_(b, main_, gateway, public, clock_offset, ready, bridge, PLAIN_MOST)
+}
+/// The request has 20 s in all on the public port (`serve_http` asks for that too, between two reads). Elsewhere only programs of this computer or of its owner call
+fn connection_(b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: Arc<AtomicBool>, bridge: Arc<BridgeConfig>, most: Duration) {
+    let peer = b.peer_addr().ok();
+    let (read, whole) = if public { (5, 20) } else { (10, 3600) };
+    let mut b = Plain { s: crate::p2p::Timed::new(b, Duration::from_secs(read), Instant::now() + Duration::from_secs(whole)), step: Duration::from_secs(if public { 10 } else { 60 }), most };
+    let who = if public { peer.map(|a| public_key_of(&a.ip())) } else { None };
+    if serve_http(&mut b, &main_, gateway, public, clock_offset, &ready, &bridge, who, true, !gateway) { serve_noise(b.s.into_inner(), &main_, public, clock_offset, &ready, &bridge, who); }
 }
 /// Nobody who asks waits this long for an answer (the longest wait is twice 20 s), so none is sent for longer
 const ANSWER_MOST: Duration = Duration::from_secs(120);
@@ -2191,7 +2207,7 @@ fn big_block(bytes: usize, limit: usize) -> Option<String> {
     static SEEN: Mutex<BigBlocks> = Mutex::new(BigBlocks { said: None, silent: 0 });
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).note(bytes, limit, Instant::now())
 }
-fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>, plain_net: bool, allow_upgrade: bool) -> bool {
+fn serve_http<S: Caller>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>, plain_net: bool, allow_upgrade: bool) -> bool {
     let started = std::time::Instant::now(); let skip_ = |t: &std::time::Instant| public && t.elapsed() > Duration::from_secs(20);      // on the public port, a connection writing slowly is dropped after 20 seconds
     const HEADER_LIMIT: usize = 16384;      // the whole header block, its closing blank line included
     let (mut buffer, mut read_bytes) = (Vec::<u8>::new(), [0u8; 16384]);
@@ -2237,6 +2253,7 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     start.push_str("\r\n");
     INCOMING.fetch_add((start_end + 4 + height) as u64, Ordering::Relaxed);
     OUTGOING.fetch_add((start.len() + reply.body.len()) as u64, Ordering::Relaxed);
+    b.answer(start.len() + reply.body.len());
     let _ = b.write_all(start.as_bytes()).and_then(|_| b.write_all(&reply.body));
     false
 }

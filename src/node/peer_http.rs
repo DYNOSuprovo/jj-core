@@ -25,15 +25,18 @@ fn request_text(method: &str, server: &str, path_: &str, body: &str) -> String {
 }
 /// One plain HTTP exchange. Callers: `send` (an old peer, when the mode allows it) and `read_rules_plain`; nothing else.
 fn exchange_plain(address: &SocketAddr, request: &str, duration: Duration) -> Option<(u16, Vec<u8>)> {
-    let mut b = TcpStream::connect_timeout(address, duration).ok()?;
-    b.set_read_timeout(Some(duration)).ok()?;
-    b.set_write_timeout(Some(duration)).ok()?;
+    exchange_within(address, request, duration, p2p::time_to_send(request.len(), duration * 2))
+}
+/// `sending`: for the whole request, as between nodes that speak encrypted (`p2p::request`)
+fn exchange_within(address: &SocketAddr, request: &str, duration: Duration, sending: Duration) -> Option<(u16, Vec<u8>)> {
+    let mut b = p2p::Timed::new(TcpStream::connect_timeout(address, duration).ok()?, duration, Instant::now() + sending);
     b.write_all(request.as_bytes()).ok()?;
     OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
     // response: total time limit (twice the requested duration) and 32 MB limit. A server that trickles or never ends the response cannot hold the thread.
-    let (mut response, mut part, expiry) = (Vec::new(), [0u8; 65536], Instant::now() + duration * 2);
+    let (mut response, mut part) = (Vec::new(), [0u8; 65536]);
+    b.limit(duration, Instant::now() + duration * 2);
     loop {
-        if Instant::now() > expiry || response.len() > HTTP_RESPONSE_LIMIT { return None; }
+        if response.len() > HTTP_RESPONSE_LIMIT { return None; }
         match b.read(&mut part) { Ok(0) => break, Ok(n) => response.extend_from_slice(&part[..n]), Err(_) => return None }
     }
     INCOMING.fetch_add(response.len() as u64, Ordering::Relaxed);
@@ -240,6 +243,40 @@ mod tests {
         assert_eq!(plain.lock().unwrap().len(), 1);
     }
     /// A source-level guard: no other socket or HTTP client in node.rs, and no new caller of the plain exchange here.
+    #[test]
+    fn a_peer_that_takes_a_request_slowly_does_not_hold_the_node() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = l.local_addr().unwrap();
+        std::thread::spawn(move || { let (mut s, _) = l.accept().unwrap(); let mut part = vec![0u8; 1 << 17]; while let Ok(n) = s.read(&mut part) { if n == 0 { return; } std::thread::sleep(Duration::from_millis(100)); } });
+        let request = request_text("POST", "x", "/block", &"x".repeat(24 << 20));
+        let t = Instant::now();
+        assert!(exchange_within(&address, &request, Duration::from_secs(2), Duration::from_secs(3)).is_none());
+        assert!(t.elapsed() > Duration::from_secs(2) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+    /// Somebody asks for something large and takes it as slowly as each single write allows
+    #[test]
+    fn a_slow_reader_does_not_keep_its_connection() {
+        use crate::node::{connection_, Answer, Event, Reply, PLAIN_MOST};
+        use std::sync::{atomic::AtomicBool, mpsc};
+        const SIZE: usize = 24 << 20;       // more than the system takes from the node at once
+        let run = |most: Duration, pause: Duration| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (main_, events) = mpsc::channel();
+            std::thread::spawn(move || for e in events { if let Event::Request { response, .. } = e { let _ = response.send(Answer::Now(Reply { code_: 200, kind: "x".into(), body: vec![b'x'; SIZE], extra: vec![] })); } });
+            c.write_all(b"GET /tip HTTP/1.0\r\n\r\n").unwrap();
+            let (b, _) = l.accept().unwrap();
+            let node = std::thread::spawn(move || { let t = Instant::now(); connection_(b, main_, false, true, 0, Arc::new(AtomicBool::new(true)), Default::default(), most); t.elapsed() });
+            // it takes a little all the time, so that no single write waits for long
+            let (mut got, mut part) = (0, vec![0u8; 1 << 17]);
+            while let Ok(n) = c.read(&mut part) { if n == 0 { break; } got += n; std::thread::sleep(pause); }
+            (node.join().unwrap(), got)
+        };
+        let (took, got) = run(Duration::from_secs(3), Duration::from_millis(100));
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(8) && got < SIZE, "{took:?}, {got} bytes");
+        // whoever reads as fast as it can gets everything
+        assert!(run(PLAIN_MOST, Duration::ZERO).1 > SIZE);
+    }
     #[test]
     fn node_rs_has_no_other_way_to_reach_a_peer() {
         let node = include_str!("../node.rs");
