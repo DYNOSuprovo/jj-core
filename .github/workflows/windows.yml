@@ -109,7 +109,7 @@ jobs:
 
       - name: Rust tests
         shell: bash
-        run: cargo test --release --locked --no-fail-fast
+        run: python -X utf8 tests/cargo_test.py --release --locked --no-fail-fast
 
   # on a computer of its own: a red Rust test must not hide what is wrong with the file
   libraries:

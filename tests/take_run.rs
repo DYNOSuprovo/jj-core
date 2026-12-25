@@ -66,7 +66,12 @@ fn answer(s: TcpStream, m: &Mutex<Model>) -> Option<()> {
 // ---------------------------------------------------------------- the two people and their nodes
 struct Person { dir: PathBuf, seed: [u8; 64], address: String }
 struct Setup { dir: PathBuf, maker: Person, taker: Person, nodes: Vec<Child>, ports: [u16; 2], other: String, model: Arc<Mutex<Model>>, coin: &'static str }
-impl Drop for Setup { fn drop(&mut self) { for n in &mut self.nodes { let _ = n.kill(); let _ = n.wait(); } let _ = std::fs::remove_dir_all(&self.dir); } }
+impl Drop for Setup { fn drop(&mut self) {
+    for n in &mut self.nodes { let _ = n.kill(); let _ = n.wait(); }
+    // a test that failed: what its nodes wrote, the last of it
+    if std::thread::panicking() { for i in 0..2 { let t = std::fs::read_to_string(self.dir.join(format!("node{i}.txt"))).unwrap_or_default(); let l: Vec<&str> = t.lines().collect(); println!("node {i}:\n{}", l[l.len().saturating_sub(25)..].join("\n")); } }
+    let _ = std::fs::remove_dir_all(&self.dir);
+} }
 fn program(dir: &PathBuf) -> Command { let mut c = Command::new(env!("CARGO_BIN_EXE_jjnet")); c.env("JJ_DATA", dir).env_remove("JJ_INPUT").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()); c }
 fn until(what: &str, seconds: u64, f: impl Fn() -> bool) { let t = Instant::now(); while !f() { assert!(t.elapsed().as_secs() < seconds, "waited {} s for: {}", seconds, what); std::thread::sleep(Duration::from_millis(300)); } }
 /// `sells`: the maker's offer. Whoever sells the JJ is the miner; whoever buys them gets coins.
