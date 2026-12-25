@@ -27,9 +27,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tool = (job) => { const r = spawnSync(TOOL, [], { input: JSON.stringify(job), encoding: 'utf8' }); try { return JSON.parse(r.stdout); } catch { return { hata: 'tool: ' + (r.stderr || r.stdout).slice(0, 200) }; } };
 const get = async (url) => { try { const r = await fetch(url, { signal: AbortSignal.timeout(5000) }); return r.ok ? await r.json() : null; } catch { return null; } };
 const until = async (condition, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await condition()) return Date.now() - t; await sleep(400); } return -1; };
-// how many of the mnemonic's longer words appear as whole words in a command's output. The English prompts contain a few BIP39 words
-// ("account", "address", "again", "hidden", "ready", "screen"), so one or two hits can be chance; a leaked mnemonic shows nearly all of them.
-const leaked = (output, words) => words.filter((x) => x.length > 4 && new RegExp('(^|[^a-z])' + x + '([^a-z]|$)').test(output.toLowerCase())).length;
+// the words of the mnemonic that stand in a command's output, beside the two parts of it that are made by chance: the folder of this test and the addresses
+const wordsIn = (output) => new Set(output.replaceAll(temp, '').toLowerCase().replace(/jj1[a-z0-9]+/g, '').match(/[a-z]+/g));
+const leaked = (output, words) => words.filter((x) => wordsIn(output).has(x)).length;
 
 try {
   console.log('1) wallet core against the reference helpers');
@@ -122,21 +122,32 @@ try {
   check('page-write: markup in the title was made harmless, paragraphs were split, it replaced the old site', pw.code === 0 && p4.text.includes('<h1>Title &lt;b&gt; &amp; &quot;quote&quot;</h1>') && p4.text.includes('<p>first paragraph</p>') && p4.text.includes('<p>second paragraph: äßéñåø</p>') && p4.text.includes('rustwallet.jj'), pw.output.slice(-200));
   const nl = rc('rust.json', 'names');
   check('names: the name and its remaining days are listed', nl.code === 0 && /rustwallet\.jj  \(account 0\)  \d+ days left/.test(nl.output), nl.output.slice(0, 200));
-  // restore: the words come from a file, written three different ways
-  const kw = newMnemonic(), expected = writeAddress(account(seed(kw), 0).address), w = kw.split(' ');
-  const layouts = { a: w.map((x, i) => `${i + 1}. ${x}`).join('\n'), b: 'my backup words:\n' + w.join(' ') + '\n', c: Array.from({ length: 6 }, (_, s) => [0, 1, 2, 3].map((c) => w[c * 6 + s]).join('    ')).join('\n') };      // numbered, plain, four columns
-  // The program's own sentences contain words of the list too ("hidden on screen"). What it says about another phrase is no leak of this one
-  const other = join(temp, 'words-other.txt'); writeFileSync(other, 'abandon '.repeat(11) + 'about');
-  const own = new Set(rc('restore-other.json', 'restore', '--file', other).output.toLowerCase().match(/[a-z]+/g));
+  // restore: the words come from a file: numbered, all on one line, and as the program shows them itself
+  const sheet = (cell) => Array.from({ length: 6 }, (_, s) => [0, 1, 2, 3].map((c) => cell(c * 6 + s)).join('')).join('\n');
+  const loosely = (x) => sheet((n) => x[n].padEnd(12)), titled = (x) => 'my backup words:\n' + x.join(' ') + '\n';
+  // The program's own sentences contain words of the list too ("hidden on screen"). They are read off with another phrase, and the phrase of this test has none of them
+  const own = new Set(), v = newMnemonic().split(' ');
+  for (const [i, text] of [v.join(' '), loosely(v), titled(v)].entries()) { const f = join(temp, `words-other-${i}.txt`); writeFileSync(f, text); for (const x of wordsIn(rc(`restore-other-${i}.json`, 'restore', '--file', f).output)) own.add(x); }
+  for (const x of wordsIn(rc('restore-other-0.json', 'mnemonic').output)) own.add(x);
+  let kw = newMnemonic(); while (kw.split(' ').some((x) => own.has(x))) kw = newMnemonic();
+  const expected = writeAddress(account(seed(kw), 0).address), w = kw.split(' ');
+  const layouts = { a: w.map((x, i) => `${i + 1}. ${x}`).join('\n'), b: w.join(' ') + '\n', c: '\n' + sheet((n) => `${String(n + 1).padStart(2)}. ${w[n].padEnd(12)}`) + '\n' };
   let restored = 0; const ro = [];
   for (const [name, text] of Object.entries(layouts)) { const f = join(temp, 'words-' + name + '.txt'); writeFileSync(f, text); const r = rc(`restore-${name}.json`, 'restore', '--file', f); ro.push(r.output); if (r.code === 0 && rc(`restore-${name}.json`, 'address').output.trim() === expected) restored++; }
-  check('restore: numbered, plain and four-column word files give the same address (3/3); the words were not printed', restored === 3 && ro.every((c) => leaked(c, w.filter((x) => !own.has(x))) < 3), ro[0].slice(0, 200));
+  check('restore: numbered, plain and four-column word files give the same address (3/3), with a word to compare it; the words were not printed', restored === 3 && ro.every((c) => /Compare it with your address/.test(c)) && ro.every((c) => leaked(c, w) === 0), `${restored}/3 restored, words printed: ${ro.map((c) => leaked(c, w))}`);
+  for (const [name, text, says] of [['columns', loosely(w), /the order of the words in the file is not plain/], ['title', titled(w), /line 1 of the file holds something/]]) {
+    const f = join(temp, `words-${name}.txt`); writeFileSync(f, text); const x = rc(`restore-${name}.json`, 'restore', '--file', f);
+    check(`restore: a file is refused for its ${name}, and nothing is guessed; the words were not printed`, refused(x.code) && says.test(x.output) && leaked(x.output, w) === 0 && refused(rc(`restore-${name}.json`, 'address').code), `code ${x.code}, words printed: ${leaked(x.output, w)}`);
+  }
+  const wide = join(temp, 'words-wide.txt'); writeFileSync(wide, Buffer.concat([Buffer.from([255, 254]), Buffer.from(w.join(' '), 'utf16le')]));
+  const rw = rc('restore-wide.json', 'restore', '--file', wide);
+  check('restore: a file that is no UTF-8 text is called that, not missing', refused(rw.code) && /ERROR: the file is not plain text in UTF-8/.test(rw.output) && refused(rc('restore-wide.json', 'address').code), `code ${rw.code}`);
   const brokenFile = join(temp, 'words-broken.txt'); writeFileSync(brokenFile, brokenWords(kw));
   check('no keystore is made from a missing or broken word file', refused(rc('restore-broken.json', 'restore', '--file', brokenFile).code) && refused(rc('restore-broken.json', 'address').code));
   const kr1 = rc('restore-k1.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'rust.json')), kr2 = rc('restore-k2.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'restore-b.json'));
   check('comparing with an old keystore: no keystore from another wallet\'s words, one from the same wallet\'s words', refused(kr1.code) && /do not give the address in the old keystore/.test(kr1.output) && kr2.code === 0 && /same wallet/.test(kr2.output), (kr1.output + kr2.output).slice(0, 240));
   const mn = rc('restore-b.json', 'mnemonic');
-  check('the mnemonic command does not run from a pipe and does not print the words', refused(mn.code) && leaked(mn.output, w.filter((x) => !own.has(x))) < 3, mn.output.slice(0, 160));
+  check('the mnemonic command does not run from a pipe and does not print the words', refused(mn.code) && leaked(mn.output, w) === 0, mn.output.slice(0, 160));
   // name transfer
   const nt = rc('rust.json', 'name-transfer', 'rustwallet', jjN);
   const nts = await until(async () => (await get(D + '/name/rustwallet'))?.sahip === inN, 30000);
