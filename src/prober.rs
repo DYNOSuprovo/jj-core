@@ -1,5 +1,5 @@
 //! JJ PROBER (same job as the original JavaScript prober, built into the one program): sends unannounced probe work to nodes and writes
-//! the results to the chain as signed transactions: one per result, or one per round where the rules have `proberRecordHeight` (`probes`). A node's score comes from here; a node whose score is above the threshold gets that work's share, and a node with a message score joins block finality.
+//! the results to the chain as signed transactions: one per result, or one per round from `proberRecordHeight` on (`probes`). A node's score comes from here; a node whose score is above the threshold gets that work's share, and a node with a message score joins block finality.
 //!   mesaj : leaves a real envelope, asks for it back
 //!   site  : picks a page on the network and asks "what is this page's hash" with a random salt (impossible to answer without the page).
 //!           Publishes its own probe page and refreshes it now and then, so the work can be measured even when the network has no pages.

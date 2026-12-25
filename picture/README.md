@@ -42,6 +42,7 @@ A node's folder decides which network it joins, whom it calls and who is paid fo
     python attacks.py <check build of jjnet.exe>   a node that means harm, from outside; `JJ_PICTURE_CHECK=1 cargo build --release` makes that build
     python -X utf8 clicks.py <check build of jjnet.exe>   every click on the picture and on its icon, on the whole program, on a desktop of its own; in CI also the
                                  program for users, with the mouse itself
+    python -X utf8 shots.py <check build of jjnet.exe> <folder>   an image of every window and of the setup in both languages, to look at them together; needs Pillow, and playwright for the setup
 
 **Give people only what `scripts/repro-build.sh` made** (`docs/RELEASING.md`): it builds a commit, never a changed folder, and never with the trial options. A file from
 `build.bat` or a plain `cargo build` is for the one who built it.
@@ -67,6 +68,7 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `gateway.h` | requests of sites to the wallet, warnings of the node |
 | `records.h` | real records at the tips |
 | `passage.h`, `room.h` | going into a colour, the room, choosing a network |
+| `news.h` | notices of Windows: one way for all of them, one at a time |
 | `panels.h` | look and parts of the small windows |
 | `wallet_window.h` | making a wallet, the 24 words |
 | `confirm.h` | request of a site, fee, last check before sending |
@@ -74,6 +76,7 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `trial.h`, `self_test.h` | check build: images and trials outside the screen; the picture tries its own rules |
 | `swaps.h` | the swap desk |
 | `tray.h` | closing, icon next to the clock |
+| `watch.h` | typed passwords go when the user leaves the computer |
 | `jj.cpp` | includes, start, options |
 
 ## Words in the names

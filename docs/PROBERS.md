@@ -54,8 +54,10 @@ scores, to the last bit. Three probers at 900 s, measured (`tests/prober_records
 
 A node costs 90 bytes more in the first record that names it. What an operator notices:
 
-- **The program follows the rules by itself.** It asks its node which form the next block takes. It can run through the height without a restart: results that were not mined in time go
-  out in a record. A program from before this rule writes nothing that counts after the height; update it before.
+- **The program follows the rules by itself.** It asks its node which form the next block takes. At the height it starts over by itself: results that are in no
+  block by then are given up, with one line that says how many, and records begin with the next round. A program from before this rule writes nothing that counts after the height; update it before.
+- **Put a node that is up to date first in `--nodes`.** The program follows the first one that answers. What it hands to a node that is still syncing can be lost without a line, and at such a node
+  the height comes when that node gets there: a program started long after it starts over then, too.
 - **Rounds wait for the chain.** A record waits until the one before it is in a block. The program keeps up to 100 rounds in memory, in order, and warns when it gives up the oldest. A stop of
   the program loses those that wait.
 - **A round counts as a whole.** A miner that leaves the record out delays all its results. The single results no longer have signatures of their own; the record has.
