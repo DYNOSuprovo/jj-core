@@ -160,8 +160,17 @@ def reader(o):
     return out[0]
 
 
+def lines_there(o):
+    return not user.IsWindowVisible(reader(o))
+
+
 def list_has_lines(p, o, what):
-    step(p, what, lambda: not user.IsWindowVisible(reader(o)), 90)
+    step(p, what, lambda: lines_there(o), 90)
+
+
+def known(what):
+    """a fault of the program that is known and not yet fixed: not red, but it stands beside the run each time it is met"""
+    print(f'::warning::known fault of the program, not yet fixed: {what}', flush=True)
 
 
 def clipboard():
@@ -238,8 +247,9 @@ def press_here():
     time.sleep(0.15)
 
 
-def control(p, h, no, what='', seconds=30):
-    """a part of a window, once it can be pressed: seen, not grey, nothing lies above it, and it stands still (a new sentence in a room moves what is below it)"""
+def pressable(h, no):
+    """to be asked again and again: a part of a window, once it can be pressed. Seen, not grey, nothing lies above it, and it stands still (a new sentence in a room moves
+    what is below it)"""
     stood = [None, 0]
 
     def ready():
@@ -249,11 +259,29 @@ def control(p, h, no, what='', seconds=30):
         if stood[0] != (at := middle(d)):
             stood[:] = at, time.time()
         return time.time() - stood[1] > 0.35 and d
-    return step(p, f'  {what or no} can be pressed', ready, seconds)
+    return ready
+
+
+def control(p, h, no, what='', seconds=30):
+    return step(p, f'  {what or no} can be pressed', pressable(h, no), seconds)
 
 
 def press(p, h, no, what='', seconds=30):
     press_at(*middle(control(p, h, no, what, seconds)))
+
+
+def press_until(p, h, no, what, done):
+    """for a button beside which the wallet's program can still work: the picture takes no click then. It is pressed again, but only while its effect has not come"""
+    control(p, h, no, what)
+    for _ in range(5):
+        ready = pressable(h, no)
+        d = c.until(p, lambda: done() or ready(), 10)
+        if done():
+            return
+        if d:
+            press_at(*middle(d))
+        if c.until(p, done, 4):
+            return
 
 
 class INPUT(ctypes.Structure):  # the keyboard's part of it, with the size of the whole (40)
@@ -525,7 +553,7 @@ def a_new_wallet(p, words, keystore):
     press(p, k, WALLET['show'], 'hide it')
     press(p, k, WALLET['main'], 'make the wallet')
     step(p, 'the wallet of the 24 words is made', keystore.exists, 60)
-    press(p, k, WALLET['main'], 'done')
+    press_until(p, k, WALLET['main'], 'done', lambda: WALLET_WINDOW not in c.windows(p.pid))
     gone(p, WALLET_WINDOW)
     leave(p, o)
 
@@ -650,7 +678,7 @@ def amber(p, node, mine, other):
     else:
         c.said(False, 'the settings of mining are there')
     tab(p, o, 4, 'swaps')
-    press(p, o, MAIN, 'the desk')
+    press_until(p, o, MAIN, 'the desk', lambda: DESK in c.windows(p.pid))
     swaps(p, node)
     leave(p, o)
 
@@ -727,15 +755,18 @@ def violet(p, node, mine, other):
     step(p, 'the name is ours', lambda: owner(), 180)
     first = owner()
     step(p, 'and the program that bought it ended well', lambda: re.search(r'(?:isim alma bitti, kod|registering a name ended, code) 0\b', written()), 60)
+    if not c.until(p, lambda: lines_there(o), 5):  # the room reads its list once, when the purchase is at the node: a block too early. Fixed, this is a step
+        known('after a name is bought the list still says "You have no name yet", until something else in the room reads it again')
     tab(p, o, 1, 'page')
     main_button(p, o, 'a page, with nothing typed')
     fill(p, o, FIELD + 1, 'Deneme ığüşöç', 'title')
     fill(p, o, FIELD + 2, 'first line\nsecond line', 'text')
     fill(p, o, PASS, PASSWORD, 'password')
+    early = lines_there(o)
     press(p, o, MAIN, 'publish')
     step(p, 'the node has the page', lambda: any(x.get('sahip') == first for x in ask(node.port, '/sites') or []), 90)
-    # the room reads its list again only if the program that published ended with 0. After the purchase it reads it too, but that is a block too early: the name is not in it
-    list_has_lines(p, o, 'publishing ended well, and the name stands in the list')
+    # the room reads its list again only if the program that published ended with 0: that is seen if the list had no lines before
+    list_has_lines(p, o, 'the name stands in the list' + ('' if early else ', so publishing ended well'))
     answers(p, 'after publishing')
     by_name, by_address = (f'{x}.localhost:{node.port + 10}' for x in (f'{name}.jj', mine))
     typed = lambda site: all(x in page(node, site) for x in ('Deneme ığüşöç', 'second line'))  # noqa: E731
