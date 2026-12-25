@@ -11,7 +11,7 @@ struct Panel {
   HBITMAP bmp = nullptr;
   uint32_t* px = nullptr;
   std::vector<uint32_t> zemin;
-  HBRUSH desen = nullptr;
+  HBRUSH desen = nullptr, kutuDesen = nullptr; // the ground of the window, and the same inside the box of a field
   HFONT yazi = nullptr, metin = nullptr;
   PanelCizim ciz = nullptr;
   HWND odak = nullptr; // odakGeri
@@ -138,6 +138,7 @@ static void panelKapat(Panel& P) {
     SecureZeroMemory(P.px, (size_t)P.g * P.y * 4);
   } // the window's image can still hold 24 words or a message
   if (P.desen) DeleteObject(P.desen);
+  if (P.kutuDesen) DeleteObject(P.kutuDesen);
   if (P.dc) DeleteDC(P.dc);
   if (P.bmp) DeleteObject(P.bmp);
   if (P.yazi) DeleteObject(P.yazi);
@@ -314,7 +315,7 @@ static bool panelOrtak(Panel& P, HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& s)
       return true;
     }
     SetBrushOrgEx(dc, -p.x, -p.y, nullptr);
-    s = (LRESULT)P.desen;
+    s = (LRESULT)(GetWindowLongW((HWND)l, GWL_STYLE) & ES_MULTILINE ? P.desen : P.kutuDesen);
     return true;
   }
   case WM_DRAWITEM:
@@ -351,6 +352,9 @@ static HWND panelAlan(Panel& P, const std::wstring& yazi, DWORD st, int kimlik, 
   if (!panelAlanEski) panelAlanEski = e;
   return c;
 }
+static HWND panelGirdi(Panel& P, DWORD st, int kimlik, float x0, float x1, float y) { // a field of one line in the box of panelGirdiKutu
+  return panelAlan(P, L"", st | ES_AUTOHSCROLL, kimlik, P.yazi, x0 + 4, y + 5, x1 - x0 - 8, 32);
+}
 static HWND panelDugme(Panel& P, const wchar_t* yazi, int kimlik, int tur, float x, float y, float g, float yk) {
   HWND c = CreateWindowExW(0, L"BUTTON", yazi, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, pw(P, x), pw(P, y), pw(P, g), pw(P, yk), P.p,
                            (HMENU)(INT_PTR)kimlik, ornek, nullptr);
@@ -358,6 +362,11 @@ static HWND panelDugme(Panel& P, const wchar_t* yazi, int kimlik, int tur, float
   return c;
 }
 // makes the window: in the middle of the screen with the mouse, gen x yuk units. In the check build (denemeKay) it opens outside the screen and does not come to the front.
+static float panelOlcek(const MONITORINFO& mi, float gen, float yuk) { // of a window of this size on this screen: grows with the scale of Windows, fits the screen
+  const int mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+  const float s = std::clamp(std::max(std::min(mw / 1920.f, mh / 1080.f), (denemeDpi ? denemeDpi : (int)GetDpiForSystem()) / 96.f), 0.5f, 2.4f);
+  return std::max(0.5f, std::min(s, std::min((mi.rcWork.bottom - mi.rcWork.top - 24) / yuk, mw * 0.9f / gen)));
+}
 static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t* baslik, float gen, float yuk, int renk, PanelCizim ciz,
                     const POINT* kose = nullptr) {
   WNDCLASSW c{};
@@ -378,11 +387,8 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   mi.cbSize = sizeof mi;
   GetMonitorInfoW(MonitorFromPoint(f, MONITOR_DEFAULTTOPRIMARY), &mi);
   RECT ca = mi.rcWork;
-  int mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
   P = Panel{};
-  P.s = std::clamp(std::max(std::min(mw / 1920.f, mh / 1080.f), GetDpiForSystem() / 96.f), 0.5f, 2.4f);
-  P.s = std::max(
-      0.5f, std::min(P.s, std::min((ca.bottom - ca.top - 24) / (float)yuk, mw * 0.9f / gen))); // grows with the scale of Windows, fits the screen
+  P.s = panelOlcek(mi, gen, yuk);
   P.g = pw(P, gen);
   P.y = std::min(pw(P, yuk), (int)(ca.bottom - ca.top) - 16);
   P.renk = renk;
@@ -395,14 +401,20 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   }
   panelZemin(P, x, y);
   P.bmp = odaYuzey(P.dc, P.g, P.y, &P.px);
-  {
+  for (HBRUSH* f : {&P.desen, &P.kutuDesen}) {
     HDC dc;
     uint32_t* px = nullptr;
     HBITMAP k = odaYuzey(dc, P.g, P.y, &px);
     memcpy(px, P.zemin.data(), P.zemin.size() * 4);
+    if (f == &P.kutuDesen) {
+      Gdiplus::Bitmap b(P.g, P.y, P.g * 4, PixelFormat32bppRGB, (BYTE*)px);
+      Gdiplus::Graphics g(&b);
+      Gdiplus::SolidBrush koyu(GIRDI_KOYU);
+      g.FillRectangle(&koyu, 0, 0, P.g, P.y);
+    }
     GdiFlush();
     DeleteDC(dc);
-    P.desen = CreatePatternBrush(k);
+    *f = CreatePatternBrush(k);
     DeleteObject(k);
   }
   P.yazi = CreateFontW(-pw(P, 22), 0, 0, 0, FW_LIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Light");
@@ -410,7 +422,7 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   // opened from a room: the room owns it, so that it stays above the room and goes back with it; without an owner it is above everything. It is let go before the room is destroyed (odaPanelBirak).
   // The window of a site's request belongs to no room: it comes while the user is in the browser
   const HWND sahip = wcscmp(sinif, L"JJKapi") && odaOnde() ? ozPencere : nullptr;
-  P.p = CreateWindowExW(WS_EX_CONTROLPARENT | (sahip ? 0 : WS_EX_TOPMOST) | WS_EX_APPWINDOW | WS_EX_LAYERED, sinif, baslik, WS_POPUP | WS_CLIPCHILDREN,
+  P.p = CreateWindowExW(WS_EX_CONTROLPARENT | (sahip ? 0 : WS_EX_TOPMOST) | (denemeKay ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW) | WS_EX_LAYERED, sinif, baslik, WS_POPUP | WS_CLIPCHILDREN,
                         x + denemeKay, y, P.g, P.y, sahip, nullptr, ornek, nullptr);
   if (P.p) SetLayeredWindowAttributes(P.p, 0, 255, LWA_ALPHA);
   if (!P.p) {
@@ -453,7 +465,6 @@ static void panelEtiket(Panel& P, Gdiplus::Graphics& g, const std::wstring& yazi
   Gdiplus::SolidBrush b(Gdiplus::Color(224, 255, 255, 255));
   aralikliYaz(g, yazi, f, (float)pw(P, 56), (float)pw(P, y), pw(P, 16) / 10.f, b);
 }
-static void panelAltCizgi(Panel& P, Gdiplus::Graphics& g, float x0, float x1, float y) {
-  Gdiplus::Pen c(Gdiplus::Color(66, 255, 255, 255), 1.f);
-  g.DrawLine(&c, (float)pw(P, x0), (float)pw(P, y), (float)pw(P, x1), (float)pw(P, y));
+static void panelGirdiKutu(Panel& P, Gdiplus::Graphics& g, float x0, float x1, float y) { // as in the rooms
+  girdiKutusu(g, Gdiplus::RectF((float)pw(P, x0), (float)pw(P, y), (float)pw(P, x1 - x0), (float)pw(P, 42)), (float)pw(P, 10));
 }

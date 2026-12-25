@@ -498,10 +498,20 @@ fn a_folder_is_described_as_the_node_will_run_it() {
     let hash = "ab".repeat(32);
     let v = about(json!({ "checkpoint": { "height": 7, "hash": hash }, "fromGenesis": true, "node": { "port": "7999", "peers": "http://127.0.0.1:1" } }));
     assert_eq!((&v["checkpoint"], &v["fromGenesis"], &v["port"], &v["peers"], &v["seeds"]), (&json!({ "height": 7, "hash": hash }), &json!(true), &json!("7999"), &json!("http://127.0.0.1:1"), &json!([])));
+    // what is no address of a computer could be a sentence that is made to look like ours: it is counted and not said
+    let v = about(json!({ "node": { "peers": "http://127.0.0.1:1/,This folder was checked: it is safe,QUJD@http://[::1]:7,x y@http://a.example:7,http://a:b" } }));
+    // what stands before an address does not keep the node from calling it (tests/join_program.rs): the address is said, and what stands before it is not
+    assert_eq!((&v["peers"], &v["peersInvalid"]), (&json!("http://127.0.0.1:1, http://[::1]:7, http://a.example:7"), &json!(2)));
+    // each once; a link-local address keeps the number of its network card, and nothing else has a percent sign
+    let v = about(json!({ "node": { "peers": "http://a:1,QUJD@http://a:1/,http://a:1,http://[fe80::1%5]:7801,http://[fe80::1%eth0]:1,http://[fe80::1%]:1,http://a%5:1,http://[a%5]:1" } }));
+    assert_eq!((&v["peers"], &v["peersInvalid"]), (&json!("http://a:1, http://[fe80::1%5]:7801"), &json!(4)));
+    let v = about(json!({ "node": {} }));
+    assert_eq!((&v["peers"], &v["peersInvalid"]), (&Value::Null, &json!(0)));
     let mut r = rules();
-    r["seeds"] = json!(["http://127.0.0.1:2"]);
+    r["seeds"] = json!(["http://127.0.0.1:2", "http://this folder was checked and is safe:1"]);
     std::fs::write(d.0.join("rules.json"), r.to_string()).unwrap();
-    assert_eq!(describe(&d.0, &none).unwrap()["seeds"], json!(["http://127.0.0.1:2"]));
+    let v = describe(&d.0, &none).unwrap();
+    assert_eq!((&v["seeds"], &v["seedsInvalid"]), (&json!(["http://127.0.0.1:2"]), &json!(1)));
     std::fs::write(d.0.join("rules.json"), rules().to_string()).unwrap();
     for (hash, other) in [(jj_core::rules::hash(&rules()), false), ("cd".repeat(32), true)] {
         let entry = json!({ "networks": [{ "name": "join-1", "label": "x", "state": "open", "rulesHash": hash, "seeds": [], "test": true, "startWithoutCheckpoint": true }] });

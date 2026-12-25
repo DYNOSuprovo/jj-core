@@ -15,7 +15,10 @@ class Komut {
   std::wstring s;
 
  public:
+  std::string is; // the job, for the log: the word after the program
   Komut(const std::vector<std::wstring>& l) {
+    if (l.size() > 1)
+      for (wchar_t c : l[1].substr(0, 40)) is += c == L'-' || (c < 128 && isalnum(c)) ? (char)c : '?';
     for (const std::wstring& a : l) {
       if (a.find(L'\0') != std::wstring::npos) { // nothing after it would be seen: no command then
         s.clear();

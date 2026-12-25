@@ -407,7 +407,7 @@ def with_folder(home):
     return '--ilk-klasor', folder, '--ilk-kapi', NOBODY
 
 
-opened('24-folder-question', 'a folder of somebody else: may its node be started', '--ilk-klasor, the box that asks', lambda h: None, '#32770', options=with_folder)
+opened('24-folder-question', 'a folder of somebody else: may its node be started', '--ilk-klasor, the window that asks', lambda h: None, 'JJSoru', options=with_folder)
 shot('23-closing', 'the picture is closed while its node runs', '--kapan-dene', '{}')
 
 # ---- swaps

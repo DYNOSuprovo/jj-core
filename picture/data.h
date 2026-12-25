@@ -81,6 +81,9 @@ static bool pencereIletisi(HWND p, MSG& m) {
   return IsDialogMessageW(p, &m) != 0;
 }
 // does the work in a thread of its own; if called from the thread of the windows, drawing goes on until it is done
+#ifdef JJ_DENETIM
+static std::function<void()> denemeBeklerken; // check build: happens once, on the thread of the windows, while the next piece of work is waited for, however fast that work is
+#endif
 static void arkada(const std::function<void()>& is) {
   if (GetCurrentThreadId() != anaIs) {
     is();
@@ -94,6 +97,9 @@ static void arkada(const std::function<void()>& is) {
   });
   HANDLE h = (HANDLE)t.native_handle();
   beklenen++;
+#ifdef JJ_DENETIM
+  if (denemeBeklerken) std::exchange(denemeBeklerken, nullptr)();
+#endif
   while (WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
     if (!beklerkenCiz()) cik();
     MsgWaitForMultipleObjects(1, &h, FALSE, 15, QS_ALLINPUT);

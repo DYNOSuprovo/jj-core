@@ -33,7 +33,7 @@ static bool kapiCalisiyor = false, kapiSoylendi = false; // the wallet program i
 static bool kapiUzunAd(const std::wstring& a) { return a.size() > 28; } // does not fit in the large letters
 static void kapiCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::FontFamily aile(L"Segoe UI"), hafif(L"Segoe UI Light"), sabitYazi(L"Consolas");
-  Gdiplus::SolidBrush beyaz(Gdiplus::Color(255, 255, 255, 255)), soluk(Gdiplus::Color(168, 255, 255, 255)), acik(Gdiplus::Color(236, 255, 255, 255));
+  Gdiplus::SolidBrush beyaz(Gdiplus::Color(255, 255, 255, 255)), soluk(Gdiplus::Color(212, 255, 255, 255)), acik(Gdiplus::Color(236, 255, 255, 255));
   Gdiplus::StringFormat sf, tek;
   tek.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
   tek.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
@@ -79,7 +79,7 @@ static void kapiCizim(Panel& P, Gdiplus::Graphics& g) {
   if (kY.notY >= 0) g.DrawString(kY.notu.c_str(), -1, &fNot, Gdiplus::RectF(F(56), F((float)kY.notY), F(608), F(46)), &sf, &soluk);
   if (kY.parola >= 0) {
     panelEtiket(P, g, D(L"KASA PAROLAN  \u00B7  SİTE BUNU GÖRMEZ"), (float)kY.parola);
-    panelAltCizgi(P, g, 56, 664, kY.parola + 58.f);
+    panelGirdiKutu(P, g, 56, 664, kY.parola + 22.f);
   }
   g.DrawString(P.durum.c_str(), -1, &fNot, Gdiplus::RectF(F(56), F((float)kY.durum - 4), F(608), F(64)), &sf, &acik);
 }
@@ -255,7 +255,7 @@ static void kapiPenceresiAc() {
     kY.tasiyor = (int)SendMessageW(kapiMetin, EM_GETLINECOUNT, 0, 0) * tm.tmHeight > pw(P, (float)kY.metinYuk);
   }
   if (parolali) {
-    kapiParola = panelAlan(P, L"", WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, KP_PAROLA, P.yazi, 50, kY.parola + 22.f, 614, 32);
+    kapiParola = panelGirdi(P, WS_TABSTOP | ES_PASSWORD, KP_PAROLA, 56, 664, kY.parola + 22.f);
     SendMessageW(kapiParola, EM_SETPASSWORDCHAR, 0x25CF, 0);
     SendMessageW(kapiParola, EM_LIMITTEXT, 200, 0);
   }
@@ -283,7 +283,7 @@ static void soruBitir(HWND h, HWND& kapali) {
 }
 static void ucretCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::FontFamily aile(L"Segoe UI"), hafif(L"Segoe UI Light");
-  Gdiplus::SolidBrush beyaz(Gdiplus::Color(255, 255, 255, 255)), soluk(Gdiplus::Color(168, 255, 255, 255));
+  Gdiplus::SolidBrush beyaz(Gdiplus::Color(255, 255, 255, 255)), soluk(Gdiplus::Color(212, 255, 255, 255));
   Gdiplus::StringFormat sf, tek;
   auto F = [&](float v) { return (float)pw(P, v); };
   tek.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
@@ -685,7 +685,7 @@ static void onayCizim(Panel& P, Gdiplus::Graphics& g) {
   y += onayKutu(onayBu.uyari) - 46;
   g.DrawString(onayBu.ag.c_str(), -1, &fMetin, Gdiplus::RectF(F(54), F(y + 98), F(612), F(24)), &sf, &soluk);
   panelEtiket(P, g, onayBu.sor, y + 142);
-  panelAltCizgi(P, g, 56, 664, y + 196);
+  panelGirdiKutu(P, g, 56, 664, y + 164);
 }
 static LRESULT CALLBACK onayIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   LRESULT s;
@@ -725,18 +725,18 @@ static bool onayPenceresi(int renk, const Onay& o) {
   onayBu = o;
   const float y = 236 + onayKay() + onayEk();
   onayAcildi = GetTickCount64();
-  if (!panelAc(onayPan, L"JJOnay", korunan<onayIslem>, D(L"JJ cüzdanı: son kontrol"), 720, y + 322, renk, onayCizim)) return false;
+  if (!panelAc(onayPan, L"JJOnay", korunan<onayIslem>, D(L"JJ cüzdanı: son kontrol"), 720, y + 330, renk, onayCizim)) return false;
   onayPencere = onayPan.p;
-  onayAlan = panelAlan(onayPan, L"", WS_TABSTOP | ES_AUTOHSCROLL, KO_ALAN, onayPan.yazi, 54, y + 161, 610, 32);
+  onayAlan = panelGirdi(onayPan, WS_TABSTOP, KO_ALAN, 56, 664, y + 164);
   SendMessageW(onayAlan, EM_LIMITTEXT, 60, 0);
   onayYap = panelDugme(onayPan,
                        o.komut == "send"            ? D(L"Gönder")
                        : o.komut == "name-transfer" ? D(L"Devret")
                                                     : D(L"İsmi al"),
-                       KO_YAP, 1, 56, y + 220, 170, 52);
+                       KO_YAP, 1, 56, y + 228, 170, 52);
   EnableWindow(onayYap, FALSE);
   SetTimer(onayPencere, DUR_SAAT, DUR_SURE + 20, nullptr);
-  panelDugme(onayPan, D(L"Vazgeç"), KO_VAZGEC, 0, 244, y + 220, 130, 52);
+  panelDugme(onayPan, D(L"Vazgeç"), KO_VAZGEC, 0, 244, y + 228, 130, 52);
   panelCiz(onayPan);
   panelGoster(onayPan);
   if (!denemeKay) SetFocus(onayAlan);

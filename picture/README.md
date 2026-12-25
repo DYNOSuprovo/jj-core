@@ -46,6 +46,9 @@ A node's folder decides which network it joins, whom it calls and who is paid fo
                                  closing, starting with Windows. Only on the runners of GitHub (`windows.yml`, `release.yml`): it takes the mouse, the profile and settings of Windows
     python -X utf8 shots.py <check build of jjnet.exe> <folder>   an image of every window and of the setup in both languages, to look at them together; needs Pillow, and playwright for the setup
 
+**A trial shows nothing on the screen of whoever uses the computer.** A check build puts no icon and no notice beside the clock and does not open as a whole picture or a setup, unless it runs
+on a runner (`CI=true`) or, for the picture, on a desktop of its own. Without `--ag-klasor` it knows no settings: those of the user are neither read nor written, and `--kendini-dene` ends with code 4. The windows of a trial stand far outside the screen and have no button in the taskbar. The program sees to that itself, whatever script starts it. What `attacks.py` starts ends with it.
+
 **Give people only what `scripts/repro-build.sh` made** (`docs/RELEASING.md`): it builds a commit, never a changed folder, and never with the trial options. A file from
 `build.bat` or a plain `cargo build` is for the one who built it.
 
@@ -70,11 +73,11 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `gateway.h` | requests of sites to the wallet, warnings of the node |
 | `records.h` | real records at the tips |
 | `passage.h`, `room.h` | going into a colour, the room, choosing a network |
-| `news.h` | notices of Windows: one way for all of them, one at a time |
+| `news.h` | notices of Windows: one way for all of them, one at a time; the title is JJ, the text one short sentence that says what has happened |
 | `panels.h` | look and parts of the small windows |
 | `wallet_window.h` | making a wallet, the 24 words |
 | `confirm.h` | request of a site, fee, last check before sending |
-| `network_window.h` | state of the network |
+| `network_window.h` | state of the network, and the question about a folder |
 | `trial.h`, `self_test.h` | check build: images and trials outside the screen; the picture tries its own rules |
 | `swaps.h` | the swap desk |
 | `tray.h` | closing, icon next to the clock |
