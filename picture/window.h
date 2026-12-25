@@ -392,6 +392,9 @@ static void odaSec(int renk);
 static bool haberTiklandi(UINT ne);
 enum { PAROLA_SAAT = 3 }; // timer of the main window: watch.h
 static void parolaBekci(ULONGLONG simdi, bool ayrildi);
+static void parolaBos();
+static bool kasaAyrildi();
+static void oturumDinle(HWND h);
 static void ayrilisBak(UINT m, WPARAM w);
 struct AgSecenek {
   int kapi;
@@ -580,7 +583,10 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
   }
 #endif
   case WM_TIMER:
-    if (w == PAROLA_SAAT) parolaBekci(GetTickCount64(), false);
+    if (w == PAROLA_SAAT) {
+      oturumDinle(h);
+      parolaBekci(GetTickCount64(), false);
+    }
     return 0;
   case WM_WTSSESSION_CHANGE: ayrilisBak(m, w); return 0;
   case WM_POWERBROADCAST: ayrilisBak(m, w); return TRUE;

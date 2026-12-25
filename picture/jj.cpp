@@ -84,6 +84,10 @@ extern "C" int jj_picture(const wchar_t* klasor, int kapi, int yeni) {
 #else
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) return 4; // from here on libraries come from the folder of Windows only; jjnet does the same (src/services.rs)
+#ifdef JJ_DENETIM
+  const wchar_t* klasor = nullptr; // jj_picture gets them from jjnet; here only --ilk-klasor and --ilk-kapi set them (build.bat ... check)
+  int kapi = 0;
+#endif
 #endif
   anaIs = GetCurrentThreadId();
   ornek = h;

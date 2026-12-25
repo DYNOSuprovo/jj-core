@@ -297,6 +297,7 @@ def closing():
             (6, 'isim:abcde;kapat;bekle:9000;kapan:0;kapat;cikti', 1, 'the name is bought while the question stands there: the question goes')]:
         code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru')
         check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times, f'{code} {log[-600:]}')
+        check('and no password is missing meanwhile', 'takas-dene: isim, eksik: ' in log and 'eksik: Kasa' not in log, log[-600:])
     # money that is on its way: the same question, and it can be answered while the window waits for the wallet program. Windows itself is told why it should not end now
     slow, address = wallet_that_says('ERROR: x', wait=50), wallet('address', '0').stdout.decode().strip()
     for language, steps, times, what in [
@@ -304,6 +305,7 @@ def closing():
             ('en', 'gonder:{};aggec;bekle:700;kapan:473;kapat;bekle:700;enter:474', 2, 'another network while a payment is sent: asked')]:
         code, log = go(steps.format(address), '--dil', language, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', slow, '--onay-dene', 'dogru', seconds=40)
         check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times and (work / 'jobs.txt').read_text().split()[-1] == 'send', f'{code} {log[-600:]}')
+        check('and no password is missing meanwhile', 'takas-dene: odeme, eksik: .' in log, log[-600:])
     code, log = go('mesgul:50000;kapat;cikti', seconds=30)
     check('closed while a job is waited for: the program ends, and not only when the job does', code == 0 and 'mesgul' in log and 'bekleme bitti' not in log, f'{code} {log[-600:]}')
 
@@ -350,9 +352,10 @@ def a_name_that_moves():
     for what, more, left in [('another text', ('--arada-yaz', 'the next one'), (62, 12, 0)), ('another room', ('--oda-degis', 1), (0, 5, 0))]:
         code, log = picture(node.port, '--ozellik-dene', work / 'w.png', '--renk', 1, '--bekle', 1500, '--ana-bas', 1, '--parola-dene', 'attack-pass-1', '--sonuc', work / 'r.txt',
                             '--kasa-yolu', work / 'k.json', '--cuzdan-programi', program, '--alan1', here, '--alan2', 'hello', *more)
-        check(f'a message has gone and {what} stands there by then: it stays', code == 0 and f'oda alanlari: {left[0]}, {left[1]}, {left[2]} harf' in log and (what == 'another room' or 'arada: is 1, eksik: ' + chr(10) in log), f'{code} {log[-700:]}')
+        said = (work / 'r.txt').read_text(encoding='utf-8')
+        check(f'a message has gone and {what} stands there by then: it stays', code == 0 and said[2:3] == ':' and said[:2].isdigit() and f'oda alanlari: {left[0]}, {left[1]}, {left[2]} harf' in log and (what == 'another room' or 'arada: is 1, eksik: ' + chr(10) in log), f'{code} {log[-700:]}')
     code, log = picture(node.port, '--takas-tam', 1, '--takas-dene', 'bekle:1000')
-    check('the picture listens to whether its user leaves the computer', code == 0 and 'bekci: oturum dinle' in log, f'{code} {log[-500:]}')
+    check('the picture listens to whether its user leaves the computer', code == 0 and 'bekci: oturum dinleniyor' in log, f'{code} {log[-500:]}')
 
 
 NOT_COUNTED = ('klas\u00f6rde yazan say\u0131lmaz', 'what the folder says does not count')

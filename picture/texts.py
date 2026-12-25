@@ -115,7 +115,7 @@ for f in ('kazmaBas', 'kazmaAyar'):
     t = body('jobs.h', f)
     if not 0 <= t.find('= odaNo;') < t.find('kapiAnahtari('):
         bad.append(f'jobs.h: {f}: the number of the room is taken after a wait')
-if '(D(L"Bir isim zaten alınıyor' not in (t := (here / 'jobs.h').read_text(encoding='utf-8')) or 'if (no == odaNo) odaDurum(D(L"Bir isim zaten' not in t:
+if 'isimSuruyor.exchange(true)) {\n      if (no == odaNo) odaDurum(isimSuruyorSozu());' not in (here / 'jobs.h').read_text(encoding='utf-8'):
     bad.append('jobs.h: a name that is being bought already: said in whatever room is open')
 if not re.search(r'if \([^\n]*\boda != odaNo\b', body('room.h', 'odaListeKur')):
     bad.append('room.h: odaListeKur: does not look whether the room is still the same')
@@ -147,7 +147,8 @@ ALLOW = {
     'onayPan onayPencere onayAlan onayYap onayCevap onayAcildi ucretPan ucretPencere ucretKabul ucretCevap kapanPan kapanPencere': 'the other windows, likewise',
     'kapiPan kapiPencere kapiMetin kapiParola kapiIzin kapiKilit kapiBekliyor kapiCalisiyor kapiSoylendi kapiYanitKilit kapiYanitli kazmaEvet parolaDolu': 'likewise',
     'kasaPan kasaPencere kasaAdimi kasaSonuc kasaKelime sinaNo kS kSec kVazgec kDosya kP1 kP2 kKur kGoster': 'likewise',
-    'ozPencere ozParola ozAlan ozRenk odaNo OZELLIK odaSekme odaDurumYazi odaIste panelAlanEski tepsiUzerinde': 'likewise',
+    'ozPencere ozParola ozAlan ozRenk odaNo OZELLIK odaSekme odaDurumYazi odaIste odaIsteNo panelAlanEski tepsiUzerinde': 'likewise',
+    'odaBekci masaBekci kapiBekci kasaBekci': 'whether the user has left the computer: a password field is then emptied, nothing else',
     'isimSuruyor isimKilit isimSonuc isimKod isimAdi paraYolda kapanIs kapanDevir kapanGec kapanAg kapanEvet': 'the name that is being bought, the money on its way, and the question before that is cut off',
     'ucretKapali onayKapali': 'the room that a question has switched off, to be switched on when it ends',
     'ana ornek calisiyor ingilizce denetim denemeKay denemeEvet denemeSure': 'the program: its main window, its language, and the switches of the check build',

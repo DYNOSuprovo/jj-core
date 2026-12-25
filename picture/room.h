@@ -228,6 +228,21 @@ static void aralikliYaz(Gdiplus::Graphics& g, const std::wstring& s, const Gdipl
     x += o.Width + ara;
   }
 }
+static float aralikliBoy(Gdiplus::Graphics& g, const std::wstring& s, const Gdiplus::Font& f, float ara) { // how wide aralikliYaz draws it
+  Gdiplus::StringFormat sf(Gdiplus::StringFormat::GenericTypographic());
+  sf.SetFormatFlags(sf.GetFormatFlags() | Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+  float x = 0;
+  for (wchar_t c : s) {
+    Gdiplus::RectF o;
+    g.MeasureString(&c, 1, &f, Gdiplus::PointF(0, 0), &sf, &o);
+    x += o.Width + ara;
+  }
+  return x;
+}
+static std::wstring odaHesapEtiketi(Gdiplus::Graphics& g, const Gdiplus::Font& f) { // above the narrow field: which number is the first account, if there is room for that
+  const std::wstring uzun = D(L"Hesap (0: ana)");
+  return !seciliHesap ? D(L"Ana hesap") : aralikliBoy(g, buyukHarf(uzun), f, ow(16) / 10.f) <= odaHesapYeri.right - odaHesapYeri.left + ow(10) ? uzun : hesapAdi(seciliHesap);
+}
 static Gdiplus::Color odaAcikTon(float a) {
   const float* c = R4[ozRenk];
   return Gdiplus::Color((BYTE)(a * 255), (BYTE)(c[0] + (255 - c[0]) * 0.55f), (BYTE)(c[1] + (255 - c[1]) * 0.55f),
@@ -839,9 +854,11 @@ static std::wstring odaEksikYazi;
 static std::wstring odaEksikBul() {
   const Ozellik& o = OZELLIK[ozRenk];
   const std::string komut = o.komut[odaSekme] ? o.komut[odaSekme] : "";
-  if (komut.empty() || komut == "#ac" || kazmaSekmesi(o.komut[odaSekme])) return L""; // there the name may be left out
+  if (komut.empty() || kazmaSekmesi(o.komut[odaSekme])) return L"";
+  if (komut == "#ac") return kasaYok() && alanOku(ozAlan[0]).empty() ? D(L"Cüzdan") : L""; // the name may be left out: then it is the site of the wallet
   if (kasaYok()) return ozRenk ? D(L"Cüzdan") : L"";                                 // in the wallet's own room the button makes one
-  if (odaIste || (isimSuruyor && komut == "name-register")) return L"";              // the work has what it needs
+  if (isimSuruyor && komut == "name-register") return isimSuruyorSozu();             // no second one
+  if (odaIste_()) return L"";                                                       // the work has what it needs
   for (const char* a = o.alanlar[odaSekme]; a && *a; a++)
     if (ozAlan[*a - '0'] && alanOku(ozAlan[*a - '0']).empty()) {
       const std::wstring ad = odaAlanEtiketi(*a - '0');
@@ -852,7 +869,8 @@ static std::wstring odaEksikBul() {
     return L""; // to a name: the first press shows the address, and the password is asked for after that (kimeBagla)
   return D(L"Kasa parolası");
 }
-static bool odaNedenVar() { return !odaParolaSoz.empty() && odaEksikYazi == D(L"Kasa parolası"); }
+static bool odaNedenVar() { return !odaParolaSoz.empty() && odaParolaAcik && ozParola && !GetWindowTextLengthW(ozParola) && !odaIste_(); } // why it was emptied: said before anything else that is missing
+static bool kazmaKasasiz() { return agVar && agMaden == 0 && kasaYok(); } // the button of the mining tab makes a wallet first
 static bool odaSik = false; // the form stands closer together (odaYerlesim)
 static Gdiplus::RectF odaAltYer() { // below the button: what became of the work, or the address of the recipient to be compared
   const int sag = penW - ow(154), y = odaAnaYeri.bottom + ow(odaSik ? 14.f : 28.f);
@@ -1101,7 +1119,7 @@ static void odaStatikCiz() {
     tek.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
     g.DrawString(y.c_str(), -1, &fNot, Gdiplus::RectF((float)sx - ow(3), (float)(odaParolaYeri.bottom + ow(15)), (float)(sag - sx + ow(6)), (float)ow(30)), &tek, &beyaz);
   }
-  if (odaHesapAcik) alanCiz(odaHesapYeri, seciliHesap ? D(L"Hesap (0: ana)") : D(L"Ana hesap"));
+  if (odaHesapAcik) alanCiz(odaHesapYeri, odaHesapEtiketi(g, fEtiket).c_str());
   if (odaAyarAcik) {
     alanCiz(odaAyarYeri[0], D(L"Kazan çekirdek"));
     alanCiz(odaAyarYeri[1], D(L"Yalnız bilgisayar boştayken"));
@@ -1125,9 +1143,9 @@ static void odaStatikCiz() {
       g.FillPath(&f, &yol);
     }
     const std::wstring takasN = takasSekmesi(o.komut[odaSekme]) ? takasNotu() : L"";
-    const std::wstring eksik = odaNedenVar() ? odaParolaSoz : D(L"Eksik: ") + odaEksikYazi; // the password was emptied: why
-    if (const wchar_t* notu = kazmaAcik                  ? kazmaNotu()
-                              : !odaEksikYazi.empty()    ? eksik.c_str()
+    const std::wstring eksik = odaNedenVar() ? odaParolaSoz : odaEksikYazi == isimSuruyorSozu() ? odaEksikYazi : odaEksikYazi.empty() ? L"" : D(L"Eksik: ") + odaEksikYazi;
+    if (const wchar_t* notu = kazmaAcik && !kazmaKasasiz() ? kazmaNotu()
+                              : !eksik.empty()           ? eksik.c_str()
                               : ozRenk == 0 && kasaYok() ? D(L"Bu ağda henüz cüzdanın yok. Kurmak birkaç dakika sürer.")
                               : !takasN.empty()          ? takasN.c_str()
                                                          : o.notlar[odaSekme]) {
@@ -1199,7 +1217,7 @@ static void odaDesenKur() {
 }
 static const wchar_t* anaDugmeYazisi() {
   const Ozellik& o = OZELLIK[ozRenk];
-  return kazmaSekmesi(o.komut[odaSekme]) ? kazmaDugme() : ozRenk == 0 && kasaYok() ? D(L"Cüzdan kur") : o.dugme[odaSekme];
+  return kazmaSekmesi(o.komut[odaSekme]) && !kazmaKasasiz() ? kazmaDugme() : ozRenk == 0 && kasaYok() ? D(L"Cüzdan kur") : o.dugme[odaSekme];
 }
 // places of the fields, the password and the main button for the chosen tab
 static void odaYerlesim() {
@@ -1398,8 +1416,8 @@ static bool hareketSatiri(const std::vector<std::wstring>& p, OdaSatir& r) {
         r.ad += L": " + (adres ? ay.substr(0, 10) + D(L"…") + ay.substr(56) : ay);
         if (adres) r.adres = ay;
       }
+      if (p[5].rfind(L"account ", 0) == 0) r.orta += L"   \u00B7   " + hesapAdi(_wtoi(p[5].c_str() + 8)); // before the fee: the end is cut where the screen is small
       if (p[4].rfind(L"fee ", 0) == 0 && p[4] != L"fee 0,00 JJ") r.orta += D(L"   \u00B7   ağ ücreti ") + rakam(bastanKes(p[4], 4));
-      if (p[5].rfind(L"account ", 0) == 0) r.orta += L"   \u00B7   " + hesapAdi(_wtoi(p[5].c_str() + 8));
       r.konu = p[6] == L"final" ? D(L"kesinleşti") : p[6] == L"not final" ? D(L"henüz kesin değil") : D(L"blok bekliyor");
       return true;
     }
@@ -2390,6 +2408,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     } else if (kim == O_PAROLA) {
       if (ne == EN_CHANGE) {
         odaSecimSil();
+        parolaBos();
         parolaYazildi();
         if (!odaParolaSoz.empty() && GetWindowTextLengthW(ozParola)) {
           odaParolaSoz.clear();
@@ -2471,6 +2490,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     odaOdakTut = nullptr;
     odaParolaSoz.clear();
     odaIpucu.clear();
+    odaIpucuYeri = RECT{0, 0, 0, 0}; // or the web of the next room is dim there
     odaIpucuUc = -1;
     return 0;
   }

@@ -865,7 +865,27 @@ static void gidenSil(const std::vector<std::string>& giden) { // command, recipi
   for (size_t k = 1; k + 1 < giden.size() && k < 3; k++)
     if (ozAlan[k] && alanOku(ozAlan[k]) == giden[k + 1]) SetWindowTextW(ozAlan[k], L"");
 }
-static int odaIste = 0; // a job of a room has the password it needs: the field is empty because of that, and nothing is asked for
+static int odaIste = 0, odaIsteNo = 0; // a job has the password it needs, and in which room (odaNo) it began: the field there is empty because of that, and nothing is asked for
+static int isteBasla() { // gives back what isteBitti puts there again
+  odaIste++;
+  return std::exchange(odaIsteNo, odaNo);
+}
+static void isteBitti(int once) {
+  odaIste--;
+  odaIsteNo = once;
+  if (ozPencere) PostMessageW(ozPencere, WM_COMMAND, MAKEWPARAM(O_ALAN, EN_CHANGE), 0); // the room looks again at what is missing
+}
+struct Iste {
+  const int once = isteBasla();
+  Iste() = default;
+  ~Iste() { isteBitti(once); }
+  Iste(const Iste&) = delete;
+};
+static bool odaIste_() { return odaIste && odaIsteNo == odaNo; } // the room that is open works
+static const wchar_t* isimSuruyorSozu() { return D(L"Bir isim zaten alınıyor; bitince burada yazar."); }
+#ifdef JJ_DENETIM
+static std::function<std::wstring()> denemeKlasor; // check build: in place of the dialog in which a folder is chosen
+#endif
 // It is not known whether a message or a mail has gone: the list of what was paid ("Hareketler") would not show it
 static std::string gonderiSozu(const std::string& c) {
   for (const char* b : {D("Düğüm bunu aldıktan sonra cevap vermedi. Gidip gitmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak."),
@@ -923,15 +943,22 @@ static void ozCalistir(int i) {
       SetFocus(ozParola);
       return;
     }
+    const Iste iste; // before the dialog: a password that is in use is not emptied with the sentence that it has to be typed again (watch.h)
     BROWSEINFOW bi{};
     bi.hwndOwner = ozPencere;
     bi.lpszTitle = D(L"Site klasörünü seç (içinde index.html olmalı)");
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    PIDLIST_ABSOLUTE secilen = SHBrowseForFolderW(&bi);
-    if (!secilen) return;
     wchar_t yol[MAX_PATH] = L"";
-    SHGetPathFromIDListW(secilen, yol);
-    CoTaskMemFree(secilen);
+#ifdef JJ_DENETIM
+    if (denemeKlasor) wcscpy_s(yol, denemeKlasor().c_str());
+    else
+#endif
+    {
+      PIDLIST_ABSOLUTE secilen = SHBrowseForFolderW(&bi);
+      if (!secilen) return;
+      SHGetPathFromIDListW(secilen, yol);
+      CoTaskMemFree(secilen);
+    }
     if (!yol[0] || no != odaNo) return; // left meanwhile: nothing goes out
     odaDurum(D(L"Site yayınlanıyor…"));
     HCURSOR imlec = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
@@ -939,6 +966,10 @@ static void ozCalistir(int i) {
     SetCursor(imlec);
     if (no == odaNo) SetWindowTextW(ozParola, L"");
     odaBitti(no, "site-publish", c, kod, yer);
+    return;
+  }
+  if (komut == "name-register" && isimSuruyor) { // before anything is typed for it
+    odaDurum(isimSuruyorSozu());
     return;
   }
   std::vector<std::string> kalan{komut};
@@ -959,13 +990,7 @@ static void ozCalistir(int i) {
     SetFocus(ozParola);
     return;
   }
-  struct Iste {
-    Iste() { odaIste++; }
-    ~Iste() {
-      odaIste--;
-      if (ozPencere) PostMessageW(ozPencere, WM_COMMAND, MAKEWPARAM(O_ALAN, EN_CHANGE), 0); // the room looks again at what is missing
-    }
-  } iste;
+  const Iste iste;
   std::string ek;
   if (paraIsi(komut.c_str())) {
     SetWindowTextW(ozParola, L"");
@@ -980,7 +1005,7 @@ static void ozCalistir(int i) {
   if (komut ==
       "name-register") { // with the two-step rule for names it waits a few blocks: the work goes on in the background and the window does not freeze (WM_APP + 5 brings the result)
     if (isimSuruyor.exchange(true)) {
-      if (no == odaNo) odaDurum(D(L"Bir isim zaten alınıyor; bitince burada yazar."));
+      if (no == odaNo) odaDurum(isimSuruyorSozu());
       return;
     }
     {

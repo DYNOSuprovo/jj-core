@@ -90,6 +90,7 @@ static LRESULT CALLBACK kapiIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   case DM_GETDEFID: return 0; // no default button: Enter pressed for something else must not allow anything
   case WM_COMMAND: {
     int kim = LOWORD(w);
+    if (kim == KP_PAROLA && HIWORD(w) == EN_CHANGE) parolaBos();
     if (kim == KP_RED || kim == IDCANCEL) {
       SendMessageW(h, WM_CLOSE, 0, 0);
     } else if (kim == KP_IZIN && IsWindowEnabled(kapiIzin) && !kapiCalisiyor) {
@@ -486,6 +487,11 @@ static bool agKosul(int kapi, std::string& kural, long long& ucret, std::string&
   if (jsonCoz(ad).empty() && asilZincirMi(kapi) != 1) return false; // a chain without a name: is it still the real one, asked now
   return !kural.empty() && ucret >= 0;
 }
+static std::wstring odemeSozu(const Onay& o) { // what a payment takes, and from which account
+  std::wstring hesap = hesapSoz(o.yer.hesap);
+  hesap = buyukHarf(hesap.substr(0, 1)) + hesap.substr(1); // it begins the sentence
+  return D(L"Ağ ücreti ") + genis(miktarYaz(o.ucretBirim, ondalik())) + D(L" JJ. ") + hesap + D(L" cüzdanından toplam ") + genis(miktarYaz(o.birim + o.ucretBirim, ondalik())) + D(L" JJ çıkar.");
+}
 static bool onayHazirla(std::vector<std::string>& kalan, Onay& o, std::wstring& hata) {
   { // a wallet program that does not know --expect-network would pass over it: here it has to refuse a network that cannot be
     DWORD kod = 0;
@@ -570,8 +576,7 @@ static bool onayHazirla(std::vector<std::string>& kalan, Onay& o, std::wstring& 
     o.baslik = D(L"JJ gönderiyorsun");
     o.etiket = D(L"MİKTAR");
     o.buyuk = genis(miktarYaz(o.birim, ondalik())) + L" JJ";
-    o.ucret = D(L"Ağ ücreti ") + genis(miktarYaz(o.ucretBirim, ondalik())) + D(L" JJ. ") + hesap + D(L" cüzdanından toplam ") +
-              genis(miktarYaz(o.birim + o.ucretBirim, ondalik())) + D(L" JJ çıkar.");
+    o.ucret = odemeSozu(o);
     o.uyari = D(L"Gönderilen JJ geri alınamaz. Adresi alıcının sana verdiğiyle karşılaştır.");
     o.sor = D(L"ONAY İÇİN MİKTARI BİR DAHA YAZ");
   } else {
