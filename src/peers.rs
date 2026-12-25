@@ -50,11 +50,16 @@ pub fn group_of_ip(ip: &IpAddr, port: u16) -> String {
         }
     }
 }
-/// host and port of `http://host:port`
-fn host_port(url: &str) -> Option<(String, u16)> {
+/// host and port of `http://host:port`. Only an IPv6 address stands in brackets, and they do not belong to the host
+pub(crate) fn host_port(url: &str) -> Option<(String, u16)> {
     let server = url.strip_prefix("http://")?.split('/').next()?;
     let (host, port) = server.rsplit_once(':')?;
-    Some((host.trim_matches(|c| c == '[' || c == ']').to_string(), port.parse().ok()?))
+    let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(inner) => { inner.parse::<std::net::Ipv6Addr>().ok()?; inner }
+        None if host.contains(|c| c == '[' || c == ']') => return None,
+        None => host,
+    };
+    Some((host.to_string(), port.parse().ok()?))
 }
 /// Group of a peer URL. An IP literal is grouped directly; a name is resolved (blocking), and `localhost` is local.
 /// An address that cannot be resolved is its own group.
@@ -63,6 +68,46 @@ pub fn group_of(url: &str) -> String {
     if let Ok(ip) = host.parse::<IpAddr>() { return group_of_ip(&ip, port); }
     if host.eq_ignore_ascii_case("localhost") { return format!("local:localhost:{}", port); }
     match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) { Some(a) => group_of_ip(&a.ip(), port), None => format!("name:{}:{}", host, port) }
+}
+
+/// So many merely announced addresses of one host are looked at in a round
+pub const PER_HOST: usize = 2;
+/// So many of the others are kept for the next round
+pub const LEFT: usize = 100;
+/// The addresses to look at in one round, each once, with the ways it could come in. Those that this node found come first, and one that is announced as well
+/// stays one that was found: whoever announces an address must not be able to keep it out of the outgoing places. Of one host only the first `PER_HOST` that were
+/// merely announced: that makes it harder to send this node to many ports of a third one. The host is taken as it is written, so somebody who has many names for one
+/// machine is not held up by this. A test network on one machine is not squeezed. Second: those that have to wait for another round, `LEFT` at most; an
+/// honest node may announce itself only once.
+fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str) -> bool) -> (Vec<(String, Vec<Origin>)>, Vec<String>) {
+    let (mut out, mut left): (Vec<(String, Vec<Origin>)>, Vec<String>) = Default::default();
+    let mut at: HashMap<(String, u16), usize> = HashMap::new();
+    let mut of_host: HashMap<String, usize> = HashMap::new();
+    let local = |host: &str| host == "localhost" || host.parse::<IpAddr>().map_or(false, |ip| group_of_ip(&ip, 0).starts_with("local:"));
+    for (url, origin) in found.into_iter().map(|u| (u, Origin::Outgoing)).chain(announced.into_iter().map(|u| (u, Origin::Incoming))) {
+        if !good(&url) { continue; }
+        // the same address can be written in several ways
+        let Some((host, port)) = host_port(&url) else { continue };
+        let host = host.to_ascii_lowercase();
+        match at.entry((host.clone(), port)) {
+            std::collections::hash_map::Entry::Occupied(i) => { let l = &mut out[*i.get()].1; if !l.contains(&origin) { l.push(origin); } }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                if origin == Origin::Incoming && !local(&host) { let n = of_host.entry(host).or_default(); if *n >= PER_HOST { if left.len() < LEFT && !left.contains(&url) { left.push(url); } continue; } *n += 1; }
+                v.insert(out.len());
+                out.push((url, vec![origin]));
+            }
+        }
+    }
+    (out, left)
+}
+/// The addresses of the next round (`once_each`). `waiting`: those left over from the last one; they come in again, with the newly announced ones, and it then holds
+/// those that have to wait now. `known`: is it a peer already? `chance(n)`: a number below n; of many of one host it is not always the same that wait
+pub fn next_round(found: Vec<String>, announced: Vec<String>, waiting: &mut Vec<String>, known: impl Fn(&str) -> bool, mut chance: impl FnMut(usize) -> usize, good: impl Fn(&str) -> bool) -> Vec<(String, Vec<Origin>)> {
+    let mut all: Vec<String> = announced.into_iter().chain(waiting.drain(..)).filter(|u| !known(u)).collect();
+    for i in (1..all.len()).rev() { all.swap(i, chance(i + 1)); }
+    let (now, later) = once_each(found, all, good);
+    *waiting = later;
+    now
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +152,8 @@ impl PeerSet {
         }
         Ok(())
     }
+    /// the first of `origins` with which it could be admitted
+    pub fn place(&self, url: &str, origins: &[Origin], group: &str) -> Option<Origin> { origins.iter().copied().find(|o| self.check(url, *o, group).is_ok()) }
     pub fn admit(&mut self, url: &str, origin: Origin, group: String, now_ms: i64) -> Result<(), &'static str> {
         self.check(url, origin, &group)?;
         self.entries.retain(|e| e.url != url);          // it was incoming until now
@@ -135,10 +182,10 @@ impl PeerSet {
         self.entries.iter().filter(|e| !self.fixed.contains(&e.url) && now_ms - e.last_ok_ms.unwrap_or(e.added_ms) > self.settings.drop_after_ms).map(|e| e.url.clone()).collect()
     }
     pub fn needs_outgoing(&self) -> bool { self.outgoing().len() < self.settings.min_outgoing }
-    /// Seeds to try now: only while outgoing peers are too few; those not known yet, in the given order.
+    /// Seeds to try now: only while outgoing peers are too few; those that are not outgoing peers yet, in the given order. One that announced itself is tried
     pub fn seed_fallback(&self, seeds: &[String]) -> Vec<String> {
         if !self.needs_outgoing() { return Vec::new(); }
-        seeds.iter().filter(|s| !self.contains(s)).cloned().collect()
+        seeds.iter().filter(|s| !self.outgoing().iter().any(|e| e.url == **s)).cloned().collect()
     }
     /// the outgoing peers to keep as anchors: the `n` that answered most recently
     pub fn anchors(&self, n: usize) -> Vec<String> {
@@ -246,5 +293,63 @@ impl GroupCache {
     pub fn get(&mut self, url: &str) -> String {
         if self.0.len() > 10_000 { self.0.clear(); }
         self.0.entry(url.to_string()).or_insert_with(|| group_of(url)).clone()
+    }
+    /// without looking it up: that can take long for a name
+    pub fn known(&self, url: &str) -> Option<String> { self.0.get(url).cloned() }
+    pub fn keep(&mut self, url: &str, group: &str) {
+        if self.0.len() > 10_000 { self.0.clear(); }
+        self.0.insert(url.to_string(), group.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_announced_address_stays_one_that_was_found() {
+        let v = |l: &[&str]| l.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        let l = once_each(v(&["http://seed.example:80", "http://b.example:1", "http://seed.example:80"]), v(&["http://c.example:1", "http://SEED.example:080", "bad"]), |u| u != "bad").0;
+        assert_eq!(l, vec![("http://seed.example:80".to_string(), vec![Origin::Outgoing, Origin::Incoming]), ("http://b.example:1".into(), vec![Origin::Outgoing]), ("http://c.example:1".into(), vec![Origin::Incoming])]);
+        let (seed, both) = (&l[0].0, &l[0].1);
+        let mut s = PeerSet::new(PeerSettings { max_incoming: 1, max_outgoing: 1, ..Default::default() });
+        s.admit("http://x.example:1", Origin::Incoming, "x".into(), 0).unwrap();
+        assert_eq!((s.place(seed, both, "g"), s.place(&l[2].0, &l[2].1, "g")), (Some(Origin::Outgoing), None), "the incoming places are taken");
+        // of one host two that were only announced; those that were found, and a network on one machine, have no such limit
+        let many = |host: &str| (1..=5).map(|p| format!("http://{host}:{p}")).collect::<Vec<_>>();
+        let n = |found: Vec<String>, announced: Vec<String>| once_each(found, announced, |_| true).0.len();
+        assert_eq!((n(vec![], many("h.example")), n(vec![], many("8.8.8.8")), n(many("h.example"), vec![]), n(vec![], many("127.0.0.1"))), (2, 2, 5, 5));
+        assert_eq!(n(many("h.example")[..3].to_vec(), many("h.example")), 5, "the found ones do not count");
+        // the others wait, and are not kept without end
+        assert_eq!(once_each(vec![], many("h.example"), |_| true).1, many("h.example")[2..]);
+        let flood: Vec<String> = (1..=500).map(|p| format!("http://h.example:{p}")).collect();
+        assert_eq!(once_each(vec![], flood, |_| true).1.len(), LEFT);
+        // announced once, all five are looked at: two, two and one; one that is a peer by then is not
+        for (peer, rounds) in [("", [2, 2, 1, 0]), ("http://h.example:3", [2, 2, 0, 0])] {
+            let (mut waiting, mut new, mut seen) = (Vec::new(), many("h.example"), Vec::new());
+            for n in rounds {
+                let l = next_round(vec![], std::mem::take(&mut new), &mut waiting, |u| u == peer, |n| n / 2, |_| true);
+                assert_eq!(l.len(), n);
+                seen.extend(l.into_iter().map(|x| x.0));
+            }
+            seen.sort();
+            assert_eq!(seen, many("h.example").into_iter().filter(|u| u != peer).collect::<Vec<_>>());
+        }
+        // beside new ones of its host in every round, one that waits gets its turn when chance brings it to the front
+        let (mut waiting, old) = (many("h.example"), many("h.example"));
+        let new = v(&["http://h.example:11", "http://h.example:12"]);
+        let l = next_round(vec![], new, &mut waiting, |_| false, |n| if n == 7 { 0 } else { n - 1 }, |_| true);
+        assert!(l.iter().any(|x| old.contains(&x.0)), "{l:?}");
+        // a spelling that nobody can use does not stand for the good one
+        assert_eq!(once_each(vec![], v(&["http://[c.example]:1", "http://c.example:1"]), |_| true).0, vec![("http://c.example:1".to_string(), vec![Origin::Incoming])]);
+        // a seed that announced itself is still tried
+        let mut s = PeerSet::new(PeerSettings::default());
+        s.admit(seed, Origin::Incoming, "g".into(), 0).unwrap();
+        assert_eq!(s.seed_fallback(&[seed.clone()]), [seed.clone()]);
+        s.admit(seed, Origin::Outgoing, "g".into(), 0).unwrap();
+        assert!(s.seed_fallback(&[seed.clone()]).is_empty());
+        // no outgoing place, but an incoming one: it comes in as announced
+        let mut s = PeerSet::new(PeerSettings { max_outgoing: 1, ..Default::default() });
+        s.admit("http://y.example:1", Origin::Outgoing, "y".into(), 0).unwrap();
+        assert_eq!(s.place(seed, both, "g"), Some(Origin::Incoming));
     }
 }

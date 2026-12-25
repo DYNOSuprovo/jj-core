@@ -50,6 +50,8 @@ pub const RX_INITIAL_WORK: f64 = 1000.0;
 /// Mined blob: the format xmrig expects (nonce at byte 39, 4 bytes, little-endian)
 pub const RX_BLOB_SIZE: usize = 76;
 pub const RX_NONCE_OFFSET: usize = 39;
+/// the most that `proberNodesMax` can be
+pub const PROBER_NODES_MOST: i64 = 20_000;
 /// Economic parameters, scheduled by height in the rules (`params`): (name, default, min, max). The default applies while no schedule entry sets it.
 /// Name commit-reveal (from config.name_commit_height on): a reveal needs a commitment mined nameCommitMinAge..=nameCommitMaxAge blocks before
 /// the reveal's block; a commitment locks a deposit, and registering a free name needs a deposit of at least nameDepositBps / 10000 of the price
@@ -95,7 +97,7 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     // Compact prober records (`probes` module; read only from proberRecordHeight on). proberNodesMax: nodes a prober can have numbers
     // for; a record may have 2 bytes for each and probes::ROOM more. proberNodeIdle, proberNodeIdleRounds: a
     // prober's scores for a node are deleted once it has had no result of that prober for that many blocks and that many of its records.
-    ("proberNodesMax", 5000, 1, 20_000),
+    ("proberNodesMax", 5000, 1, PROBER_NODES_MOST),
     ("proberNodeIdle", 10_080, 1, 1_000_000),
     ("proberNodeIdleRounds", 50, 2, 100_000),
     // Locked swaps (`swap` module; read only from swapHeight on). swapMin: the least amount of a lock; addresses are free, so this is what bounds
@@ -1363,6 +1365,10 @@ impl Chain {
         }
         Ok((hash, height_field, text(b.get("onceki")).ok_or("unknown-parent")?.to_string(), records))
     }
+    /// How far the time of a block at this height may be ahead of the clock
+    pub(crate) fn ahead_limit(&self, height_field: i64) -> i64 {
+        if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT }
+    }
     /// What a block says about its place after `prev` (a known block): height, time, required work and the proof of work. `known`: the
     /// proof of work was checked before (our own stored blocks), so the RandomX value is not computed again. Returns time and work.
     fn check_place(&self, b: &Value, hash: &str, height_field: i64, prev: &str, now_: i64, known: bool) -> Result<(Option<i64>, Option<i64>), &'static str> {
@@ -1370,8 +1376,7 @@ impl Chain {
         if !self.timed(height_field) { return Ok((None, None)); }
         let (z, i) = match (full(b.get("zaman")), full(b.get("is"))) { (Some(z), Some(i)) => (z, i), _ => return Err("rules") };
         if let Some(parent_) = self.blocks.get(prev) { if let Some(parent_time) = parent_.time_() { if z <= parent_time { return Err("time-behind"); } } }
-        let ahead = if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT };
-        if z > now_.saturating_add(ahead) { return Err("time-ahead"); }
+        if z > now_.saturating_add(self.ahead_limit(height_field)) { return Err("time-ahead"); }
         if i as f64 != self.next_work(prev) { return Err("bad-pow"); }
         if self.rx_on(height_field) {
             let nonce = match full(b.get("nonce")) { Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32, _ => return Err("rules") };
