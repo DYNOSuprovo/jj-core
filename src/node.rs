@@ -699,7 +699,7 @@ fn mail_trace(whom: &[u64], bucketed: bool) -> Value {
 #[derive(Default)]
 struct LoadedVotes { own: Vec<fin::Link>, recent: BTreeMap<i64, Vec<fin::Vote>> }
 struct Node {
-    z: Chain, name: String, self_addr: String, port: u16, peers: Peers, candidates: Peers, rules: Value, difficulty: i64,
+    z: Chain, name: String, self_addr: String, port: u16, peers: Peers, candidates: Arc<Mutex<Vec<crate::peers::Announced>>>, rules: Value, difficulty: i64,
     /// peer selection (outgoing / incoming, groups, anchors); `peers` is always its all()
     peer_set: Arc<Mutex<PeerSet>>, tip_seen: (String, Instant), stall_warn_ms: i64, peer_warnings: Vec<String>,
     /// peers whose rules differ from ours only above the tip (rules.rs)
@@ -825,8 +825,7 @@ impl Node {
             let server = u.trim_start_matches("http://"); let host = server.rsplit_once(':').map(|(e, _)| e).unwrap_or(server).trim_matches(|c| c == '[' || c == ']');
             if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().map(|ip| private_address(&ip)).unwrap_or(false) { return; }
         }
-        let mut a = self.candidates.lock().unwrap();
-        if a.len() < 50 && !a.iter().any(|e| e == u) { a.push(u.to_string()); }
+        crate::peers::announce(&mut self.candidates.lock().unwrap(), crate::peers::Announced { url: u.to_string(), by: self.request_from.map_or(String::new(), |ip| crate::peers::group_of_ip(&ip, 0)) });
     }
     fn strict(&self) -> bool {
         self.rules.get("feeHeight").and_then(|v| v.as_i64()).filter(|&b| b != 0).map(|b| self.height() + 1 >= b).unwrap_or(false)
@@ -2443,7 +2442,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         if !peers.contains(&a) && a != self_addr { let g = group_cache.get(&a); peer_set.add_anchor(&a, g, local_time()); }
     } }
     for e in &peers { let g = group_cache.get(e); peer_set.add_fixed(e, g, local_time()); }
-    let (common_peers, candidates): (Peers, Peers) = (Arc::new(Mutex::new(peer_set.all())), Arc::new(Mutex::new(Vec::new())));
+    let (common_peers, candidates): (Peers, Arc<Mutex<Vec<_>>>) = (Arc::new(Mutex::new(peer_set.all())), Default::default());
     let peer_set = Arc::new(Mutex::new(peer_set));
     if let Some(v) = &data { std::fs::create_dir_all(v.join("dosya")).expect("cannot create data directory"); }
     let new_identity = data.as_ref().map_or(false, |v| !v.join("kimlik.json").exists());
@@ -3213,6 +3212,16 @@ mod tests {
         while x.is_empty() || !t.round.is_empty() { x.push(t.next_(l, r, now).unwrap()); }
         x.sort();
         x.join(" ")
+    }
+    /// One network sends more announcements than are taken; another one is heard all the same
+    #[test]
+    fn an_announcement_counts_for_the_network_it_came_from() {
+        let mut d = test_node(mpsc::channel().0);
+        for i in 0..80 { d.request_from = Some([8, 8, i, 1].into()); d.add_candidate(&format!("http://h{i}.example:1")); }
+        d.request_from = Some([9, 9, 9, 9].into());
+        d.add_candidate("http://honest.example:1");
+        let l = d.candidates.lock().unwrap();
+        assert_eq!((l.len(), l.last().map(|a| (a.url.as_str(), a.by.as_str()))), (crate::peers::ANNOUNCED, Some(("http://honest.example:1", "v4:9.9"))));
     }
     #[test]
     fn every_peer_is_asked_once_before_any_is_asked_again() {
