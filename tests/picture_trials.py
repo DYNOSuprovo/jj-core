@@ -367,6 +367,19 @@ class Node:
         m = ask(self.port, '/miner', {'anahtar': (self.folder / 'kapi-anahtari.txt').read_text().strip()}).get('miner') or {}
         return m.get('threads'), m.get('onlyIdle')
 
+    def mines_for(self, address):
+        ask(self.port, '/mine', {'anahtar': (self.folder / 'kapi-anahtari.txt').read_text().strip(), 'on': True, 'reward': address})
+        assert self.status().get('odul') == raw[address], 'the node mines for another address from now on'
+
+    def found_by(self, address):
+        """how many blocks of the chain"""
+        n, at, height = 0, self.status()['tepe'], 0
+        while height != 1:
+            b = ask(self.port, '/block/' + at)
+            assert b, f'the node does not give the block below {height}'
+            n, at, height = n + (b['kazan'] == raw[address]), b['onceki'], b['yukseklik']
+        return n
+
     def has(self, address):
         return ask(self.port, '/balance/' + raw[address]).get('bakiye', 0)
 
@@ -558,9 +571,19 @@ def a_new_wallet(p, words, keystore):
     leave(p, o)
 
 
-def beside_a_node(p, node, address):
+def beside_a_node(p, node, address, watched):
     """what the picture says about a node that it did not start is what the node says"""
     step(p, 'it hears the node', lambda: re.search(rf'(?:kapi|port) {node.port}\b', written()))
+
+    # not the address that this node mines for: the picture need not say anything there about blocks that are its own. The whole sentence has to come, since other lines name the other computer too
+    found, holds = node.found_by(watched), node.has(watched)
+    c.said(found > 0 and holds > 0, 'the watched address has found blocks', f'{found} {holds}')
+    whole_part, rest = divmod(holds, 10 ** 8)
+    holds = f'{whole_part:,}.{rest // 10 ** 6:02} JJ'
+    if language == 'tr':
+        holds = holds.translate({ord(','): '.', ord('.'): ','})
+    row = {'tr': rf'Öbür bilgisayar bugüne kadar {found} blok buldu, ödülü {re.escape(holds)}\. Bugün \d+ blok\. Cüzdanında şimdi {re.escape(holds)} var\.',
+           'en': rf'The other computer has found {found} blocks so far, rewards {re.escape(holds)}\. Today: \d+ blocks\. Its wallet now holds {re.escape(holds)}\.'}[language]
 
     def said_now():
         before = node.height()
@@ -570,19 +593,19 @@ def beside_a_node(p, node, address):
         gone(p, c.MENU)
         n = re.match(r'(\d+)', lines[0])
         whole = '\n'.join(lines)
-        seen[:] = f'{before}..{after}', *lines[:7]
-        good = n and before - 3 <= int(n[1]) <= after and NET in whole and address[:12] in whole and any(x in whole for x in ('Öbür bilgisayar', 'The other computer'))
+        seen[:] = f'{before}..{after}', *lines[:8]
+        good = n and before - 3 <= int(n[1]) <= after and NET in whole and address[:12] in whole and any(re.fullmatch(row, x) for x in lines)
         return good or time.sleep(1)
     seen = []
     try:
         step(p, 'height, network, reward address and the watched address stand in the menu', said_now, 60)
     except Red:
         print('    the menu:', ' | '.join(seen), flush=True)
+        print('    looked for:', row, flush=True)
         raise
     before = node.height()
     step(p, 'blocks go on, and so does the picture', lambda: node.height() >= before + 5, 60)
-    c.click(body(p), False, True)
-    s = window(p, c.NETWORK)
+    s = clicked(p, lambda: c.click(body(p), False, True), c.NETWORK)
     press(p, s, STATE_NET, 'choose a network')
     window(p, c.MENU)
     key(0x1B)
@@ -981,16 +1004,16 @@ def trial(what, f, *args):
         print(f'    {time.time() - t:.0f} s', flush=True)
 
 
-def rooms(node, words, keystore, mine, other):
+def rooms(node, words, keystore, mine, other, watched):
     """one picture for all of it, while blocks come: what an earlier window leaves behind meets the next one"""
-    p = picture('--ag', node.port, '--izle-adres', mine)
+    p = picture('--ag', node.port, '--izle-adres', watched)
     try:
-        went = trial('beside a node', beside_a_node, p, node, mine)
+        went = trial('beside a node', beside_a_node, p, node, mine, watched)
         for what, f, *more in (('a new wallet', a_new_wallet, words, keystore), ('amber', amber, node, mine, other), ('turquoise', letters, node, 1, mine, 'zarf', ['hello ğüş']),
                                ('green', letters, node, 2, mine, 'mailSayisi', ['subject', 'one\ntwo']), ('violet', violet, node, mine, other)):
             if not went:  # what a red one left open is not in the way of the next
                 p.stop()
-                p = picture('--ag', node.port, '--izle-adres', mine)
+                p = picture('--ag', node.port, '--izle-adres', watched)
             went = trial(what, f, p, *more)
         if went:
             press(p, icon(p), ICON + 9, 'close')
@@ -1068,14 +1091,20 @@ def all_trials():
         address = jjnet(record={'parola': '', 'kalan': ['address', '0'], 'sec': {'keystore': str(aside)}}).strip()
         raw[address] = json.loads(aside.read_text())['adresler'][0]
         return words, address
-    (words, mine), (_, other) = somebody('words'), somebody('recipient')  # two wallets: in no list of the first one does the second address stand by itself
+    # three wallets: in no list of the first one does another address stand by itself. The last one found the first blocks and is watched
+    (words, mine), (_, other), (_, watched) = somebody('words'), somebody('recipient'), somebody('watched')
     folder, keystore = home / 'by-hand', home / 'cuzdanlar' / f'{NET}.json'
     folder.mkdir(parents=True)
     rules = dict(network=NET, timedHeight=1, blockTime=1000, window=20, initialWork=256, scoreHeight=1, feeHeight=1, networkSigHeight=1, strictBlockHeight=1, transferHeight=1, nameCommitHeight=1, blockLimitHeight=1, p2pEncryption='require')
     (folder / 'rules.json').write_text(json.dumps(rules))
-    node = Node(folder, free_port(), '--reward', mine)
+    node = Node(folder, free_port(), '--reward', watched)
     try:
-        for what, f, *more in (('the rooms', rooms, words, keystore, mine, other), ('closing', closing, keystore), ('start with Windows', with_windows)):
+        end = time.time() + 90
+        while node.height() < 5:
+            assert time.time() < end, 'the node finds no blocks'
+            time.sleep(0.3)
+        node.mines_for(mine)
+        for what, f, *more in (('the rooms', rooms, words, keystore, mine, other, watched), ('closing', closing, keystore), ('start with Windows', with_windows)):
             trial(what, f, node, *more)
             close_all()
         c.said(node.p.poll() is None, 'the node ran all the time', f'{node.p.poll()}')
