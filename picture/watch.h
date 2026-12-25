@@ -16,6 +16,15 @@ static bool pencereOnde(HWND h) {
   const HWND on = GetForegroundWindow();
   return on && GetAncestor(on, GA_ROOTOWNER) == GetAncestor(h, GA_ROOTOWNER);
 }
+static bool dolu(HWND a) { return a && GetWindowTextLengthW(a); }
+static bool masaDolu() { return std::any_of(std::begin(takasA), std::end(takasA), [](HWND a) { return dolu(a) && (GetWindowLongW(a, GWL_STYLE) & ES_PASSWORD); }); }
+static void parolaBos() { // a password field has changed: what is typed after it was emptied was not there when the user left
+  if (!dolu(ozParola)) odaBekci.ayrildi = false;
+  if (!masaDolu()) masaBekci.ayrildi = false;
+  if (!dolu(kapiParola)) kapiBekci.ayrildi = false;
+  if (!dolu(kP1) && !dolu(kP2)) kasaBekci.ayrildi = false;
+}
+static bool kasaAyrildi() { return kasaBekci.ayrildi; }
 static bool bekciDoldu(Bekci& b, bool onde, ULONGLONG simdi, bool ayrildi) {
   if (onde) b.geride = 0;
   else if (!b.geride) b.geride = simdi;
@@ -29,35 +38,39 @@ static bool alanBosalt(HWND a) {
 }
 static void parolaBekci(ULONGLONG simdi, bool ayrildi) {
   if (!ozParola) odaBekci = Bekci{};
-  else if (bekciDoldu(odaBekci, odaOnde(), simdi, ayrildi)) {
+  else if (bekciDoldu(odaBekci, odaOnde(), simdi, ayrildi && dolu(ozParola)) && !odaIste_()) {
+    const wchar_t* neden = parolaNeden(odaBekci); // before: an empty field forgets it (parolaBos)
     if (alanBosalt(ozParola)) {
-      odaParolaSoz = parolaNeden(odaBekci);
+      odaParolaSoz = neden;
       odaYenile();
     }
     odaBekci.ayrildi = false;
   }
   if (!takasPencere) masaBekci = Bekci{};
-  else if (bekciDoldu(masaBekci, pencereOnde(takasPencere), simdi, ayrildi)) {
+  else if (bekciDoldu(masaBekci, pencereOnde(takasPencere), simdi, ayrildi && masaDolu())) {
+    const wchar_t* neden = parolaNeden(masaBekci);
     bool sildi = false;
     for (HWND a : takasA)
       if (a && (GetWindowLongW(a, GWL_STYLE) & ES_PASSWORD)) sildi |= alanBosalt(a);
-    if (sildi) takasDe(takasParolaSoz = parolaNeden(masaBekci));
+    if (sildi) takasDe(takasParolaSoz = neden);
     masaBekci.ayrildi = false;
   }
   if (!kapiParola) kapiBekci = Bekci{};
-  else if (bekciDoldu(kapiBekci, true, simdi, ayrildi)) {
+  else if (bekciDoldu(kapiBekci, true, simdi, ayrildi && dolu(kapiParola))) {
+    const wchar_t* neden = parolaNeden(kapiBekci);
     if (alanBosalt(kapiParola)) {
-      kapiPan.durum = parolaNeden(kapiBekci);
+      kapiPan.durum = neden;
       panelCiz(kapiPan);
     }
     kapiBekci.ayrildi = false;
   }
   if (!kasaPencere) kasaBekci = Bekci{};
-  else if (bekciDoldu(kasaBekci, true, simdi, ayrildi)) {
+  else if (bekciDoldu(kasaBekci, true, simdi, ayrildi && (dolu(kP1) || dolu(kP2)))) {
+    const wchar_t* neden = parolaNeden(kasaBekci);
     const bool bir = alanBosalt(kP1), iki = alanBosalt(kP2);
     kasaNokta(true);
     if (bir || iki) {
-      kasaPan.durum = parolaNeden(kasaBekci);
+      kasaPan.durum = neden;
       panelCiz(kasaPan);
     }
     kasaBekci.ayrildi = false;
@@ -70,11 +83,23 @@ static void ayrilisBak(UINT m, WPARAM w) { // what Windows says to the main wind
     parolaBekci(GetTickCount64(), true);
   }
 }
+static bool oturumDinlenir = false; // Windows says to the main window when the session is locked or left
+static bool oturumDinle(HWND h, const char* ad) {
+  const HMODULE k = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  const auto f = k ? (BOOL(WINAPI*)(HWND, DWORD))GetProcAddress(k, ad) : nullptr;
+  return f && f(h, 0 /* this session */);
+}
+static void oturumDinle(HWND h) { // asked again every two seconds until it is so: at the start of Windows its service may not be there yet. Said once, also to the user's log
+  static bool soylendi = false;
+  if (oturumDinlenir) return;
+  oturumDinlenir = oturumDinle(h, "WTSRegisterSessionNotification");
+  const DWORD hata = GetLastError();
+  if (oturumDinlenir) gunluk("bekci: oturum dinleniyor");
+  else if (!soylendi) kayit(D("bilgisayarin kilitlenmesi dinlenemiyor (hata %lu)"), hata);
+  soylendi = true;
+}
 static bool bekciKur(HWND h) { // h: the main window, which is there as long as the program. Sleep is said to every window, the session only to one that has asked
   SetTimer(h, PAROLA_SAAT, 2000, nullptr);
-  const HMODULE k = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  const auto f = k ? (BOOL(WINAPI*)(HWND, DWORD))GetProcAddress(k, "WTSRegisterSessionNotification") : nullptr;
-  const bool oldu = f && f(h, 0 /* this session */);
-  gunluk(oldu ? "bekci: oturum dinleniyor" : "bekci: oturum dinlenemiyor, hata %lu", oldu ? 0 : GetLastError());
-  return oldu;
+  oturumDinle(h);
+  return oturumDinlenir;
 }

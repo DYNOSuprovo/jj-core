@@ -225,6 +225,8 @@ static void kasaKurBas() {
   std::wstring neden = genis(sonuc);
   for (wchar_t& c : neden)
     if (c == L'\r' || c == L'\n') c = L' ';
+  if (kasaAyrildi()) // the user left the computer while it worked: emptied here, so that the reason stays
+    for (HWND a : {kP1, kP2}) SetWindowTextW(a, L"");
   kasaDurum();
   kasaPan.durum = D(L"Cüzdan kurulamadı. ") + gorunen(neden);
   panelCiz(kasaPan);
@@ -245,6 +247,7 @@ static LRESULT CALLBACK kasaIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_COMMAND: {
     int kim = LOWORD(w), ne = HIWORD(w);
     if ((kim == K_P1 || kim == K_P2 || (kim >= K_SINA && kim < K_SINA + 3)) && ne == EN_CHANGE) {
+      parolaBos();
       if (kasaPencere && kVazgec) kasaDurum();
     } else if (kim == K_GOSTER && ne == BN_CLICKED) {
       kasaNokta(GetWindowLongPtrW(kGoster, GWLP_USERDATA) == 3);

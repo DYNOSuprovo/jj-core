@@ -745,6 +745,7 @@ static void takasKur(TakasGorunum yeni) {
     panelDugme(P, takasCikis ? D(L"Yine de kapat ve çık") : D(L"Yine de kapat"), TK_MASA, 0, 322, 720, 210, 52);
     panelDugme(P, D(L"Geri"), TK_GERI, 0, 548, 720, 130, 52);
   }
+  parolaBos(); // new fields
   panelCiz(P);
   RedrawWindow(takasPencere, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
   if (!denemeKay && takasOnde() && GetForegroundWindow() == takasPencere) SetFocus(odak ? odak : takasPencere);
@@ -1183,12 +1184,14 @@ static LRESULT CALLBACK takasIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   case DM_GETDEFID: return MAKELONG(takasG == TG_KAPAT ? TK_GIZLE : TK_ANA, DC_HASDEFID);
   case WM_COMMAND:
     if (HIWORD(w) == EN_CHANGE) {
-      if (!takasParolaSoz.empty() && GetWindowTextLengthW((HWND)l)) {
+      const bool parola = GetWindowLongW((HWND)l, GWL_STYLE) & ES_PASSWORD;
+      parolaBos();
+      if (!takasParolaSoz.empty() && parola && GetWindowTextLengthW((HWND)l)) {
         const bool duruyor = takasSoz == takasParolaSoz;
         takasParolaSoz.clear();
         if (duruyor) takasDe(L"");
       }
-      if (!takasSoz.empty() && !takasBekler && (takasG == TG_ISTEK || takasG == TG_ILANVER) && GetFocus() == (HWND)l) takasDe(L"");
+      if (!takasSoz.empty() && takasSoz != takasParolaSoz && !takasBekler && (takasG == TG_ISTEK || takasG == TG_ILANVER) && GetFocus() == (HWND)l) takasDe(L"");
       if (takasG == TG_ONAY)
         if (HWND d = GetDlgItem(h, TK_ANA)) {
           EnableWindow(d, takasTutuyor() && !takasBekler);
@@ -1368,6 +1371,8 @@ static int takasAdimlar(const std::wstring& adimlar) {
       SetWindowTextW(ozParola, denemeParola.c_str());
       SendMessageW(ozPencere, WM_COMMAND, GetDlgCtrlID(ozAna), (LPARAM)ozAna);
       if (!isimSuruyor) return 9;
+      odaEksikBak();
+      gunluk("takas-dene: isim, eksik: %s.", dar(odaEksikYazi).c_str());
     } else if (ne == L"gonder") {
       ozellikAc(0);
       don(1500);
@@ -1380,6 +1385,8 @@ static int takasAdimlar(const std::wstring& adimlar) {
       SetTimer(nullptr, 0, 200, [](HWND, UINT, UINT_PTR no, DWORD) {
         if (!paraYolda) return;
         KillTimer(nullptr, no);
+        odaEksikBak();
+        gunluk("takas-dene: odeme, eksik: %s.", dar(odaEksikYazi).c_str());
         gonderSonuc = takasAdimlar(gonderKalan);
         if (gonderSonuc) ExitProcess(gonderSonuc);
       });

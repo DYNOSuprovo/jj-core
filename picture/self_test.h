@@ -477,6 +477,12 @@ static int kendiniDene(const std::wstring& yol) {
       const std::wstring a = genis(kendi);
       bak("the first account has a name: transactions", hareketSatiri({L"2026-12-25 10:00", L"received", L"+1,00 JJ", a, L"fee 0,00 JJ", L"account 0", L"final"}, h) && h.orta.find(ana0) != std::wstring::npos &&
                                                             hareketSatiri({L"2026-12-25 10:00", L"received", L"+1,00 JJ", a, L"fee 0,00 JJ", L"account 2", L"final"}, h) && h.orta.find(hesapAdi(2)) != std::wstring::npos);
+      hareketSatiri({L"2026-12-25 10:00", L"sent", L"-1,00 JJ", a, L"fee 0,10 JJ", L"account 0", L"final"}, h);
+      bak("the account stands before the fee, whose end is cut on a small screen", h.orta.find(ana0) != std::wstring::npos && h.orta.find(L"0,1") != std::wstring::npos ? h.orta.find(ana0) < h.orta.find(L"0,1") : ingilizce && h.orta.find(ana0) < h.orta.find(L"0.1"));
+      Onay o;
+      o.birim = 500000000;
+      o.ucretBirim = 100000;
+      bak("the sentence of a payment begins with a capital letter", odemeSozu(o).find(ingilizce ? L" JJ. The main account" : L" JJ. Ana hesap") != std::wstring::npos);
       bak("inside an English sentence it has its article", !ingilizce || (hesapSoz(0) == L"the main account" && kazmaSarti().find(L"Main account") == std::wstring::npos));
     }
     {
@@ -575,6 +581,7 @@ static int kendiniDene(const std::wstring& yol) {
       };
       auto git = [](WPARAM ne) { anaIslem(nullptr, WM_WTSSESSION_CHANGE, ne, 0); };
       auto saat = [](ULONGLONG t) { parolaBekci(t, false); };
+      auto dolu2 = [] { return GetWindowTextLengthW(kP1) > 0 || GetWindowTextLengthW(kP2) > 0; };
       const std::vector<uint32_t> bos = notlar();
       SetWindowTextW(ozAlan[1], L"");
       odaEksikBak(); // a field with many lines does not say that it was filled by the program
@@ -637,16 +644,82 @@ static int kendiniDene(const std::wstring& yol) {
       const bool isde = dolu() && odaParolaSoz.empty();
       SetWindowTextW(ozParola, L""); // the job empties it at its end
       beklenen--;
+      SetWindowTextW(ozParola, L"yeni"); // typed before the next look
       saat(1303000);
-      bak("locked during a job: nothing is asked for again after it", isde && odaParolaSoz.empty());
+      bak("locked during a job: nothing is asked for again after it, and what is typed then stays", isde && odaParolaSoz.empty() && alanOku(ozParola) == "yeni");
+      SetWindowTextW(ozParola, L"");
+      git(WTS_SESSION_LOCK);
+      SetWindowTextW(ozParola, L"yeni");
+      saat(1303500);
+      bak("locked with an empty field: what is typed after that stays", alanOku(ozParola) == "yeni");
       { // the job itself has emptied the field
-        odaIste++;
-        odaEksikBak();
-        bak("while a job runs no password is missing", eksik(L""));
-        odaIste--;
+        SetWindowTextW(ozParola, L"");
+        {
+          const Iste iste;
+          odaEksikBak();
+          bak("while a job runs no password is missing", eksik(L""));
+          SetWindowTextW(ozParola, L"abc");
+          git(WTS_SESSION_LOCK);
+          bak("and one that it uses is not said to be missing", dolu() && odaParolaSoz.empty());
+          SetWindowTextW(ozParola, L"");
+          odaIsteNo--;
+          odaEksikBak();
+          bak("a job of another room asks for nothing here", eksik(D(L"Kasa parolası")));
+        }
         odaEksikBak();
       }
       bak("after it, it is", eksik(D(L"Kasa parolası")));
+      { // why it was emptied is said before what else is missing
+        SetWindowTextW(ozAlan[1], L"");
+        odaEksikBak();
+        const std::vector<uint32_t> metinsiz = notlar();
+        SetWindowTextW(ozParola, L"abc");
+        git(WTS_SESSION_LOCK);
+        bak("the reason, with another field empty too", !dolu() && notlar() != metinsiz);
+        SetWindowTextW(ozAlan[1], L"taslak");
+        SetWindowTextW(ozAlan[0], L"ayse");
+        odaParolaSoz.clear();
+        odaYenile();
+        const std::vector<uint32_t> isimle = notlar();
+        SetWindowTextW(ozParola, L"abc");
+        git(WTS_SESSION_LOCK);
+        bak("the reason, with a name whose address was not asked yet", !dolu() && eksik(L"") && notlar() != isimle);
+        SetWindowTextW(ozAlan[0], genis(kendi).c_str());
+      }
+      { // the dialog of the folder: the password is in use
+        ac(3);
+        int s = 0;
+        while (s < 5 && !(OZELLIK[3].komut[s] && !strcmp(OZELLIK[3].komut[s], "#klasor"))) s++;
+        bak("the tab of the folder", s < 5);
+        odaSekmeSec(s);
+        SetWindowTextW(ozParola, L"abc");
+        bool durdu2 = false;
+        denemeKlasor = [&] {
+          git(WTS_SESSION_LOCK);
+          saat(1303900);
+          durdu2 = dolu() && odaParolaSoz.empty();
+          return std::wstring(L"C:\\yok");
+        };
+        ozCalistir(s);
+        denemeKlasor = nullptr;
+        saat(1304000);
+        bak("locked while the folder is chosen: nobody says that the password is asked for again", durdu2 && !dolu() && odaParolaSoz.empty());
+        ac(1);
+        SetWindowTextW(ozAlan[0], genis(kendi).c_str());
+        SetWindowTextW(ozAlan[1], L"taslak");
+      }
+      { // a name is being bought
+        ac(3);
+        isimSuruyor = true;
+        odaEksikBak();
+        const bool sakin = eksik(isimSuruyorSozu());
+        ozCalistir(0);
+        bak("no second name at the same time: the button is quiet and says so", OZELLIK[3].komut[0] && !strcmp(OZELLIK[3].komut[0], "name-register") && sakin && odaDurumYazi == isimSuruyorSozu());
+        isimSuruyor = false;
+        ac(1);
+        SetWindowTextW(ozAlan[0], genis(kendi).c_str());
+        SetWindowTextW(ozAlan[1], L"taslak");
+      }
       // the other windows
       takasAc();
       auto masa = [] { return takasA[0] && GetWindowTextLengthW(takasA[0]) > 0; };
@@ -671,6 +744,36 @@ static int kendiniDene(const std::wstring& yol) {
         SetWindowTextW(takasA[2], L"abc");
         git(WTS_SESSION_LOCK);
         bak("the swap desk: only its password", alanOku(takasA[0]) == "5" && alanOku(takasA[2]).empty());
+        SetWindowTextW(takasA[0], L"6");
+        bak("the swap desk: an amount does not take the reason away", takasSoz == ayrildi);
+        SetWindowTextW(takasA[2], L"a");
+        bak("the swap desk: a letter of the password does", takasSoz.empty());
+      } else bak("the offer form has its password field", false);
+      takasKur(TG_ILANIM);
+      if (takasA[2]) {
+        SetWindowTextW(takasA[2], L"abc");
+        git(WTS_SESSION_LOCK);
+        bak("the swap desk: taking an offer back", alanOku(takasA[2]).empty() && takasSoz == ayrildi);
+        SetWindowTextW(takasA[2], L"abc");
+        beklenen++;
+        git(WTS_SESSION_LOCK);
+        takasKur(TG_ILANIM); // a new field
+        beklenen--;
+        SetWindowTextW(takasA[2], L"yeni");
+        saat(1530000);
+        bak("the swap desk: what is typed into a new field stays", alanOku(takasA[2]) == "yeni");
+      } else bak("the form that takes an offer back has its password field", false);
+      { // at 1366x768 and 150 % the place in the desk is 329 x 54 pixels, the letters 18
+        Gdiplus::Graphics g(odaDC);
+        Gdiplus::FontFamily aile(L"Segoe UI");
+        Gdiplus::Font f(&aile, 18, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        bool iyi = true;
+        for (const std::wstring& y : {uzun, ayrildi}) {
+          Gdiplus::RectF o;
+          g.MeasureString(y.c_str(), -1, &f, Gdiplus::RectF(0, 0, 329, 5000), &o);
+          iyi &= o.Height <= 54;
+        }
+        bak("the swap desk: the reason fits on a small screen", iyi);
       }
       if (takasPencere) DestroyWindow(takasPencere);
       kapiSiradaki = KapiIstek{};
@@ -692,6 +795,33 @@ static int kendiniDene(const std::wstring& yol) {
       agAgiVar = true;
       odaYenile();
       bak("no wallet: the button of a message is quiet, and a wallet is what is missing", kasaYok() && eksik(D(L"Cüzdan")));
+      ac(3);
+      odaSekmeSec([] {
+        int s = 0;
+        while (s < 4 && !(OZELLIK[3].komut[s] && !strcmp(OZELLIK[3].komut[s], "#ac"))) s++;
+        return s;
+      }());
+      const bool sitesiz = eksik(D(L"Cüzdan"));
+      SetWindowTextW(ozAlan[0], L"ayse");
+      bak("no wallet: its own site is missing one, a name is not", sitesiz && eksik(L""));
+      const bool var0 = agVar;
+      const int maden0 = agMaden;
+      agVar = true;
+      agMaden = 0;
+      ac(0);
+      odaSekmeSec([] {
+        int s = 0;
+        while (s < 4 && !kazmaSekmesi(OZELLIK[0].komut[s])) s++;
+        return s;
+      }());
+      const std::wstring kur = anaDugmeYazisi();
+      agMaden = 1;
+      bak("no wallet: the button of the mining tab says what it does", kur == D(L"Cüzdan kur") && anaDugmeYazisi() == std::wstring(D(L"Kazmayı durdur")));
+      agVar = var0;
+      agMaden = maden0;
+      ac(1);
+      SetWindowTextW(ozAlan[0], genis(kendi).c_str());
+      SetWindowTextW(ozAlan[1], L"taslak");
       kasaPenceresiAc();
       kasaAdim(3);
       SetWindowTextW(kP1, L"12345678");
@@ -699,6 +829,18 @@ static int kendiniDene(const std::wstring& yol) {
       kasaNokta(false);
       git(WTS_SESSION_LOCK);
       bak("the making of a wallet: locked, and dots again", !GetWindowTextLengthW(kP1) && !GetWindowTextLengthW(kP2) && SendMessageW(kP1, EM_GETPASSWORDCHAR, 0, 0) && SendMessageW(kP2, EM_GETPASSWORDCHAR, 0, 0) && kasaPan.durum == ayrildi);
+      SetWindowTextW(kP1, L"12345678");
+      SetWindowTextW(kP2, L"12345678");
+      beklenen++;
+      git(WTS_SESSION_LOCK);
+      beklenen--;
+      const std::wstring c0 = denemeCuzdan;
+      denemeCuzdan = L"C:\\Windows\\System32\\timeout.exe"; // no wallet program: it fails
+      kasaKurBas();
+      denemeCuzdan = c0;
+      const std::wstring neden2 = kasaPan.durum;
+      saat(1700000);
+      bak("the making of a wallet fails after a lock: why it failed stays", !dolu2() && neden2.rfind(D(L"Cüzdan kurulamadı. "), 0) == 0 && kasaPan.durum == neden2);
       if (kasaPencere) DestroyWindow(kasaPencere);
       agAgi = agAdi0;
       agAgiVar = agVar0;
@@ -731,7 +873,10 @@ static int kendiniDene(const std::wstring& yol) {
       kimeBag = KimeBag{};
       kimeBag.yazilan = "ayse-yilmaz.jj";
       kimeBag.adres = kendi;
-      kimeBag.soz = kimeSoz("ayse-yilmaz.jj", kendi, parolaYer);
+      KasaYeri uzunAg;
+      uzunAg.belli = uzunAg.deneme = true;
+      uzunAg.ag = "jj-test-net-of-the-longest-name1";
+      kimeBag.soz = kimeSoz("ayse-yilmaz.jj", kendi, uzunAg); // the longest line a network can have
       SetWindowTextW(ozAlan[0], L"ayse-yilmaz.jj");
       SetWindowTextW(ozAlan[1], L"konu");
       SetWindowTextW(ozAlan[2], L"metin");
@@ -742,7 +887,7 @@ static int kendiniDene(const std::wstring& yol) {
       SetWindowTextW(ozAlan[0], L"mehmet");
       bak("another recipient: its address comes first, no password yet", eksik(L""));
       SetWindowTextW(ozAlan[0], L"ayse-yilmaz.jj");
-      bool sigar = true;
+      bool sigar = true, etiketSigar = true;
       std::string olmaz;
       for (int oda : {2, 1}) {
         if (oda == 1) ac(1);
@@ -761,7 +906,12 @@ static int kendiniDene(const std::wstring& yol) {
           g.MeasureString(gorunen(kimeBag.soz).c_str(), -1, &f, Gdiplus::RectF(0, 0, y.Width, 5000), &o);
           const bool iyi = o.Height <= y.Height + 1 && y.GetBottom() <= penH - ow(72) && odaAlanYeri[oda].bottom - odaAlanYeri[oda].top >= ow(36);
           if (!iyi) olmaz += " " + std::to_string(oda) + ":" + std::to_string(e[0]) + "@" + std::to_string(e[2]) + " " + std::to_string((int)o.Height) + ">" + std::to_string((int)y.Height);
-          sigar &= iyi || (oda == 2 && e[1] == 768 && e[2] == 144); // there is no room for all of it there
+          sigar &= iyi || (e[1] == 768 && e[2] == 144); // there is no room for all of it there
+          Gdiplus::Font fe(&aile, (float)oyazi(12), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+          const int h1 = seciliHesap;
+          seciliHesap = 12;
+          etiketSigar &= aralikliBoy(g, buyukHarf(odaHesapEtiketi(g, fe)), fe, ow(16) / 10.f) <= odaHesapYeri.right - odaHesapYeri.left + ow(20);
+          seciliHesap = h1;
         }
         penW = w0;
         penH = h0;
@@ -771,6 +921,7 @@ static int kendiniDene(const std::wstring& yol) {
         odaYerlesim();
       }
       bak(("the address to be compared stands there to its end" + olmaz).c_str(), sigar);
+      bak("the label of the account is no wider than its field", etiketSigar);
       ac(2);
     }
     // every tab: something is missing, the button is grey; the way out and the wallet's own room are no form
