@@ -135,6 +135,38 @@ fn several_liars_do_not_keep_a_node_from_the_honest_chain() {
     assert!(lists >= 3 && blocks <= lists, "{lists} lists, {blocks} blocks");
 }
 
+/// Four peers name their tip each time, and take five seconds over it: whoever answers at once is asked in between all the same, and the slow ones still count
+#[test]
+fn peers_that_name_their_tip_slowly_do_not_hold_the_others_up() {
+    let mut n = Net::new("slow");
+    let named = |pause: u64| {
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let t = times.clone();
+        (fake(move |mut s| {
+            let mut first = String::new();
+            let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut first);
+            if !first.contains(" /tip ") { let _ = write!(s, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"); return; }
+            t.lock().unwrap().push(Instant::now());
+            // a little all the time: no single read waits for long
+            let v = json!({ "tepe": TIP.repeat(32), "yukseklik": 0 }).to_string();
+            if write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", v.len()).is_err() { return; }
+            for part in v.as_bytes().chunks(v.len() / 9) { std::thread::sleep(Duration::from_millis(pause)); if s.write_all(part).is_err() { return; } }
+        }), times)
+    };
+    let (slow, quick): (Vec<_>, _) = ((0..4).map(|_| named(500)).collect(), named(0));
+    let peers = slow.iter().map(|s| s.0.clone()).chain([quick.0.clone()]).collect::<Vec<_>>().join(",");
+    let node = n.start("n", &["--discovery", "0", "--block-time", "1", "--mine", "0", "--peers", &peers]);
+    until("the node opens", 30, || height(&node).is_some());
+    until("every slow one was asked twice", 120, || slow.iter().all(|s| s.1.lock().unwrap().len() >= 2));
+    std::thread::sleep(Duration::from_secs(6)); // the last one of them still holds the node
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_secs(25));
+    // by turns it would be once in 32 seconds
+    let asked = quick.1.lock().unwrap().iter().filter(|t| **t > start).count();
+    assert!(asked >= 4, "asked {asked} times in 25 s");
+    assert_eq!(get_json(&format!("{node}/live")).unwrap()["answering"], json!(5));
+}
+
 /// A peer that is the only one of any use is asked again at once, however often it failed: an address where nobody answers beside it changes nothing
 #[test]
 fn the_only_useful_peer_is_asked_again_in_the_next_round() {

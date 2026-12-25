@@ -33,18 +33,19 @@ fn request_text(method: &str, server: &str, path_: &str, body: &str) -> String {
     format!("{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", method, path_, server, body.len(), body)
 }
 /// One plain HTTP exchange. Callers: `send` (an old peer, when the mode allows it) and `read_rules_plain`; nothing else.
-fn exchange_plain(address: &SocketAddr, request: &str, duration: Duration) -> Option<(u16, Vec<u8>)> {
-    exchange_within(address, request, duration, p2p::time_to_send(request.len(), duration * 2))
+fn exchange_plain(address: &SocketAddr, request: &str, duration: Duration, whole: Option<Instant>) -> Option<(u16, Vec<u8>)> {
+    exchange_within(address, request, duration, p2p::time_to_send(request.len(), duration * 2), whole)
 }
 /// `sending`: for the whole request, as between nodes that speak encrypted (`p2p::request`). `p2p::SLOWEST_LINE` holds for this part only: the answer has
-/// its own time from the moment the system has the last piece, not from the moment the peer has it
-fn exchange_within(address: &SocketAddr, request: &str, duration: Duration, sending: Duration) -> Option<(u16, Vec<u8>)> {
-    let mut b = p2p::Timed::new(TcpStream::connect_timeout(address, duration).ok()?, duration, Instant::now() + sending);
+/// its own time from the moment the system has the last piece, not from the moment the peer has it. `whole`: the end of everything together
+fn exchange_within(address: &SocketAddr, request: &str, duration: Duration, sending: Duration, whole: Option<Instant>) -> Option<(u16, Vec<u8>)> {
+    let within = |d: Duration| { let end = Instant::now() + d; whole.map_or(end, |w| w.min(end)) };
+    let mut b = p2p::Timed::new(TcpStream::connect_timeout(address, within(duration).saturating_duration_since(Instant::now())).ok()?, duration, within(sending));
     b.write_all(request.as_bytes()).ok()?;
     OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
     // response: total time limit (twice the requested duration) and 32 MB limit. A server that trickles or never ends the response cannot hold the thread.
     let (mut response, mut part) = (Vec::new(), [0u8; 65536]);
-    b.limit(duration, Instant::now() + duration * 2);
+    b.limit(duration, within(duration * 2));
     loop {
         if response.len() > HTTP_RESPONSE_LIMIT { return None; }
         match b.read(&mut part) { Ok(0) => break, Ok(n) => response.extend_from_slice(&part[..n]), Err(_) => return None }
@@ -69,16 +70,16 @@ fn json_of(reply: Option<(u16, Vec<u8>)>) -> Option<Value> {
 fn send(ctx: Option<&Context>, method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> {
     let ctx = ctx?;         // before the name is looked up: that is a packet too
     let duration = Duration::from_millis(duration_ms);
-    send_at(ctx, target(url, duration)?.2, method, url, body, duration)
+    send_at(ctx, target(url, duration)?.2, method, url, body, duration, None)
 }
 /// `send` to an address that was looked up before
-fn send_at(ctx: &Context, address: SocketAddr, method: &str, url: &str, body: Option<&str>, duration: Duration) -> Option<(u16, Vec<u8>)> {
+fn send_at(ctx: &Context, address: SocketAddr, method: &str, url: &str, body: Option<&str>, duration: Duration, whole: Option<Instant>) -> Option<(u16, Vec<u8>)> {
     let (server, path_) = parts(url)?;
     let request = request_text(method, server, path_, body.unwrap_or(""));
     let base = format!("http://{}", server);
     let plan = ctx.pins.lock().unwrap().plan(&base, ctx.mode, super::local_time());
     if plan == Plan::Noise {
-        match p2p::request(ctx, &address, server, &base, request.as_bytes(), duration) {
+        match p2p::request_until(ctx, &address, server, &base, request.as_bytes(), duration, whole) {
             Outcome::Response(r) => {
                 OUTGOING.fetch_add(request.len() as u64, Ordering::Relaxed);
                 INCOMING.fetch_add(r.len() as u64, Ordering::Relaxed);
@@ -88,14 +89,24 @@ fn send_at(ctx: &Context, address: SocketAddr, method: &str, url: &str, body: Op
             Outcome::Plain => {}
         }
     }
-    exchange_plain(&address, &request, duration)
+    exchange_plain(&address, &request, duration, whole)
 }
 
 /// sends a request to a peer, `http://host:port/path`; returns (status code, body)
 pub(super) fn peer_http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> { send(p2p::context(), method, url, body, duration_ms) }
 pub(super) fn peer_json(url: &str, duration_ms: u64) -> Option<Value> { json_of(peer_http("GET", url, None, duration_ms)) }
 /// GET from a peer whose address is known (`peer_address`)
-pub(super) fn peer_json_at(address: SocketAddr, url: &str, duration_ms: u64) -> Option<Value> { json_of(send_at(p2p::context()?, address, "GET", url, None, Duration::from_millis(duration_ms))) }
+pub(super) fn peer_json_at(address: SocketAddr, url: &str, duration_ms: u64) -> Option<Value> { json_of(send_at(p2p::context()?, address, "GET", url, None, Duration::from_millis(duration_ms), None)) }
+/// The tip a peer names, and whether it took long over it (`SLOW_TIP`). One thread asks all peers for it, one after the other: with the name, the connection and
+/// the handshake it takes `TIP_MOST` at most
+pub(super) fn peer_tip(peer: &str) -> Option<(Value, bool)> { tip_of(p2p::context()?, peer) }
+const TIP_MOST: Duration = Duration::from_secs(6);
+const SLOW_TIP: Duration = Duration::from_secs(3);
+fn tip_of(ctx: &Context, peer: &str) -> Option<(Value, bool)> {
+    let (begin, url, duration) = (Instant::now(), format!("{}/tip", peer), Duration::from_secs(3));
+    let answer = json_of(send_at(ctx, target(&url, duration)?.2, "GET", &url, None, duration, Some(begin + TIP_MOST)))?;
+    Some((answer, begin.elapsed() > SLOW_TIP))
+}
 /// GET over Noise only, with the identity that answered (None: no Noise answer, whatever the mode allows otherwise)
 pub(super) fn peer_json_noise(url: &str, duration_ms: u64) -> Option<(Value, String)> { json_noise(p2p::context()?, url, duration_ms) }
 fn json_noise(ctx: &Context, url: &str, duration_ms: u64) -> Option<(Value, String)> {
@@ -124,7 +135,7 @@ pub(super) fn read_rules_plain(peer: &str, duration_ms: u64) -> Option<Value> {
     let duration = Duration::from_millis(duration_ms);
     let (server, path_, address) = target(&url, duration)?;
     if path_ != "/rules" { return None; }
-    json_of(exchange_plain(&address, &request_text("GET", server, path_, ""), duration))
+    json_of(exchange_plain(&address, &request_text("GET", server, path_, ""), duration, None))
 }
 /// The same read for the setup (setup.rs), which checks the rules against a hash, or shows theirs, before a node exists
 pub fn read_rules(peer: &str) -> Option<Value> { read_rules_plain(peer, 3000) }
@@ -200,7 +211,7 @@ mod tests {
         let address = peer_address(&url, Duration::from_secs(1), true).unwrap();
         let named = format!("http://peer.invalid:{}/tip", address.port());
         assert!(peer_address(&named, Duration::from_secs(5), true).is_none());
-        let k = json_of(send_at(&ctx(Mode::Require), address, "GET", &named, None, Duration::from_secs(3))).unwrap();
+        let k = json_of(send_at(&ctx(Mode::Require), address, "GET", &named, None, Duration::from_secs(3), None)).unwrap();
         assert_eq!(k["tepe"], "x");
     }
     #[test]
@@ -278,8 +289,44 @@ mod tests {
         std::thread::spawn(move || { let (mut s, _) = l.accept().unwrap(); let mut part = vec![0u8; 1 << 17]; while let Ok(n) = s.read(&mut part) { if n == 0 { return; } std::thread::sleep(Duration::from_millis(100)); } });
         let request = request_text("POST", "x", "/block", &"x".repeat(24 << 20));
         let t = Instant::now();
-        assert!(exchange_within(&address, &request, Duration::from_secs(10), Duration::from_secs(3)).is_none());
+        assert!(exchange_within(&address, &request, Duration::from_secs(10), Duration::from_secs(3), None).is_none());
         assert!(t.elapsed() > Duration::from_millis(2500) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    }
+    /// It gives a little all the time, so that no single read waits for long: in the answer to the upgrade, and in the one to the question itself
+    #[test]
+    fn a_tip_that_comes_slowly_has_one_end_for_everything() {
+        let trickle = |pause: u64| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            std::thread::spawn(move || for c in l.incoming().flatten() { std::thread::spawn(move || {
+                let mut c = c;
+                let (mut head, mut one) = (Vec::new(), [0u8; 1]);
+                while !head.ends_with(b"\r\n\r\n") { if c.read(&mut one).unwrap_or(0) == 0 { return; } head.push(one[0]); }
+                // an old node: only the question itself is answered slowly
+                if pause > 0 && head.starts_with(b"GET /p2p ") { std::thread::sleep(Duration::from_millis(2500)); let _ = c.write_all(b"HTTP/1.1 404 Status\r\ncontent-length: 2\r\n\r\n{}"); return; }
+                for b in b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\n{\"tepe\":\"x\"}" { if c.write_all(&[*b]).is_err() { return; } std::thread::sleep(Duration::from_millis(pause)); }
+            }); });
+            url
+        };
+        let ask = |mode: Mode, pause: u64| { let (c, url, t) = (ctx(mode), trickle(pause), Instant::now()); (tip_of(&c, &url).map(|x| x.1), t.elapsed()) };
+        assert_eq!(ask(Mode::Off, 0).0, Some(false));
+        let (slow, took) = ask(Mode::Off, 70);
+        assert!(slow == Some(true) && took > SLOW_TIP, "{took:?}");
+        // 2.5 s for the upgrade, and then the answer would take its own 6 s
+        let (none, took) = ask(Mode::Prefer, 200);
+        assert!(none.is_none() && took > Duration::from_secs(5) && took < Duration::from_millis(7500), "{took:?}");
+        // 4.5 s for the upgrade, and then nothing: the handshake would wait 3 s for it
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let (first, rest) = p2p::UPGRADE_RESPONSE.as_bytes().split_at(9);
+            for part in [first, rest] { std::thread::sleep(Duration::from_millis(2250)); let _ = c.write_all(part); }
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        let (c, t) = (ctx(Mode::Require), Instant::now());
+        assert!(tip_of(&c, &url).is_none());
+        assert!(t.elapsed() > Duration::from_secs(5) && t.elapsed() < Duration::from_millis(7000), "{:?}", t.elapsed());
     }
     /// Somebody asks for something large and takes it as slowly as each single write allows
     #[test]

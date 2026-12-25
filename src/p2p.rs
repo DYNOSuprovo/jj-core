@@ -422,10 +422,13 @@ pub fn classify_upgrade_answer(head: &str) -> Answer {
 /// (the caller then sends it in plain); Refused: nothing may be sent to it now (logged and counted).
 /// Time: `duration` to connect; the upgrade answer HANDSHAKE_TIMEOUT and then the handshake HANDSHAKE_TIMEOUT; sending twice `duration` (more for a large
 /// request); the answer twice `duration`. Each is an end for the whole part (`Timed`), not for one read; one read has `duration`, 5 s at most before the request.
-pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, request_: &[u8], duration: Duration) -> Outcome {
+pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, request_: &[u8], duration: Duration) -> Outcome { request_until(ctx, address, host, url, request_, duration, None) }
+/// `whole`: the end of everything together. Without one each part has its own, and a peer that needs most of each takes far longer than `duration`
+pub fn request_until(ctx: &Context, address: &SocketAddr, host: &str, url: &str, request_: &[u8], duration: Duration, whole: Option<Instant>) -> Outcome {
+    let within = |d: Duration| { let end = Instant::now() + d; whole.map_or(end, |w| w.min(end)) };
     let refuse = |why: &str| { ctx.refused.fetch_add(1, Ordering::Relaxed); ctx.log(&format!("P2P REFUSED {} ({})", url, why)); Outcome::Refused };
-    let Ok(s) = TcpStream::connect_timeout(address, duration) else { return Outcome::Refused };
-    let mut s = Timed::new(s, duration.min(HANDSHAKE_TIMEOUT), Instant::now() + HANDSHAKE_TIMEOUT);
+    let Ok(s) = TcpStream::connect_timeout(address, within(duration).saturating_duration_since(Instant::now())) else { return Outcome::Refused };
+    let mut s = Timed::new(s, duration.min(HANDSHAKE_TIMEOUT), within(HANDSHAKE_TIMEOUT));
     if s.write_all(upgrade_request(host).as_bytes()).is_err() { return Outcome::Refused; }
     // the answer head, byte by byte up to its blank line (no Noise byte may be consumed), at most 4 KB
     let mut head = Vec::new();
@@ -443,7 +446,7 @@ pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, reque
         }
         Answer::Failed => if head.is_empty() { Outcome::Refused } else { refuse("bad upgrade answer") },
         Answer::Upgraded => {
-            s.limit(duration.min(HANDSHAKE_TIMEOUT), Instant::now() + HANDSHAKE_TIMEOUT);
+            s.limit(duration.min(HANDSHAKE_TIMEOUT), within(HANDSHAKE_TIMEOUT));
             let (mut ch, peer) = match initiate(&mut s, &ctx.local) { Ok(x) => x, Err(e) => return refuse(e) };
             {
                 let mut pins = ctx.pins.lock().unwrap();
@@ -453,9 +456,9 @@ pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, reque
                     Action::Plain => return Outcome::Refused,
                 }
             }
-            s.limit(duration, Instant::now() + time_to_send(request_.len(), duration * 2));
+            s.limit(duration, within(time_to_send(request_.len(), duration * 2)));
             if ch.send_message(&mut s, request_).is_err() { return Outcome::Refused; }
-            let end = Instant::now() + duration * 2;
+            let end = within(duration * 2);
             s.limit(duration, end);
             match ch.recv_message(&mut s, RESPONSE_LIMIT, end) {
                 Ok(r) => { ctx.encrypted.fetch_add(1, Ordering::Relaxed); Outcome::Response(r) }

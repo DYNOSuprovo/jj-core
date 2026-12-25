@@ -269,9 +269,10 @@ impl Rng {
 /// Two things are counted apart. A peer that names a block and does not give it is not asked for a block for a while; its tip is still asked for in every round,
 /// so it goes on counting as one that answers, and what the node says of it stays true. It is asked for the block all the same if no other peer has given a
 /// good one lately; so is a liar beside a node that gets its blocks unasked, and costs then what it would cost without pauses. A peer that does not even name a tip is not asked at all for a minute, unless all are like that: then our own line is the likely cause.
+/// One that takes long to name it (`peer_tip`) is left alone in the same way, or the best way to hold this thread would be to answer slowly each time. What it says counts.
 struct Turns { round: Vec<String>, about: HashMap<String, About>, longest: Duration, all_mute: bool }
 /// What is known of one peer. missed: how often in a row it did not give its block, `last_miss` the last time, `fetch_from` the end of its pause. mute: how often
-/// in a row it named no tip, `ask_from` the end of that pause. useful: when it last gave a good block; a name alone is not worth anything, it costs nothing. awaited: its block, whose
+/// in a row it named no tip in good time, `ask_from` the end of that pause. useful: when it last gave a good block; a name alone is not worth anything, it costs nothing. awaited: its block, whose
 /// chain is being fetched
 #[derive(Default)]
 struct About { missed: usize, last_miss: Option<Instant>, fetch_from: Option<Instant>, mute: usize, ask_from: Option<Instant>, useful: Option<Instant>, awaited: Option<String> }
@@ -296,7 +297,7 @@ impl Turns {
         }
         self.round.pop()
     }
-    /// It named no tip
+    /// It named no tip, or took long over it
     fn silent(&mut self, peer: &str, now: Instant) {
         let pause = Duration::from_secs(Self::MUTE).min(self.longest);
         let a = self.about.entry(peer.into()).or_default();
@@ -407,7 +408,7 @@ mod service_file;
 mod totals;
 /// threads a node made by the setup mines with
 pub fn half_the_cores() -> u64 { miners::half() }
-use peer_http::{peer_address, peer_binary, peer_http, peer_json, peer_json_at, read_rules_plain, rules_to_compare};
+use peer_http::{peer_address, peer_binary, peer_http, peer_json, peer_json_at, peer_tip, read_rules_plain, rules_to_compare};
 
 // ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
 struct Reply { code_: u16, kind: String, body: Vec<u8>, extra: Vec<(&'static str, String)> }
@@ -2789,8 +2790,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 std::thread::sleep(Duration::from_millis(2500));
                 let list = peers1.lock().unwrap().clone();
                 let peer = match turns.next_(&list, &mut r, Instant::now()) { Some(e) => e, None => continue };
-                let answer = peer_json(&format!("{}/tip", peer), 3000);
-                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); turns.spoke(&peer); t } None => { turns.silent(&peer, Instant::now()); continue } };
+                let (answer, slow) = peer_tip(&peer).map_or((None, false), |(t, slow)| (Some(t), slow));
+                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); if slow { turns.silent(&peer, Instant::now()); } else { turns.spoke(&peer); } t } None => { turns.silent(&peer, Instant::now()); continue } };
                 // while blocks are being downloaded our own final is expected to be behind: no comparison
                 if v2_set && !busy1.load(Ordering::SeqCst) {
                     let id = crate::p2p::context().and_then(|c| c.pins.lock().unwrap().pinned_id(&peer).map(String::from));
