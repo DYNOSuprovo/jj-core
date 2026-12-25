@@ -787,14 +787,16 @@ def side_by_side():
             while not (f / 'log.txt').exists() and time.time() < end:
                 time.sleep(0.2)
         check('pictures of two folders are open side by side', all((f / 'log.txt').exists() for f in folders) and all(p.poll() is None for p in long))
-        # the same folder, written in another way: this one goes, and the picture of that folder shows the window of its icon, not the other one
-        code, log = picture(9, '--ag-klasor', str(folders[0]).upper() + '\\', '--takas-tam', 1, '--takas-dene', 'bekle:300')
-        end = time.time() + 40  # a picture that is still drawing its room looks at messages after that
-        while not any(shows_its_icon_window(p.pid) for p in long) and time.time() < end:
-            time.sleep(0.3)
-        time.sleep(1)
-        shown = [shows_its_icon_window(p.pid) for p in long]
-        check('a second one of the same folder goes, and the first one shows itself', code == 0 and not log and all(p.poll() is None for p in long) and shown == [True, False], f'{code} {shown} {log[-300:]}')
+        # the same folder, written in another way: this one goes, and the picture of that folder shows the window of its icon. Once for each folder:
+        # whichever window Windows lists first, it is the wrong one for one of them
+        for i, name in enumerate(('first', 'second')):
+            code, log = picture(9, '--ag-klasor', str(folders[i]).upper() + '\\', '--takas-tam', 1, '--takas-dene', 'bekle:300')
+            end = time.time() + 40  # a picture that is still drawing its room looks at messages after that
+            while not shows_its_icon_window(long[i].pid) and time.time() < end:
+                time.sleep(0.3)
+            shown = [shows_its_icon_window(p.pid) for p in long]
+            good = shown[i] and (i == 1 or not shown[1])
+            check(f'another one of the {name} folder goes, and the picture of that folder shows itself', code == 0 and not log and all(p.poll() is None for p in long) and good, f'{code} {shown} {log[-300:]}')
     finally:
         for p in long:
             p.kill()
