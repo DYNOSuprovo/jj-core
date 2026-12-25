@@ -784,6 +784,50 @@ def strangers():
     check('no key goes to a node without a folder', not any('anahtar' in b for _, b in node.asked + stranger.asked))
 
 
+def shows_its_icon_window(pid):
+    from ctypes import wintypes as w
+    user, out = ctypes.windll.user32, []
+
+    def one(h, _):
+        who, name = w.DWORD(), ctypes.create_unicode_buffer(80)
+        user.GetWindowThreadProcessId(w.HWND(h), ctypes.byref(who))
+        user.GetClassNameW(w.HWND(h), name, 80)
+        if who.value == pid and name.value == 'JJTepsi':
+            out.append(h)
+        return True
+
+    user.EnumWindows(ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)(one), 0)
+    return bool(out)
+
+
+def side_by_side():
+    """a picture that is open already sends the second one away, but only the second one of the same folder: a trial beside this one does not end it"""
+    folders = [work / 'side-a', work / 'side-b']
+    long = []
+    try:
+        for f in folders:
+            f.mkdir()
+            long.append(subprocess.Popen([str(exe), 'picture', '--ag', '9', '--ag-klasor', str(f), '--takas-tam', '1', '--takas-dene', 'bekle:120000', '--gunluk', str(f / 'log.txt')], creationflags=IDLE))
+            end = time.time() + 60
+            while not (f / 'log.txt').exists() and time.time() < end:
+                time.sleep(0.2)
+        check('pictures of two folders are open side by side', all((f / 'log.txt').exists() for f in folders) and all(p.poll() is None for p in long))
+        # the same folder, written in another way: this one goes, and the picture of that folder shows the window of its icon. Once for each folder:
+        # whichever window Windows lists first, it is the wrong one for one of them
+        for i, name in enumerate(('first', 'second')):
+            code, log = picture(9, '--ag-klasor', str(folders[i]).upper() + '\\', '--takas-tam', 1, '--takas-dene', 'bekle:300')
+            end = time.time() + 40  # a picture that is still drawing its room looks at messages after that
+            while not shows_its_icon_window(long[i].pid) and time.time() < end:
+                time.sleep(0.3)
+            shown = [shows_its_icon_window(p.pid) for p in long]
+            good = shown[i] and (i == 1 or not shown[1])
+            check(f'another one of the {name} folder goes, and the picture of that folder shows itself', code == 0 and not log and all(p.poll() is None for p in long) and good, f'{code} {shown} {log[-300:]}')
+    finally:
+        for p in long:
+            p.kill()
+            p.wait()
+
+
 def bad_answers():
     def comes_back(first):
         seen = []
@@ -848,7 +892,7 @@ def planted_libraries():
 
 
 try:
-    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, bad_answers, closing):
+    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, side_by_side, bad_answers, closing):
         if len(sys.argv) < 3 or attack.__name__ in sys.argv[2:]:
             attack()
 finally:
