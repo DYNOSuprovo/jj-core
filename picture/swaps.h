@@ -495,7 +495,7 @@ static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
                        : takasG == TG_KAPAT   ? D(L"Açık takasın var")
                                               : D(L"Takas masası");
   panelBaslik(P, g, D(L"CÜZDAN · TAKAS"), bas);
-  yaz(agYazi(takasYerim) + L" · " + D(L"Hesap ") + std::to_wstring(takasYerim.hesap) + L" · " +
+  yaz(agYazi(takasYerim) + L" · " + hesapAdi(takasYerim.hesap) + L" · " +
           (takasYaz ? takasHazir ? D(L"masa açık") : D(L"masa açılıyor…") : D(L"masa kapalı")),
       fK, 54, 138, 780, 24, true, false);
   if (takasG == TG_ILANLAR || takasG == TG_TAKASLAR) {
@@ -743,6 +743,7 @@ static void takasKur(TakasGorunum yeni) {
   RedrawWindow(takasPencere, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
   if (!denemeKay && takasOnde() && GetForegroundWindow() == takasPencere) SetFocus(odak ? odak : takasPencere);
 }
+static std::wstring takasParolaSoz; // why a password field of the desk was emptied; goes with the first letter
 static void takasDe(const std::wstring& y) {
   takasSoz = y;
   if (takasPencere) panelCiz(takasPan);
@@ -1176,6 +1177,11 @@ static LRESULT CALLBACK takasIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   case DM_GETDEFID: return MAKELONG(takasG == TG_KAPAT ? TK_GIZLE : TK_ANA, DC_HASDEFID);
   case WM_COMMAND:
     if (HIWORD(w) == EN_CHANGE) {
+      if (!takasParolaSoz.empty() && GetWindowTextLengthW((HWND)l)) {
+        const bool duruyor = takasSoz == takasParolaSoz;
+        takasParolaSoz.clear();
+        if (duruyor) takasDe(L"");
+      }
       if (!takasSoz.empty() && !takasBekler && (takasG == TG_ISTEK || takasG == TG_ILANVER) && GetFocus() == (HWND)l) takasDe(L"");
       if (takasG == TG_ONAY)
         if (HWND d = GetDlgItem(h, TK_ANA)) {

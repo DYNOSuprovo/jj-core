@@ -387,6 +387,9 @@ static void haberVer(int oda, const wchar_t* ust, const std::wstring& y, int kut
 static void haberGeri(int kutu, int oda = -1);
 static void haberGeldi();
 static bool haberTiklandi(UINT ne);
+enum { PAROLA_SAAT = 3 }; // timer of the main window: watch.h
+static void parolaBekci(ULONGLONG simdi, bool ayrildi);
+static void ayrilisBak(UINT m, WPARAM w);
 struct AgSecenek {
   int kapi;
   Ham klasor;
@@ -573,6 +576,11 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
     return 0;
   }
 #endif
+  case WM_TIMER:
+    if (w == PAROLA_SAAT) parolaBekci(GetTickCount64(), false);
+    return 0;
+  case WM_WTSSESSION_CHANGE: ayrilisBak(m, w); return 0;
+  case WM_POWERBROADCAST: ayrilisBak(m, w); return TRUE;
   case WM_APP + 4: kapiPenceresiAc(); return 0;
   case WM_APP + 6: kendiSor(); return 0; // the node that belongs to the picture is in a folder that has to be asked about first (kendiDugumum)
   case WM_APP + 12: // a message or mail has come (w), or was read, or another wallet is looked at (l): said by kutuDongu and kutuOkundu

@@ -82,7 +82,7 @@ static int pencereDene(const std::wstring& png) {
     }
   } else if (kapiPngTur == L"bitti")
     kasaBittiGoster(
-        L"Kasan hazır: C:\\ornek\\JJ\\cuzdan.json\r\nJJ adresin (hesap 0): jj1qornekadresyalnizdenemeicindir00000000000000000000000000000");
+        L"Kasan hazır: C:\\ornek\\JJ\\cuzdan.json\r\nJJ adresin (Ana hesap): jj1qornekadresyalnizdenemeicindir00000000000000000000000000000");
   else {
     SetWindowTextW(kDosya, L"C:\\ornek\\kelimeler.txt");
     SetWindowTextW(kP1, L"deneme 12");

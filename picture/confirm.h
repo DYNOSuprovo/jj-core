@@ -168,7 +168,7 @@ static LRESULT CALLBACK kapiIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 // the wallet that answers: its network and its account
 static std::wstring kapiYerYazi(const KapiIstek& k) {
-  return agYazi(k.yer) + L"\n" + D(L"Hesap ") + std::to_wstring(k.yer.hesap) + (k.hesapAdresi.empty() ? std::wstring() : L": " + adresKisa(k.hesapAdresi));
+  return agYazi(k.yer) + L"\n" + hesapAdi(k.yer.hesap) + (k.hesapAdresi.empty() ? std::wstring() : L": " + adresKisa(k.hesapAdresi));
 }
 static void kapiPenceresiAc() {
   if (kapiPencere) return;
@@ -511,7 +511,7 @@ static bool onayHazirla(std::vector<std::string>& kalan, Onay& o, std::wstring& 
   }
   auto sifir = [&](const char* a) { return jsonTam(jsonAlan(k, 0, a)) == 0; };
   o.komut = kalan[0];
-  const std::wstring hesap = D(L"Hesap ") + std::to_wstring(o.yer.hesap);
+  const std::wstring hesap = hesapSoz(o.yer.hesap);
   auto resimce = [&](const std::string& yazilan) -> std::string { // found by the picture itself
     const std::string a = kucukYaz(yazilan);
     if (a.rfind("jj1", 0) == 0) {
@@ -645,6 +645,7 @@ static ULONGLONG onayAcildi = 0;
 // the sentences about fee and danger are never cut: each box is as high as its text (measured a little narrower, the letters differ from screen to screen)
 static float onayKutu(const std::wstring& y) { return std::max(46.f, yaziBoyu(y, L"Segoe UI", 16, 585) + 4); }
 static float onayEk() { return onayKutu(onayBu.ucret) + onayKutu(onayBu.uyari) - 92; }
+static bool soruAcik() { return onayPencere || ucretPencere; }
 static bool onayTutuyor() {
   if (GetTickCount64() - onayAcildi < DUR_SURE) return false;
   const std::string y = onayAlan ? alanOku(onayAlan) : "";
