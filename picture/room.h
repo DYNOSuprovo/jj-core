@@ -1601,6 +1601,31 @@ static std::wstring odaSozu(const std::string& c, DWORD kod) {
   while (!y.empty() && (y.back() == L'\n' || y.back() == L'\r' || y.back() == L' ')) y.pop_back();
   return y.empty() ? (kod ? D(L"Olmadı.") : D(L"Tamam.")) : y;
 }
+// A name that was bought or handed over is in the list only after the next block, or the one after it: the list is read again with every new block until it has changed, five times at most
+static std::string odaYineListe;
+static int odaYineBoy = 0, odaYineKac = 0;
+static void odaYineBekle(const std::string& liste) {
+  odaYineListe = liste;
+  odaYineBoy = agBoy;
+  odaYineKac = 5;
+  SetTimer(ozPencere, LISTE_SAAT, 1000, nullptr);
+}
+static void odaYineOku() { // LISTE_SAAT
+  if (odaYineBoy == agBoy || !agVar || beklenen > 0 || odaIste || !IsWindowEnabled(ozPencere)) return;
+  odaYineBoy = agBoy;
+  if (!--odaYineKac) KillTimer(ozPencere, LISTE_SAAT);
+  DWORD kod = 0;
+  const int no = odaNo;
+  const KasaYeri yer = simdikiKasa();
+  const std::string l = cuzdanKomutu({OZELLIK[ozRenk].acilis}, "", kod, "", yer);
+  if (no != odaNo || kod || l == odaYineListe) return;
+  KillTimer(ozPencere, LISTE_SAAT);
+  const std::wstring duran = odaDurumYazi; // what stands below the button stays as it is
+  odaListeKur(OZELLIK[ozRenk].acilis, l, yer);
+  odaDurumYazi = duran;
+  gunluk("oda listesi yine okundu: %d satir", (int)odaSatirlar.size());
+  odaYenile();
+}
 // result of a job: list commands to the left, others below the button; if it was done the list on the left is renewed
 static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer) {
   if (odaListeIsi(komut)) {
@@ -1616,6 +1641,7 @@ static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, 
       const KasaYeri simdi = simdikiKasa();
       const std::string l = cuzdanKomutu({OZELLIK[ozRenk].acilis}, "", k2, "", simdi);
       if (no == odaNo) odaListeKur(OZELLIK[ozRenk].acilis, l, simdi);
+      if (no == odaNo && !komut.compare(0, 5, "name-")) odaYineBekle(l);
       if (no != odaNo) {
         if (std::any_of(odaKalan.begin(), odaKalan.end(), [&](const OdaKalan& k) { return k.oda == renk && k.yazi.find(bu) != std::wstring::npos; })) isHaberi(renk); // it waits already, with one that nobody had seen (ozellikAc)
         else odaKalanVer(renk, bu);
@@ -2325,7 +2351,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     } else if (w == ISIM_SAAT) {
       KillTimer(h, ISIM_SAAT);
       SendMessageW(h, WM_APP + 5, 0, 0);
-    }
+    } else if (w == LISTE_SAAT) odaYineOku();
     return 0; // the tab line slides or the line of a field lights up
   case WM_CTLCOLOREDIT:
   case WM_CTLCOLORSTATIC: { // text fields: behind them the window's image (pattern brush, aligned to the place of the field), text on a transparent ground

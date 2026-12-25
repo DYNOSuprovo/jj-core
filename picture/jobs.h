@@ -1030,7 +1030,7 @@ static void ozCalistir(int i) {
       std::string ham = cuzdanUcretli(*g, k, [](const std::wstring&) { return false; }), c = turkceCikti("name-register", ham, k);
       {
         std::lock_guard<std::mutex> kl(isimKilit);
-        isimSonuc = c;
+        isimSonuc = c.empty() ? "\n" : c; // it has ended, with a sentence that this program does not know (odaSozu)
         isimKod = k;
       }
       kayit("isim alma bitti, kod %lu", k);

@@ -785,8 +785,11 @@ static int kendiniDene(const std::wstring& yol) {
     agVar = true;
     std::string olmaz;
     for (const char* s : {"0.2.0", "0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name"})
-      for (int dpi : {96, 120, 144, 192}) {
+      for (int dpi = 96, boy = 40; dpi <= 192; dpi += 4, boy += 9) { // where a line breaks depends on the scale: many scales, many lengths
         agSurum = s;
+        const std::wstring uc = D(L"JJ ağı bu bilgisayarda çalışmıyor. Başlat menüsündeki JJ ile aç.");
+        agNotlar[0].uzun = (uc + L" " + uc + L" " + uc + L" " + uc + L" " + uc).substr(0, boy);
+        agNotlar[1].uzun = (uc + L" " + uc + L" " + uc + L" " + uc + L" " + uc).substr(3, boy + 5);
         denemeDpi = dpi;
         durumAc(0);
         auto F = [&](float v) { return (float)pw(durumPan, v); };
@@ -837,8 +840,15 @@ static int kendiniDene(const std::wstring& yol) {
     sorPenceresi(uzun, L"x", ac.c_str());
     bak("a long text: the button reads on", !sorOkundu && yazi(sorEvet) == oku && sorYazi == uzun);
     sure();
+    auto kutu = [] {
+      std::vector<uint32_t> p;
+      for (int y = pw(sorPan, 156); y < pw(sorPan, 156) + (int)sorKutu(); y++) p.insert(p.end(), sorPan.px + (size_t)y * sorPan.g + pw(sorPan, 76), sorPan.px + (size_t)y * sorPan.g + pw(sorPan, 640));
+      return p;
+    };
+    const std::vector<uint32_t> bas0 = kutu();
     int kac = 0;
     while (sorPencere && !sorOkundu && kac < 200) bas(KS_EVET), kac++;
+    bak("a long text: what was read is out of sight", sorPencere && kutu() != bas0);
     bak("a long text: the yes comes when its end was there, a second later", sorPencere && kac > 2 && kac < 200 && !sorCevap && yazi(sorEvet) == ac && !IsWindowEnabled(sorEvet) && sorSonda() && sonu());
     bas(KS_EVET);
     bak("a long text: the press that read on is not the yes", sorPencere && !sorCevap);
