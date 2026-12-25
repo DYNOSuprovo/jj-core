@@ -50,11 +50,16 @@ pub fn group_of_ip(ip: &IpAddr, port: u16) -> String {
         }
     }
 }
-/// host and port of `http://host:port`
-fn host_port(url: &str) -> Option<(String, u16)> {
+/// host and port of `http://host:port`. Only an IPv6 address stands in brackets, and they do not belong to the host
+pub(crate) fn host_port(url: &str) -> Option<(String, u16)> {
     let server = url.strip_prefix("http://")?.split('/').next()?;
     let (host, port) = server.rsplit_once(':')?;
-    Some((host.trim_matches(|c| c == '[' || c == ']').to_string(), port.parse().ok()?))
+    let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(inner) => { inner.parse::<std::net::Ipv6Addr>().ok()?; inner }
+        None if host.contains(|c| c == '[' || c == ']') => return None,
+        None => host,
+    };
+    Some((host.to_string(), port.parse().ok()?))
 }
 /// Group of a peer URL. An IP literal is grouped directly; a name is resolved (blocking), and `localhost` is local.
 /// An address that cannot be resolved is its own group.
@@ -65,18 +70,26 @@ pub fn group_of(url: &str) -> String {
     match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) { Some(a) => group_of_ip(&a.ip(), port), None => format!("name:{}:{}", host, port) }
 }
 
+/// So many merely announced addresses of one host are looked at in a round
+pub const PER_HOST: usize = 2;
 /// The addresses to look at in one round, each once, with the ways it could come in. Those that this node found come first, and one that is announced as well
-/// stays one that was found: whoever announces an address must not be able to keep it out of the outgoing places.
+/// stays one that was found: whoever announces an address must not be able to keep it out of the outgoing places. Of one host only the first `PER_HOST` that were
+/// merely announced: nobody can send this node to fifty ports of a third one. A test network on one machine is not squeezed.
 pub fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str) -> bool) -> Vec<(String, Vec<Origin>)> {
     let mut out: Vec<(String, Vec<Origin>)> = Vec::new();
     let mut at: HashMap<(String, u16), usize> = HashMap::new();
+    let mut of_host: HashMap<String, usize> = HashMap::new();
+    let local = |host: &str| host == "localhost" || host.parse::<IpAddr>().map_or(false, |ip| group_of_ip(&ip, 0).starts_with("local:"));
     for (url, origin) in found.into_iter().map(|u| (u, Origin::Outgoing)).chain(announced.into_iter().map(|u| (u, Origin::Incoming))) {
         if !good(&url) { continue; }
         // the same address can be written in several ways
         let Some((host, port)) = host_port(&url) else { continue };
-        match at.entry((host.to_ascii_lowercase(), port)) {
+        let host = host.to_ascii_lowercase();
+        match at.entry((host.clone(), port)) {
             std::collections::hash_map::Entry::Occupied(i) => { let l = &mut out[*i.get()].1; if !l.contains(&origin) { l.push(origin); } }
-            std::collections::hash_map::Entry::Vacant(v) => { v.insert(out.len()); out.push((url, vec![origin])); }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                if origin == Origin::Incoming && !local(&host) { let n = of_host.entry(host).or_default(); if *n >= PER_HOST { continue; } *n += 1; }
+                v.insert(out.len()); out.push((url, vec![origin])); }
         }
     }
     out
@@ -154,10 +167,10 @@ impl PeerSet {
         self.entries.iter().filter(|e| !self.fixed.contains(&e.url) && now_ms - e.last_ok_ms.unwrap_or(e.added_ms) > self.settings.drop_after_ms).map(|e| e.url.clone()).collect()
     }
     pub fn needs_outgoing(&self) -> bool { self.outgoing().len() < self.settings.min_outgoing }
-    /// Seeds to try now: only while outgoing peers are too few; those not known yet, in the given order.
+    /// Seeds to try now: only while outgoing peers are too few; those that are not outgoing peers yet, in the given order. One that announced itself is tried
     pub fn seed_fallback(&self, seeds: &[String]) -> Vec<String> {
         if !self.needs_outgoing() { return Vec::new(); }
-        seeds.iter().filter(|s| !self.contains(s)).cloned().collect()
+        seeds.iter().filter(|s| !self.outgoing().iter().any(|e| e.url == **s)).cloned().collect()
     }
     /// the outgoing peers to keep as anchors: the `n` that answered most recently
     pub fn anchors(&self, n: usize) -> Vec<String> {
@@ -286,6 +299,19 @@ mod tests {
         let mut s = PeerSet::new(PeerSettings { max_incoming: 1, max_outgoing: 1, ..Default::default() });
         s.admit("http://x.example:1", Origin::Incoming, "x".into(), 0).unwrap();
         assert_eq!((s.place(seed, both, "g"), s.place(&l[2].0, &l[2].1, "g")), (Some(Origin::Outgoing), None), "the incoming places are taken");
+        // of one host two that were only announced; those that were found, and a network on one machine, have no such limit
+        let many = |host: &str| (1..=5).map(|p| format!("http://{host}:{p}")).collect::<Vec<_>>();
+        let n = |found: Vec<String>, announced: Vec<String>| once_each(found, announced, |_| true).len();
+        assert_eq!((n(vec![], many("h.example")), n(vec![], many("8.8.8.8")), n(many("h.example"), vec![]), n(vec![], many("127.0.0.1"))), (2, 2, 5, 5));
+        assert_eq!(n(many("h.example")[..3].to_vec(), many("h.example")), 5, "the found ones do not count");
+        // a spelling that nobody can use does not stand for the good one
+        assert_eq!(once_each(vec![], v(&["http://[c.example]:1", "http://c.example:1"]), |_| true), vec![("http://c.example:1".to_string(), vec![Origin::Incoming])]);
+        // a seed that announced itself is still tried
+        let mut s = PeerSet::new(PeerSettings::default());
+        s.admit(seed, Origin::Incoming, "g".into(), 0).unwrap();
+        assert_eq!(s.seed_fallback(&[seed.clone()]), [seed.clone()]);
+        s.admit(seed, Origin::Outgoing, "g".into(), 0).unwrap();
+        assert!(s.seed_fallback(&[seed.clone()]).is_empty());
         // no outgoing place, but an incoming one: it comes in as announced
         let mut s = PeerSet::new(PeerSettings { max_outgoing: 1, ..Default::default() });
         s.admit("http://y.example:1", Origin::Outgoing, "y".into(), 0).unwrap();
