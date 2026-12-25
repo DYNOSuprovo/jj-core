@@ -3161,7 +3161,7 @@ mod tests {
         assert!(public_allowed("GET", &path_) && !public_allowed("GET", "/live") && !public_allowed("POST", "/mine") && !public_allowed("POST", "/miner") && !public_allowed("POST", "/stop"), "the live page's data stays on this computer");
         let view = |d: &mut Node| View::from_json(&serde_json::from_slice(&d.request("GET", &path_, b"").body).unwrap()).unwrap();
         let mine = |d: &mut Node| { let (mut b, work) = d.z.candidate(&d.reward, 200, local_time()); find_work(&mut b, work, 1, 0, u64::MAX).unwrap(); d.z.add_block(&b, i64::MAX).unwrap(); };
-        assert_eq!(view(&mut d), View { height: 1, compact: false, mined: 0, waiting: 0, nodes_max: 5000, nodes: vec![] });
+        assert_eq!(view(&mut d), View { height: 1, compact: false, mined: 0, waiting: 0, records: 0, nodes_max: 5000, nodes: vec![] });
         mine(&mut d);
         let round = [Outcome { address: d.identity.address.clone(), work: "mesaj", success: true }];
         let v = view(&mut d);
@@ -3170,7 +3170,7 @@ mod tests {
         assert_eq!(post(&mut d, "/tx", json!({ "tx": tx })), json!({ "sonuc": null }));
         assert_eq!((view(&mut d).mined, view(&mut d).waiting), (0, 1));
         mine(&mut d);
-        assert_eq!(view(&mut d), View { height: 3, compact: true, mined: 1, waiting: 0, nodes_max: 5000, nodes: vec![d.identity.address.clone()] });
+        assert_eq!(view(&mut d), View { height: 3, compact: true, mined: 1, waiting: 0, records: 1, nodes_max: 5000, nodes: vec![d.identity.address.clone()] });
         assert_eq!(d.metrics()["denemeIslemi"], 1);
         // the live page: the blocks this node found, and what a peer says about its height
         let own = |d: &Node| (d.live()["mined"].clone(), d.live()["best"].clone(), d.live()["answering"].clone());

@@ -110,13 +110,15 @@ pub struct View {
     pub compact: bool,
     /// the prober's next sequence number in the chain, and how many txs of it wait in the node's queue
     pub mined: i64, pub waiting: i64,
+    /// how many of its txs in the chain are records
+    pub records: i64,
     pub nodes_max: i64,
     pub nodes: Vec<String>,
 }
 impl View {
-    pub fn json(&self) -> Value { json!({ "height": self.height, "compact": self.compact, "mined": self.mined, "waiting": self.waiting, "nodesMax": self.nodes_max, "nodes": self.nodes }) }
+    pub fn json(&self) -> Value { json!({ "height": self.height, "compact": self.compact, "mined": self.mined, "waiting": self.waiting, "records": self.records, "nodesMax": self.nodes_max, "nodes": self.nodes }) }
     pub fn from_json(v: &Value) -> Option<View> {
-        Some(View { height: v["height"].as_i64()?, compact: v["compact"].as_bool()?, mined: v["mined"].as_i64()?, waiting: v["waiting"].as_i64()?, nodes_max: v["nodesMax"].as_i64()?,
+        Some(View { height: v["height"].as_i64()?, compact: v["compact"].as_bool()?, mined: v["mined"].as_i64()?, waiting: v["waiting"].as_i64()?, records: v["records"].as_i64()?, nodes_max: v["nodesMax"].as_i64()?,
             nodes: v["nodes"].as_array()?.iter().map(|x| x.as_str().map(String::from)).collect::<Option<_>>()? })
     }
 }
@@ -145,21 +147,31 @@ pub fn write(k: &Account, view: &View, round: &[Outcome], seq: i64, network: Opt
 
 /// what became of a tx that was sent
 pub enum Answer { Taken, Refused(String), Unknown }
-/// `seq`: the sequence number it was last sent with. It stays when the result has to go out again: the earlier tx may still get in.
-/// `mined`: the height of the node's next block when the result was first seen in its chain. A reorg can still take it back, so it is
-/// forgotten only `SETTLED` blocks later.
-struct Item { round: u64, result: Outcome, seq: Option<i64>, mined: Option<i64> }
+/// A result, and where its txs would stand. A sequence number alone does not say whether the result is in a chain: at `proberRecordHeight` a round that needed
+/// a number for each result needs one for all of them, so on two branches the same number can belong to different rounds. What is kept here means the same on
+/// every branch, because the results always go out in the same order:
+/// `single`: its number as a single result. All single results come before the first record, so it is in a chain whose records begin above it.
+/// `records`: (the number at which the prober's records begin, how many records come before its own). Where they begin says which results went in as single
+/// ones, and so which record is whose. One entry for every such branch it was sent on.
+/// `mined`: the height of the node's next block when the result was first seen in its chain. A reorg can still take it back.
+struct Item { round: u64, result: Outcome, single: Option<i64>, records: Vec<(i64, i64)>, mined: Option<i64> }
 /// The results that are not in the chain yet, oldest first. With `proberRecordHeight` in the rules the prober hands everything over
 /// through it: single results below the height, then one record per block. What a node no longer has (the height came before its single
-/// results were mined, a restart, a reorg, a list that changed) goes out again, and a sequence number in the chain says what does not have to.
+/// results were mined, a restart, a reorg, a list that changed) goes out again. A result in the chain is forgotten when no reorg can reach it any more.
+/// Not covered: something else that uses the prober's key (a second program, or a payment while the crossing of the height can still be taken back), and a
+/// round given up between two branches. Those move the numbers, and a round can be missing or stand twice.
 #[derive(Default)]
-pub struct Outbox { items: VecDeque<Item>, next_round: u64, high: i64, behind: u32 }
+pub struct Outbox {
+    items: VecDeque<Item>, next_round: u64, high: i64, behind: u32,
+    /// the greatest height at which a result was first seen in the chain
+    seen: i64,
+    /// `stateDepth` of the rules: a node follows no fork that is deeper
+    pub depth: Option<i64>,
+}
 /// rounds that wait at most; with more the oldest is given up (the chain stands still, or the prober is not in the rules)
 pub const WAITING: u64 = 100;
 /// looks at a node whose tip is below one seen before, until it is believed (blocks were left for others, or no better node is there)
 const BEHIND: u32 = 60;
-/// blocks after which a result in the chain is no longer looked after
-const SETTLED: i64 = 60;
 impl Outbox {
     /// nothing waits for the chain
     pub fn is_empty(&self) -> bool { self.items.iter().all(|i| i.mined.is_some()) }
@@ -167,7 +179,7 @@ impl Outbox {
     pub fn push(&mut self, round: Vec<Outcome>) -> bool {
         let number = self.next_round;
         self.next_round += 1;
-        self.items.extend(round.into_iter().map(|result| Item { round: number, result, seq: None, mined: None }));
+        self.items.extend(round.into_iter().map(|result| Item { round: number, result, single: None, records: Vec::new(), mined: None }));
         let given_up = self.items.iter().any(|i| i.mined.is_none() && i.round + WAITING <= number);
         self.items.retain(|i| i.round + WAITING > number);
         !given_up
@@ -177,11 +189,20 @@ impl Outbox {
         let mut notes = Vec::new();
         // a node that is behind knows neither the txs of the last blocks nor, at the height, the form: a round would be lost or written twice
         if view.height < self.high && self.behind < BEHIND { self.behind += 1; return notes; }
+        // However long it lasts: a chain that ends below a block with a result of ours is no reason to send that result again. A branch that really is lower
+        // for now grows past it
+        if view.height < self.seen { return notes; }
         (self.high, self.behind) = (view.height, 0);
-        // A number below the chain's: the result is in it. After a reorg it can be missing again: the node puts its tx back into the queue,
-        // but on a branch that is past the height a single result can not enter any more, so it goes out in the other form.
-        for i in &mut self.items { i.mined = if i.seq.map_or(false, |s| s < view.mined) { i.mined.or(Some(view.height)) } else { None }; }
-        self.items.retain(|i| i.mined.map_or(true, |h| view.height < h + SETTLED));
+        let begin = view.mined - view.records;
+        // Nothing is left that was ever a single result: the height was passed too long ago for a reorg, and only the count of the records matters
+        let passed = self.items.iter().all(|i| i.single.is_none());
+        for i in &mut self.items {
+            let there = i.single.map_or(false, |s| s < begin) || i.records.iter().any(|(b, n)| (passed || *b == begin) && *n < view.records);
+            if there && i.mined.is_none() { self.seen = self.seen.max(view.height); }
+            i.mined = there.then(|| i.mined.unwrap_or(view.height));
+        }
+        let depth = self.depth.unwrap_or(300);
+        self.items.retain(|i| i.mined.map_or(true, |h| view.height <= h + depth));
         let refused = |why: &str| (why == "unauthorized" || why == "format").then(|| format!("a round was refused: {}", why));
         let mut seq = view.mined + view.waiting;
         if view.compact {
@@ -198,23 +219,25 @@ impl Outbox {
             let Some(tx) = tx else { return notes };
             match send(&tx) {
                 Answer::Refused(why) => if let Some(n) = refused(&why) { notes.push(n); self.items.retain(|i| i.round != round || i.mined.is_some()); },
-                // a result for a later record keeps no number of a single tx: this record and those after it use these numbers up
-                _ => for i in self.items.iter_mut().filter(|i| i.round == round && i.mined.is_none()) { i.seq = (!later.contains(&i.result.address)).then_some(seq); },
+                _ => for i in self.items.iter_mut().filter(|i| i.round == round && i.mined.is_none()) {
+                    i.records.retain(|(b, _)| *b != begin);
+                    if !later.contains(&i.result.address) { i.records.push((begin, view.records)); }
+                },
             }
             return notes;
         }
         let (mut given_up, first) = (None, seq);
-        for i in self.items.iter_mut().filter(|i| i.mined.is_none() && i.seq.map_or(true, |s| s >= first)) {
+        for i in self.items.iter_mut().filter(|i| i.mined.is_none() && i.single.map_or(true, |s| s >= first)) {
             let mut f = vec![("tur", json!("deneme")), ("gon", json!(k.address)), ("dugum", json!(i.result.address)), ("is", json!(i.result.work)), ("basari", json!(i.result.success)), ("sira", json!(seq))];
             if let Some(a) = network { f.push(("ag", json!(a))); }
             match send(&k.signed(f)) {
-                Answer::Taken => { i.seq = Some(seq); seq += 1; }
-                Answer::Unknown => { i.seq = Some(seq); break; }
+                Answer::Taken => { i.single = Some(seq); seq += 1; }
+                Answer::Unknown => { i.single = Some(seq); break; }
                 Answer::Refused(why) => match refused(&why) { Some(n) => { notes.push(n); given_up = Some(i.round); break; } None => break },
             }
         }
         // the rest of a refused round: nothing of it was sent after the refusal
-        if let Some(round) = given_up { self.items.retain(|i| i.round != round || i.seq.map_or(false, |s| s < seq)); }
+        if let Some(round) = given_up { self.items.retain(|i| i.round != round || i.mined.is_some() || i.single.map_or(false, |s| s < seq)); }
         notes
     }
 }

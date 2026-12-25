@@ -147,7 +147,7 @@ below H; on a chain that does not have it yet, both can get the same future heig
 4. **After H:** the first block with a `denemeler` transaction of every prober within one interval, and scores that go on as before. If a prober writes nothing, look at its log: `a round was refused`
    names the reason, and `GET /probe-list/<its address>` on its node must show `compact: true`.
 
-Results that are not in a block by H - 1 go out in a record. If block H - 1 itself is replaced by another one at that moment, its single results can be lost or counted a second time.
+Results that are not in a block by H - 1 go out in a record, also when the last blocks before H are replaced by others. The prober's key must send nothing else at that time.
 
 ## Recovery drill
 

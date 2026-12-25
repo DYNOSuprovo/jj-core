@@ -127,6 +127,7 @@ because a second one cannot enter the same block. A node reads `POST /tx` bodies
 | `compact` | it takes records (true) or single results (false) |
 | `mined` | the prober's next sequence number in the chain |
 | `waiting` | how many of its transactions wait in this node's queue |
+| `records` | how many of its transactions in the chain are records |
 | `nodesMax` | `proberNodesMax` |
 | `nodes` | the prober's list, by number |
 
