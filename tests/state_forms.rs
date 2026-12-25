@@ -152,7 +152,7 @@ impl History {
                 let mut round = vec![];
                 // one prober looks at few nodes, so that the others leave its list
                 for n in 20..if p.address == acct(2).address && d.height % 120 > 50 { 25 } else { 32 } { for work in probes::WORKS { if !r.one_in(4) { let a = acct(n).address.clone(); let success = good(r, &a); round.push(Outcome { address: a, work, success }); } } }
-                let view = View { height: d.height, compact: true, mined: seq(&p), waiting: 0, records: 0, nodes_max: 20, nodes };
+                let view = View { height: d.height, compact: true, mined: seq(&p), waiting: 0, nodes_max: 20, nodes };
                 probes::write(&p, &view, &round, seq(&p), net).0.unwrap()
             }
             4..=9 => {

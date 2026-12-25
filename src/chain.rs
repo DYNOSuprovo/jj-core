@@ -1930,7 +1930,6 @@ impl Chain {
             compact: probe_records(&self.config, d.height),
             mined: self.state().seq.get(address).copied().unwrap_or(0),
             waiting: self.pending.iter().filter(|t| text(t.get("gon")) == Some(address)).count() as i64,
-            records: self.state().probe_lists.get(address).map_or(0, |l| l.records),
             nodes_max: self.config.param("proberNodesMax", d.height),
             nodes: d.probe_lists.get(address).map(|l| l.nodes.iter().map(|x| x.node.to_string()).collect()).unwrap_or_default(),
         }

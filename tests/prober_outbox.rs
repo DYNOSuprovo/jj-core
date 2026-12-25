@@ -1,4 +1,4 @@
-// The prober's side of compact records (src/probes.rs): rounds reach the chain once each and in order, across `proberRecordHeight` and
+// The prober's side of compact records (src/probes.rs): rounds reach the chain once each and in order, in both forms, over the height between them and
 // with nodes that lose their queue, lose an answer or are behind. The chain, the queue and the rules are the real ones; only the
 // network between prober and node is played here.
 // Run: cargo test --release --test prober_outbox
@@ -37,17 +37,23 @@ fn in_chain(z: &Chain) -> BTreeMap<(String, usize), Vec<bool>> {
     out
 }
 
+type Results = BTreeMap<(String, usize), Vec<bool>>;
+fn add(l: &mut Results, round: &[Outcome]) { for o in round { l.entry((o.address.clone(), WORKS.iter().position(|w| *w == o.work).unwrap())).or_default().push(o.success); } }
+fn count(l: &Results) -> usize { l.values().map(|x| x.len()).sum() }
+/// single results all the time, records all the time, or the height in between
+fn form(seed: u64) -> i64 { match seed % 3 { 0 => 10_000, 1 => 1, _ => 8 + (seed % 9) as i64 } }
+
 #[test]
-fn every_round_reaches_the_chain_once_and_in_order_across_the_height() {
-    let (mut switched_with_old_waiting, mut behind, mut lost) = (0, 0, 0);
-    for seed in 1..=200u64 {
-        let (p, mut r, h) = (acct(1), Rng(0xb0c5 + seed * 104_729), 8 + (seed % 9) as i64);
+fn every_round_reaches_the_chain_once_and_in_order() {
+    let (mut given_up, mut nothing, mut behind, mut lost) = (0, 0, 0, 0);
+    for seed in 1..=300u64 {
+        let (p, mut r, h) = (acct(1), Rng(0xb0c5 + seed * 104_729), form(seed));
         let (mut a, mut b) = (chain(h, &p), chain(h, &p));              // a mines; b gets its blocks late
-        let (mut late, mut out, mut wanted): (Vec<Value>, Outbox, BTreeMap<(String, usize), Vec<bool>>) = Default::default();
-        for step in 0..200 {
+        let (mut late, mut out, mut wanted, mut over): (Vec<Value>, Outbox, Results, usize) = Default::default();
+        for step in 0..if h > 100 { 600 } else { 200 } {   // single results: seven in a block take long
             if step < 60 && r.chance(60) {
                 let round: Vec<Outcome> = (0..1 + step / 12).flat_map(|n| (0..4).map(move |w| (n, w))).filter_map(|(n, w)| if r.chance(85) { Some(Outcome { address: node(n), work: WORKS[w], success: r.chance(70) }) } else { None }).collect();
-                for o in &round { wanted.entry((o.address.clone(), WORKS.iter().position(|w| *w == o.work).unwrap())).or_default().push(o.success); }
+                add(&mut wanted, &round);
                 assert!(out.push(round));
             }
             // the prober asks one of the two nodes; its txs reach the other one most of the time
@@ -55,15 +61,23 @@ fn every_round_reaches_the_chain_once_and_in_order_across_the_height() {
             let (asked, other) = if from_b { (&mut b, &mut a) } else { (&mut a, &mut b) };
             if asked.height_at(&asked.tip) < other.height_at(&other.tip) { behind += 1; }
             let view = View::from_json(&asked.probe_view(&p.address).json()).unwrap();
-            out.step(&p, &view, Some("box"), |tx| {
+            let notes = out.step(&p, &view, Some("box"), |tx| {
                 if r.chance(5) { return Answer::Unknown; }                                             // it never arrived
                 let answer = asked.admit_tx(tx, 5000, 25);
                 if answer.is_none() && r.chance(90) { other.admit_tx(tx, 5000, 25); }
                 if r.chance(5) { return Answer::Unknown; }                                             // it did, but the answer was lost
                 match answer { None => Answer::Taken, Some(why) => Answer::Refused(why.into()) }
             });
+            for n in notes {
+                // the height: what is in no block is given up, and only that; every round from here on has to arrive
+                let have = in_chain(asked);
+                for (k, l) in &have { assert!(wanted[k].starts_with(l), "seed {}", seed); }
+                let missing = count(&wanted) - count(&have);
+                assert!(view.compact && n.contains(&format!(": {} results", missing)), "{} missing; {}", missing, n);
+                if missing > 0 { given_up += 1; } else { nothing += 1; }
+                (wanted, over) = (have, over + 1);
+            }
             if r.chance(6) { a.pending.clear(); b.pending.clear(); lost += 1; }                        // both nodes started again
-            if a.height_at(&a.tip) == h - 1 && a.pending.iter().any(|t| t["tur"] == "deneme") { switched_with_old_waiting += 1; }
             if r.chance(50) {
                 let block = next_block(&a, if r.chance(30) { 0 } else { 7 });                           // some miners leave txs out, and 7 cuts a round into pieces
                 a.add_block(&block, i64::MAX).unwrap();
@@ -72,29 +86,30 @@ fn every_round_reaches_the_chain_once_and_in_order_across_the_height() {
             while !late.is_empty() && (late.len() > 2 || r.chance(50)) { b.add_block(&late.remove(0), i64::MAX).unwrap(); }
         }
         assert!(out.is_empty(), "seed {}: something still waits", seed);
-        assert!(a.height_at(&a.tip) > h);
-        assert_eq!(in_chain(&a), wanted, "seed {}", seed);
+        assert_eq!((in_chain(&a), over), (wanted, usize::from(h > 1 && h < 100)), "seed {}", seed);
     }
-    assert!(switched_with_old_waiting > 15 && behind > 100 && lost > 100, "{} {} {}", switched_with_old_waiting, behind, lost);
+    assert!(given_up > 50 && nothing > 0 && behind > 100 && lost > 100, "{} {} {} {}", given_up, nothing, behind, lost);
 }
-/// Another miner's longer branch takes the last blocks back, also around the height, where a round needs another count of numbers on each branch. Miners leave
-/// waiting txs out, so that some of a round's single results are in one branch and not in the other. Now and then the branch that lost wins after all, when the
-/// prober has already written on the other one. The results in the chain must be the wanted ones: none missing, none twice, in order.
+/// Another miner's longer branch takes the last blocks back. Miners leave waiting txs out, so that some of what the prober sent is in one branch and not in the other.
+/// Now and then the branch that lost wins after all, when the prober has already written on the other one. In one form nothing may be missing. Where the height
+/// lies in between, results around it may be; and in no case may one be there twice or in another order.
 #[test]
-fn a_round_that_a_reorg_took_back_goes_out_again() {
-    // reorgs; those after which the prober's records begin at another number; second switches; those that go back over the height so
-    let (mut reorgs, mut moved, mut second, mut second_moved) = (0, 0, 0, 0);
-    let begin = |z: &mut Chain, p: &Account| { let v = z.probe_view(&p.address); (v.records > 0).then_some(v.mined - v.records) };
+fn after_a_reorg_the_node_brings_the_results_back() {
+    let (mut reorgs, mut taken_back, mut second, mut across, mut lost) = (0, 0, 0, 0, 0);
     for seed in 1..=300u64 {
-        let (p, mut r, h) = (acct(1), Rng(0x5e0f + seed * 104_729), 8 + (seed % 9) as i64);
+        let (p, mut r, h) = (acct(1), Rng(0x5e0f + seed * 104_729), form(seed));
         // the prober asks a. b mines a branch of its own now and then; c stays on the branch that lost, and may go on there
         let (mut a, mut b, mut c) = (chain(h, &p), chain(h, &p), chain(h, &p));
         let (mut blocks, mut b_has, mut c_has, mut held): (Vec<Value>, usize, usize, Option<u64>) = (vec![], 0, 0, None);
-        let (mut out, mut wanted): (Outbox, BTreeMap<(String, usize), Vec<bool>>) = Default::default();
+        // each round tests a node of its own, too: so a result that is there twice is seen
+        let (mut out, mut wanted, mut own, mut late): (Outbox, Results, Vec<String>, Vec<String>) = Default::default();
         for step in 0..400 {
-            if step < 60 && r.chance(60) {
-                let round: Vec<Outcome> = (0..1 + step / 12).flat_map(|n| (0..4).map(move |w| (n, w))).map(|(n, w)| Outcome { address: node(n), work: WORKS[w], success: r.chance(70) }).collect();
-                for o in &round { wanted.entry((o.address.clone(), WORKS.iter().position(|w| *w == o.work).unwrap())).or_default().push(o.success); }
+            if step < 60 && r.chance(60) || step == 200 {
+                own.push(node(1000 + own.len()));
+                let l = (0..1 + step.min(60) / 12).map(node).chain([own.last().unwrap().clone()]).collect::<Vec<_>>();
+                let round: Vec<Outcome> = l.into_iter().flat_map(|n| WORKS.map(|w| (n.clone(), w))).map(|(address, work)| Outcome { address, work, success: r.chance(70) }).collect();
+                if step == 200 { late.extend(own.last().cloned()); }
+                add(&mut wanted, &round);
                 assert!(out.push(round));
             }
             let view = View::from_json(&a.probe_view(&p.address).json()).unwrap();
@@ -108,32 +123,29 @@ fn a_round_that_a_reorg_took_back_goes_out_again() {
                 a.add_block(&block, i64::MAX).unwrap();
                 blocks.push(block);
             }
+            // what the longer branch of `from` does to a
+            let mut overtake = |a: &mut Chain, from: &mut Chain, miner: u8, limit: usize, blocks: &mut Vec<Value>| {
+                let (seen, height) = (count(&in_chain(a)), a.height_at(&a.tip));
+                let below = from.height_at(&from.tip) + 1 < h && height >= h;
+                while a.tip != from.tip {
+                    let block = block_of(from, miner, limit);
+                    for z in [&mut *a, &mut *from] { z.add_block(&block, i64::MAX).unwrap(); }
+                    blocks.push(block);
+                }
+                if count(&in_chain(a)) < seen { taken_back += 1; }
+                if below { across += 1; }
+            };
             match held {
                 None if step < 100 && b_has < blocks.len() && r.chance(20) => {
-                    let before = begin(&mut a, &p);
                     let limit = [0, 3, 7, 60][(r.next() % 4) as usize];
                     for x in blocks.drain(c_has..) { c.add_block(&x, i64::MAX).unwrap(); }
-                    while a.tip != b.tip {
-                        let block = block_of(&b, 8, limit);
-                        for z in [&mut a, &mut b] { z.add_block(&block, i64::MAX).unwrap(); }
-                        blocks.push(block);
-                    }
+                    overtake(&mut a, &mut b, 8, limit, &mut blocks);
                     (b_has, held) = (blocks.len(), Some(1 + r.next() % 6));
                     reorgs += 1;
-                    if before.is_some() && begin(&mut a, &p) != before { moved += 1; }
                 }
                 // c either goes on where it is, or gives in
                 Some(0) => {
-                    if r.chance(50) {
-                        let before = begin(&mut a, &p);
-                        while a.tip != c.tip {
-                            let block = block_of(&c, 7, 60);
-                            for z in [&mut a, &mut c] { z.add_block(&block, i64::MAX).unwrap(); }
-                            blocks.push(block);
-                        }
-                        second += 1;
-                        if before.is_some() && begin(&mut a, &p) != before { second_moved += 1; }
-                    }
+                    if r.chance(50) { overtake(&mut a, &mut c, 7, 60, &mut blocks); second += 1; }
                     held = None;
                     // now everybody has every block
                     let path: Vec<Value> = a.path_(&a.tip).iter().rev().map(|x| a.block(x).unwrap().into_owned()).filter(|x| x["yukseklik"].as_i64() > Some(0)).collect();
@@ -147,55 +159,48 @@ fn a_round_that_a_reorg_took_back_goes_out_again() {
             if held.is_none() { while blocks.len() > b_has + 4 { for z in [&mut b, &mut c] { let _ = z.add_block(&blocks[b_has], i64::MAX); } b_has += 1; c_has = b_has; } }
         }
         assert!(out.is_empty(), "seed {}: something still waits", seed);
-        assert_eq!(in_chain(&a), wanted, "seed {}", seed);
-    }
-    println!("{reorgs} reorgs, {moved} moved the first record; {second} second switches, {second_moved} moved it");
-    assert!(reorgs > 1000 && moved > 50 && second > 300 && second_moved > 20, "{reorgs} {moved} {second} {second_moved}");
-}
-/// a view made by hand: height, records or not, next number, waiting, records in the chain
-fn seen(height: i64, compact: bool, mined: i64, waiting: i64, records: i64) -> View { View { height, compact, mined, waiting, records, nodes_max: 5000, nodes: if records > 0 { vec![node(0)] } else { vec![] } } }
-fn number(t: &Value) -> i64 { t["sira"].as_i64().unwrap() }
-fn rounds(n: usize) -> Vec<Vec<Outcome>> { (0..n).map(|i| WORKS.iter().map(|w| Outcome { address: node(0), work: w, success: i % 2 == 0 }).collect()).collect() }
-#[test]
-fn a_node_that_stays_behind_does_not_bring_a_round_into_the_chain_twice() {
-    let (p, mut out, mut sent) = (acct(1), Outbox::default(), Vec::new());
-    for x in rounds(3) { out.push(x); }
-    for n in 0..3 { out.step(&p, &seen(20 + n, true, 10 + n, 0, n), Some("box"), |t| { sent.push(number(t)); Answer::Taken }); }
-    out.step(&p, &seen(23, true, 13, 0, 3), Some("box"), |_| panic!("everything is in the chain"));
-    assert_eq!(sent, [10, 11, 12]);
-    assert!(out.is_empty());
-    // for a long time only a node answers that is still below the height, and then a current one again
-    for i in 0..300 { out.step(&p, &seen(5 + i / 40, false, 10, 0, 0), Some("box"), |_| panic!("sent to a node that is behind")); }
-    out.step(&p, &seen(24, true, 13, 0, 3), Some("box"), |_| panic!("it was in the chain all the time"));
-    assert!(out.is_empty());
-}
-#[test]
-fn going_back_below_the_height_skips_no_round() {
-    let (p, mut out) = (acct(1), Outbox::default());
-    for x in rounds(3) { out.push(x); }
-    out.step(&p, &seen(20, true, 10, 0, 0), Some("box"), |_| Answer::Taken);
-    // another branch, lower and with more work: single results again. The node takes three, and then an answer is lost
-    let low = |mined, waiting| seen(19, false, mined, waiting, 0);
-    let mut sent = Vec::new();
-    for _ in 0..61 { out.step(&p, &low(10, 0), Some("box"), |t| { if sent.len() == 3 { return Answer::Refused("queue-per-sender".into()); } sent.push(number(t)); Answer::Taken }); if !sent.is_empty() { break; } }
-    assert_eq!(sent, [10, 11, 12]);
-    out.step(&p, &low(10, 3), Some("box"), |t| { sent.push(number(t)); Answer::Taken });
-    assert_eq!(sent, (10..22).collect::<Vec<_>>(), "three rounds of four results");
-}
-#[test]
-fn a_result_is_looked_after_as_long_as_a_fork_can_take_it_back() {
-    for (depth, blocks) in [(None, 300), (Some(20), 20)] {
-        for late in [0, 1] {
-            let (p, mut out, mut sent) = (acct(1), Outbox::default(), 0);
-            out.depth = depth;
-            out.push(rounds(1).remove(0));
-            out.step(&p, &seen(10, false, 0, 0, 0), Some("box"), |_| Answer::Taken);
-            for h in [11, 11 + blocks + late] { out.step(&p, &seen(h, false, 4, 0, 0), Some("box"), |_| panic!("it is in the chain")); }
-            // a longer branch without it, past the height
-            out.step(&p, &seen(12 + blocks + late, true, 0, 0, 0), Some("box"), |_| { sent += 1; Answer::Taken });
-            assert_eq!(sent, 1 - late, "{depth:?}");
+        let have = in_chain(&a);
+        if h == 1 || h > 100 { assert_eq!(have, wanted, "seed {}", seed); continue; }
+        lost += count(&wanted) - count(&have);
+        for (k, l) in &have {
+            let mut all = wanted[k].iter();
+            assert!(l.iter().all(|x| all.any(|y| x == y)), "seed {}: twice, or in another order", seed);
         }
+        // a round long after the last reorg is there, and the rounds are in their order
+        assert!(late.iter().all(|n| (0..4).all(|w| have.contains_key(&(n.clone(), w)))), "seed {}", seed);
+        let order: Vec<usize> = a.path_(&a.tip).iter().rev().flat_map(|x| a.block(x).unwrap()["txler"].as_array().unwrap().clone())
+            .filter_map(|t| { let s = t.to_string(); own.iter().position(|n| s.contains(n)) }).collect();
+        assert!(order.windows(2).all(|w| w[0] <= w[1]), "seed {}: {:?}", seed, order);
     }
+    println!("{reorgs} reorgs, {second} second switches, {taken_back} took results back, {across} went below the height; {lost} results lost there");
+    assert!(reorgs > 1000 && second > 300 && taken_back > 300 && across > 20, "{reorgs} {second} {taken_back} {across}");
+}
+/// a view made by hand: height, records or not, next number, waiting
+fn seen(height: i64, compact: bool, mined: i64, waiting: i64) -> View { View { height, compact, mined, waiting, nodes_max: 5000, nodes: vec![] } }
+fn rounds(n: usize) -> Vec<Vec<Outcome>> { (0..n).map(|i| WORKS.iter().map(|w| Outcome { address: node(i), work: w, success: true }).collect()).collect() }
+#[test]
+fn at_the_height_the_prober_starts_over_and_does_not_go_back() {
+    let (p, mut out) = (acct(1), Outbox::default());
+    let step = |out: &mut Outbox, v: View| { let mut l = Vec::new(); let notes = out.step(&p, &v, Some("box"), |t| { l.push((t["tur"].as_str().unwrap().to_string(), t["sira"].as_i64().unwrap())); Answer::Taken }); (l, notes) };
+    for x in rounds(3) { out.push(x); }
+    let singles = |l: std::ops::Range<i64>| l.map(|n| ("deneme".to_string(), n)).collect::<Vec<_>>();
+    assert_eq!(step(&mut out, seen(18, false, 10, 0)), (singles(10..22), vec![]));
+    // at the height five of the twelve are in the chain: the others are given up, with one line, and nothing of them is sent
+    let (sent, notes) = step(&mut out, seen(20, true, 15, 0));
+    assert!(sent.is_empty() && out.is_empty() && notes.len() == 1 && notes[0].ends_with("7 results of 2 rounds"), "{:?} {:?}", sent, notes);
+    // the next round is a record with the next number
+    let record = |n: i64| (vec![("denemeler".to_string(), n)], vec![]);
+    out.push(rounds(1).remove(0));
+    assert_eq!(step(&mut out, seen(21, true, 15, 0)), record(15));
+    // another branch, below the height again: also when it is believed, nothing goes out until the height is back, whatever its numbers say
+    for _ in 0..200 { assert_eq!(step(&mut out, seen(19, false, 17, 0)), (vec![], vec![])); }
+    assert_eq!(step(&mut out, seen(20, true, 14, 0)), record(14));
+    assert_eq!(step(&mut out, seen(21, true, 15, 0)), (vec![], vec![]));
+    assert!(out.is_empty());
+    // a run that begins with records has nothing to give up
+    let mut new = Outbox::default();
+    new.push(rounds(1).remove(0));
+    assert_eq!(step(&mut new, seen(21, true, 15, 0)), record(15));
 }
 #[test]
 fn a_round_with_many_new_nodes_takes_several_blocks_and_then_one() {
@@ -224,7 +229,7 @@ fn a_round_that_can_never_enter_is_given_up_with_a_word() {
     let notes = out.step(&p, &view, Some("box"), |tx| Answer::Refused(z.admit_tx(tx, 5000, 100).unwrap().into()));
     assert!(out.is_empty() && notes.len() == 1 && notes[0].contains("unauthorized"), "{:?}", notes);
     // a full list: the known nodes go on
-    let full = View { height: 1, compact: true, mined: 0, waiting: 0, records: 0, nodes_max: 1, nodes: vec![node(0)] };
+    let full = View { height: 1, compact: true, mined: 0, waiting: 0, nodes_max: 1, nodes: vec![node(0)] };
     let (tx, later, dropped) = probes::write(&p, &full, &[one(0), one(1)].concat(), 0, None);
     assert_eq!((tx.unwrap()["sonuc"].as_str(), later.len(), dropped), (Some("20"), 0, one(1)));
     // two addresses of one node: it did the work at one of them

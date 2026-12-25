@@ -154,7 +154,6 @@ impl Prober {
         let rules = get_json(&format!("{}/rules", open_), 3000);
         if let Some(k) = rules.as_ref().filter(|k| k["proberRecordHeight"].as_i64().unwrap_or(0) != 0) {
             self.network = k["network"].as_str().filter(|a| !a.is_empty()).map(String::from);
-            self.outbox.depth = k["stateDepth"].as_i64();
             self.report(&result);
             if !self.outbox.push(result.into_iter().map(|o| probes::Outcome { address: o.address, work: o.work, success: o.success }).collect()) { println!("{} prober WARNING: {} rounds wait for the chain; the oldest is given up", clock(), probes::WAITING); }
             return self.hand_over();
@@ -180,12 +179,7 @@ impl Prober {
     /// otherwise: a record names its list by a digest, so a wrong list makes a record the chain refuses, not results for other nodes.
     fn hand_over(&mut self) {
         let k = &self.k;
-        let mut answered = false;
-        let view = self.nodes.iter().find_map(|u| { let v = get_json(&format!("{}/probe-list/{}", u, k.address), 3000)?; answered = true; Some((u.clone(), View::from_json(&v)?)) });
-        let Some((url, view)) = view else {
-            if answered { println!("{} prober WARNING: no node says what a record needs; update the node", clock()); }
-            return;
-        };
+        let Some((url, view)) = self.nodes.iter().find_map(|u| get_json(&format!("{}/probe-list/{}", u, k.address), 3000).and_then(|v| View::from_json(&v)).map(|v| (u.clone(), v))) else { return };
         self.compact = view.compact;
         let notes = self.outbox.step(k, &view, self.network.as_deref(), |tx| {
             let (code_, data) = send_(&format!("{}/tx", url), &json!({ "tx": tx }), 3000);
