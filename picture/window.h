@@ -1,6 +1,7 @@
 // ---------------------------------------------------------------- the window
 static HINSTANCE ornek;
 static HWND ana = nullptr;
+static bool resimGizli = false; // a room is open: the picture is hidden, and its curtain with it
 static HDC bellek = nullptr;
 static HBITMAP esleme = nullptr;
 static bool ustte = false, tamCiz = true, surukleniyor = false;
@@ -130,7 +131,7 @@ static void sun(const RECT* k) {
 static void yerineOtur() { // on the desktop, below other windows; on top if "hep üstte" is chosen
   SetWindowPos(ana, ustte ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   if (!ustte) SetWindowPos(ana, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-  if (perde && IsWindowVisible(perde))
+  if (perde && !resimGizli && IsWindowVisible(perde))
     SetWindowPos(perde, ana, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // the curtain is always just below the picture
 }
 static void yerlestir() { SetWindowPos(ana, nullptr, penSol, penUst, PW, PH, SWP_NOZORDER | SWP_NOACTIVATE); }
@@ -691,7 +692,7 @@ static void perdeAyarla() {
   if (!ana || !gorusKirp) return;
   float k = std::clamp((ol - 1.0f) / 0.45f, 0.f, 1.f);
   int g = gorusEkran.right - gorusEkran.left, y = gorusEkran.bottom - gorusEkran.top;
-  if (k < 0.02f) {
+  if (k < 0.02f || resimGizli) {
     if (perde && IsWindowVisible(perde)) ShowWindow(perde, SW_HIDE);
     return;
   }

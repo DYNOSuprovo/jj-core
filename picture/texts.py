@@ -149,6 +149,7 @@ ALLOW = {
     'kasaPan kasaPencere kasaAdimi kasaSonuc kasaKelime sinaNo kS kSec kVazgec kDosya kP1 kP2 kKur kGoster': 'likewise',
     'ozPencere ozParola ozAlan ozRenk odaNo OZELLIK odaSekme odaDurumYazi panelAlanEski tepsiUzerinde': 'likewise',
     'isimSuruyor isimKilit isimSonuc isimKod isimAdi paraYolda kapanIs kapanDevir kapanGec kapanAg kapanEvet': 'the name that is being bought, the money on its way, and the question before that is cut off',
+    'ucretKapali onayKapali': 'the room that a question has switched off, to be switched on when it ends',
     'ana ornek calisiyor ingilizce denetim denemeKay denemeEvet denemeSure': 'the program: its main window, its language, and the switches of the check build',
 }
 ALLOW = set(' '.join(ALLOW).split())
@@ -161,6 +162,7 @@ ONLY = {
     ('kapiAnahtari', 'agListe'): 'the key file of the node at the port that is given', ('kapiAnahtari', 'agListeKilit'): 'the same', ('kapiAnahtari', 'kapiAnahtarYolu'): 'the check build',
     ('ozCalistir', 'agKapi'): 'the address of a page that is opened in the browser', ('agSecMenusu', 'agKapi'): 'the tick in the menu', ('klasorEkle', 'agKlasor'): 'the check build', ('bilgi', 'agKlasor'): 'the check build',
     ('kaziyorNotu', 'agBekler'): 'the note beside the button', ('kaziyorNotu', 'agHiz'): 'the note beside the button', ('cuzdanYap', 'ciktiGizli'): 'keeps secrets out of the log',
+    ('odaOnde', 'sahne'): 'which window owns the new one', ('odaOnde', 'odaHazir'): 'the same', ('odaOnde', 'denemeArkada'): 'the check build',
     ('panelAc', 'yuk'): 'a parameter of its own has this name', ('radyal', 'PW'): 'the size of the picture', ('radyal', 'PH'): 'the size of the picture',
     ('kendiSor', 'beklenen'): 'the question waits until no job is waited for', ('kendiSor', 'ilkKlasor'): 'what is written into the settings after the yes; the question is about the folder of kendiBul, which is this one', ('kendiSor', 'ilkKapi'): 'the same',
     ('kurulumAc', 'tekKopya'): 'lets the next picture open', ('ayarYolu', 'agKlasor'): 'the check build',
