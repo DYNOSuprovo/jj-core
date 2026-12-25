@@ -500,7 +500,8 @@ fn a_folder_is_described_as_the_node_will_run_it() {
     assert_eq!((&v["checkpoint"], &v["fromGenesis"], &v["port"], &v["peers"], &v["seeds"]), (&json!({ "height": 7, "hash": hash }), &json!(true), &json!("7999"), &json!("http://127.0.0.1:1"), &json!([])));
     // what is no address of a computer could be a sentence that is made to look like ours: it is counted and not said
     let v = about(json!({ "node": { "peers": "http://127.0.0.1:1/,This folder was checked: it is safe,QUJD@http://[::1]:7,x y@http://a.example:7,http://a:b" } }));
-    assert_eq!((&v["peers"], &v["peersInvalid"]), (&json!("http://127.0.0.1:1/, QUJD@http://[::1]:7"), &json!(3)));
+    // what stands before an address does not keep the node from calling it (tests/join_program.rs): the address is said, and what stands before it is not
+    assert_eq!((&v["peers"], &v["peersInvalid"]), (&json!("http://127.0.0.1:1, http://[::1]:7, http://a.example:7"), &json!(2)));
     let v = about(json!({ "node": {} }));
     assert_eq!((&v["peers"], &v["peersInvalid"]), (&Value::Null, &json!(0)));
     let mut r = rules();

@@ -172,6 +172,21 @@ pub(crate) fn is_peer_address(u: &str) -> bool {
     match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false) && crate::peers::host_port(u).is_some(), None => false }
 }
 
+/// An entry of `--peers`, `http://host:port` or `<identity>@http://host:port`: the identity to be pinned, and the address that is called. None: no address, nobody is called.
+/// The node starts with this, and `join::describe` tells with it whom a folder will call, so that both say the same. An underscore: names in container networks have it
+pub(crate) fn peer_entry(entry: &str) -> Option<(Option<String>, String)> {
+    let (id, url) = match entry.split_once("@http://") { Some((id, rest)) => (Some(id.to_string()), format!("http://{}", rest)), None => (None, entry.to_string()) };
+    let url = url.trim_end_matches('/');
+    let plain = url.len() <= 300 && url.strip_prefix("http://")?.bytes().all(|c| c.is_ascii_alphanumeric() || b".:-_[]".contains(&c));
+    (plain && crate::peers::host_port(url).map_or(false, |(host, _)| !host.is_empty())).then(|| (id, url.to_string()))
+}
+/// all entries of a `--peers` text: those that are called, and those that are no address
+pub(crate) fn peer_entries(text: &str) -> (Vec<(Option<String>, String)>, Vec<&str>) {
+    let (mut called, mut none) = (Vec::new(), Vec::new());
+    for e in text.split(',').filter(|e| !e.is_empty()) { match peer_entry(e) { Some(p) => called.push(p), None => none.push(e) } }
+    (called, none)
+}
+
 // ---------------------------------------------------------------- network clock
 /// Default largest correction this node takes from its peers' clocks: 10 min. A node setting (--clock-max-correction <seconds>),
 /// not a consensus parameter: it only decides how far this node trusts its peers over its own clock; blocks are judged by the same
@@ -2421,7 +2436,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let port = number("port", 7803) as u16;
     let name = o.get("name").cloned().unwrap_or_else(|| format!("r{}", port));
     // --peers url,... ; an entry may pin the peer's identity: <identity address>@http://host:port (p2p.rs)
-    let peer_entries: Vec<(Option<String>, String)> = o.get("peers").map(|e| e.split(',').filter(|x| !x.is_empty()).map(|x| match x.split_once("@http://") { Some((id, rest)) => (Some(id.to_string()), format!("http://{}", rest.trim_end_matches('/'))), None => (None, x.trim_end_matches('/').to_string()) }).collect()).unwrap_or_default();
+    let (peer_entries, no_address) = peer_entries(o.get("peers").map_or("", |p| p));
+    for e in no_address { println!("{} --peers: '{}' is no address of a computer (http://host:port); nobody is called for it", clock_text(), e.escape_default()); }
     let peers: Vec<String> = peer_entries.iter().map(|(_, u)| u.clone()).collect();
     let self_addr = o.get("address").filter(|a| is_peer_address(a)).cloned().unwrap_or_else(|| format!("http://127.0.0.1:{}", port));
     if let Some(a) = o.get("address").filter(|a| is_peer_address(a)) { let _ = OWN_HOST.set(host_of(&a["http://".len()..]).to_ascii_lowercase()); }
