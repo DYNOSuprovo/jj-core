@@ -446,13 +446,7 @@ static void takasYenile() {
 // notice from the icon next to the clock: when a decision is awaited or a swap has ended while the window is hidden
 static void takasHaber(const wchar_t* ust, const std::wstring& y) {
   kayit("takas haberi: %s", dar(ust).c_str()); // no amounts in the log
-  if (!tepsiVar || denetim) return;
-  NOTIFYICONDATAW t = tepsi;
-  t.uFlags = NIF_INFO;
-  wcsncpy_s(t.szInfoTitle, ust, _TRUNCATE);
-  wcsncpy_s(t.szInfo, y.c_str(), _TRUNCATE);
-  t.dwInfoFlags = NIIF_USER;
-  Shell_NotifyIconW(NIM_MODIFY, &t);
+  haberVer(-1, ust, y);
 }
 static bool takasOnde() { return takasPencere && IsWindowVisible(takasPencere); }
 

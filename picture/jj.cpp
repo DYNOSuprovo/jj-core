@@ -30,6 +30,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <random>
@@ -62,6 +63,7 @@ using std::max;
 #include "records.h"
 #include "passage.h"
 #include "room.h"
+#include "news.h"
 #include "panels.h"
 #include "wallet_window.h"
 #include "confirm.h"
@@ -417,11 +419,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   yerineOtur();
   if (!takasTam) tepsiKoy();
   if (ilkAcilis && tepsiVar && !denetim) {
-    tepsi.uFlags = NIF_INFO;
-    wcscpy(tepsi.szInfoTitle, D(L"JJ çalışıyor"));
-    wcscpy(tepsi.szInfo, D(L"Resimdeki bir renge tıklayınca o bölüm açılır. Bütün ayarlar saatin yanındaki JJ simgesinde: ona tıkla."));
-    tepsi.dwInfoFlags = NIIF_USER;
-    Shell_NotifyIconW(NIM_MODIFY, &tepsi);
+    haberVer(-1, D(L"JJ çalışıyor"), D(L"Resimdeki bir renge tıklayınca o bölüm açılır. Bütün ayarlar saatin yanındaki JJ simgesinde: ona tıkla."));
     ayarYaz();
   }
   kayit("basladi: merkez %d,%d · olcek %.3f · kaynak %s", merkezX, merkezY, ol, demo ? D("taklit (--demo)") : D("dugum"));

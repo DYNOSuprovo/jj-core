@@ -4,6 +4,7 @@ The build needs JJ_PICTURE_CHECK=1 (see README.md); options.py is for the other 
 off the screen, against a node of its own. Exit code 0: every attack came to nothing.
 """
 import ctypes
+import hashlib
 import http.server
 import json
 import os
@@ -807,24 +808,38 @@ def bad_answers():
 
 
 def news():
-    """a message or a mail that comes while the picture runs is said; what was there at the start is not"""
+    """a message or a mail that comes while the picture runs is said; what was there at the start, or for another wallet, is not"""
     keys = work / 'box.json'  # a keystore is only read for its address here
-    keys.write_text(json.dumps({'adresler': ['A' * 88]}))
-    scans = [0]  # the picture looks again when the number of envelopes in /status has changed
+    wallet_of = lambda letter: keys.write_text(json.dumps({'adresler': [letter * 88]}))
+    wallet_of('A')
+    asked, rounds = [0], [0]  # how often the first mailbox was asked for; how many counts are finished
+    last = hashlib.sha256(('jj-mail|' + 'B' * 88).encode()).hexdigest()[:24]  # the last thing a count asks for
+
+    def read_again():
+        time.sleep(10)
+        wallet_of('A')
 
     def answers(h, path, body):
+        n = rounds[0]
         if path.startswith('/mailbox-of/'):
-            scans[0] += 1
-            return {'govde': json.dumps({'kutu': 'B' * 88})}
+            asked[0] += 1
+            return {'hata': 'none'} if asked[0] < 3 else {'govde': json.dumps({'kutu': 'B' * 88})}  # this node gets the mailbox later
         if path.startswith('/envelope/'):
-            return [{'gecici': f'message {i}'} for i in range(min(scans[0], 2))]
+            return [{'gecici': f'message {i}'} for i in ([0], [0, 1], [0, 1], [5, 6, 7], [5, 6, 7, 8])[min(n, 4)]]
         if path.startswith('/mail/'):
-            return [{'gecici': f'mail {i}'} for i in range(1 if scans[0] < 3 else 2)]
-        return {'/rules': {'network': NET}, '/status': status(zarf=min(scans[0], 3), kural={'network': NET})}.get(path, {})
+            if path.endswith(last):
+                rounds[0] += 1
+                if n == 1:  # for a moment the keystore cannot be read, and a mail comes meanwhile
+                    keys.write_text('')
+                    threading.Thread(target=read_again).start()
+                if n == 2:
+                    wallet_of('C')
+            return [{'gecici': f'mail {i}'} for i in ([0], [0], [0, 1], [7, 8], [7, 8])[min(n, 4)]]
+        return {'/rules': {'network': NET}, '/status': status(zarf=rounds[0], kural={'network': NET})}.get(path, {})
 
-    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:45000', '--kasa-yolu', keys, seconds=90)
-    said = [line.split('haber: ')[1].strip() for line in log.splitlines() if 'haber: ' in line and 'takas' not in line]
-    check('news: not what was there at the start, then the message, then the mail', code == 0 and scans[0] >= 4 and said == ['1', '2'], f'{code} {scans} {said} {log[-500:]}')
+    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:95000', '--kasa-yolu', keys, seconds=150)
+    said = [line.split('] haber: ')[-1].split(' haber: ')[-1].strip() for line in log.splitlines() if ' haber: ' in line and 'takas' not in line]
+    check('news: a message, then a mail, then a message for another wallet; not what was there before', code == 0 and rounds[0] >= 5 and said == ['1', '2', '1'], f'{code} {asked} {rounds} {said} {log[-700:]}')
 
 
 def planted_libraries():

@@ -236,69 +236,233 @@ static int kendiniDene(const std::wstring& yol) {
       if (ozPencere) DestroyWindow(ozPencere);
       if (tepsiPencere) DestroyWindow(tepsiPencere);
     };
+    auto tikla = [&] { ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK); };
+    auto temiz = [] { // nothing is said, nothing waits
+      haberSira.clear();
+      haberVar = haberVerildi = false;
+      kutuDendi[0] = kutuDendi[1] = 0;
+    };
+    auto hedef = [] { return haberVar ? haberBu.oda : -1; };
+    MSG m;
+    auto gir = [&m](int r) {
+      ozellikAc(r);
+      for (const ULONGLONG son = GetTickCount64() + 20000; !(odaHazir && odaYaziBitti) && GetTickCount64() < son; Sleep(2))
+        while (GetTickCount64() < son && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+      for (const ULONGLONG son = GetTickCount64() + 200; GetTickCount64() < son; Sleep(2)) // its list
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+      return odaHazir && odaYaziBitti;
+    };
+    { // which envelopes are news
+      auto koy = [](int n, std::initializer_list<uint64_t> l) {
+        kutuVar[n].clear();
+        for (uint64_t x : l) kutuVar[n][x] = 1;
+      };
+      koy(0, {1, 2});
+      koy(1, {9});
+      bak("news: not the first count", kutuArtan(true) == 0 && kutuArtan(false) == 0);
+      koy(0, {1, 2, 3});
+      bak("news: a message", kutuArtan(false) == 1 && kutuArtan(false) == 0);
+      koy(1, {9, 8});
+      bak("news: a mail", kutuArtan(false) == 2);
+      koy(0, {});
+      const bool bos = kutuArtan(false) == 0;
+      koy(0, {1, 2, 3});
+      bak("news: gone from the node and back again is no news", bos && kutuArtan(false) == 0);
+      kutuOkundu(0);
+      koy(0, {1, 2, 3, 4});
+      const bool sus = kutuSuskun() && kutuArtan(false) == 0 && !kutuSuskun();
+      koy(0, {1, 2, 3, 4, 5});
+      bak("news: not what came while the box was read, but what comes after it", sus && kutuArtan(false) == 1);
+      bak("news: the date of the computer was put right", tarihAtladi(400, 60000) && tarihAtladi(-3, 60000) && !tarihAtladi(1, 60000) && !tarihAtladi(3, 3 * 86400000ull) && !tarihAtladi(0, 1000));
+      for (int n = 0; n < 2; n++) {
+        kutuVar[n].clear();
+        kutuBilinen[n].clear();
+        kutuSus[n] = false;
+      }
+    }
     say(3, 2);
-    bak("news: not the first count", kutuArtan(true, 0, 0) == 0);
-    bak("news: more than before", kutuArtan(false, 2, 2) == 1 && kutuArtan(false, 3, 1) == 2 && kutuArtan(false, 0, 0) == 3 && kutuArtan(false, 3, 2) == 0 && kutuArtan(false, 4, 5) == 0);
-    haberOda = -1;
+    temiz();
     ileti(WM_APP + 12, 1, 0);
-    bak("news of a message: a click opens the messages", haberOda == 1);
-    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
-    bak("the room of the messages is open", ozPencere && ozRenk == 1 && !tepsiPencere && haberOda < 0);
-    const HWND oda = ozPencere;
-    denemeHaberOnde = true;
+    bak("news of a message: a click opens the messages", hedef() == 1);
+    bak("the notice itself", haberSon.uFlags == NIF_INFO && haberSon.dwInfoFlags == NIIF_USER && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mesaj")) && haberSon.szInfo == std::wstring(D(L"Açmak için tıkla.")));
     ileti(WM_APP + 12, 1, 0);
-    bak("that room is in front: nothing is said", haberOda < 0);
+    bak("the same is not said again", haberSira.empty());
+    kutuDendi[0] -= KUTU_ARA;
+    ileti(WM_APP + 12, 1, 0);
+    bak("but after ten minutes", haberSira.size() == 1);
+    haberSira.clear();
+    kutuDendi[0] = GetTickCount64();
+    ileti(WM_APP + 12, 1, 1);
+    bak("or when it was read", hedef() == 1);
+    // one after the other: a click belongs to the one that is on the screen
+    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
+    ileti(WM_APP + 12, 2, 0);
+    haberVer(-1, L"swap", L"x");
+    bak("a second notice waits", hedef() == 1 && haberSira.size() == 2);
+    ileti(WM_APP + 7, 0, NIN_BALLOONTIMEOUT);
+    bak("the next one, when that is over", hedef() == 2 && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mail")));
+    ileti(WM_APP + 7, 0, NIN_BALLOONHIDE);
+    bak("a late word about the one before it does not end it", hedef() == 2 && haberSira.size() == 1);
+    haberBak(haberAn + 19000);
+    const bool durdu = hedef() == 2;
+    haberBak(haberAn + 21000);
+    bak("not shown by Windows: it does not hold up the next", durdu && hedef() == -1 && haberVar && haberSira.empty());
+    tikla();
+    bak("a click on another notice opens the window of the icon", !ozPencere && tepsiPencere);
+    kapa();
+    temiz();
+    // taken back
     ileti(WM_APP + 12, 3, 0);
-    bak("but the mail is", haberOda == 2);
+    bak("a message and a mail", hedef() == 1 && haberSon.szInfoTitle == std::wstring(D(L"JJ: yeni mesaj ve mail")));
+    ileti(WM_APP + 12, 0, 1);
+    bak("the message was read: the click goes to the mail", hedef() == 2 && *haberSon.szInfoTitle);
+    ileti(WM_APP + 12, 0, 2);
+    bak("both were read, or another wallet: the notice is taken back", !haberVar && haberSon.uFlags == NIF_INFO && !*haberSon.szInfo && !*haberSon.szInfoTitle);
+    haberAcik = false;
+    ileti(WM_APP + 12, 3, 0);
+    bak("switched off: nothing", !haberVar && haberSira.empty());
+    haberAcik = true;
+    bak("the row that switches it off", [] {
+      for (const TepsiSatir& s : tepsiSatirlari())
+        if (s.is == 14) return s.yazi == D(L"Yeni mesaj ve maili bildir") && s.tur == 6;
+      return false;
+    }());
+    std::thread([] { haberVer(3, L"x", L"y"); }).join();
+    bak("from another thread it waits for this one", !haberVar && haberGelen.size() == 1);
+    ileti(WM_APP + 14, 0, 0);
+    bak("and is said then", hedef() == 3);
+    temiz();
+    // the click
+    seciliHesap = 4;
+    ileti(WM_APP + 12, 1, 0);
+    tikla();
+    bak("the room of the messages is open, with the first account", ozPencere && ozRenk == 1 && !tepsiPencere && !haberVar && alanOku(ozHesap) == "0" && !hesapNo());
+    HWND oda = ozPencere;
+    denemeHaberOnde = true;
+    ileti(WM_APP + 12, 1, 1);
+    bak("that room is in front: nothing is said", !haberVar);
+    ileti(WM_APP + 12, 3, 0);
+    bak("but the mail is", hedef() == 2);
     denemeHaberOnde = false;
+    temiz();
+    bak("the room of the messages", gir(1));
+    oda = ozPencere;
     SetWindowTextW(ozAlan[1], L"taslak");
     ileti(WM_APP + 12, 1, 0);
-    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
-    bak("its room is open behind another program: it stays, with what is written there", ozPencere == oda && alanOku(ozAlan[1]) == "taslak");
+    tikla();
+    bak("its room is open behind another program: it stays, with what is written there", ozPencere == oda && alanOku(ozAlan[1]) == "taslak" && odaBaskaSoz.empty());
+    auto kalir = [&] {
+      temiz();
+      ileti(WM_APP + 12, 2, 0);
+      tikla();
+      const bool k = ozPencere == oda && IsWindow(oda) && odaBaskaSoz == yerKoy(D(L"Yeni bir şey var: {1} odası."), OZELLIK[2].baslik);
+      odaBaskaSoz.clear();
+      return k;
+    };
+    bak("another room with a text in it: it stays, and says where the news is", kalir() && alanOku(ozAlan[1]) == "taslak");
+    SetWindowTextW(ozAlan[1], L"");
+    SetWindowTextW(ozParola, L"abc");
+    bak("or a password", kalir());
+    SetWindowTextW(ozParola, L"");
+    beklenen++;
+    bak("or a job", kalir());
+    beklenen--;
+    EnableWindow(ozPencere, FALSE);
+    bak("or a question", kalir());
+    EnableWindow(ozPencere, TRUE);
+    denemeArkada = true;
+    odaBitti(odaNo, "msg-send", "x", 1, simdikiKasa());
+    bak("or a result that nobody has seen", kalir() && odaDurumYazi == L"x");
+    ileti(WM_APP + 3, 0, 0); // any other way into a room
+    bak("another way into another room: the result waits", ozPencere && ozRenk == 0 && odaKalan.size() == 1 && odaKalan[0].oda == 1 && odaKalan[0].yazi == L"x");
+    denemeArkada = false;
+    odaKalan.clear();
+    bak("an empty room", gir(1));
+    temiz();
+    ileti(WM_APP + 12, 2, 0);
+    tikla();
+    bak("is replaced", ozPencere && ozRenk == 2);
     say(0, 1);
+    temiz();
     ileti(WM_APP + 12, 1, 0);
-    bak("read meanwhile: nothing is said", haberOda < 0);
-    kapa();
-    ileti(WM_APP + 12, 2, 0);
-    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
-    bak("its own notice is shown", haberOda == 2);
-    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
-    bak("another notice right after it is not taken for it", haberOda < 0);
-    ileti(WM_APP + 12, 2, 0);
-    haberAn -= 11000;
-    ileti(WM_APP + 7, 0, NIN_BALLOONSHOW);
-    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
-    bak("a click on another notice opens the window of the icon", !ozPencere && tepsiPencere);
+    bak("read meanwhile: nothing is said", !haberVar);
     kapa();
     say(0, 0);
     // work that ends while nobody looks at its room
-    haberOda = -1;
     ozellikAc(0);
-    MSG m;
     odaBitti(odaNo - 1, "send", "v", 1, simdikiKasa());
-    bak("work ends while a room is being entered: that room says it, no notice", haberOda < 0 && odaDurumYazi == L"v");
-    for (const ULONGLONG son = GetTickCount64() + 20000; !(odaHazir && odaYaziBitti) && GetTickCount64() < son; Sleep(2))
+    bak("work ends while a room is being entered: no notice yet", !haberVar && odaKalan.size() == 1);
+    for (const ULONGLONG son = GetTickCount64() + 20000; !(odaHazir && odaYaziBitti && odaKalan.empty()) && GetTickCount64() < son; Sleep(2))
       while (GetTickCount64() < son && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    bak("that room says it when it is there", !haberVar && odaKalan.empty() && odaDurumYazi.rfind(L"v", 0) == 0);
     odaBitti(odaNo, "msg-send", "x", 1, simdikiKasa());
-    bak("work ends in the room in front: no notice", odaHazir && haberOda < 0);
+    bak("work ends in the room in front: no notice", odaHazir && !haberVar);
     denemeArkada = true;
     odaBitti(odaNo, "history", "x", 0, simdikiKasa());
-    bak("a list that was read behind: no notice", haberOda < 0);
+    bak("a list that was read behind: no notice", !haberVar);
     odaBitti(odaNo, "send", "HATA: 5 JJ ayse", 1, simdikiKasa());
-    bak("work ends behind another program: a notice, for that room", haberOda == 0);
-    haberOda = -1;
+    bak("work ends behind another program: a notice, for that room", hedef() == 0);
+    bak("which says no more than where", haberSon.szInfoTitle == std::wstring(D(L"JJ: cüzdandan haber var")) && haberSon.szInfo == isHaberYazi(0));
+    SendMessageW(ozPencere, WM_ACTIVATE, WA_ACTIVE, 0);
+    bak("and is taken back when the room is looked at", !haberVar);
     odaBitti(odaNo - 1, "mail-send", "y", 1, simdikiKasa());
-    bak("work of a room that was left: the room that is open says it", haberOda == 0 && odaDurumYazi == L"y");
+    bak("work of a room that was left: the room that is open says it", hedef() == 0 && odaDurumYazi == L"y");
+    temiz();
     denemeArkada = false;
     kapa();
-    haberOda = -1;
     odaBitti(odaNo - 1, "mail-send", "z", 1, simdikiKasa());
-    bak("no room is open: the room of that work is named", haberOda == 2 && odaKalan == L"z");
-    ileti(WM_APP + 7, 0, NIN_BALLOONUSERCLICK);
-    bak("a click opens it", ozPencere && ozRenk == 2);
+    bak("no room is open: the room of that work is named", hedef() == 2 && odaKalan.size() == 1);
+    bak("another room", gir(1));
+    bak("does not use it up, and says where it is", odaKalan.size() == 1 && odaDurumYazi == yerKoy(D(L"Cüzdandan haber var: {1} odası."), OZELLIK[2].baslik));
+    tikla();
+    for (const ULONGLONG son = GetTickCount64() + 20000; !odaKalan.empty() && GetTickCount64() < son; Sleep(2))
+      while (GetTickCount64() < son && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    bak("a click opens it, and there it stands", ozPencere && ozRenk == 2 && odaDurumYazi == L"z");
+    // the user went to another program while the room was being entered
     kapa();
+    temiz();
+    odaKalan.push_back({1, L"w"});
+    denemeArkada = true;
+    bak("entered, but behind another program: a notice", gir(1) && hedef() == 1 && odaDurumYazi == L"w");
+    denemeArkada = false;
+    // a name that was bought
+    auto isim = [&](int r, bool arkada) {
+      kapa();
+      temiz();
+      const bool g = gir(r);
+      denemeArkada = arkada;
+      {
+        std::lock_guard<std::mutex> kl(isimKilit);
+        isimSonuc = "HATA: x";
+        isimKod = 1;
+      }
+      SendMessageW(ozPencere, WM_APP + 5, 0, 0);
+      denemeArkada = false;
+      std::lock_guard<std::mutex> kl(isimKilit);
+      isimSonuc.clear();
+      return g ? hedef() : -2;
+    };
+    bak("a name was bought: a notice only if its room is behind another program", isim(3, true) == 3 && isim(3, false) == -1 && isim(0, true) == -1);
+    // the room is left while its list is read again after the work: the wallet program that is not there answers at once, so the room is left by a message that waits
+    kapa();
+    temiz();
     odaKalan.clear();
-    haberOda = -1;
+    if (gir(0)) {
+      const std::wstring p0 = denemeCuzdan;
+      denemeCuzdan = L"C:\\Windows\\System32\\timeout.exe";
+      SetTimer(nullptr, 0, 1, [](HWND, UINT, UINT_PTR no, DWORD) {
+        KillTimer(nullptr, no);
+        if (sahne) DestroyWindow(sahne);
+        if (ozPencere) DestroyWindow(ozPencere);
+        odaNo++;
+      });
+      odaBitti(odaNo, "send", "gitti", 0, simdikiKasa());
+      denemeCuzdan = p0;
+      bak("left while its list is read again: a notice", !ozPencere && hedef() == 0 && odaKalan.size() == 1 && odaKalan[0].oda == 0 && odaKalan[0].yazi == L"gitti");
+    }
+    kapa();
+    temiz();
+    odaKalan.clear();
     for (int r = 0; r < 4; r++) bak("the notice names a room and nothing else", isHaberYazi(r).find(OZELLIK[r].baslik) != std::wstring::npos && isHaberYazi(r).find(L"{1}") == std::wstring::npos);
   }
   // the last check of a swap: Enter on the button that goes back does not lock
@@ -409,11 +573,11 @@ static int kendiniDene(const std::wstring& yol) {
     odaKalan.clear();
     odaSonuc("send", "done one", 1, simdikiKasa());
     odaKapat();
-    bak("a room: closed from behind, its result is kept", !sahne && odaKalan == L"done one");
+    bak("a room: closed from behind, its result is kept", !sahne && odaKalan.size() == 1 && odaKalan[0].oda == 3 && odaKalan[0].yazi == L"done one");
     denemeArkada = false;
-    hazir = gir(1);
+    hazir = gir(3);
     odaKalanGoster();
-    bak("the next room says it", hazir && odaDurumYazi == L"done one" && odaKalan.empty());
+    bak("it says it when it is opened again", hazir && odaDurumYazi == L"done one" && odaKalan.empty());
     denemeArkada = true;
     odaKapat();
     bak("and once is enough", !sahne && odaKalan.empty());

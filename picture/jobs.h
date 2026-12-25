@@ -216,6 +216,8 @@ static void kutuSay() {
     yeniKutu[n] = y;
   }
 }
+static std::set<uint64_t> kutuBilinen[2]; // counted since the start, for this wallet: none of these is news again, whatever the node or the date of the computer does
+static bool kutuSus[2] = {false, false};  // the box has just been read: what came while it was read stands in the room already and is no news (with the lock held)
 static void kutuBasla(int n) {
   std::lock_guard<std::mutex> k(kutuKilit);
   kutuAnlik[n] = kutuVar[n];
@@ -223,8 +225,10 @@ static void kutuBasla(int n) {
 static void kutuOkundu(int n) {
   std::lock_guard<std::mutex> k(kutuKilit);
   for (const auto& v : kutuAnlik[n]) kutuOkunan[n].insert(v);
+  kutuSus[n] = true;
   kutuYaz();
   kutuSay();
+  if (ana) PostMessageW(ana, WM_APP + 12, 0, n + 1); // its notice goes
 }
 static bool kutuGetir(const char* yol, const std::string& etiket, long long gun, std::map<uint64_t, long long>& out) {
   const std::string c = agIstek(L"GET", yolu(ham(yol + etiket)), "");
@@ -236,12 +240,27 @@ static bool kutuGetir(const char* yol, const std::string& etiket, long long gun,
     }
   return true;
 }
-static int kutuArtan(bool ilk, int e0, int e1) { return ilk ? 0 : (yeniKutu[0] > e0 ? 1 : 0) | (yeniKutu[1] > e1 ? 2 : 0); } // 1 a message, 2 a mail. The first count after a start, or for another wallet, is no news
+// 1 a message, 2 a mail has come. With the lock held, after a count. The first count after a start, or for another wallet, is no news; nor is the one after a box was read
+static int kutuArtan(bool ilk) {
+  int ne = 0;
+  for (int n = 0; n < 2; n++) {
+    for (const auto& v : kutuVar[n])
+      if (kutuBilinen[n].insert(v.first).second && !ilk && !kutuSus[n] && !kutuOkunan[n].count(v.first)) ne |= 1 << n;
+    kutuSus[n] = false;
+  }
+  return ne;
+}
+static bool tarihAtladi(long long gun, ULONGLONG ms) { return std::abs(gun - (long long)(ms / 86400000)) > 1; } // more days than have gone by (sleep counts as time): the date of the computer was put right
+static bool kutuSuskun() {
+  std::lock_guard<std::mutex> k(kutuKilit);
+  return kutuSus[0] || kutuSus[1];
+}
 static void kutuDongu() {
   std::string onceki;
   bool ilk = true;
   int zarf = -1, mail = -1;
   long long sonGun = 0;
+  ULONGLONG gunAn = 0;
   bool tekrar = false;
   ULONGLONG hepsi = 0, son = 0;
   for (; calisiyor; Sleep(1000)) {
@@ -250,7 +269,8 @@ static void kutuDongu() {
     if (demo || !agVar || !agAdiBu(ad, isaret)) continue;
     const std::wstring kasa = cuzdanKasasi();
     if (kasa.empty()) continue;
-    if (GetTickCount64() - son < 8000 && son) continue;
+    const bool okundu = kutuSuskun(); // count at once: the shorter the time, the less passes for read
+    if (GetTickCount64() - son < 8000 && son && !okundu) continue;
     {
       std::string k = jsonDosya(kasa);
       const std::vector<std::string> l = k.empty() || k[0] != '{' ? std::vector<std::string>() : jsonDizi(jsonAlan(k, 0, "adresler"));
@@ -260,6 +280,7 @@ static void kutuDongu() {
     son = GetTickCount64();
     const long long gun = _time64(nullptr) / 86400;
     const std::string bu = ad + "|" + adres;
+    if (adres.size() != 88 && !onceki.compare(0, ad.size() + 1, ad + "|") && GetFileAttributesW(kasa.c_str()) != INVALID_FILE_ATTRIBUTES) continue; // it could not be read just now: it is still the same wallet
     if (bu != onceki) {
       onceki = bu;
       ilk = true;
@@ -270,7 +291,10 @@ static void kutuDongu() {
         kutuVar[n].clear();
         kutuOkunan[n].clear();
         kutuAnlik[n].clear();
+        kutuBilinen[n].clear();
+        kutuSus[n] = false;
       }
+      PostMessageW(ana, WM_APP + 12, 0, 3); // what was said was about the other wallet
       kutuEskiler.clear();
       kutuDosya.clear();
       kutuSay();
@@ -293,8 +317,9 @@ static void kutuDongu() {
       }
     }
     if (adres.size() != 88) continue;
+    if (sonGun && tarihAtladi(gun - sonGun, GetTickCount64() - gunAn)) ilk = true; // other days are looked at now, and what is there is not new
     const bool tam = !hepsi || gun != sonGun || GetTickCount64() - hepsi > 600000;
-    if (!tam && !tekrar && zarf == agZarf && mail == agMail) continue;
+    if (!tam && !tekrar && !okundu && zarf == agZarf && mail == agMail) continue;
     const int z = agZarf, m = agMail;
     const std::string b = agIstek(L"GET", L"/mailbox-of/" + yolu(ham(adres)), "");
     const size_t kok = b.find('{');
@@ -303,15 +328,12 @@ static void kutuDongu() {
       continue;
     }
     const std::string g = jsonCoz(jsonAlan(b, kok, "govde")), kutu = !jsonDogru(g) ? "" : jsonCoz(jsonAlan(g, 0, "kutu"));
-    if (kutu.size() != 88) {
-      zarf = z;
-      mail = m;
-      tekrar = false;
-      hepsi = GetTickCount64();
-      sonGun = gun;
-      ilk = false;
+    if (kutu.size() != 88) { // no mailbox yet, or this node does not have it yet: the first count of envelopes is still to come. Looked at again soon, so that what comes after it is news
+      tekrar = true;
+      std::lock_guard<std::mutex> k(kutuKilit);
+      kutuSus[0] = kutuSus[1] = false;
       continue;
-    } // no mailbox yet: nobody can write
+    }
     std::string eskiler;
     {
       std::lock_guard<std::mutex> k(kutuKilit);
@@ -337,6 +359,7 @@ static void kutuDongu() {
     zarf = z;
     mail = m;
     sonGun = gun;
+    gunAn = GetTickCount64();
     if (tam) hepsi = GetTickCount64();
     std::lock_guard<std::mutex> k(kutuKilit);
     std::map<uint64_t, long long>* yeni[2] = {&yz, &ym};
@@ -351,7 +374,7 @@ static void kutuDongu() {
     }
     const int e0 = yeniKutu[0], e1 = yeniKutu[1];
     kutuSay();
-    if (const int ne = kutuArtan(ilk, e0, e1)) PostMessageW(ana, WM_APP + 12, ne, 0);
+    if (const int ne = kutuArtan(ilk)) PostMessageW(ana, WM_APP + 12, ne, 0);
     ilk = false;
     if (e0 != yeniKutu[0] || e1 != yeniKutu[1]) kayit(D("kutu: okunmamis %d mesaj, %d mail"), yeniKutu[0].load(), yeniKutu[1].load());
   }
@@ -911,7 +934,8 @@ static void ozCalistir(int i) {
     std::wstring hata;
     odaDurum(D(L"Şartlar düğümden okunuyor…"));
     if (!onayAl(kalan, ek, hata, ozPencere, ozRenk, yer)) {
-      if (no == odaNo) odaDurum(hata);
+      if (hata != D(L"Vazgeçildi. Hiçbir şey gönderilmedi.")) odaBitti(no, komut, dar(hata), 1, yer); // refused after the yes: said like any other result, wherever the user is by now
+      else if (no == odaNo) odaDurum(hata);
       return;
     }
   }

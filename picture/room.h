@@ -792,6 +792,7 @@ static bool kazmaBak() {
       n ? D(L"Bu düğüm bugüne kadar ") + std::to_wstring(n) + D(L" blok buldu, ") + jjYaz(k) + D(L" kazandı.") : D(L"Bu düğüm henüz blok bulmadı.");
   return true;
 }
+static std::wstring odaBaskaSoz; // a notice about another room was clicked, and this one was kept: said below the button until the room is left
 static void odaStatikCiz() {
   if (!odaPx || odaTemel.size() != (size_t)penW * penH) return;
   GdiFlush();
@@ -1065,7 +1066,9 @@ static void odaStatikCiz() {
     }
   }
   // below the button: result of the last job, or what is missing (errors in light red); in the mining tab, if there is nothing, what was earned so far
-  if (const std::wstring& altYazi = odaDurumYazi.empty() && kazmaAcik ? kazmaOzet : odaDurumYazi; !altYazi.empty()) {
+  std::wstring altYazi = odaDurumYazi.empty() && kazmaAcik ? kazmaOzet : odaDurumYazi;
+  if (!odaBaskaSoz.empty()) altYazi += (altYazi.empty() ? L"" : L"\n") + odaBaskaSoz;
+  if (!altYazi.empty()) {
     bool hata = odaDurumYazi.rfind(L"HATA", 0) == 0;
     Gdiplus::SolidBrush db(hata ? Gdiplus::Color(255, 255, 198, 198) : Gdiplus::Color(238, 255, 255, 255));
     Gdiplus::StringFormat df;
@@ -1426,19 +1429,41 @@ static void odaListeKur(const std::string& komut, const std::string& c, const Ka
     SetWindowTextW(ozCikti, odaSatirlar.empty() ? gorunen(kalan).c_str() : L"");
     ShowWindow(ozCikti, odaSatirlar.empty() ? SW_SHOWNA : SW_HIDE);
   }
-  if (!odaSatirlar.empty() && !kalan.empty()) odaDurumYazi = kalan; // lines with warnings (a name about to expire) go below the button
+  if (!odaSatirlar.empty() && !kalan.empty()) odaDurumYazi += (odaDurumYazi.empty() ? L"" : L"\n") + kalan; // lines with warnings (a name about to expire) go below the button, after a result that stands there
 }
 static bool odaListeIsi(const std::string& komut) { return komut == "balance" || komut == "history" || komut == "names" || komut == "msg-read" || komut == "mail-read"; }
 // The room was left while the wallet worked: what became of the work is said in the room that is open, or in the next one
-static std::wstring odaKalan;
+struct OdaKalan {
+  int oda; // it waits for this room
+  std::wstring yazi;
+};
+static std::vector<OdaKalan> odaKalan;
+static bool odaHaberBekler = false; // work ended while the room was being entered: if nobody looks at it by the time it is there, a notice says it
 static bool odaGorulmedi = false; // the result below the button came while another program was in front
 static bool odaOnde();
 static void isHaberi(int renk);
-static void odaKalanGoster() {
-  if (odaKalan.empty() || !ozPencere || odaSonuyor) return;
-  odaDurum(odaKalan);
+static void odaKalanGoster() { // called again when the room has been entered and its list was read (WM_APP + 2)
+  if (odaKalan.empty() || !ozPencere || odaSonuyor || odaAciliyor) return;
+  std::wstring y;
+  for (auto k = odaKalan.begin(); k != odaKalan.end();)
+    if (k->oda == ozRenk) {
+      y += (y.empty() ? L"" : L"\n") + k->yazi;
+      k = odaKalan.erase(k);
+    } else ++k;
+  if (y.empty()) {
+    if (odaDurumYazi.empty()) odaDurum(yerKoy(D(L"Cüzdandan haber var: {1} odası."), OZELLIK[odaKalan[0].oda].baslik)); // it stays there
+    return;
+  }
+  odaDurum(y);
   odaGorulmedi = !odaOnde();
-  odaKalan.clear();
+  if (odaGorulmedi) isHaberi(ozRenk);
+  else haberGeri(HB_SONUC, ozRenk);
+}
+static void odaKalanVer(int renk, const std::wstring& y) { // work of a room (renk) that was left: the room that is open says it, or that one when it is opened again
+  const bool acik = ozPencere && !odaSonuyor;
+  odaKalan.push_back({acik ? ozRenk : renk, y});
+  if (acik) odaKalanGoster();
+  else isHaberi(renk);
 }
 static std::wstring odaSozu(const std::string& c, DWORD kod) {
   std::wstring y = genisMetin(c); // our own sentence, but a name or a path in it can come from elsewhere
@@ -1455,13 +1480,13 @@ static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, 
     if (!kod && OZELLIK[ozRenk].acilis) {
       std::wstring sakla = odaDurumYazi;
       DWORD k2;
+      const int renk = ozRenk;
       const int no = odaNo;
       const KasaYeri simdi = simdikiKasa();
       const std::string l = cuzdanKomutu({OZELLIK[ozRenk].acilis}, "", k2, "", simdi);
       if (no == odaNo) odaListeKur(OZELLIK[ozRenk].acilis, l, simdi);
       if (no != odaNo) {
-        odaKalan = sakla;
-        odaKalanGoster();
+        odaKalanVer(renk, sakla);
         return;
       }
       odaDurumYazi = sakla;
@@ -1474,11 +1499,7 @@ static void odaSonuc(const std::string& komut, const std::string& c, DWORD kod, 
 static int isRengi(const std::string& komut) { return komut == "send" ? 0 : komut == "msg-send" ? 1 : komut == "mail-send" ? 2 : 3; } // the room in which that work is done
 static void odaBitti(int no, const std::string& komut, const std::string& c, DWORD kod, const KasaYeri& yer) { // no: the room in which the work began
   if (no == odaNo) odaSonuc(komut, c, kod, yer);
-  else if (!odaListeIsi(komut)) {
-    odaKalan = odaSozu(c, kod);
-    odaKalanGoster();
-    if (!odaOnde()) isHaberi(ozPencere ? ozRenk : isRengi(komut)); // the room that is open says it, or the one that is opened next
-  }
+  else if (!odaListeIsi(komut)) odaKalanVer(isRengi(komut), odaSozu(c, kod));
 }
 static void panoyaKoy(HWND h, const std::wstring& y);
 static void odaKopya(int i) { // line of an account or transaction: the full address goes to the clipboard
@@ -1942,7 +1963,7 @@ static void odaKapat() { // leave: the fields vanish, the view draws back
   if (!geride) odaUstte(true); // before the panels are let go: they come to lie above it
   odaPanelBirak();
   if (geride) { // closed from the taskbar while another program is in front: no passage over that program
-    if (odaGorulmedi && !odaDurumYazi.empty()) odaKalan = odaDurumYazi; // the next room says it
+    if (odaGorulmedi && !odaDurumYazi.empty()) odaKalan.push_back({ozRenk, odaDurumYazi}); // said when it is opened again
     gunluk("oda kapandi: onde degildi");
     DestroyWindow(sahne);
     return;
@@ -2114,7 +2135,10 @@ static bool odakGeri(HWND h, UINT m, WPARAM w, HWND& tut) { // tut: where it was
   return true;
 }
 static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
-  if (m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE) odaGorulmedi = false;
+  if (m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE && odaGorulmedi) {
+    odaGorulmedi = false;
+    haberGeri(HB_SONUC, ozRenk);
+  }
   if (odakGeri(h, m, w, odaOdakTut)) return 0;
   switch (m) {
   case WM_ERASEBKGND: return 1;
@@ -2221,7 +2245,13 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       SetWindowTextW(ozCikti, ozRenk == 1 ? D(L"Mesajlarını görmek için Gelenler'e geç ve kasa parolanı yaz.")
                                           : D(L"Maillerini görmek için Gelen kutusu'na geç ve kasa parolanı yaz."));
     odaYenile();
+    if (std::any_of(odaKalan.begin(), odaKalan.end(), [](const OdaKalan& k) { return k.oda == ozRenk; }) && !odaDurumYazi.empty()) { // before the warnings of the list
+      odaKalan.push_back({ozRenk, odaDurumYazi});
+      odaDurumYazi.clear();
+    }
     odaKalanGoster();
+    if (odaHaberBekler && odaGorulmedi && !odaOnde()) isHaberi(ozRenk);
+    odaHaberBekler = false;
     if (ozRenk == 3) PostMessageW(h, WM_APP + 5, 0, 0); // buying a name that ended while the window was closed
     return 0;
   }
@@ -2292,7 +2322,9 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     odaListeBas = 0;
     odaAcikSatir = -1;
     odaDurumYazi.clear();
+    odaBaskaSoz.clear();
     odaGorulmedi = false;
+    odaHaberBekler = false;
     odaOdakTut = nullptr;
     odaIpucu.clear();
     odaIpucuUc = -1;
@@ -2301,6 +2333,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 static void ozellikAc(int renk) {
+  if (ozPencere && odaGorulmedi && !odaDurumYazi.empty()) odaKalan.push_back({ozRenk, odaDurumYazi}); // whoever opens another room: a result nobody has seen is said when this one is opened again
   odaPanelBirak();
   if (sahne) DestroyWindow(sahne);
   if (ozPencere) DestroyWindow(ozPencere);
@@ -2687,54 +2720,4 @@ static int ozellikDene(int renk, const std::wstring& png,
   if (ag.joinable()) ag.join();
   if (sahne) DestroyWindow(sahne);
   return 0;
-}
-// A new message or mail is said by a notice of Windows: that there is one, and nothing about who wrote or what. A click opens its room
-static int haberOda = -1; // the room that a click on the notice opens; -1: the last notice was about something else
-static ULONGLONG haberAn = 0;
-static bool haberBekler = false; // it has not been shown yet
-static bool denemeHaberOnde = false; // check build: its rooms are never really in front
-static bool kutuOnde(int n) {
-  if (!ozPencere || ozRenk != n + 1) return false;
-  if (denemeKay) return denemeHaberOnde;
-  const HWND on = GetForegroundWindow();
-  return on && GetAncestor(on, GA_ROOTOWNER) == GetAncestor(ozPencere, GA_ROOTOWNER);
-}
-static void haberVer(int oda, const wchar_t* ust, const std::wstring& y) {
-  haberOda = oda;
-  haberAn = GetTickCount64();
-  haberBekler = true;
-  if (!tepsiVar || denetim) return;
-  NOTIFYICONDATAW t = tepsi;
-  t.uFlags = NIF_INFO;
-  wcsncpy_s(t.szInfoTitle, ust, _TRUNCATE);
-  wcsncpy_s(t.szInfo, y.c_str(), _TRUNCATE);
-  t.dwInfoFlags = NIIF_USER;
-  Shell_NotifyIconW(NIM_MODIFY, &t);
-}
-static void kutuHaber(int ne) { // thread of the windows (WM_APP + 12)
-  for (int n = 0; n < 2; n++)
-    if (!yeniKutu[n] || kutuOnde(n)) ne &= ~(1 << n);
-  if (!(ne & 3)) return;
-  gunluk("haber: %d", ne);
-  haberVer(ne & 1 ? 1 : 2, ne == 3 ? D(L"JJ: yeni mesaj ve mail") : ne == 1 ? D(L"JJ: yeni mesaj") : D(L"JJ: yeni mail"), D(L"Açmak için tıkla."));
-}
-// A piece of work has ended and nobody looks at its room: that it has, and where the result stands; not what it was, no amount and no name
-static std::wstring isHaberYazi(int renk) { return yerKoy(D(L"Sonucu görmek için {1} odasını aç."), OZELLIK[renk].baslik); }
-static void isHaberi(int renk) {
-  if (odaAciliyor) return; // a room is just being entered: it says it
-  gunluk("is haberi: %d", renk);
-  haberVer(renk, D(L"Cüzdanın işi bitti"), isHaberYazi(renk));
-}
-static bool haberTiklandi(UINT ne) { // true: the room is open. Any other notice opens the window of the icon, as before
-  if (ne == NIN_BALLOONSHOW) {
-    if (!haberBekler || GetTickCount64() - haberAn > 10000) haberOda = -1; // a notice is shown, and it is not that one
-    haberBekler = false;
-  }
-  if (ne != NIN_BALLOONUSERCLICK || haberOda < 0) return false;
-  const int oda = haberOda;
-  haberOda = -1;
-  if (ozPencere && ozRenk == oda) { // open behind another program: what is written there stays
-    if (!denemeKay) SetForegroundWindow(ozPencere);
-  } else ozellikAc(oda);
-  return true;
 }

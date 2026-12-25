@@ -77,6 +77,7 @@ static void varsayilanYer() {
   merkezY = GetSystemMetrics(SM_CYSCREEN) / 2;
   ol = hedefOl = GetSystemMetrics(SM_CYSCREEN) / (float)GH;
 } // exactly on top of the shape in the wallpaper
+static bool haberAcik = true; // a new message or mail is said by a notice (a row in the window of the icon)
 static void ayarOku() {
   varsayilanYer();
   std::wstring y = ayarYolu();
@@ -96,6 +97,7 @@ static void ayarOku() {
   if (o >= 180 && o <= (int)(OL_EN_COK * 1000)) ol = hedefOl = o / 1000.f;
   ustte = GetPrivateProfileIntW(L"pencere", L"ustte", 0, y.c_str()) != 0;
   dalga = GetPrivateProfileIntW(L"pencere", L"dalga", 1, y.c_str()) != 0;
+  haberAcik = GetPrivateProfileIntW(L"pencere", L"haber", 1, y.c_str()) != 0;
 }
 static void ayarYaz() {
   if (denetim) return;
@@ -107,6 +109,7 @@ static void ayarYaz() {
   yaz(L"olcek", (int)lroundf(ol * 1000));
   yaz(L"ustte", ustte);
   yaz(L"dalga", dalga);
+  yaz(L"haber", haberAcik);
   yaz(L"dil", dilAyari);
 }
 static void sun(const RECT* k) {
@@ -379,6 +382,10 @@ static void odaKapat();
 static void kendiSor();
 static void kapiPenceresiAc();
 static void kutuHaber(int ne);
+enum { HB_MESAJ = 1, HB_MAIL = 2, HB_SONUC = 4 }; // news.h
+static void haberVer(int oda, const wchar_t* ust, const std::wstring& y, int kutu = 0);
+static void haberGeri(int kutu, int oda = -1);
+static void haberGeldi();
 static bool haberTiklandi(UINT ne);
 struct AgSecenek {
   int kapi;
@@ -475,6 +482,7 @@ static void menuAc() {
   menuEkle(m, MF_STRING, 3, D(L"Duvar kâğıdına oturt"));
   menuEkle(m, MF_STRING | (dalga ? MF_CHECKED : 0), 7, D(L"Dalgalanma"));
   menuEkle(m, MF_STRING | (ustte ? MF_CHECKED : 0), 2, D(L"Hep üstte"));
+  menuEkle(m, MF_STRING | (haberAcik ? MF_CHECKED : 0), 14, D(L"Yeni mesaj ve maili bildir"));
   menuEkle(m, MF_STRING | (acilisVar() ? MF_CHECKED : 0), 10, D(L"Windows açılınca başla"));
   menuEkle(m, MF_SEPARATOR, 0, nullptr);
   if (kasaYok()) menuEkle(m, MF_STRING, 6, D(L"Cüzdan kur…"));
@@ -491,6 +499,10 @@ static void menuAc() {
 }
 static void menuYap(int c, POINT p) { // the right-click menu and the window of the icon do the same things
   if (c == 2) ustte = !ustte;
+  if (c == 14) {
+    haberAcik = !haberAcik;
+    if (!haberAcik) haberGeri(HB_MESAJ | HB_MAIL);
+  }
   if (c == 7) {
     dalga = !dalga;
     if (dalga && dalgaPx.empty() && !onizleme && ol <= 1.0f) dalgaKur();
@@ -563,7 +575,11 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
 #endif
   case WM_APP + 4: kapiPenceresiAc(); return 0;
   case WM_APP + 6: kendiSor(); return 0; // the node that belongs to the picture is in a folder that has to be asked about first (kendiDugumum)
-  case WM_APP + 12: kutuHaber((int)w); return 0; // a message or mail has come (said by kutuDongu)
+  case WM_APP + 12: // a message or mail has come (w), or was read, or another wallet is looked at (l): said by kutuDongu and kutuOkundu
+    if (l & 3) haberGeri((int)l & 3);
+    kutuHaber((int)w);
+    return 0;
+  case WM_APP + 14: haberGeldi(); return 0; // a notice from another thread
   case WM_APP + 7:
     if (haberTiklandi(LOWORD(l))) return 0;
     if (LOWORD(l) == WM_RBUTTONUP) menuAc();
