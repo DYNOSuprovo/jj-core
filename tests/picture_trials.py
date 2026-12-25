@@ -265,7 +265,7 @@ def fill(p, h, no, t, what=''):
     d = control(p, h, no, what)
     press_at(*middle(d))
     user.SendMessageW(d, 0xB1, 0, -1)  # what stands in it is replaced
-    write(t)
+    write(t) if t else key(0x2E)
     step(p, f'  {what or no} takes what is typed', lambda: text_of(d, 0xE, 0, None) == len(t.replace('\n', '\r\n')))
 
 
@@ -706,21 +706,13 @@ def violet(p, node, mine, other):
     agree(p, o, name)
     step(p, 'the name has another owner', lambda: owner() not in (None, first), 90)
     tab(p, o, 3, 'open my site')
-    site, before = f'{mine}.localhost:{node.port + 10}', programs()
+    site = f'{mine}.localhost:{node.port + 10}'
     page = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{node.port + 10}/', headers={'Host': site}), timeout=10).read().decode()
     c.said('Deneme ığüşöç' in page and 'second line' in page, 'the page is what was typed', page[:300])
-    new = lambda: {k: v for k, v in programs().items() if k not in before}  # noqa: E731
-    try:
-        main_button(p, o, 'open my site')
-        try:
-            step(p, 'a browser opens with its address', lambda: any(site in x for x in new().values()), 60)
-        except Red:
-            c.said(False, '  what started instead', ' / '.join(x[:160] for x in new().values()))
-            raise
-        time.sleep(3)
-    finally:
-        for x in [k for k, v in new().items() if v.lower().startswith(BROWSERS)]:  # only what was opened here
-            subprocess.run(['taskkill', '/f', '/t', '/pid', str(x)], capture_output=True)
+    fill(p, o, FIELD, name, 'name')
+    opens(p, o, f'{name}.jj.localhost:{node.port + 10}')
+    fill(p, o, FIELD, '', 'name')
+    opens(p, o, site)
     leave(p, o)
 
 
@@ -732,6 +724,23 @@ def programs():
     r = subprocess.run(['powershell', '-NoProfile', '-Command', "[Console]::OutputEncoding=[Text.Encoding]::UTF8;ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | select ProcessId,Name,CommandLine)"],
                        capture_output=True, timeout=60, creationflags=NO_WINDOW)
     return {x['ProcessId']: f'{x["Name"]} {x["CommandLine"] or ""}' for x in json.loads(r.stdout or b'[]')}
+
+
+def opens(p, o, site):
+    """the button of the tab "open my site": a browser with this address"""
+    before = programs()
+    new = lambda: {k: v for k, v in programs().items() if k not in before}  # noqa: E731
+    try:
+        main_button(p, o, 'open my site')
+        try:
+            step(p, f'a browser opens {site[:20]}', lambda: any(site in x for x in new().values()), 60)
+        except Red:
+            c.said(False, '  what started instead', ' / '.join(x[:160] for x in new().values()))
+            raise
+        time.sleep(3)
+    finally:
+        for x in [k for k, v in new().items() if v.lower().startswith(BROWSERS)]:  # only what was opened here
+            subprocess.run(['taskkill', '/f', '/t', '/pid', str(x)], capture_output=True)
 
 
 def setting(name, value, part='ag'):
