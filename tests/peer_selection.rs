@@ -1,7 +1,7 @@
 // Peer selection against eclipse attacks (DESIGN-GAPS 3e): network groups, the outgoing / incoming split, anchors, the seed
 // fallback and the warnings. Tests the selection logic in src/peers.rs; the node uses exactly these calls (discovery thread,
 // tip polling, /status). Run: cargo test --release --test peer_selection
-use jj_core::peers::{group_at, group_of, group_of_ip, load_anchors, save_anchors, seed_list, GroupCache, Known, Origin, PeerSet, PeerSettings, KNOWN_FOR_MS, KNOWN_PEERS, KNOWN_PER_GROUP, KNOWN_PER_ROUND, REFUSED_PEERS};
+use jj_core::peers::{group_at, group_before, group_of, group_of_ip, load_anchors, save_anchors, seed_list, Known, Origin, PeerSet, PeerSettings, KNOWN_FOR_MS, KNOWN_PEERS, KNOWN_PER_GROUP, KNOWN_PER_ROUND, REFUSED_PEERS};
 use serde_json::json;
 use std::net::IpAddr;
 
@@ -60,7 +60,8 @@ fn outgoing_peers_come_from_distinct_groups() {
 /// Its group is not known, so it could stand beside one of the same network
 #[test]
 fn no_name_without_an_address_becomes_an_outgoing_peer() {
-    let (name, now) = ("http://peer.invalid:7803", T);
+    let (name, now) = ("http://peer.example:7803", T);
+    assert_eq!((group_of(name).as_str(), group_before(name).as_str(), group_before("http://8.8.4.4:7803").as_str()), ("name:peer.example:7803", "", "v4:8.8"));
     let mut s = set();
     assert_eq!(add(&mut s, name, Origin::Outgoing), Err("no-address"));
     s.add_anchor(name, group_of(name), now);
@@ -68,15 +69,27 @@ fn no_name_without_an_address_becomes_an_outgoing_peer() {
     // the operator's own stays: its name may have an address later
     s.add_fixed(name, group_of(name), now);
     assert_eq!(s.all(), [name]);
-    // a remembered one is tried: its name is looked up again then, and it was not kept as one without an address
-    let mut k = Known::default();
-    k.learn(&[("http://other.invalid:7803".into(), group_of("http://other.invalid:7803"), now)], now);
-    assert_eq!(k.to_try(&s, now, 0), ["http://other.invalid:7803"]);
-    let mut c = GroupCache::default();
-    assert!(c.get(name).starts_with("name:") && c.known(name).is_none());
     // with an address the group is that of the address, whatever the name says
     assert_eq!(group_at(name, &"8.8.4.4:7803".parse().unwrap()), "v4:8.8");
     assert_eq!(group_at("http://localhost:7801", &"127.0.0.1:7801".parse().unwrap()), group_of("http://localhost:7801"));
+    // several names of one network: one place
+    let mut s = set();
+    let taken: Vec<_> = (1..5u8).map(|i| s.admit_at(&format!("http://n{i}.example:1"), &[Origin::Outgoing], ([8, 8, i, 1], 1).into(), now)).collect();
+    assert_eq!(taken, [Ok(()), Err("no-place"), Err("no-place"), Err("no-place")]);
+}
+/// A name without an address was no try, and it does not stand before the others for that
+#[test]
+fn a_remembered_name_without_an_address_is_tried_in_the_next_round() {
+    let mut k = Known::default();
+    let url = |i: usize| format!("http://k{i}.example:1");
+    k.learn(&(0..8).map(|i| (url(i), format!("v4:9.{i}"), T)).collect::<Vec<_>>(), T);
+    let first = k.to_try(&set(), T, PAUSE);
+    for u in &first { k.not_tried(u, T, PAUSE); }
+    let second = k.to_try(&set(), T + 30_000, PAUSE);
+    assert_eq!((first.len(), second.len(), second.iter().filter(|u| !first.contains(u)).count()), (5, 5, 3), "those that waited come first");
+    let mut s = set();
+    s.admit("http://9.3.1.1:1", Origin::Outgoing, "v4:9.3".into(), T).unwrap();
+    assert!(Known { peers: k.peers[3..4].to_vec() }.to_try(&s, T + DAY, PAUSE) == [url(3)], "its name may stand for another network by now");
 }
 
 #[test]
@@ -216,9 +229,9 @@ fn known_peers_are_tried_in_turn_and_only_when_peers_are_few() {
 fn known_peers_survive_a_restart_and_a_broken_file() {
     let f = std::env::temp_dir().join(format!("jj-known-{}.json", std::process::id()));
     let mut k = Known::default();
-    k.learn(&[kp(1, T), kp(2, T + 5)], T + 5);
+    k.learn(&[kp(1, T), kp(2, T + 5), ("http://named.example:1".into(), "v4:8.8".into(), T + 5)], T + 5);
     assert!(k.save(&f));
-    let read = |f: &std::path::Path| Known::load(f, &mut GroupCache::default(), T + 5).peers;
+    let read = |f: &std::path::Path| Known::load(f, T + 5).peers;
     assert_eq!(read(&f), k.peers);
     std::fs::write(&f, r#"{"peers":[{"url":"nonsense","last":1},{"url":"http://25.1.1.1:7803"},7,{"url":"http://26.1.1.1:7803","last":1800000000000}]}"#).unwrap();
     assert!(read(&f).len() <= 1);

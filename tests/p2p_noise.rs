@@ -355,7 +355,7 @@ fn upgrade_request_and_answers() {
 }
 
 fn ctx(mode: Mode, k: u8) -> Context {
-    Context { mode, local: local(&Identity::new_(), k, ROOT), pins: Mutex::new(PinStore::new(None)), name: "test".into(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) }
+    Context { mode, local: local(&Identity::new_(), k, ROOT), pins: Mutex::new(PinStore::new(None)), names: Default::default(), name: "test".into(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) }
 }
 /// a server for one connection: `old` answers 404 like today's node; otherwise the upgrade and an echo of the request
 fn server(old: bool, l: Option<Local>) -> std::net::SocketAddr {
