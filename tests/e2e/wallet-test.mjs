@@ -138,6 +138,9 @@ try {
     const f = join(temp, `words-${name}.txt`); writeFileSync(f, text); const x = rc(`restore-${name}.json`, 'restore', '--file', f);
     check(`restore: a file is refused for its ${name}, and nothing is guessed; the words were not printed`, x.code !== 0 && says.test(x.output) && leaked(x.output, w) === 0 && rc(`restore-${name}.json`, 'address').code !== 0, `code ${x.code}, words printed: ${leaked(x.output, w)}`);
   }
+  const wide = join(temp, 'words-wide.txt'); writeFileSync(wide, Buffer.concat([Buffer.from([255, 254]), Buffer.from(w.join(' '), 'utf16le')]));
+  const rw = rc('restore-wide.json', 'restore', '--file', wide);
+  check('restore: a file that is no UTF-8 text is called that, not missing', rw.code !== 0 && /ERROR: the file is not plain text in UTF-8/.test(rw.output) && rc('restore-wide.json', 'address').code !== 0, `code ${rw.code}`);
   const brokenFile = join(temp, 'words-broken.txt'); writeFileSync(brokenFile, brokenWords(kw));
   check('no keystore is made from a missing or broken word file', rc('restore-broken.json', 'restore', '--file', brokenFile).code !== 0 && rc('restore-broken.json', 'address').code !== 0);
   const kr1 = rc('restore-k1.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'rust.json')), kr2 = rc('restore-k2.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'restore-b.json'));

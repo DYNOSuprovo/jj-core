@@ -297,6 +297,9 @@ const TOO_MANY: &str = "the file holds more than 24 words. Leave only the 24 wor
 const NUMBER_ALL: &str = "some words in the file have a number before them and others do not. Write its number before each word (1 is the first word the wallet showed)";
 const NOT_PLAIN: &str = "several words stand on several lines, so the order of the words in the file is not plain. Write one word on each line, in the order in which the wallet showed them, or write its number before each word (1 is the first word the wallet showed)";
 const NOT_TOGETHER: &str = "the 24 words in the file do not belong together: one word is wrong, two are swapped, or the order is another one. If they were copied from columns, the wallet's order may run down the columns or along the rows. Do not guess: look at the sheet the wallet showed";
+const NOT_TEXT: &str = "the file is not plain text in UTF-8. A document of a word processor is not a text file: save the words as plain text";
+/// The signs people put around numbers and words. They say nothing about the order
+const SIGNS: &str = ".,;:()[]-#|\"\u{2013}\u{2014}\u{2022}";
 /// Reads the 24 words from a file. It never tries an order to see whether it fits: a wrong one fits once in 256 times, and that is another wallet.
 ///
 /// The file holds nothing but the words and their numbers. Nothing is left out in silence, because what is left out may be a misspelled word or half of another
@@ -304,23 +307,27 @@ const NOT_TOGETHER: &str = "the 24 words in the file do not belong together: one
 /// With a number anywhere, the numbers alone decide, wherever the words stand: each word has one before it, and each of 1 to 24 has its word.
 /// Without numbers: all words on one line, or one on each line. Words side by side on several lines can be meant along the lines or down the columns.
 ///
-/// What remains is what the 24 words allow themselves: with one left out and another word of the list in the file, the checksum still fits once in 256 times.
-/// The program guesses nothing there, and cannot see it; that is what the line about comparing the address is for.
+/// What remains is what the 24 words allow themselves: with one left out and another word of the list in the file, or written or numbered in a wrong order, the
+/// checksum still fits once in 256 times. The program guesses nothing there, and cannot see it; that is what the line about comparing the address is for.
 fn mnemonic_from_file(text: &str) -> Outcome<String> {
     enum Part<'a> { Number(usize), Word(&'a str) }
-    let (text, list) = (zeroize::Zeroizing::new(text.to_lowercase().replace("\r\n", "\n")), word_list());
+    let (text, list) = (zeroize::Zeroizing::new(text.to_lowercase()), word_list());
     // each number and word with its line; between them only blanks and the signs people put around numbers
     let mut parts: Vec<(usize, Part)> = Vec::new();
-    for (i, line) in text.trim_start_matches('\u{feff}').split(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']).enumerate() {
+    let (mut i, mut after_cr) = (0, false);
+    for line in text.trim_start_matches('\u{feff}').split_inclusive(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']) {
+        // \r\n is one line end
+        if !(after_cr && line == "\n") { i += 1; }
+        after_cr = line.ends_with('\r');
         let mut rest = line;
         while let Some(c) = rest.chars().next() {
             let run = &rest[..rest.find(|x: char| x.is_alphanumeric() != c.is_alphanumeric() || x.is_numeric() != c.is_numeric()).unwrap_or(rest.len())];
             rest = &rest[run.len()..];
             let part = if c.is_numeric() { run.parse().ok().filter(|n| (1..=24).contains(n)).map(Part::Number) }
                 else if c.is_alphabetic() { list.contains(&run).then_some(Part::Word(run)) }
-                else if run.chars().all(|x| x.is_whitespace() || ".,;:()[]-#|\"".contains(x)) { continue }
+                else if run.chars().all(|x| x.is_whitespace() || SIGNS.contains(x)) { continue }
                 else { None };
-            parts.push((i, part.ok_or_else(|| format!("line {} of the file holds something that is neither a word of the list nor a number from 1 to 24. Take out titles and remarks, and look for a misspelled word", i + 1))?));
+            parts.push((i, part.ok_or_else(|| format!("line {} of the file holds something that is neither a word of the list nor a number from 1 to 24. Take out titles, remarks and other signs (one may be invisible: type the line again), and look for a misspelled word", i))?));
         }
     }
     let words: Vec<(usize, &str)> = parts.iter().filter_map(|(i, p)| if let Part::Word(w) = p { Some((*i, *w)) } else { None }).collect();
@@ -328,7 +335,11 @@ fn mnemonic_from_file(text: &str) -> Outcome<String> {
     if parts.len() > words.len() {
         let mut at: [Option<&str>; 24] = [None; 24];
         for pair in parts.chunks(2) {
-            let [(_, Part::Number(n)), (_, Part::Word(w))] = pair else { return Err(NUMBER_ALL.into()) };
+            let (n, w) = match pair {
+                [(_, Part::Number(n)), (_, Part::Word(w))] => (n, w),
+                [(_, Part::Number(n)), ..] => return Err(format!("no word stands behind the number {} in the file. Each number stands before its word, and no other number is in the file", n)),
+                _ => return Err(NUMBER_ALL.into()),
+            };
             if at[n - 1].map_or(false, |x| x != *w) { return Err(format!("the number {} stands before two different words in the file. Leave only the 24 words of one wallet in it", n)); }
             at[n - 1] = Some(w);
         }
@@ -639,7 +650,10 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             if command == "restore" {
                 let mnemonic = match pick.get("file") {
                     // the words are read from a file: never written to the screen, the command line or a log
-                    Some(d) => mnemonic_from_file(&zeroize::Zeroizing::new(std::fs::read_to_string(d).map_err(|_| format!("file not found: {}", d))?)).map(zeroize::Zeroizing::new)?,
+                    Some(d) => {
+                        let bytes = zeroize::Zeroizing::new(std::fs::read(d).map_err(|_| format!("file not found: {}", d))?);
+                        zeroize::Zeroizing::new(mnemonic_from_file(std::str::from_utf8(&bytes).map_err(|_| NOT_TEXT)?)?)
+                    }
                     None => { let k = plain_words(&input.ask("Type your 24 words separated by spaces (hidden on screen): ", true)); to_bytes_(&k).map_err(String::from)?; k }
                 };
                 // if an old keystore with a forgotten password was set aside: no new keystore is created unless the words give its address
@@ -1264,6 +1278,11 @@ mod tests {
         }
         let list = numbered(&w, |n, x| format!("{n}. {x}"));
         assert_eq!(mnemonic_from_file(&format!("{list}\n{list}\n")), Ok(k.clone()), "the same twice");
+        assert_eq!(SIGNS.chars().count(), 15, "each has its trial here");
+        for c in ".,;:()[]-#|\"\u{2013}\u{2014}\u{2022}".chars() {
+            for file in [numbered(&w, |n, x| format!("{n} {c} {x}")), numbered(&w, |n, x| format!("{c}{n}{c}{x}{c}")), w.iter().map(|x| format!("{c} {x}")).collect::<Vec<_>>().join("\n")] { assert_eq!(mnemonic_from_file(&file), Ok(k.clone()), "{c:?}"); }
+        }
+        for c in ['*', '\u{200b}', '\u{ad}', '\u{2212}', '/', '1', 'x'] { assert_eq!(strange(&list.replace("\n7. ", &format!("\n7. {c}{c}{c}"))), 7, "{c:?}"); }
         // one number, two words
         let other = if w[6] == "zoo" { "zone" } else { "zoo" };
         for more in [format!("7. {other}"), numbered(&new_mnemonic().split(' ').collect::<Vec<_>>(), |n, x| format!("{n}. {x}"))] {
@@ -1272,7 +1291,8 @@ mod tests {
         assert!(mnemonic_from_file(&format!("{list}\n7. {other}")).unwrap_err().contains("the number 7 "));
         // not all words have one, or a number stands elsewhere: behind its word, in a row above the words, in a block below them
         let numbers = |by: &str| (1..=24).map(|n| n.to_string()).collect::<Vec<_>>().join(by);
-        for file in [list.replace("\n7. ", "\n"), format!("{list}\nzoo"), numbered(&w, |n, x| format!("{x} {n}")), format!("{}\n{k}", numbers(" ")), format!("{}\n{}", w.join("\n"), numbers("\n")), format!("1\n{k}")] { assert_eq!(mnemonic_from_file(&file), Err(NUMBER_ALL.into()), "{} lines", file.lines().count()); }
+        for (file, n) in [(format!("{}\n{k}", numbers(" ")), 1), (list.replace(&format!("\n12. {}\n", w[11]), "\n12.\n"), 12), (format!("{list}\n24."), 24), (list.replace("\n7. ", "\n6-7 "), 6)] { assert!(mnemonic_from_file(&file).unwrap_err().starts_with(&format!("no word stands behind the number {n} in the file.")), "{n}"); }
+        for file in [list.replace("\n7. ", "\n"), format!("{list}\nzoo"), numbered(&w, |n, x| format!("{x} {n}")), format!("{}\n{}", w.join("\n"), numbers("\n")), format!("1\n{k}")] { assert_eq!(mnemonic_from_file(&file), Err(NUMBER_ALL.into()), "{} lines", file.lines().count()); }
         assert!(mnemonic_from_file(&list.replace(&format!("\n7. {}\n", w[6]), "\n")).unwrap_err().contains("has the number 7."));
         // a misspelled word 12, and a line that would take its place
         let twelve = format!("\n12. {}\n", w[11]);
@@ -1282,7 +1302,7 @@ mod tests {
     fn strange(file: &str) -> usize {
         let e = mnemonic_from_file(file).unwrap_err();
         assert!(!e.contains("abandn") && !e.contains("wallet:"), "the text is not shown");
-        e.strip_prefix("line ").and_then(|e| e.strip_suffix(" of the file holds something that is neither a word of the list nor a number from 1 to 24. Take out titles and remarks, and look for a misspelled word")).unwrap_or_else(|| panic!("{e}")).parse().unwrap()
+        e.strip_prefix("line ").and_then(|e| e.strip_suffix(" of the file holds something that is neither a word of the list nor a number from 1 to 24. Take out titles, remarks and other signs (one may be invisible: type the line again), and look for a misspelled word")).unwrap_or_else(|| panic!("{e}")).parse().unwrap()
     }
     /// the words that give `w` when their sheet with four columns is read along the lines
     fn columns_back(w: &[&str]) -> Vec<String> { (0..24).map(|n| w[n % 6 * 4 + n / 6].to_string()).collect() }
@@ -1302,7 +1322,7 @@ mod tests {
         for file in [format!("secret\n{below}"), format!("{k}\n{two}"), format!("{k} {two}"), format!("{below}\n{}", two.replace(' ', "\n"))] { assert_eq!(mnemonic_from_file(&file), Err(TOO_MANY.into()), "{} lines", file.lines().count()); }
         for file in [String::new(), " \n".into(), w[1..].join("\n")] { assert_eq!(mnemonic_from_file(&file), Err(TOO_FEW.into()), "{} lines", file.lines().count()); }
         // nothing is left out in silence: a title, a label or a misspelled word on the line of the first of two phrases
-        for (file, line) in [(format!("My wallet:\n{k}"), 1), (format!("words: {k}"), 1), (format!("JJ: {k}\n{two}"), 1), (format!("{}\n{two}", k.replacen(w[3], "abandn", 1)), 1), (format!("{k}\n{} abandn", two), 2), (format!("{below}\r\n\r\nabandn"), 26), (format!("{k} *"), 1)] { assert_eq!(strange(&file), line); }
+        for (file, line) in [(format!("My wallet:\n{k}"), 1), (format!("words: {k}"), 1), (format!("JJ: {k}\n{two}"), 1), (format!("{}\n{two}", k.replacen(w[3], "abandn", 1)), 1), (format!("{k}\n{} abandn", two), 2), (format!("{}\r\n\r\nabandn", w.join("\r\n")), 26), (format!("{}\r\rabandn", w.join("\r")), 26), (format!("{k} *"), 1)] { assert_eq!(strange(&file), line); }
         // a misspelled word at one end and a word of the list at the other: 24 lines that fit, moved by one
         let moved = words_where(|w| w[0] == "secret" || w[23] == "phrase");
         let m: Vec<&str> = moved.split(' ').collect();
