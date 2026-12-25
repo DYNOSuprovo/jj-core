@@ -167,6 +167,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     else if (k == L"--kapan-dene") kapanPng = a[i + 1];
     else if (k == L"--takas-dene") takasAdim = a[i + 1];
     else if (k == L"--takas-tam") takasTam = true;
+    else if (k == L"--dinlenmez") denemeDinlenmez = _wtoi(a[i + 1]);
     else if (k == L"--takas-ek") takasEk = a[i + 1];
     else if (k == L"--acilis-dene") acilisDene = true;
     else if (k == L"--klasor-dene") klasorDene = a[i + 1];
@@ -443,7 +444,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   ShowWindow(ana, SW_SHOWNOACTIVATE);
   yerineOtur();
   bekciKur(ana);
-  if (!takasTam) tepsiKoy();
+  tepsiKoy();
   if (ilkAcilis && tepsiVar && !denetim) {
     haberVer(-1, D(L"JJ çalışıyor"), D(L"Resimdeki bir renge tıklayınca o bölüm açılır. Bütün ayarlar saatin yanındaki JJ simgesinde: ona tıkla."));
     ayarYaz();

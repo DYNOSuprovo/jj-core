@@ -753,14 +753,18 @@ static void takasDe(const std::wstring& y) {
   takasSoz = y;
   if (takasPencere) panelCiz(takasPan);
 }
+static bool masaAyrildi();
+static void masaAyrildiKoy(bool ayrildi);
 static void takasKaydir(int yon) {
   if ((takasG != TG_ILANLAR && takasG != TG_TAKASLAR) || (yon > 0 ? !takasDevam : !takasBas)) return;
   std::wstring y;
   Silen ySil(y);
   if (takasA[0]) alanGenis(takasA[0], y);
   takasBas = std::max(0, takasBas + yon);
+  const bool ayrildi = masaAyrildi();
   takasKur(takasG);
   if (takasA[0] && !y.empty()) SetWindowTextW(takasA[0], y.c_str());
+  masaAyrildiKoy(ayrildi);
 }
 static void
 takasTazele() { // something new has arrived: the view is made again if a list is open and nothing is being typed; a typed password is not lost
@@ -826,16 +830,14 @@ static void takasGeldi(const std::string& s) {
     }
     takasSorun = harfRakam(s, "trouble");
     takasSayi = takasSuren();
+    auto var = [](const std::vector<TakasSart>& l, const TakasSart& q) { return std::any_of(l.begin(), l.end(), [&](const TakasSart& e) { return e.takas == q.takas && e.adim == q.adim; }); };
+    bool yine = false;
+    if (!std::all_of(eskiSoru.begin(), eskiSoru.end(), [&](const TakasSart& e) { return var(takasSoru, e); })) yine = haberGeri(HB_SORU); // answered, or no longer asked. A notice does not know its question: all go, and those of the others are given again
     for (const TakasSart& q : takasSoru) {
-      bool yeni = true;
-      for (const TakasSart& e : eskiSoru)
-        if (e.takas == q.takas && e.adim == q.adim) yeni = false;
-      if (yeni) {
-        kayit("takas: karar bekliyor (%s)", q.adim.c_str());
-        if (!takasOnde()) takasHaber(D(L"Takas kararını bekliyor"), soruYazi(q), HB_SORU);
-      }
+      const bool yeni = !var(eskiSoru, q);
+      if (yeni) kayit("takas: karar bekliyor (%s)", q.adim.c_str());
+      if ((yeni || yine) && !takasOnde()) takasHaber(D(L"Takas kararını bekliyor"), soruYazi(q), HB_SORU);
     }
-    if (takasSoru.empty() && !eskiSoru.empty()) haberGeri(HB_SORU); // answered, or no longer asked
     if (takasG == TG_ONAY && takasSart.adim != "take-offer" && !takasBekler) { // are the terms on the screen still the same
       const TakasSart* yeni = nullptr;
       bool ayni = false;
@@ -912,6 +914,7 @@ static void takasGeldi(const std::string& s) {
 }
 static void takasBitti(const std::string& hata) { // the process ended by itself: wrong password, no node, or the program closed
   takasKapat();
+  haberGeri(HB_SORU);
   std::string e;
   if (const std::string h = hataSatiri(hata); !h.empty()) {
     e = hataTurkce(h);
@@ -1100,11 +1103,13 @@ static void takasKomut(int k) {
       takasParaNo = (takasParaNo + 1) % 2;
       y[1].clear();
     }
+    const bool ayrildi = masaAyrildi();
     takasKur(TG_ILANVER);
     for (int i = 0; i < 3; i++) {
       SetWindowTextW(takasA[i], y[i].c_str());
       sil(y[i]);
     }
+    masaAyrildiKoy(ayrildi);
   } else if (k >= TK_SATIR && k < TK_SATIR + (int)takasYer.size()) {
     const TakasYer y = takasYer[k - TK_SATIR];
     takasSoz.clear();

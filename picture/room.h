@@ -240,8 +240,8 @@ static float aralikliBoy(Gdiplus::Graphics& g, const std::wstring& s, const Gdip
   return x;
 }
 static std::wstring odaHesapEtiketi(Gdiplus::Graphics& g, const Gdiplus::Font& f) { // above the narrow field: which number is the first account, if there is room for that
-  const std::wstring uzun = D(L"Hesap (0: ana)");
-  return !seciliHesap ? D(L"Ana hesap") : aralikliBoy(g, buyukHarf(uzun), f, ow(16) / 10.f) <= odaHesapYeri.right - odaHesapYeri.left + ow(10) ? uzun : hesapAdi(seciliHesap);
+  const std::wstring uzun = seciliHesap ? D(L"Hesap (0: ana)") : D(L"Ana hesap");
+  return aralikliBoy(g, buyukHarf(uzun), f, ow(16) / 10.f) <= odaHesapYeri.right - odaHesapYeri.left + ow(10) ? uzun : D(L"Hesap ") + std::to_wstring(seciliHesap);
 }
 static Gdiplus::Color odaAcikTon(float a) {
   const float* c = R4[ozRenk];
@@ -844,10 +844,12 @@ static bool odaAnaKutu = false; // the message or mail that was clicked is in th
 static std::wstring odaBaskaYazi() {
   std::wstring y;
   auto ekle = [&](const std::wstring& s) { y += (y.empty() ? L"" : L"\n") + s; };
+  if (odaSecilen >= 0) ekle(yerKoy(D(L"Buradan çıkarsan yazdıkların silinir. Yine de {1} odasına geçmek için onu bir daha seç."), OZELLIK[odaSecilen].baslik)); // first: it is the one that must not be cut
+  std::wstring odalar;
   for (int r = 0; r < 4; r++)
-    if (odaBaska & (1 << r)) ekle(yerKoy(D(L"Yeni bir şey var: {1} odası."), OZELLIK[r].baslik));
+    if (odaBaska & (1 << r)) odalar += (odalar.empty() ? L"" : L", ") + std::wstring(OZELLIK[r].baslik);
+  if (!odalar.empty()) ekle(yerKoy(D(L"Yeni bir şey var: {1} odası."), odalar));
   if (odaAnaKutu) ekle(D(L"Yeni gelen, ana hesabının kutusunda (hesap 0)."));
-  if (odaSecilen >= 0) ekle(yerKoy(D(L"Buradan çıkarsan yazdıkların silinir. Yine de {1} odasına geçmek için onu bir daha seç."), OZELLIK[odaSecilen].baslik));
   return y;
 }
 // The first field that is still empty, by its name; nothing: a press of the main button does what it says
@@ -1558,11 +1560,15 @@ static std::vector<OdaKalan> odaKalan;
 static bool odaHaberBekler = false; // work ended while the room was being entered: if nobody looks at it by the time it is there, a notice says it
 static bool odaGorulmedi = false; // the result below the button came while another program was in front
 static std::wstring odaSonucSoz; // the result that stands below the button, as it was written there
-static void odaSonucYaz(const std::wstring& y) { // a second result comes below one that still stands there: whoever presses a button has replaced that one with another sentence
-  odaDurumYazi = odaSonucSoz = (!odaDurumYazi.empty() && odaDurumYazi == odaSonucSoz ? odaDurumYazi + L"\n" : std::wstring()) + y;
+static bool odaSonucDurur() { // it still stands there, alone or with the warnings of a list below it (odaListeKur)
+  const size_t n = odaSonucSoz.size();
+  return n && !odaDurumYazi.compare(0, n, odaSonucSoz) && (odaDurumYazi.size() == n || odaDurumYazi[n] == L'\n');
+}
+static void odaSonucYaz(const std::wstring& y) { // a second result comes above one that still stands there, so that the newest is never the one that is cut: whoever presses a button has replaced that one with another sentence
+  odaDurumYazi = odaSonucSoz = y + (odaSonucDurur() ? L"\n" + odaDurumYazi : std::wstring());
 }
 static void odaDurumSil() { // for a list; a result that came while it was read stays
-  if (odaDurumYazi != odaSonucSoz) odaDurumYazi.clear();
+  odaDurumYazi = odaSonucDurur() ? odaSonucSoz : std::wstring();
 }
 static bool odaOnde();
 static void isHaberi(int renk);
@@ -1571,7 +1577,7 @@ static void odaKalanGoster() { // called again when the room has been entered an
   std::wstring y;
   for (auto k = odaKalan.begin(); k != odaKalan.end();)
     if (k->oda == ozRenk || k->buraya) {
-      y += (y.empty() ? L"" : L"\n") + k->yazi;
+      y = k->yazi + (y.empty() ? L"" : L"\n") + y; // the newest first
       k = odaKalan.erase(k);
     } else ++k;
   if (y.empty()) {
@@ -2129,6 +2135,17 @@ static const wchar_t* odaBosSoz() { // where the messages or mails will stand, a
   return ozRenk == 1 ? D(L"Mesajlarını görmek için Gelenler'e geç ve kasa parolanı yaz.") : D(L"Maillerini görmek için Gelen kutusu'na geç ve kasa parolanı yaz.");
 }
 static std::wstring odaBosYazi; // the one that stands there
+static void odaBosYaz();
+static void odaKutuBasa() { // the room of messages or mails as it opens when something new is there: the received ones, and not the list that was read before
+  odaSekmeSec(1);
+  odaListeSil();
+  odaListeBas = 0;
+  odaAcikSatir = -1;
+  MoveWindow(ozCikti, odaCiktiYeri.left, odaCiktiYeri.top, odaCiktiYeri.right - odaCiktiYeri.left, odaCiktiYeri.bottom - odaCiktiYeri.top, FALSE);
+  odaBosYaz();
+  ShowWindow(ozCikti, SW_SHOWNA);
+  odaYenile();
+}
 static void odaBosYaz() {
   odaBosYazi = odaBosSoz();
   SetWindowTextW(ozCikti, odaBosYazi.c_str());
@@ -2305,6 +2322,9 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       odaUstCiz(dc);
       ReleaseDC(h, dc);
       if (!odaUstSuruyor()) KillTimer(h, 2);
+    } else if (w == ISIM_SAAT) {
+      KillTimer(h, ISIM_SAAT);
+      SendMessageW(h, WM_APP + 5, 0, 0);
     }
     return 0; // the tab line slides or the line of a field lights up
   case WM_CTLCOLOREDIT:
@@ -2367,6 +2387,10 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     break;
   case DM_GETDEFID: return MAKELONG(O_SEC, DC_HASDEFID);
   case WM_APP + 5: {
+    if (beklenen > 0 || odaIste || !IsWindowEnabled(h)) { // work or a question is open, and its next sentence would replace this one: asked again when that is over
+      SetTimer(h, ISIM_SAAT, 300, nullptr);
+      return 0;
+    }
     std::string c;
     DWORD k;
     {
@@ -2392,7 +2416,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       odaBosYaz();
     odaYenile();
     if (std::any_of(odaKalan.begin(), odaKalan.end(), [](const OdaKalan& k) { return k.oda == ozRenk || k.buraya; }) && !odaDurumYazi.empty()) { // before the warnings of the list
-      odaKalan.push_back({ozRenk, odaDurumYazi});
+      odaKalan.insert(odaKalan.begin(), {ozRenk, odaDurumYazi}); // below them
       odaDurumYazi.clear();
     }
     odaKalanGoster();

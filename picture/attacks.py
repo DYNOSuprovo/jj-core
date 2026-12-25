@@ -295,9 +295,9 @@ def closing():
             (90, 'isim:abcde;oturum:0;kapat;bekle:700;kapan:473;bekle:700;kapat;bekle:700;kapan:474;cikti', 2, 'closed while a name is bought: asked, stays after a no, closes after a yes'),
             (90, 'isim:abcde;aggec;bekle:700;kapan:473;bekle:700;kapan:0', 1, 'another network while a name is bought: asked, stays after a no'),
             (6, 'isim:abcde;kapat;bekle:9000;kapan:0;kapat;cikti', 1, 'the name is bought while the question stands there: the question goes')]:
-        code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru')
+        code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru', '--dil', 'tr')
         check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times, f'{code} {log[-600:]}')
-        check('and no password is missing meanwhile', 'takas-dene: isim, eksik: ' in log and 'eksik: Kasa' not in log, log[-600:])
+        check('and no password is missing meanwhile', 'takas-dene: isim, eksik: Bir isim zaten' in log and 'eksik: Kasa' not in log, log[-600:])
     # money that is on its way: the same question, and it can be answered while the window waits for the wallet program. Windows itself is told why it should not end now
     slow, address = wallet_that_says('ERROR: x', wait=50), wallet('address', '0').stdout.decode().strip()
     for language, steps, times, what in [
@@ -363,6 +363,8 @@ def a_name_that_moves():
         check(f'a message has gone and {what} stands there by then: it stays', code == 0 and said[2:3] == ':' and said[:2].isdigit() and f'oda alanlari: {left[0]}, {left[1]}, {left[2]} harf' in log and (what == 'another room' or 'arada: is 1, eksik: ' + chr(10) in log), f'{code} {log[-700:]}')
     code, log = picture(node.port, '--takas-tam', 1, '--takas-dene', 'bekle:1000')
     check('the picture listens to whether its user leaves the computer', code == 0 and 'bekci: oturum dinleniyor' in log, f'{code} {log[-500:]}')
+    code, log = picture(node.port, '--takas-tam', 1, '--dinlenmez', 1, '--dil', 'tr', '--takas-dene', 'bekle:5000')
+    check('and asks again when Windows refuses at first, and says both', code == 0 and 0 <= log.find('kilitlenmesi dinlenemiyor') < log.find('kilitlenmesi artik dinleniyor'), f'{code} {log[-500:]}')
 
 
 NOT_COUNTED = ('klas\u00f6rde yazan say\u0131lmaz', 'what the folder says does not count')
@@ -892,8 +894,12 @@ def news():
     last = hashlib.sha256(('jj-mail|' + 'B' * 88).encode()).hexdigest()[:24]  # the last thing a count asks for
 
     today = int(time.time()) // 86400
-    long_ago = {hashlib.sha256(f"jj-mesaj|{'B' * 88}|{d}".encode()).hexdigest()[:24] for d in range(today - 12, today - 8)}
-    jumped = []  # the date was moved back, and the box of those days was asked for
+    day_of = {hashlib.sha256(f"jj-mail-day|{'B' * 88}|{d}".encode()).hexdigest()[:24]: d for d in range(today - 40, today + 7)}
+    jumped = []  # the date was moved back, and mails of days were asked for that nobody had looked at before
+    ahead = []  # the date lay ahead: wallet D is seen for the first time then; how many counts were finished at that moment, and when the date was right again
+    first = [True]
+    # wallet C is known on this computer: whatever the node has counts as new, however old it is
+    (work / f"jj-okunan-{hashlib.sha256((NET + '|' + 'C' * 88).encode()).hexdigest()[:8]}.txt").write_text('0 1 1\n')
 
     def read_again():
         time.sleep(14)
@@ -905,26 +911,36 @@ def news():
             asked[0] += 1
             return {'hata': 'none'} if asked[0] < 3 else {'govde': json.dumps({'kutu': 'B' * 88})}  # this node gets the mailbox later
         if path.startswith('/envelope/'):
-            if path[10:] in long_ago:
-                jumped.append(path)
-                return [{'gecici': 'from long ago'}]
             return [{'gecici': f'message {i}'} for i in ([0], [0, 1], [0, 1], [5, 6, 7], [5, 6, 7, 8])[min(n, 4)]]
         if path.startswith('/mail/'):
+            day = day_of.get(path[6:])
+            if day is not None and first[0]:  # a count begins with the present day
+                first[0] = False
+                if day == today + 5 and not ahead:
+                    ahead.append(n)
+                    wallet_of('D')
+                if day == today and len(ahead) == 1:
+                    ahead.append(n)
+            if day is not None and day < today - 31:
+                jumped.append(n)
+                return [{'gecici': 'from long ago'}]
             if path.endswith(last):
+                first[0] = True
                 rounds[0] += 1
                 if n == 1:  # for a moment the keystore cannot be read, and a mail comes meanwhile
                     keys.write_text('')
                     threading.Thread(target=read_again).start()
                 if n == 2:
                     wallet_of('C')
-            return [{'gecici': f'mail {i}'} for i in ([0], [0], [0, 1], [7, 8], [7, 8])[min(n, 4)]]
+            return [{'gecici': f'mail {i}'} for i in ([0], [0], [0, 1], [7, 8], [7, 8])[min(n, 4)] + ([9] if len(ahead) == 2 and n > ahead[1] else [])]
         return {'/rules': {'network': NET}, '/status': status(zarf=rounds[0], kural={'network': NET})}.get(path, {})
 
-    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:100000;gun:-5;bekle:25000', '--kasa-yolu', keys, seconds=190)
+    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:100000;gun:-5;bekle:25000;gun:5;bekle:32000;gun:0;bekle:32000', '--kasa-yolu', keys, seconds=280)
     said = [line.split('] haber: ')[-1].split(' haber: ')[-1].strip() for line in log.splitlines() if ' haber: ' in line and 'takas' not in line]
-    check('news: a message, then a mail, then a message for another wallet; not what was there before', code == 0 and rounds[0] >= 5 and said == ['1', '2', '1'], f'{code} {asked} {rounds} {said} {log[-700:]}')
+    check('news: a message, then a mail, then a message for another wallet; not what was there before', code == 0 and rounds[0] >= 5 and said[:3] == ['1', '2', '1'], f'{code} {asked} {rounds} {said} {log[-700:]}')
     check('and the keystore was read while it was empty', 'kutu: cuzdan okunamadi' in log, log[-700:])
-    check('and what is found after the date has jumped is no news', bool(jumped) and 'kutu: tarih atladi' in log, f'{rounds} {log[-700:]}')
+    check('and what is found after the date has jumped is no news', len(set(jumped)) > 0 and rounds[0] > max(jumped) + 1 and log.count('kutu: tarih atladi') == 3 and said[3:] in ([], ['2']), f'{said} {jumped} {rounds} {log[-700:]}')
+    check('but a new mail is, also when the date lay ahead at the first look', len(ahead) == 2 and ahead[1] >= ahead[0] + 2 and rounds[0] > ahead[1] + 1 and said[3:] == ['2'], f'{said} {ahead} {rounds} {log[-700:]}')
 
 
 def planted_libraries():

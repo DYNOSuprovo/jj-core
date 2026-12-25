@@ -825,6 +825,7 @@ static const struct { const char *tr, *en; } DIL_DAR[] = {
   { "bildirim verilemedi (hata %lu)", "the notice could not be given (error %lu)" },
   { "bildirim alani simgesi kondu", "tray icon added" },
   { "bildirim alani simgesi KONAMADI (hata %lu)", "tray icon NOT added (error %lu)" },
+  { "bilgisayarin kilitlenmesi artik dinleniyor", "the locking of the computer is listened to now" },
   { "bilgisayarin kilitlenmesi dinlenemiyor (hata %lu)", "the locking of the computer is not listened to (error %lu)" },
   { "HATA: Cüzdan programıyla bağlantı kurulamadı; yeniden dene.", "HATA: The wallet program could not be reached; try again." },
   { "HATA: Cüzdan programı açılamadı. Bu programın yanında jjnet.exe var mı?", "HATA: The wallet program could not be started. Is jjnet.exe beside this program?" },

@@ -4,7 +4,7 @@
 // so coming closer makes it sharper, not blurred. The other colours fade out. On arrival the fields (separate small dark parts) appear.
 // While the room is open the real events of that colour (block reward, message, mail, site) run along the branches as light. Going out the view draws back.
 static const int ODA_G = 840, ODA_Y = 600;
-static const UINT ODA_SAAT = 7;
+static const UINT ODA_SAAT = 7, ISIM_SAAT = 4; // of the passage · of a room: the result of a name waits for other work
 static const COLORREF ODA_ALAN = RGB(38, 22, 60), ODA_CIKTI = RGB(24, 13, 42), ODA_YAZI = RGB(245, 239, 225);
 struct OdaKat {
   int w, h;
@@ -48,6 +48,7 @@ static void ornekMasaustu(uint32_t* px, int w, int h) {
 }
 static bool sahneCizgiYalniz = false;
 static int denemeKay = 0, denemeSekme = 0, denemeUc = 0, denemeTikla = 0;
+static bool tepsiGonder(DWORD ne, NOTIFYICONDATAW* t) { return denetim || denemeKay ? !denemeHaberYok : Shell_NotifyIconW(ne, t) != 0; } // check build: no icon, only what Windows would get
 static std::wstring denemeYaz;
 static std::vector<uint32_t> odaEkran, odaTemel; // ekran: blurred desktop + tint · temel: with the sharp web of the colour on top (without text)
 struct OdaSatir {

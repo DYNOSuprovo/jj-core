@@ -328,6 +328,7 @@ static void kutuDongu() {
     if (adres.size() != 88) continue;
     if (sonGun && tarihAtladi(gun - sonGun, GetTickCount64() - gunAn)) { // other days are looked at now, and what is there is not new
       ilk = true;
+      enEski = std::min(enEski, gun - 1); // that day may lie ahead now
       gunluk("kutu: tarih atladi");
     }
     const bool tam = !hepsi || gun != sonGun || GetTickCount64() - hepsi > 600000;
@@ -626,17 +627,19 @@ static void kazmaBas() {
   }
   const bool ac = agMaden != 1;
   DWORD kod = 0;
+  if (ac && !kazmaEvet) {
+    kazmaYer = simdikiKasa();
+    if (kasasiYok(kazmaYer)) { // first a wallet is made for the reward to go to, whoever mines
+      kasaPenceresiAc();
+      return;
+    }
+  }
   if (ac)
     if (const std::wstring o = baskaKazan(); !o.empty()) {
       odaDurum(D(L"HATA: Bu bilgisayar şu an ") + o + D(L" ağında kazıyor. Aynı anda iki ağda kazılmaz; önce orayı durdur."));
       return;
     }
   if (ac && !kazmaEvet) {
-    kazmaYer = simdikiKasa();
-    if (kasasiYok(kazmaYer)) { // first a wallet is made for the reward to go to
-      kasaPenceresiAc();
-      return;
-    }
     const int no = odaNo;
     std::string adres = cuzdanKomutu({"address", std::to_string(kazmaYer.hesap)}, "", kod, "", kazmaYer);
     if (no != odaNo) return;

@@ -25,6 +25,8 @@ static void parolaBos() { // a password field has changed: what is typed after i
   if (!dolu(kP1) && !dolu(kP2)) kasaBekci.ayrildi = false;
 }
 static bool kasaAyrildi() { return kasaBekci.ayrildi; }
+static bool masaAyrildi() { return masaBekci.ayrildi; }
+static void masaAyrildiKoy(bool ayrildi) { masaBekci.ayrildi = ayrildi && masaDolu(); } // the view was made again and the password from before put back
 static bool bekciDoldu(Bekci& b, bool onde, ULONGLONG simdi, bool ayrildi) {
   if (onde) b.geride = 0;
   else if (!b.geride) b.geride = simdi;
@@ -64,11 +66,11 @@ static void parolaBekci(ULONGLONG simdi, bool ayrildi) {
     }
     kapiBekci.ayrildi = false;
   }
+  if (ayrildi && kasaPencere && kP1) kasaNokta(true); // at once, whatever the fields hold and whoever empties them
   if (!kasaPencere) kasaBekci = Bekci{};
   else if (bekciDoldu(kasaBekci, true, simdi, ayrildi && (dolu(kP1) || dolu(kP2)))) {
     const wchar_t* neden = parolaNeden(kasaBekci);
     const bool bir = alanBosalt(kP1), iki = alanBosalt(kP2);
-    kasaNokta(true);
     if (bir || iki) {
       kasaPan.durum = neden;
       panelCiz(kasaPan);
@@ -84,7 +86,9 @@ static void ayrilisBak(UINT m, WPARAM w) { // what Windows says to the main wind
   }
 }
 static bool oturumDinlenir = false; // Windows says to the main window when the session is locked or left
+static int denemeDinlenmez = 0; // check build: so many attempts fail
 static bool oturumDinle(HWND h, const char* ad) {
+  if (denemeDinlenmez > 0 && denemeDinlenmez--) return false;
   const HMODULE k = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   const auto f = k ? (BOOL(WINAPI*)(HWND, DWORD))GetProcAddress(k, ad) : nullptr;
   return f && f(h, 0 /* this session */);
@@ -95,7 +99,8 @@ static void oturumDinle(HWND h) { // asked again every two seconds until it is s
   oturumDinlenir = oturumDinle(h, "WTSRegisterSessionNotification");
   const DWORD hata = GetLastError();
   if (oturumDinlenir) gunluk("bekci: oturum dinleniyor");
-  else if (!soylendi) kayit(D("bilgisayarin kilitlenmesi dinlenemiyor (hata %lu)"), hata);
+  if (oturumDinlenir && soylendi) kayit(D("bilgisayarin kilitlenmesi artik dinleniyor"));
+  if (!oturumDinlenir && !soylendi) kayit(D("bilgisayarin kilitlenmesi dinlenemiyor (hata %lu)"), hata);
   soylendi = true;
 }
 static bool bekciKur(HWND h) { // h: the main window, which is there as long as the program. Sleep is said to every window, the session only to one that has asked

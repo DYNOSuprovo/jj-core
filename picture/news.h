@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------- notices of Windows
 // Every notice of the program goes through haberVer: a message or mail, work that has ended behind another program, the swap desk, the first start. Windows is given one at a time,
-// the next when that one is over; so a click always belongs to the notice that is on the screen. Those of messages, mails and work never say who wrote, an amount or a name; those of the swap desk can say the amounts of the swap.
+// the next when that one is over; and a click is taken for the one that was given last. Not tried on Windows yet: whether an older one that is still to be seen in its list can be clicked. Those of messages, mails and work never say who wrote, an amount or a name; those of the swap desk can say the amounts of the swap.
 struct Haber {
   int oda = -1;  // the room that a click opens; -1: the window of the icon
   int kutu = 0;  // what it is about: HB_MESAJ, HB_MAIL, HB_SONUC, HB_SORU, HB_TAKAS; 0: it is not taken back
@@ -15,7 +15,7 @@ static const ULONGLONG KUTU_ARA = 600000;            // the same is not said aga
 static NOTIFYICONDATAW haberSon{}; // what Windows was given last
 static std::mutex haberKilit;
 static std::vector<Haber> haberGelen; // from other threads
-static bool denemeHaberOnde = false, denemeHaberYok = false;  // check build: its rooms are never really in front · Windows takes no notice
+static bool denemeHaberOnde = false;                       // check build: its rooms are never really in front
 static void haberDoldur(NOTIFYICONDATAW& t, const std::wstring& ust, const std::wstring& y) {
   t = tepsi;
   t.uFlags = NIF_INFO;
@@ -25,10 +25,9 @@ static void haberDoldur(NOTIFYICONDATAW& t, const std::wstring& ust, const std::
 }
 static bool haberGonder(const std::wstring& ust, const std::wstring& y) {
   haberDoldur(haberSon, ust, y);
-  if (denetim || denemeKay) return !denemeHaberYok; // check build: only what Windows would get
-  if (!tepsiVar) return false;
+  if (!tepsiVar) return false; // haberBak puts it there
   static bool once = true;
-  const bool oldu = Shell_NotifyIconW(NIM_MODIFY, &haberSon) != 0;
+  const bool oldu = tepsiGonder(NIM_MODIFY, &haberSon);
   if (!oldu && once) kayit(D("bildirim verilemedi (hata %lu)"), GetLastError()); // tried again every five seconds, said once
   once = oldu;
   return oldu;
@@ -41,17 +40,22 @@ static void haberIleri() { // the next one, if none is on the screen
   haberGoruldu = false;
   haberVar = haberVerildi = true;
 }
-static void haberYeniden() { // the icon was put there again: what stood on the screen is gone with the old one
+static bool takasMi(const Haber& h) { return h.kutu & (HB_SORU | HB_TAKAS); }
+static void haberYeniden() { // the icon was put there again: what stood on the screen is gone with the old one. One of the swap desk is given again, for the desk says it only once
+  if (haberVerildi && haberVar && takasMi(haberBu)) {
+    haberSira.insert(haberSira.begin(), haberBu);
+    haberVar = false;
+  }
   haberVerildi = false;
   haberIleri();
 }
-static bool takasMi(const Haber& h) { return h.kutu & (HB_SORU | HB_TAKAS); }
 static void haberBak(ULONGLONG simdi) { // Windows does not always say that a notice is over, and in its quiet time it does not show one: that must not hold up the others
   if (haberVerildi && simdi - haberAn >= (!haberGoruldu ? 20000u : !haberSira.empty() && takasMi(haberSira[0]) ? 30000u : 300000u)) haberVerildi = false;
   int ne = 0;
   for (int n = 0; n < 2; n++)
     if (kutuBorc & (1 << n) && simdi - kutuDendi[n] >= KUTU_ARA) ne |= 1 << n;
   if (ne) kutuHaber(ne);
+  if (!tepsiVar && !haberSira.empty() && calisiyor) tepsiKoy();
   haberIleri();
 }
 static void haberKoy(const Haber& h) {
@@ -80,12 +84,14 @@ static void haberGeldi() { // WM_APP + 14
   for (const Haber& h : l) haberKoy(h);
 }
 static const wchar_t* kutuBaslik(int ne) { return ne == 3 ? D(L"JJ: yeni mesaj ve mail") : ne == 1 ? D(L"JJ: yeni mesaj") : D(L"JJ: yeni mail"); }
-static void haberGeri(int kutu, int oda) { // it was read, or belongs to another wallet: its notice goes. oda: only a notice for this room; -1: any
+static bool haberGeri(int kutu, int oda) { // true: there was one. It was read, or belongs to another wallet: its notice goes. oda: only a notice for this room; -1: any
   for (int n = 0; n < 2; n++)
     if (kutu & (1 << n)) kutuDendi[n] = 0;
   kutuBorc &= ~kutu;
+  bool vardi = false;
   auto bitti = [&](Haber& h) {
     if (!(h.kutu & kutu) || (oda >= 0 && h.oda != oda)) return false;
+    vardi = true;
     h.kutu &= ~kutu;
     if (h.kutu & 3) { // a message and a mail, one of them read: the other is left
       h.oda = h.kutu;
@@ -99,6 +105,7 @@ static void haberGeri(int kutu, int oda) { // it was read, or belongs to another
     haberGonder(L"", L"");
   }
   haberIleri();
+  return vardi;
 }
 static bool kutuOnde(int n) {
   if (!ozPencere || ozRenk != n + 1) return false;
@@ -170,7 +177,8 @@ static void haberAc(const Haber& h) {
   const bool burasi = ozPencere && !odaSonuyor && ozRenk == h.oda, baskaHesap = burasi && (h.kutu & 3) && hesapNo(); // the boxes of the first account are the ones that are counted
   if (odaDolu() || (burasi && !baskaHesap)) { // what is written there stays
     if (!burasi) odaBaska |= 1 << h.oda;
-    else if (baskaHesap) odaAnaKutu = true;
+    else if ((h.kutu & 3) && !baskaHesap && !odaDolu()) odaKutuBasa();
+    if ((h.kutu & 3) && hesapNo()) odaAnaKutu = true;
     if (!burasi || baskaHesap) odaYenile();
     return odaOne();
   }
