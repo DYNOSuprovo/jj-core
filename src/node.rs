@@ -301,14 +301,17 @@ impl Turns {
     /// It named no tip
     fn silent(&mut self, peer: &str, now: Instant) {
         let pause = Duration::from_secs(Self::MUTE).min(self.longest);
+        let other = self.other_of_use(peer, now);
         let a = self.about.entry(peer.into()).or_default();
         a.mute += 1;
-        a.ask_from = (a.mute + a.slow > 1).then(|| now + pause);
+        a.ask_from = (a.mute > 1 || a.slow > 0 && (other || !a.of_use(now))).then(|| now + pause);
     }
+    /// Does another peer give good blocks, one that is in no pause of either kind?
+    fn other_of_use(&self, peer: &str, now: Instant) -> bool { self.about.iter().any(|(p, a)| p != peer && a.mute < 2 && !later(a.ask_from, now) && !later(a.fetch_from, now) && a.of_use(now)) }
     /// It named one, and took long over it
     fn slow(&mut self, peer: &str, now: Instant) {
         let pause = Duration::from_secs(Self::MUTE).min(self.longest);
-        let other = self.about.iter().any(|(p, a)| p != peer && a.mute < 2 && !later(a.ask_from, now) && a.of_use(now));
+        let other = self.other_of_use(peer, now);
         let a = self.about.entry(peer.into()).or_default();
         (a.slow, a.mute) = (a.slow + a.mute + 1, 0);
         a.ask_from = (a.slow > 1 && (other || !a.of_use(now))).then(|| now + pause);
@@ -346,7 +349,10 @@ impl Turns {
     }
     /// It gave a good block
     fn served(&mut self, peer: &str, now: Instant) {
+        let other = self.other_of_use(peer, now);
         let a = self.about.entry(peer.into()).or_default();
+        // it was paused in this very turn, for the slow tip before the block
+        if a.mute == 0 && !other { a.ask_from = None; }
         (a.missed, a.last_miss, a.fetch_from, a.useful, a.awaited) = (0, None, None, Some(now), None);
     }
 }
@@ -3317,6 +3323,31 @@ mod tests {
             if !quick { t.spoke("liar"); }
             assert_eq!(round(&mut t, &l, &mut r, now), all);
         }
+        // one tip that does not come after slow ones is still one, two are not
+        let mut t = Turns::new(600_000);
+        t.served("slow", now);
+        for _ in 0..2 { t.slow("slow", now); }
+        for all in ["liar slow", "liar"] {
+            t.spoke("liar");
+            t.silent("slow", now);
+            assert_eq!(round(&mut t, &l, &mut r, now), all);
+        }
+        // the block comes after the tip, in the same turn. Beside another one of use it changes nothing
+        for (other, all) in [(false, "liar slow"), (true, "liar")] {
+            let mut t = Turns::new(600_000);
+            t.spoke("liar");
+            if other { t.served("liar", now); }
+            for _ in 0..2 { t.slow("slow", now); }
+            assert_eq!(round(&mut t, &l, &mut r, now), "liar");
+            t.asked("slow", "h", Some(None), now);
+            assert_eq!(round(&mut t, &l, &mut r, now), all);
+        }
+        // the other one gave a good block once, and is in its own pause for blocks since then
+        let mut t = Turns::new(600_000);
+        for p in ["liar", "slow"] { t.served(p, now); }
+        for _ in 0..2 { t.asked("liar", "h", None, now); }
+        for _ in 0..2 { t.slow("slow", now); }
+        assert_eq!(round(&mut t, &l, &mut r, now), "liar slow");
         // nobody is of use, as in a node that gets its blocks unasked: the slow one is left alone; also if it is mute in between
         for mute in [false, true] {
             let mut t = Turns::new(600_000);
