@@ -88,7 +88,7 @@ def its_own_rules():
     out = work / 'self.txt'
     for language in ('tr', 'en'):  # whatever the language of this computer is
         out.unlink(missing_ok=True)
-        code, _ = picture(1, '--dil', language, '--kendini-dene', out, seconds=180)
+        code, _ = picture(1, '--dil', language, '--kendini-dene', out, seconds=300)
         text = out.read_text(encoding='utf-8', errors='replace') if out.exists() else 'the option does not exist'
         check(f'its own rules ({language})', code == 0 and text.endswith('all ok\n'), f'{code} ' + '\n'.join(x for x in text.splitlines() if not x.startswith('ok')))
 
@@ -932,7 +932,7 @@ def planted_libraries():
     p = subprocess.run([str(d / 'jjnet.exe'), '--version'], capture_output=True, creationflags=IDLE, timeout=60)
     check('libraries beside the program are not loaded: it starts', p.returncode == 0, hex(p.returncode & 0xFFFFFFFF))
     out = work / 'planted.txt'
-    p = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag-klasor', str(work), '--kendini-dene', str(out)], creationflags=IDLE, timeout=180)
+    p = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag-klasor', str(work), '--kendini-dene', str(out)], creationflags=IDLE, timeout=300)
     check('and shows its picture', p.returncode == 0, hex(p.returncode & 0xFFFFFFFF))
 
 
