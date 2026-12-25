@@ -79,6 +79,7 @@ using std::max;
 
 #ifdef JJ_IN_JJNET
 // src/picture.rs. klasor, kapi: folder and port of the node to begin with (nullptr: none is known); yeni: the setup has just made it, otherwise the network chosen last stays
+extern "C" int jj_picture_opens() { return kosucu(); } // the setup: a browser that already runs shows it on the desktop of the user, wherever this program runs
 extern "C" int jj_picture(const wchar_t* klasor, int kapi, int yeni) {
   const HINSTANCE h = GetModuleHandleW(nullptr);
 #else
@@ -97,7 +98,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   QueryPerformanceCounter(&saatBas);
   std::wstring gezginYolu, kapiPng, ucretPng, durumPng, notYolu, kareYolu, kendiYolu, pencereYolu, kasaDeneKasa, sonucYolu, ozDenePng, ozKomut, ozA1, ozA2, ozA3,
       ozParolaDene;
-  std::wstring kapanPng, takasAdim;
+  std::wstring kapanPng, takasAdim, klasorPng;
   bool takasTam = false;
   bool acilisDene = false;
   int gecDene = 0, izleSn = 0, renkNo = 0, denemeBekle = 2800, kapiSaniye = 0;
@@ -167,9 +168,11 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     else if (k == L"--kapan-dene") kapanPng = a[i + 1];
     else if (k == L"--takas-dene") takasAdim = a[i + 1];
     else if (k == L"--takas-tam") takasTam = true;
+    else if (k == L"--dinlenmez") denemeDinlenmez = _wtoi(a[i + 1]);
     else if (k == L"--takas-ek") takasEk = a[i + 1];
     else if (k == L"--acilis-dene") acilisDene = true;
     else if (k == L"--klasor-dene") klasorDene = a[i + 1];
+    else if (k == L"--klasor-resim") klasorPng = a[i + 1]; // with --klasor-dene: the question about it as an image
     else if (k == L"--evet-dene") denemeEvet = _wtoi(a[i + 1]); // the folder is not added; 1: yes, 0: no to the question whether its node may start; 2: started without asking
     else if (k == L"--elle-dene") {
       denetim = true;
@@ -312,6 +315,12 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     agListeBak();
     denetim = true;
     const KlasorOzet o = baglanti(klasorDene) ? KlasorOzet{} : klasorOzeti(klasorDene, bilinenAglar(), true);
+    if (!klasorPng.empty()) {
+      denemeKay = 30000;
+      if (o.yazi.empty() || !sorPenceresi(o.yazi, D(L"Listeye eklensin mi?"), D(L"Listeye ekle"))) return 1;
+      panelGoruntu(sorPencere, klasorPng);
+      return 0;
+    }
     const std::wstring ozet = o.yazi, soz = denemeEvet < 0 ? klasorEkle(klasorDene, o.ozet, oldu) : L"";
     agListeBak();
     FILE* f = _wfopen(sonucYolu.c_str(), L"w");
@@ -322,7 +331,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
       fclose(f);
       if (!denemeCuzdan.empty()) // and started, as when it is chosen in the menu
         for (const AgSecenek& x : std::vector<AgSecenek>(agListe))
-          if (x.klasor == Ham(klasorDene) && !x.acik && (denemeEvet < 0 || denemeEvet == 2 || klasorIzni(klasorDene))) dugumBaslat(x, true);
+          if (x.klasor == Ham(klasorDene) && !x.acik && (denemeEvet < 0 || denemeEvet == 2 || klasorIzni(klasorDene) == Yanit::evet)) dugumBaslat(x, true);
     }
     return 0;
   }
@@ -369,6 +378,12 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   }
 #endif
 
+#ifdef JJ_DENETIM
+  if (!takasTam && !ekranaAcilir()) {
+    kayit("deneme yapisi bu ekranda acilmaz");
+    return 3;
+  }
+#endif
   const std::wstring tekAdi = agKlasor.empty() ? L"JJYasayanResim" : L"JJYasayanResimDeneme";
   // one picture at a time; in a check build one of each folder, so that trials that run side by side do not end each other
   std::wstring tekKilit = tekAdi;
@@ -436,11 +451,8 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   ShowWindow(ana, SW_SHOWNOACTIVATE);
   yerineOtur();
   bekciKur(ana);
-  if (!takasTam) tepsiKoy();
-  if (ilkAcilis && tepsiVar && !denetim) {
-    haberVer(-1, D(L"JJ çalışıyor"), D(L"Resimdeki bir renge tıklayınca o bölüm açılır. Bütün ayarlar saatin yanındaki JJ simgesinde: ona tıkla."));
-    ayarYaz();
-  }
+  tepsiKoy();
+  ilkAcilisHaberi();
   kayit("basladi: merkez %d,%d · olcek %.3f · kaynak %s", merkezX, merkezY, ol, demo ? D("taklit (--demo)") : D("dugum"));
   surekli("saat", zamanDongu);
   if (agKapi) {
