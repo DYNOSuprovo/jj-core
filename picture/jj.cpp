@@ -365,10 +365,21 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
 #endif
 
   const std::wstring tekAdi = agKlasor.empty() ? L"JJYasayanResim" : L"JJYasayanResimDeneme";
-  tekKopya = CreateMutexW(nullptr, TRUE, tekAdi.c_str());
+  // one picture at a time; in a check build one of each folder, so that trials that run side by side do not end each other
+  std::wstring tekKilit = tekAdi;
+  if (!agKlasor.empty()) { // however the folder is written
+    wchar_t tam[32768];
+    const DWORD n = GetFullPathNameW(agKlasor.c_str(), 32768, tam, nullptr);
+    std::wstring y = n && n < 32768 ? std::wstring(tam, n) : agKlasor;
+    while (y.size() > 3 && y.back() == L'\\') y.pop_back();
+    CharLowerW(y.data());
+    tekKilit += std::to_wstring(std::hash<std::wstring>{}(y));
+  }
+  const std::wstring anaBaslik = agKlasor.empty() ? L"JJ" : tekKilit; // the second start finds the window of its own folder by it
+  tekKopya = CreateMutexW(nullptr, TRUE, tekKilit.c_str());
   for (int i = 0; i < 25 && GetLastError() == ERROR_ALREADY_EXISTS; i++) {
     CloseHandle(tekKopya);
-    if (const HWND eski = i == 7 ? FindWindowW(tekAdi.c_str(), nullptr) : nullptr) {
+    if (const HWND eski = i == 7 ? FindWindowW(tekAdi.c_str(), anaBaslik.c_str()) : nullptr) {
       DWORD kim = 0;
       GetWindowThreadProcessId(eski, &kim);
       AllowSetForegroundWindow(kim);
@@ -376,7 +387,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
       return 0;
     }
     Sleep(200);
-    tekKopya = CreateMutexW(nullptr, TRUE, tekAdi.c_str());
+    tekKopya = CreateMutexW(nullptr, TRUE, tekKilit.c_str());
   }
   if (GetLastError() == ERROR_ALREADY_EXISTS)
     return 0; // does not open twice: the one that is open shows the window of its icon (while changing the network it waits for the old one to close)
@@ -412,8 +423,8 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   s.hIcon = LoadIconW(h, MAKEINTRESOURCEW(1));
   RegisterClassW(&s);
   // layered window: a transparent pixel lets the click through to what is below, a pixel with a line belongs to the window
-  ana = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, s.lpszClassName, L"JJ", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, h,
-                        nullptr);
+  ana = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, s.lpszClassName, anaBaslik.c_str(), WS_POPUP, 0, 0, 16, 16,
+                        nullptr, nullptr, h, nullptr);
   boyutKur();
   sonKare = simdiMs();
   kare();
