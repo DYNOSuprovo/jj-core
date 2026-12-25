@@ -525,7 +525,7 @@ fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, bod
         if kind == 1 { break; }
         let v: Value = serde_json::from_slice(&y.body).ok()?;
         // the files are fetched from there, so it has to be the address of a node and nothing else
-        let Some(sender) = v["kimden"].as_str().filter(|s| is_peer_address(s)) else { return Some(error("broken")) };
+        let Some(sender) = v["kimden"].as_str().filter(|s| is_peer_address(s) || trusted_peers().lock().unwrap().iter().any(|e| e == s)) else { return Some(error("broken")) };
         for x in v["eksik"].as_array().cloned().unwrap_or_default() {
             let (hash_, height) = (x["ozet"].as_str().unwrap_or(""), x["boy"].as_u64().unwrap_or(0) as usize);
             match peer_binary(&format!("{}/file/{}", sender, hash_), 15000) { Some(inner) if inner.len() == height && file_hash(&inner) == hash_ => { main_.send(Event::FileEntry(inner)).ok()?; } _ => return Some(error("missing-file")) }
@@ -821,7 +821,7 @@ impl Node {
     }
     /// an unknown node announced itself: not added immediately; the discovery thread probes it first (is it up, is it on the same network)
     fn add_candidate(&self, u: &str) {
-        if !is_peer_address(u) || u == self.self_addr || self.peers.lock().unwrap().iter().any(|e| e == u) { return; }
+        if !is_peer_address(u) || u == self.self_addr || self.peers.lock().unwrap().iter().any(|e| crate::peers::same(e, u)) { return; }
         if PUBLIC_MODE.load(Ordering::SeqCst) && !trusted(u) {            // public port open: an address clearly pointing to a private network does not even become a candidate (those given by name are checked when connecting)
             let server = u.trim_start_matches("http://"); let host = server.rsplit_once(':').map(|(e, _)| e).unwrap_or(server).trim_matches(|c| c == '[' || c == ']');
             if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().map(|ip| private_address(&ip)).unwrap_or(false) { return; }
@@ -2440,14 +2440,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
     let known_file = data.as_ref().map(|v| v.join("known-peers.json"));
     let names = crate::names::system();
     names.vouch(peers.iter().cloned());
-    let mut peer_set = PeerSet::new(peer_settings);
-    peer_set.names = names.clone();
+    let mut peer_set = PeerSet::new(peer_settings, names.clone());
     // an anchor given by its name has to be looked up first: that is for the discovery, which tries it until the name has an address
-    let mut anchors_named = Vec::new();
-    if discovery_on { for a in anchors_file.as_ref().map(|f| crate::peers::load_anchors(f)).unwrap_or_default().into_iter().filter(|a| !peers.contains(a) && *a != self_addr) {
-        let g = crate::peers::group_before(&a);
-        if g.is_empty() { anchors_named.push(a); } else { peer_set.add_anchor(&a, g, local_time()); }
-    } }
+    let saved = anchors_file.as_ref().filter(|_| discovery_on).map(|f| crate::peers::load_anchors(f)).unwrap_or_default();
+    let (anchors, anchors_named) = crate::peers::split_anchors(saved, |a| a == self_addr || peers.iter().any(|p| crate::peers::same(p, a)));
+    for a in &anchors { peer_set.add_anchor(a, crate::peers::group_of(a), local_time()); }
     for e in &peers {
         let group = names.look_up(e.trim_start_matches("http://"), crate::names::WAIT).map_or_else(|_| crate::peers::group_of(e), |a| crate::peers::group_at(e, &a));
         peer_set.add_fixed(e, group, local_time());
@@ -2951,8 +2948,8 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 let theirs: Vec<String> = peer.as_ref().and_then(|peer| peer_json(&format!("{}/peers", peer), 3000)).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).take(20).collect();
                 let announced = std::mem::take(&mut *candidates5.lock().unwrap());
                 let fits = |k: &Value| crate::rules::may_admit(&rules5, k, tip5.load(Ordering::Relaxed));
-                let around = discovery::Around { ctx: ctx5, set: &*set5, seeds: &seeds5, own: &self_addr5, fits: &fits, now_ms: local_time(), pause_ms: crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64 };
-                discovery.round(&around, theirs, announced, |n| (r.next_() % n as u64) as usize, |u| { *peers5.lock().unwrap() = set5.lock().unwrap().all(); report(u); });
+                let around = discovery::Around { ctx: ctx5, set: &*set5, seeds: &seeds5, own: &self_addr5, fits: &fits, now: &local_time, pause_ms: crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64 };
+                discovery.round(&around, theirs, announced, |n| (r.next_() % n as u64) as usize, |u| { let all = set5.lock().unwrap().all(); *peers5.lock().unwrap() = all; if let Some(u) = u { report(u); } });
                 // found peers that stopped answering leave (the --peers given by the operator stay); the anchors are saved
                 {
                     let mut set = set5.lock().unwrap();
@@ -3169,6 +3166,13 @@ mod tests {
         };
         for from in [json!("http://127.0.0.1:1/x"), json!("http://a.example"), json!("a.example:1"), json!("http://a.example:1/file"), json!(7), Value::Null] { assert!(ask(from.clone()).contains("broken"), "{from}"); }
         assert!(ask(json!("http://127.0.0.1:1")).contains("missing-file"));
+        // the operator writes his own peers as he likes
+        let own = "http://a_node.localhost:1";
+        assert!(ask(json!(own)).contains("broken"));
+        trusted_peers().lock().unwrap().push(own.into());
+        assert!(ask(json!(own)).contains("missing-file"));
+        assert!(ask(json!(format!("{own}/x"))).contains("broken"));
+        trusted_peers().lock().unwrap().retain(|e| e != own);
     }
     /// Padded envelopes (format 1) keep the four canonical fields, so the canonical-form check takes them unchanged; the
     /// default node limits take the largest padded mail and message the wallet writes by default.
@@ -3191,7 +3195,7 @@ mod tests {
     pub(super) fn test_node(main_: mpsc::Sender<Event>) -> Node {
         let rules = json!({});
         Node { z: Chain::new_(Config::from_rules(&rules, 1)), name: "t".into(), self_addr: "http://127.0.0.1:1".into(), port: 1, peers: Default::default(), candidates: Default::default(), rules, difficulty: 1, data: None,
-            peer_set: Arc::new(Mutex::new(PeerSet::new(PeerSettings::default()))), tip_seen: (String::new(), Instant::now()), stall_warn_ms: 600_000, peer_warnings: Vec::new(), rule_notes: Default::default(), final_claims: crate::final_claims::Claims::new(120_000), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, verified: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(),
+            peer_set: Arc::new(Mutex::new(PeerSet::new(PeerSettings::default(), Default::default()))), tip_seen: (String::new(), Instant::now()), stall_warn_ms: 600_000, peer_warnings: Vec::new(), rule_notes: Default::default(), final_claims: crate::final_claims::Claims::new(120_000), ignored_notes: VecDeque::new(), start_warned: None, stored_halt: None, verified: None, resync_last: None, rules_on_disk: false, sync_floor: HashMap::new(),
             finality_on: true, finality_min: 3, identity: Identity::new_(), reward: "0".repeat(88), faucet: false, sigs: HashMap::new(), early: Default::default(), member_sets: HashMap::new(), sig_order: VecDeque::new(), signed_by_me: HashMap::new(), clock: ClockGuard::new(0), clock_offset: 0, mined: 0,
             envelopes: HashMap::new(), envelope_seen: HashSet::new(), mailboxes: BTreeMap::new(), mails: HashMap::new(), mail_seen: HashSet::new(), mail_bytes: 0, offers: Default::default(), takes: Default::default(), orphans: Default::default(),
             sites: BTreeMap::new(), memory_files: HashMap::new(), pending_files: HashMap::new(), site_request: 0, request_plain: false, file_hold: 900_000, binds: BTreeMap::new(), bridge_on: false, bind_tombs: BTreeMap::new(), bind_signed_tombs: BTreeMap::new(), bind_pending_tombs: BTreeMap::new(), bind_fail_limit: 6, bind_max_age: 0,
