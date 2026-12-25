@@ -76,7 +76,7 @@ static std::wstring
     odaDurumYazi; // the list on the left (accounts, names) · result below the button      // cizgi yalniz: the half-transparent background of the colour is not drawn · denemeKay: in the check build the windows stand outside the screen
 static bool odaSonuyor = false;
 static double odaSonBas = 0, odaCikisBas = 0;
-static bool odaAciliyor = false, odaKapaniyor = false, odaHazir = false, odaYaziBitti = false, resimGizli = false;
+static bool odaAciliyor = false, odaKapaniyor = false, odaHazir = false, odaYaziBitti = false;
 static double odaBas = 0, odaVaris = 0;
 static HFONT odaYazi = nullptr, odaCiktiYazi = nullptr;
 static HBRUSH odaAlanFirca = nullptr, odaCiktiFirca = nullptr;

@@ -1365,13 +1365,16 @@ impl Chain {
     }
     /// What a block says about its place after `prev` (a known block): height, time, required work and the proof of work. `known`: the
     /// proof of work was checked before (our own stored blocks), so the RandomX value is not computed again. Returns time and work.
+    /// How far the time of a block at this height may be ahead of the clock
+    pub fn ahead_limit(&self, height_field: i64) -> i64 {
+        if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT }
+    }
     fn check_place(&self, b: &Value, hash: &str, height_field: i64, prev: &str, now_: i64, known: bool) -> Result<(Option<i64>, Option<i64>), &'static str> {
         if height_field != self.height_at(prev) + 1 { return Err("height"); }
         if !self.timed(height_field) { return Ok((None, None)); }
         let (z, i) = match (full(b.get("zaman")), full(b.get("is"))) { (Some(z), Some(i)) => (z, i), _ => return Err("rules") };
         if let Some(parent_) = self.blocks.get(prev) { if let Some(parent_time) = parent_.time_() { if z <= parent_time { return Err("time-behind"); } } }
-        let ahead = if self.config.time_height.map(|zero_height| height_field >= zero_height).unwrap_or(false) { self.config.future_limit.unwrap_or(FUTURE_TIGHT) } else { FUTURE_LIMIT };
-        if z > now_.saturating_add(ahead) { return Err("time-ahead"); }
+        if z > now_.saturating_add(self.ahead_limit(height_field)) { return Err("time-ahead"); }
         if i as f64 != self.next_work(prev) { return Err("bad-pow"); }
         if self.rx_on(height_field) {
             let nonce = match full(b.get("nonce")) { Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32, _ => return Err("rules") };

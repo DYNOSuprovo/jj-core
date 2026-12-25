@@ -169,7 +169,7 @@ fn public_leave(ip: &std::net::IpAddr) {
 type Peers = Arc<Mutex<Vec<String>>>;
 /// can this be a peer address: http://host:port, no path
 pub(crate) fn is_peer_address(u: &str) -> bool {
-    match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false), None => false }
+    match u.strip_prefix("http://") { Some(k) => u.len() <= 80 && k.contains(':') && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b':' || c == b'-' || c == b'[' || c == b']') && k.rsplit(':').next().map(|p| p.parse::<u16>().is_ok()).unwrap_or(false) && crate::peers::host_port(u).is_some(), None => false }
 }
 
 // ---------------------------------------------------------------- network clock
@@ -264,19 +264,84 @@ impl Rng {
 }
 
 /// Whom to ask next for the tip: every peer once, in an order made by chance, then all of them again. By chance alone, a peer that lies about its tip and never
-/// serves the block (six seconds each time) could be asked many times in a row while an honest one waits.
+/// serves the block could be asked many times in a row while an honest one waits.
+///
+/// Two things are counted apart. A peer that names a block and does not give it is not asked for a block for a while; its tip is still asked for in every round,
+/// so it goes on counting as one that answers, and what the node says of it stays true. It is asked for the block all the same if no other peer has given a
+/// good one lately; so is a liar beside a node that gets its blocks unasked, and costs then what it would cost without pauses. A peer that does not even name a tip is not asked at all for a minute, unless all are like that: then our own line is the likely cause.
+struct Turns { round: Vec<String>, about: HashMap<String, About>, longest: Duration, all_mute: bool }
+/// What is known of one peer. missed: how often in a row it did not give its block, `last_miss` the last time, `fetch_from` the end of its pause. mute: how often
+/// in a row it named no tip, `ask_from` the end of that pause. useful: when it last gave a good block; a name alone is not worth anything, it costs nothing. awaited: its block, whose
+/// chain is being fetched
 #[derive(Default)]
-struct Turns(Vec<String>);
+struct About { missed: usize, last_miss: Option<Instant>, fetch_from: Option<Instant>, mute: usize, ask_from: Option<Instant>, useful: Option<Instant>, awaited: Option<String> }
 impl Turns {
-    fn next_(&mut self, peers: &[String], r: &mut Rng) -> Option<String> {
-        self.0.retain(|p| peers.contains(p));
-        if self.0.is_empty() {
-            self.0 = peers.to_vec();
-            for i in (1..self.0.len()).rev() { self.0.swap(i, (r.next_() % (i as u64 + 1)) as usize); }
+    /// After the first time there is no pause: one request can always go wrong
+    const PAUSES: [u64; 4] = [0, 60, 120, 120];
+    /// No longer than this for a peer without a tip: what it said last counts for 90 seconds (`Node::live`)
+    const MUTE: u64 = 60;
+    /// After this long without another miss the next one is a first one again
+    const FORGOTTEN: Duration = Duration::from_secs(600);
+    /// So long a peer counts as one of use
+    const USEFUL: Duration = Duration::from_secs(180);
+    /// a quarter of `--peer-drop` at most, so that a found peer is heard several times before it would be dropped
+    fn new(drop_after_ms: i64) -> Turns { Turns { round: Vec::new(), about: HashMap::new(), longest: Duration::from_millis(drop_after_ms.max(0) as u64 / 4), all_mute: false } }
+    fn next_(&mut self, peers: &[String], r: &mut Rng, now: Instant) -> Option<String> {
+        self.about.retain(|p, _| peers.contains(p));
+        self.round.retain(|p| peers.contains(p));
+        if self.round.is_empty() {
+            self.all_mute |= !peers.is_empty() && peers.iter().all(|p| self.about.get(p).map_or(false, |a| a.mute > 0));
+            self.round = peers.iter().filter(|p| self.all_mute || self.about.get(*p).map_or(true, |a| !later(a.ask_from, now))).cloned().collect();
+            for i in (1..self.round.len()).rev() { self.round.swap(i, (r.next_() % (i as u64 + 1)) as usize); }
         }
-        self.0.pop()
+        self.round.pop()
+    }
+    /// It named no tip
+    fn silent(&mut self, peer: &str, now: Instant) {
+        let pause = Duration::from_secs(Self::MUTE).min(self.longest);
+        let a = self.about.entry(peer.into()).or_default();
+        a.mute += 1;
+        a.ask_from = (a.mute > 1).then(|| now + pause);
+    }
+    /// It named a tip. That ends no pause for blocks: anybody can name a block that we have. The first tip after a time when nobody named one: our line is back,
+    /// and what the others did not say in that time does not count
+    fn spoke(&mut self, peer: &str) {
+        let back = std::mem::take(&mut self.all_mute);
+        for (_, a) in self.about.iter_mut().filter(|(p, _)| back || *p == peer) { (a.mute, a.ask_from) = (0, None); }
+    }
+    /// The block whose chain was to be fetched from this peer
+    fn awaited(&self, peer: &str) -> Option<String> { self.about.get(peer).and_then(|a| a.awaited.clone()) }
+    /// May this one be asked for its block? Not during its pause, unless no other peer has given a good block lately, or all those are in a pause that ends later
+    fn may_fetch(&self, peers: &[String], peer: &str, now: Instant) -> bool {
+        let Some(own) = self.about.get(peer).and_then(|a| a.fetch_from).filter(|t| *t > now) else { return true };
+        let instead = |p: &String, a: &About| a.mute < 2 && a.useful.map_or(false, |t| now.saturating_duration_since(t) < Self::USEFUL) && a.fetch_from.filter(|t| *t > now).map_or(true, |t| (t, p.as_str()) < (own, peer));
+        !peers.iter().filter(|p| *p != peer).any(|p| self.about.get(p).map_or(false, |a| instead(p, a)))
+    }
+    /// What came of asking for the block `tip`. None: it did not come. Some(None): taken; Some(Some(why)): what the node said to it (`serve_block`)
+    fn asked(&mut self, peer: &str, tip: &str, came: Option<Option<&str>>, now: Instant) {
+        match came {
+            Some(None) | Some(Some("exists")) => self.served(peer, now),
+            // the blocks before it are being fetched: when it is here, it was a good one
+            Some(Some("unknown-parent")) => self.about.entry(peer.into()).or_default().awaited = Some(tip.into()),
+            // this node ends, or its clock is behind the one of the miner: that says nothing about the peer
+            Some(Some("closed" | "time-ahead")) => {}
+            _ => {
+                let a = self.about.entry(peer.into()).or_default();
+                if a.last_miss.map_or(true, |t| now.saturating_duration_since(t) >= Self::FORGOTTEN) { a.missed = 0; }
+                let pause = Duration::from_secs(Self::PAUSES[a.missed.min(Self::PAUSES.len() - 1)]).min(self.longest);
+                (a.missed, a.last_miss, a.fetch_from) = (a.missed + 1, Some(now), Some(now + pause));
+            }
+        }
+    }
+    /// It gave a good block
+    fn served(&mut self, peer: &str, now: Instant) {
+        let a = self.about.entry(peer.into()).or_default();
+        (a.missed, a.last_miss, a.fetch_from, a.useful, a.awaited) = (0, None, None, Some(now), None);
     }
 }
+fn later(t: Option<Instant>, now: Instant) -> bool { t.map_or(false, |t| t > now) }
+/// A block by its hash from a peer; None if the peer does not give it, or gives something else
+fn block_of(peer: &str, hash_: &str) -> Option<Value> { peer_json(&format!("{}/block/{}", peer, hash_), 3000).filter(|b| b["hash"].as_str() == Some(hash_)) }
 
 // ---------------------------------------------------------------- HTTP (client)
 fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
@@ -865,6 +930,8 @@ impl Node {
                 std::thread::spawn(move || sync_chain(main_, busy, peer, b, fetched, floor_, from_public, pin));
                 Some("unknown-parent".into())
             }
+            // A clock that is a little behind refuses a good block for a while. That explains the limit once more, and no block that is dated years ahead
+            Err("time-ahead") if fetched && crate::chain::full(b.get("zaman")).map_or(true, |z| z > self.now_().saturating_add(self.z.ahead_limit(height_of(b).unwrap_or(0)).saturating_mul(2))) => Some("time-far-ahead".into()),
             Err(n) => Some(n.to_string()),
         }
     }
@@ -2678,13 +2745,13 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         }
         std::thread::spawn(move || {
             let mut r = Rng::new_();
-            let (mut behind, mut turns) = (handover::Behind::default(), Turns::default());
+            let (mut behind, mut turns) = (handover::Behind::default(), Turns::new(set1.lock().unwrap().settings.drop_after_ms));
             loop {
                 std::thread::sleep(Duration::from_millis(2500));
                 let list = peers1.lock().unwrap().clone();
-                let peer = match turns.next_(&list, &mut r) { Some(e) => e, None => continue };
+                let peer = match turns.next_(&list, &mut r, Instant::now()) { Some(e) => e, None => continue };
                 let answer = peer_json(&format!("{}/tip", peer), 3000);
-                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); t } None => continue };
+                let tip = match answer.as_ref().and_then(|t| t["tepe"].as_str().map(String::from)) { Some(t) => { set1.lock().unwrap().mark_ok(&peer, local_time()); turns.spoke(&peer); t } None => { turns.silent(&peer, Instant::now()); continue } };
                 // while blocks are being downloaded our own final is expected to be behind: no comparison
                 if v2_set && !busy1.load(Ordering::SeqCst) {
                     let id = crate::p2p::context().and_then(|c| c.pins.lock().unwrap().pinned_id(&peer).map(String::from));
@@ -2700,8 +2767,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                     std::thread::spawn(move || handover::start(m, l, p, a, &n));
                 }
                 if tip == root1 { continue; }
-                if busy1.load(Ordering::SeqCst) || ask(&main1, Query::BlockKnown(tip.clone())) { continue; }
-                if let Some(b) = peer_json(&format!("{}/block/{}", peer, tip), 3000) { serve_block(&main1, b, Some(peer)); }
+                if busy1.load(Ordering::SeqCst) { continue; }
+                if turns.awaited(&peer).map_or(false, |h| ask(&main1, Query::BlockKnown(h))) { turns.served(&peer, Instant::now()); }
+                if ask(&main1, Query::BlockKnown(tip.clone())) { continue; }
+                if !turns.may_fetch(&list, &peer, Instant::now()) { continue; }
+                let came = block_of(&peer, &tip).map(|b| serve_block(&main1, b, Some(peer.clone())));
+                turns.asked(&peer, &tip, came.as_ref().map(|w| w.as_deref()), Instant::now());
             }
         });
         if d.finality_on && d.z.config.finality_v2_height.is_some() {
@@ -2727,10 +2798,11 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 loop {
                     std::thread::sleep(Duration::from_millis(2000));
                     let peer = match pick(&peers2, &mut r) { Some(e) => e, None => continue };
+                    let mut gives = true;       // after the first block that it does not give, it is asked for none of this list: each would cost the full wait
                     for k in peer_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
                         let hash_ = match k["ozet"].as_str() { Some(o) => o.to_string(), None => continue };
                         if !ask(&main2, Query::BlockKnown(hash_.clone())) {
-                            let b = match peer_json(&format!("{}/block/{}", peer, hash_), 3000) { Some(b) => b, None => continue };
+                            let b = match gives.then(|| block_of(&peer, &hash_)).flatten() { Some(b) => b, None => { gives = false; continue } };
                             if serve_block(&main2, b, Some(peer.clone())).as_deref() == Some("unknown-parent") {
                                 let t = Instant::now();       // syncing runs in another thread; wait until it finishes
                                 while (busy2.load(Ordering::SeqCst) || !ask(&main2, Query::BlockKnown(hash_.clone()))) && t.elapsed() < Duration::from_secs(120) { std::thread::sleep(Duration::from_millis(100)); }
@@ -2840,19 +2912,36 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 first_ = false;
                 // announced addresses are incoming; addresses from a peer's /peers, the known ones and the seeds (both only while
                 // outgoing peers are too few) are outgoing. Each is checked against the peer set (slots, groups) before it is probed.
-                let mut to_check: Vec<(String, Origin)> = candidates5.lock().unwrap().drain(..).map(|u| (u, Origin::Incoming)).collect();
+                let mut announced: Vec<String> = candidates5.lock().unwrap().drain(..).collect();
                 let peer = pick(&peers5, &mut r);
-                if let Some(peer) = &peer { to_check.extend(peer_json(&format!("{}/peers", peer), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(|u| (u.to_string(), Origin::Outgoing))).take(20)); }
-                let fallback = { let set = set5.lock().unwrap(); let mut l = known.to_try(&set, local_time(), crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64); l.extend(set.seed_fallback(&seeds5)); l };
-                to_check.extend(fallback.into_iter().map(|u| (u, Origin::Outgoing)));
-                for (u, origin) in to_check {
-                    if !is_peer_address(&u) || u == self_addr5 { continue; }
-                    let group = group_cache.get(&u);
-                    if set5.lock().unwrap().check(&u, origin, &group).is_err() { continue; }       // the lock is taken once and released immediately
-                    let alive = peer_json(&format!("{}/tip", u), 2000).map(|t| t["tepe"].is_string()).unwrap_or(false);
-                    if !alive || !peer_json(&format!("{}/rules", u), 2000).map(|k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed))).unwrap_or(false) { continue; }
-                    { let mut set = set5.lock().unwrap(); if set.admit(&u, origin, group, local_time()).is_err() { continue; } *peers5.lock().unwrap() = set.all(); }
-                    report(&u);
+                let theirs: Vec<String> = peer.as_ref().and_then(|peer| peer_json(&format!("{}/peers", peer), 3000)).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).take(20).collect();
+                let mut found = { let set = set5.lock().unwrap(); let mut l = known.to_try(&set, local_time(), crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64); l.extend(set.seed_fallback(&seeds5)); l };
+                found.extend(theirs);
+                for i in (1..announced.len()).rev() { announced.swap(i, (r.next_() % (i as u64 + 1)) as usize); }      // of many of one host some are left out: not always the same
+                let to_check = crate::peers::once_each(found, announced, |u| is_peer_address(u) && u != self_addr5);
+                // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them. Looking up a name has no time limit
+                // of ours, so that is done there too
+                let look = |u: &str, origins: &[Origin], group: Option<String>| {
+                    let group = group.unwrap_or_else(|| crate::peers::group_of(u));
+                    let good = set5.lock().unwrap().place(u, origins, &group).is_some()       // the lock is taken once and released immediately
+                        && peer_json(&format!("{}/tip", u), 2000).map_or(false, |t| t["tepe"].is_string())
+                        && peer_json(&format!("{}/rules", u), 2000).map_or(false, |k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed)));
+                    (group, good)
+                };
+                for some in to_check.chunks(10) {
+                    // known, refused, or no place for it: nothing is looked up. The group is not known yet for all of them; it is looked at again before one is admitted
+                    let some: Vec<(&String, &[Origin], Option<String>)> = some.iter().map(|(u, origins)| (u, &origins[..], group_cache.known(u))).filter(|(u, origins, group)| set5.lock().unwrap().place(u, origins, group.as_deref().unwrap_or("")).is_some()).collect();
+                    let found: Vec<Option<(String, bool)>> = std::thread::scope(|s| {
+                        // no thread to be had, or one that failed: like an address that does not answer
+                        let l: Vec<_> = some.iter().map(|(u, origins, group)| std::thread::Builder::new().spawn_scoped(s, || look(u, origins, group.clone())).ok()).collect();
+                        l.into_iter().map(|t| t.and_then(|t| t.join().ok())).collect()
+                    });
+                    for ((u, origins, _), (group, good)) in some.into_iter().zip(found).filter_map(|(x, f)| Some((x, f?))) {
+                        group_cache.keep(u, &group);
+                        if !good { continue; }
+                        { let mut set = set5.lock().unwrap(); let Some(origin) = set.place(u, origins, &group) else { continue }; if set.admit(u, origin, group, local_time()).is_err() { continue; } *peers5.lock().unwrap() = set.all(); }
+                        report(u);
+                    }
                 }
                 // found peers that stopped answering leave (the --peers given by the operator stay); the anchors are saved
                 {
@@ -3087,23 +3176,145 @@ mod tests {
             gateway_requests: Vec::new(), gateway_key: "k".into(), gateway_wait: 120_000, mining_jobs: HashMap::new(), mining_last: HashMap::new(), mining_counter: 0, main_, busy: Default::default(), busy_public: Default::default(), rx_window: (Instant::now(), 0), request_from: None, rx_penalty: HashMap::new(), rx_good: HashSet::new(),
             vote_log: VoteLog::open(None, "", "0", false).0, file_high: 0, sync_gate: SyncGate::default(), catching_up: false, stopping: false, withheld_logged: None, halted: None, seen_votes: VoteMemory::default(), known_voters: (String::new(), HashSet::new()), warned_no_finality: false, left_branch: None, test_network: false, mining: false, peer_heights: Default::default(), appends: Default::default(), unsaved: Default::default(), store: None, totals: Default::default(), loaded_votes: Default::default() }
     }
+    const SEC: fn(u64) -> Duration = Duration::from_secs;
+    fn list_of(l: &str) -> Vec<String> { l.split(' ').map(String::from).collect() }
+    /// who is asked in the next round, in order of the names
+    fn round(t: &mut Turns, l: &[String], r: &mut Rng, now: Instant) -> String {
+        t.round.clear();
+        let mut x = Vec::new();
+        while x.is_empty() || !t.round.is_empty() { x.push(t.next_(l, r, now).unwrap()); }
+        x.sort();
+        x.join(" ")
+    }
     #[test]
     fn every_peer_is_asked_once_before_any_is_asked_again() {
-        let (mut t, mut r) = (Turns::default(), Rng(7));
-        assert_eq!(t.next_(&[], &mut r), None);
-        let l: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let (mut t, mut r, now) = (Turns::new(600_000), Rng(7), Instant::now());
+        assert_eq!(t.next_(&[], &mut r, now), None);
+        let l = list_of("a b c");
         let mut firsts = HashSet::new();
-        for _ in 0..200 {
-            let round: Vec<String> = (0..3).map(|_| t.next_(&l, &mut r).unwrap()).collect();
+        for i in 0..200 {
+            if i == 100 { for _ in 0..3 { t.asked("a", "h", None, now); } }       // a pause is for blocks: the tip is asked for all the same
+            let round: Vec<String> = (0..3).map(|_| t.next_(&l, &mut r, now).unwrap()).collect();
             assert_eq!(round.iter().collect::<HashSet<_>>().len(), 3, "{:?}", round);
             firsts.insert(round[0].clone());
         }
         assert_eq!(firsts.len(), 3, "the order is made by chance");
         // a peer that left is not asked; a new one comes with the next round
-        t.next_(&l, &mut r);
-        assert!((0..20).all(|_| t.next_(&l[..1], &mut r).as_deref() == Some("a")));
-        let two = [l[0].clone(), "d".to_string()];
-        assert!((0..2).map(|_| t.next_(&two, &mut r).unwrap()).collect::<Vec<_>>().contains(&two[1]));
+        t.next_(&l, &mut r, now);
+        assert!((0..20).all(|_| t.next_(&l[..1], &mut r, now).as_deref() == Some("a")));
+        let two = list_of("a d");
+        assert!((0..2).map(|_| t.next_(&two, &mut r, now).unwrap()).collect::<Vec<_>>().contains(&two[1]));
+        assert!(t.about.contains_key("a"));
+        t.next_(&two[1..], &mut r, now);
+        assert!(!t.about.contains_key("a"), "a peer that left the list is forgotten");
+    }
+    #[test]
+    fn a_peer_that_does_not_serve_its_tip_is_left_out_for_a_while() {
+        let now = Instant::now();
+        let at = |s: u64| now + SEC(s);
+        let l = list_of("x good");
+        for (drop_after, pauses) in [(600, [0, 60, 120, 120, 120]), (4, [0, 1, 1, 1, 1]), (400, [0, 60, 100, 100, 100])] {
+            let mut t = Turns::new(drop_after * 1000);
+            let mut s = 0;
+            for pause in pauses {
+                t.served("good", at(s));
+                assert!(t.may_fetch(&l, "x", at(s)));
+                t.asked("x", "h", None, at(s));
+                t.spoke("x");       // naming a tip ends no pause
+                assert!(t.may_fetch(&l, "good", at(s)) && (pause == 0 || !t.may_fetch(&l, "x", at(s + pause) - Duration::from_millis(1))), "{drop_after} {pause}");
+                s += pause;
+                assert!(t.may_fetch(&l, "x", at(s)), "{drop_after} {pause}");
+            }
+            // a long time without a miss, and the next one is a first one again
+            t.asked("x", "h", None, at(s + 1000));
+            assert!(t.may_fetch(&l, "x", at(s + 1000)));
+        }
+    }
+    #[test]
+    fn what_comes_of_asking_for_a_block() {
+        let (now, l) = (Instant::now(), list_of("x good"));
+        // after one miss: is x in a pause after this?
+        let paused = |came: Option<Option<&str>>| { let mut t = Turns::new(600_000); t.served("good", now); t.asked("x", "h", None, now); t.asked("x", "h", came, now); (!t.may_fetch(&l, "x", now), t.about["x"].missed) };
+        assert_eq!(paused(None), (true, 2), "it did not come");
+        for why in ["hash", "bad-pow", "settled", "time-far-ahead"] { assert_eq!(paused(Some(Some(why))), (true, 2), "refused: {why}"); }
+        assert_eq!((paused(Some(None)), paused(Some(Some("exists")))), ((false, 0), (false, 0)), "a good one starts anew");
+        for why in ["time-ahead", "closed", "unknown-parent"] { assert_eq!(paused(Some(Some(why))), (false, 1), "{why} says nothing about the peer"); }
+        // the chain below it is fetched: its block is remembered, and when it is here, the peer has served it
+        let mut t = Turns::new(600_000);
+        t.asked("x", "h", None, now);
+        t.asked("x", "tip", Some(Some("unknown-parent")), now);
+        assert_eq!((t.awaited("x").as_deref(), t.awaited("good")), (Some("tip"), None));
+        t.served("x", now);
+        assert_eq!((t.awaited("x"), t.about["x"].missed), (None, 0));
+    }
+    #[test]
+    fn a_paused_peer_is_asked_when_no_other_is_of_use() {
+        let (mut t, now, l) = (Turns::new(600_000), Instant::now(), list_of("paused other"));
+        for _ in 0..2 { t.asked("paused", "h", None, now); }
+        assert!(t.may_fetch(&l, "paused", now), "of the other one nothing is known");
+        t.spoke("other");
+        assert!(t.may_fetch(&l, "paused", now), "it names a tip");
+        for why in ["unknown-parent", "time-ahead"] { t.asked("other", "h", Some(Some(why)), now); }
+        assert!(t.may_fetch(&l, "paused", now), "it names new blocks that nobody can take");
+        t.served("other", now);
+        assert!(!t.may_fetch(&l, "paused", now), "it gave a good one");
+        t.silent("other", now);
+        assert!(!t.may_fetch(&l, "paused", now), "one lost answer changes nothing");
+        t.silent("other", now);
+        assert!(t.may_fetch(&l, "paused", now), "it does not answer");
+        t.spoke("other");
+        assert!(!t.may_fetch(&l, "paused", now));
+        // it was of use, but not lately. The pause of the other one is a new one
+        t.asked("paused", "h", None, now + SEC(170));
+        assert!(!t.may_fetch(&l, "paused", now + SEC(179)) && t.may_fetch(&l, "paused", now + SEC(180)));
+        // both were of use and are in a pause: the one whose pause ends first
+        let (mut t, l) = (Turns::new(600_000), list_of("a b"));
+        for (p, s) in [("a", 0), ("b", 1)] { t.served(p, now); for _ in 0..2 { t.asked(p, "h", None, now + SEC(s)); } }
+        assert!(t.may_fetch(&l, "a", now + SEC(1)) && !t.may_fetch(&l, "b", now + SEC(1)));
+        t.asked("a", "h", None, now + SEC(2));
+        assert!(!t.may_fetch(&l, "a", now + SEC(2)) && t.may_fetch(&l, "b", now + SEC(2)));
+    }
+    #[test]
+    fn a_block_from_far_ahead_is_told_from_a_clock_that_is_behind() {
+        let mut d = test_node(mpsc::channel().0);
+        d.z = Chain::new_(Config::from_rules(&json!({ "timedHeight": 1, "initialWork": 2, "feeHeight": 1, "strictBlockHeight": 1 }), 1));
+        let limit = d.z.ahead_limit(1);
+        let mut says = |ahead: i64, fetched: bool| {
+            let (mut b, work) = d.z.candidate(&"a".repeat(88), 200, local_time() + ahead);
+            find_work(&mut b, work, 1, 0, u64::MAX).unwrap();
+            d.block_arrived_inner(&b, None, false, false, fetched)
+        };
+        assert_eq!(says(limit + limit / 2, true).as_deref(), Some("time-ahead"));
+        assert_eq!(says(limit * 3, true).as_deref(), Some("time-far-ahead"));
+        assert_eq!(says(limit * 3, false).as_deref(), Some("time-ahead"), "whoever pushes a block is told the rule");
+    }
+    #[test]
+    fn only_an_ipv6_address_stands_in_brackets() {
+        for u in ["http://1.2.3.4:80", "http://node.example:80", "http://[2001:db8::1]:80"] { assert!(is_peer_address(u), "{u}"); }
+        for u in ["http://[1.2.3.4]:80", "http://[node.example]:80", "http://[2001:db8::1:80", "http://a]b:80", "http://[[2001:db8::1]]:80"] { assert!(!is_peer_address(u), "{u}"); }
+    }
+    #[test]
+    fn a_mute_peer_is_left_out_unless_all_are_mute() {
+        let (mut t, mut r, now, l) = (Turns::new(600_000), Rng(7), Instant::now(), list_of("a b c"));
+        t.silent("a", now);
+        assert_eq!(round(&mut t, &l, &mut r, now), "a b c", "one lost answer is forgiven");
+        t.spoke("a");
+        t.silent("a", now);
+        assert_eq!(round(&mut t, &l, &mut r, now), "a b c", "with an answer between them they are not two in a row");
+        for _ in 0..5 { t.silent("a", now); }
+        assert_eq!((round(&mut t, &l, &mut r, now + SEC(59)), round(&mut t, &l, &mut r, now + SEC(60))), ("b c".into(), "a b c".into()), "a minute, however often");
+        // naming no tip is no block that was not given, and the other way round
+        t.asked("b", "h", None, now);
+        assert_eq!((t.about["a"].missed, t.about["b"].mute), (0, 0));
+        // one that speaks ends no pause of another
+        t.spoke("b");
+        assert_eq!(round(&mut t, &l, &mut r, now), "b c");
+        // our own line is gone, and comes back: nobody keeps a pause, the first one that speaks neither
+        for p in ["a", "b", "c"] { for _ in 0..3 { t.silent(p, now); } }
+        assert_eq!(round(&mut t, &l, &mut r, now), "a b c", "all are mute");
+        t.spoke("b");
+        assert_eq!(round(&mut t, &l, &mut r, now), "a b c");
+        assert!(t.about.values().all(|a| a.mute == 0));
     }
     #[test]
     fn the_limit_for_pushed_blocks_follows_the_rules() {
