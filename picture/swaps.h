@@ -444,15 +444,9 @@ static void takasYenile() {
   takasOkut();
 }
 // notice from the icon next to the clock: when a decision is awaited or a swap has ended while the window is hidden
-static void takasHaber(const wchar_t* ust, const std::wstring& y) {
+static void takasHaber(const wchar_t* ust, const std::wstring& y, int kutu = HB_TAKAS) { // taken back when the desk is opened (takasAc)
   kayit("takas haberi: %s", dar(ust).c_str()); // no amounts in the log
-  if (!tepsiVar || denetim) return;
-  NOTIFYICONDATAW t = tepsi;
-  t.uFlags = NIF_INFO;
-  wcsncpy_s(t.szInfoTitle, ust, _TRUNCATE);
-  wcsncpy_s(t.szInfo, y.c_str(), _TRUNCATE);
-  t.dwInfoFlags = NIIF_USER;
-  Shell_NotifyIconW(NIM_MODIFY, &t);
+  haberVer(-1, ust, y, kutu);
 }
 static bool takasOnde() { return takasPencere && IsWindowVisible(takasPencere); }
 
@@ -501,7 +495,7 @@ static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
                        : takasG == TG_KAPAT   ? D(L"Açık takasın var")
                                               : D(L"Takas masası");
   panelBaslik(P, g, D(L"CÜZDAN · TAKAS"), bas);
-  yaz(agYazi(takasYerim) + L" · " + D(L"Hesap ") + std::to_wstring(takasYerim.hesap) + L" · " +
+  yaz(agYazi(takasYerim) + L" · " + hesapAdi(takasYerim.hesap) + L" · " +
           (takasYaz ? takasHazir ? D(L"masa açık") : D(L"masa açılıyor…") : D(L"masa kapalı")),
       fK, 54, 138, 780, 24, true, false);
   if (takasG == TG_ILANLAR || takasG == TG_TAKASLAR) {
@@ -745,10 +739,12 @@ static void takasKur(TakasGorunum yeni) {
     panelDugme(P, takasCikis ? D(L"Yine de kapat ve çık") : D(L"Yine de kapat"), TK_MASA, 0, 322, 720, 210, 52);
     panelDugme(P, D(L"Geri"), TK_GERI, 0, 548, 720, 130, 52);
   }
+  parolaBos(); // new fields
   panelCiz(P);
   RedrawWindow(takasPencere, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
   if (!denemeKay && takasOnde() && GetForegroundWindow() == takasPencere) SetFocus(odak ? odak : takasPencere);
 }
+static std::wstring takasParolaSoz; // why a password field of the desk was emptied; goes with the first letter
 static void takasDe(const std::wstring& y) {
   takasSoz = y;
   if (takasPencere) panelCiz(takasPan);
@@ -832,9 +828,10 @@ static void takasGeldi(const std::string& s) {
         if (e.takas == q.takas && e.adim == q.adim) yeni = false;
       if (yeni) {
         kayit("takas: karar bekliyor (%s)", q.adim.c_str());
-        if (!takasOnde()) takasHaber(D(L"Takas kararını bekliyor"), soruYazi(q));
+        if (!takasOnde()) takasHaber(D(L"Takas kararını bekliyor"), soruYazi(q), HB_SORU);
       }
     }
+    if (takasSoru.empty() && !eskiSoru.empty()) haberGeri(HB_SORU); // answered, or no longer asked
     if (takasG == TG_ONAY && takasSart.adim != "take-offer" && !takasBekler) { // are the terms on the screen still the same
       const TakasSart* yeni = nullptr;
       bool ayni = false;
@@ -1182,7 +1179,14 @@ static LRESULT CALLBACK takasIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   case DM_GETDEFID: return MAKELONG(takasG == TG_KAPAT ? TK_GIZLE : TK_ANA, DC_HASDEFID);
   case WM_COMMAND:
     if (HIWORD(w) == EN_CHANGE) {
-      if (!takasSoz.empty() && !takasBekler && (takasG == TG_ISTEK || takasG == TG_ILANVER) && GetFocus() == (HWND)l) takasDe(L"");
+      const bool parola = GetWindowLongW((HWND)l, GWL_STYLE) & ES_PASSWORD;
+      parolaBos();
+      if (!takasParolaSoz.empty() && parola && GetWindowTextLengthW((HWND)l)) {
+        const bool duruyor = takasSoz == takasParolaSoz;
+        takasParolaSoz.clear();
+        if (duruyor) takasDe(L"");
+      }
+      if (!takasSoz.empty() && takasSoz != takasParolaSoz && !takasBekler && (takasG == TG_ISTEK || takasG == TG_ILANVER) && GetFocus() == (HWND)l) takasDe(L"");
       if (takasG == TG_ONAY)
         if (HWND d = GetDlgItem(h, TK_ANA)) {
           EnableWindow(d, takasTutuyor() && !takasBekler);
@@ -1210,6 +1214,7 @@ static LRESULT CALLBACK takasIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 static void takasAc() {
+  haberGeri(HB_SORU | HB_TAKAS);
   if (takasPencere) {
     ShowWindow(takasPencere, denemeKay ? SW_SHOWNA : SW_SHOW);
     if (!denemeKay) SetForegroundWindow(takasPencere);
@@ -1296,7 +1301,7 @@ static void takasDongu() {
 }
 #ifdef JJ_DENETIM
 // check build: opens the window outside the screen and does the steps in order, separated by ';': ilan | masa | soru | bitti (wait) · dugme:<id> · yaz:<field>:<text> · resim:<png> · besle:<file> (sample lines) · bekle:<ms>
-// --takas-tam 1: while the whole picture runs outside the screen · kapat: as if the picture were closed · agdegis: as if another network were chosen in the menu (only with a locked swap) · uyari: waits for the warning · ag:<name>: as if another network were chosen · zaman: the timer · yazili:<field>: how much is typed there · soz: which place and which sentence the window has · cikti: waits for the end of the picture
+// --takas-tam 1: while the whole picture runs outside the screen · kapat: as if the picture were closed · agdegis: as if another network were chosen in the menu (only with a locked swap) · uyari: waits for the warning · ag:<name>: as if another network were chosen · zaman: the timer · gun:<n>: the date of the computer jumps by so many days · yazili:<field>: how much is typed there · soz: which place and which sentence the window has · cikti: waits for the end of the picture
 // isim:<name>: buys that name in the room (--parola-dene, --onay-dene dogru) · kapan:<id>: presses a button of the window that asks before closing, 0: there must be none, <id>:<png>: an image of it first · aggec: another network, without a locked swap · mesgul:<ms>: a job is waited for
 // gonder:<address>: sends 1.5 there in the room, as isim:; the steps after it are done while that is waited for · enter:<id>: the last step after gonder: the key Enter on a button of the window that asks, for the loop that waits · oturum:<0|1>: what Windows hears when it wants to end
 static HWND kapanisPenceresi() {
@@ -1362,6 +1367,8 @@ static int takasAdimlar(const std::wstring& adimlar) {
       SetWindowTextW(ozParola, denemeParola.c_str());
       SendMessageW(ozPencere, WM_COMMAND, GetDlgCtrlID(ozAna), (LPARAM)ozAna);
       if (!isimSuruyor) return 9;
+      odaEksikBak();
+      gunluk("takas-dene: isim, eksik: %s.", dar(odaEksikYazi).c_str());
     } else if (ne == L"gonder") {
       ozellikAc(0);
       don(1500);
@@ -1374,6 +1381,8 @@ static int takasAdimlar(const std::wstring& adimlar) {
       SetTimer(nullptr, 0, 200, [](HWND, UINT, UINT_PTR no, DWORD) {
         if (!paraYolda) return;
         KillTimer(nullptr, no);
+        odaEksikBak();
+        gunluk("takas-dene: odeme, eksik: %s.", dar(odaEksikYazi).c_str());
         gonderSonuc = takasAdimlar(gonderKalan);
         if (gonderSonuc) ExitProcess(gonderSonuc);
       });
@@ -1416,6 +1425,7 @@ static int takasAdimlar(const std::wstring& adimlar) {
       SetWindowTextW(takasA[n], v.substr(2).c_str());
       SendMessageW(takasPencere, WM_COMMAND, MAKEWPARAM(TK_A1 + n, EN_CHANGE), (LPARAM)takasA[n]);
     } else if (ne == L"resim") panelGoruntu(takasPencere, v);
+    else if (ne == L"gun") denemeGun = _wtoi(v.c_str());
     else if (ne == L"bekle") don((DWORD)_wtoi(v.c_str()));
     else if (ne == L"besle") {
       std::string b = dosyaOku(v);
