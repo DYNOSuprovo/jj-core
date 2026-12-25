@@ -67,6 +67,7 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `gateway.h` | requests of sites to the wallet, warnings of the node |
 | `records.h` | real records at the tips |
 | `passage.h`, `room.h` | going into a colour, the room, choosing a network |
+| `news.h` | notices of Windows: one way for all of them, one at a time |
 | `panels.h` | look and parts of the small windows |
 | `wallet_window.h` | making a wallet, the 24 words |
 | `confirm.h` | request of a site, fee, last check before sending |
@@ -74,6 +75,7 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `trial.h`, `self_test.h` | check build: images and trials outside the screen; the picture tries its own rules |
 | `swaps.h` | the swap desk |
 | `tray.h` | closing, icon next to the clock |
+| `watch.h` | typed passwords go when the user leaves the computer |
 | `jj.cpp` | includes, start, options |
 
 ## Words in the names
