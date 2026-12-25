@@ -60,9 +60,11 @@ GitHub's machines.
 ## Maintainer steps
 
 1. **Version.** Raise `version` in `Cargo.toml` (and `Cargo.lock`) in a pull request. If the release changes consensus, the pull request
-   says which rules keys it adds and that nothing changes without them. Merge; CI on `main` must be green.
+   says which rules keys it adds and that nothing changes without them. Merge; "CI" and "Windows" on `main` must be
+   green: the second one runs the Rust tests on Windows and uses the finished file with the mouse, in both languages.
 2. **Draft.** Actions, "Release (draft)", "Run workflow", on `main`, with that version. Or `gh workflow run release.yml -f version=0.2.0`.
-   It runs all of CI, the Rust tests on Windows, builds each file twice, stops if two builds differ, and creates a **draft**. A draft has no
+   It runs all of CI, the Rust tests on Windows, builds each file twice, stops if two builds differ, uses the finished Windows file as its user would
+   (`picture/clicks.py`, `tests/picture_trials.py`), and creates a **draft**. A draft has no
    tag and is visible to maintainers only.
 3. **Your own build.** On your own computer: `bash scripts/repro-build.sh --commit <the commit in the draft> --out mine`. With the same tools as
    in `BUILD-INFO` the hash should be the one in `SHA256SUMS`. If the tools differ, so may the hash; write down which of the

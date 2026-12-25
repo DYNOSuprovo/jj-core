@@ -1,10 +1,11 @@
 // What the swap commands refuse before they ask for anything (src/wallet_cli.rs). The real program, without a node.
 // Run: cargo test --release --test swap_amounts
+mod common;
 use std::process::Command;
 fn run(args: &[&str]) -> (bool, String) {
     let d = std::env::temp_dir().join(format!("jj-swap-cli-{}", std::process::id()));
     let o = Command::new(env!("CARGO_BIN_EXE_jjnet")).args(args).env("JJ_DATA", &d).env_remove("JJ_INPUT").stdin(std::process::Stdio::null()).output().unwrap();
-    (o.status.success(), String::from_utf8_lossy(&o.stderr).into())
+    (common::went_well(o.status), String::from_utf8_lossy(&o.stderr).into())
 }
 #[test]
 fn coins_of_value_are_not_open() {

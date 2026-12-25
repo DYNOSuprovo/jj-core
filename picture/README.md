@@ -42,6 +42,8 @@ A node's folder decides which network it joins, whom it calls and who is paid fo
     python attacks.py <check build of jjnet.exe>   a node that means harm, from outside; `JJ_PICTURE_CHECK=1 cargo build --release` makes that build
     python -X utf8 clicks.py <check build of jjnet.exe>   every click on the picture and on its icon, on the whole program, on a desktop of its own; in CI also the
                                  program for users, with the mouse itself
+    python -X utf8 ../tests/picture_trials.py <the finished jjnet.exe> --mouse --language tr|en   the program for users beside a real node: the rooms used,
+                                 closing, starting with Windows. Only on the runners of GitHub (`windows.yml`, `release.yml`): it takes the mouse, the profile and settings of Windows
     python -X utf8 shots.py <check build of jjnet.exe> <folder>   an image of every window and of the setup in both languages, to look at them together; needs Pillow, and playwright for the setup
 
 **A trial shows nothing on the screen of whoever uses the computer.** A check build puts no icon and no notice beside the clock and does not open as a whole picture or a setup, unless it runs

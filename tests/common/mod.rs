@@ -41,6 +41,22 @@ pub fn trust(name: &str, rules: &Value, seeds: &[&str], checkpoint: Option<&str>
     let lines: Vec<String> = keys.iter().map(|k| k.line()).collect();
     Trust::parse(&text, &[], &lines.iter().map(|l| l.as_str()).collect::<Vec<_>>()).unwrap()
 }
+/// Did the program do it? `false` is for a program that says no and ends with a code of its own (1, 2 or 3). One that crashed or panicked said nothing: that is no answer, and the test fails
+pub fn went_well(s: std::process::ExitStatus) -> bool {
+    match s.code() { Some(0) => true, Some(1..=3) => false, _ => panic!("the program crashed: {s}") }
+}
+/// A port for a node of a test. The node opens its sites ten ports higher, so both are free now, and no other test of this program gets one of them. They lie below
+/// the ports that a system gives to connections: one of those can be taken at any moment, also by a test that only asks a node
+pub fn node_port() -> u16 {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let r = jj_core::services::random32();
+        let port = 10_000 + u16::from_le_bytes([r[0], r[1]]) % 20_000;
+        let free = |p: u16| !given.contains(&p) && std::net::TcpListener::bind(("127.0.0.1", p)).is_ok();
+        if free(port) && free(port + 10) { given.extend([port, port + 10]); return port; }
+    }
+}
 /// a temporary folder, removed at the end
 pub struct Dir(pub PathBuf);
 impl Dir { pub fn new(name: &str) -> Dir { let d = std::env::temp_dir().join(format!("jj-join-{}-{}", std::process::id(), name)); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); Dir(d) } }

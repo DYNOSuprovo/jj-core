@@ -1,6 +1,7 @@
 // Swaps against coins of value are not open (src/wallet_cli.rs, `open_coin`; the conditions are in PROTOCOL.md, "Locked swaps"). Nothing a user can type,
 // set or put into a file lifts that. The real program, with a real keystore and well-made texts and files. Also: who can read the files of a swap.
 // Run: cargo test --release --test swap_gate
+mod common;
 use jj_core::chain::{sha, UNIT};
 use jj_core::deal::{Ask, Deal, Kept, COUNTERPARTS};
 use jj_core::wallet::{account, account_from_seed, new_mnemonic, seed, write_keystore, Account};
@@ -37,7 +38,7 @@ impl Setup {
         let mut p = c.spawn().unwrap();
         let _ = p.stdin.take().unwrap().write_all(input.as_bytes());
         let o = p.wait_with_output().unwrap();
-        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        (common::went_well(o.status), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
     }
     /// refused for the right reason, and neither of the two nodes was asked anything
     fn closed(&self, args: &[&str]) {
@@ -106,7 +107,7 @@ fn open_swaps_are_named_before_the_password() {
         let o = c.output().unwrap();
         let t = String::from_utf8_lossy(&o.stdout);
         let (named, asked) = (t.find("Open swaps that wait for your password"), t.find("Keystore password"));
-        assert!(!o.status.success() && named.is_some() && asked.is_some() == asks && asked.map_or(true, |a| named.unwrap() < a), "{node}: {}", t);
+        assert!(!common::went_well(o.status) && named.is_some() && asked.is_some() == asks && asked.map_or(true, |a| named.unwrap() < a), "{node}: {}", t);
         assert!(t.contains("5,00 JJ against 1 NIM-test") && t.contains("cannot be seen now"), "{}", t);
     }
     assert!(s.dir.join("takas").join("x-seller.json").exists());

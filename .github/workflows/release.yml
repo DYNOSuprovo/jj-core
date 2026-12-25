@@ -62,10 +62,12 @@ jobs:
           rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
           rustc --version
 
-      # CI runs them on Linux only
+      # ci.yml runs them on Linux only
       - name: Rust tests on Windows
         if: matrix.system == 'windows'
-        run: cargo test --release --locked
+        run: |
+          python -X utf8 picture/texts.py
+          cargo test --release --locked
 
       # another program from the same sources, with the trial paths, in a folder of its own: a node that means harm is tried against it
       - name: The picture under attack
@@ -99,6 +101,27 @@ jobs:
         run: |
           python picture/options.py "$(ls dist/jjnet-*.exe)"
           python -X utf8 picture/clicks.py "$(ls dist/jjnet-*.exe)" --mouse
+
+      # the same file: its libraries, and every room beside a real node
+      - name: The finished file, used
+        if: matrix.system == 'windows'
+        shell: bash
+        run: |
+          JJ_FINISHED_FILE="$(ls "$PWD"/dist/jjnet-*.exe)" cargo test --release --locked --test delay_load
+          red=0
+          for l in tr en; do python -X utf8 tests/picture_trials.py "$(ls dist/jjnet-*.exe)" --mouse --language $l || red=1; done
+          exit $red
+
+      # the file that failed, the screen at each red step, and what the picture and the nodes wrote
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure() && matrix.system == 'windows'
+        with:
+          name: failed-${{ matrix.system }}
+          path: |
+            ${{ runner.temp }}/shots
+            dist
+          if-no-files-found: ignore
+          retention-days: 30
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

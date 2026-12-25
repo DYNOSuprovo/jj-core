@@ -1,4 +1,4 @@
-// Public port test (Rust nodes, on this machine, ports 7961-7962 and public port 7981, temporary folder; does not touch the live network).
+// Public port test (Rust nodes, on this machine, free ports, temporary folder; does not touch the live network).
 // The public port binds only to 127.0.0.1 (--public-ip): nothing is opened to the internet during the test.
 // Checks: only the allowed endpoints pass the public port; the wallet gateway, faucet and bridge are closed; a node that knows
 // only the public port (like one behind a home router, which cannot be reached itself) catches up with the chain and gets its
@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { wallet, transferTx, UNIT } from './lib/protocol.mjs';
 import { joinArgs } from './lib/rules.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
@@ -26,8 +27,8 @@ const post = async (url, body) => { try { const r = await fetch(url, { method: '
 const u = (port) => 'http://127.0.0.1:' + port;
 const start = (port, options) => { const k = join(temp, 'v' + port); mkdirSync(k, { recursive: true }); const p = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', k, '--faucet', '1', '--discovery-interval', '2', '--difficulty', '8', '--rate', '4000', ...options], { stdio: 'ignore' }); procs.set(port, p); return p; };
 const until = async (cond, ms) => { const t = Date.now(); while (Date.now() - t < ms) { if (await cond()) return Date.now() - t; await sleep(400); } return -1; };
-const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
-const [A, B, PUB] = [7961, 7962, 7981];      // 7971 and 7972 are the nodes' site gateways (port + 10)
+const ready = (port) => started(procs.get(port), port, async () => !!(await get(u(port) + '/tip')));
+const [A, B, PUB, CLOSED] = await freePorts(4);
 const postOpts = (body) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
 try {
@@ -35,7 +36,7 @@ try {
   // A mines and has the public port open; B knows only A's PUBLIC port and does not mine. A cannot reach B (B's address is private: never a candidate).
   start(A, ['--block-time', '1', '--reward', w.address, '--public-port', String(PUB), '--public-ip', '127.0.0.1']); await ready(A);
   check('public port open: /tip answers', !!(await get(u(PUB) + '/tip')));
-  check('a node without the option has no public port (7982 closed)', (await status(u(7982) + '/tip')) === 0);
+  check('a node without the option has no public port', (await status(u(CLOSED) + '/tip')) === 0);
 
   console.log('1) what passes the public port');
   await until(async () => (await get(u(A) + '/status'))?.bakiye?.[w.address] >= 6 * UNIT, 60000);
@@ -67,7 +68,7 @@ try {
   check("A did not put B's private address in its peer list (it does not try to connect to it)", !((await get(u(A) + '/peers')) || []).includes(u(B)), JSON.stringify(await get(u(A) + '/peers')));
 
   console.log('3) probing the internal network');
-  for (const k of ['http://192.168.1.1:80', 'http://10.0.0.5:8080', 'http://127.0.0.1:7962', 'http://localhost:7962', 'http://169.254.1.1:80', 'http://[::1]:7962']) await post(u(PUB) + '/peer', { kimden: k });
+  for (const k of ['http://192.168.1.1:80', 'http://10.0.0.5:8080', u(B), 'http://localhost:' + B, 'http://169.254.1.1:80', 'http://[::1]:' + B]) await post(u(PUB) + '/peer', { kimden: k });
   await sleep(6000);
   check('private network addresses reported from outside did not enter the peer list', ((await get(u(A) + '/peers')) || []).length === 0, JSON.stringify(await get(u(A) + '/peers')));
 

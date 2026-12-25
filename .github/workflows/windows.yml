@@ -1,0 +1,194 @@
+# The Windows side of every pull request: the Rust tests, and the finished file as people get it, used with the mouse beside a real node.
+# What is slower stays in by-hand.yml: a second machine for the same file, and the picture under attack.
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# a new push to a pull request ends the run of the one before; every commit on main keeps its own
+concurrency:
+  group: windows-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  texts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Texts of the picture
+        run: python3 -X utf8 picture/texts.py
+
+  # the file that people get is linked by scripts/repro-build.sh, not by `cargo build`: a defect of the linking is only in that one
+  file:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust toolchain (rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      # as in by-hand.yml
+      - name: Build the finished file
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          "C:\Program Files\Git\usr\bin\bash.exe" scripts/repro-build.sh --commit HEAD --work "%RUNNER_TEMP%\repro" --out "%RUNNER_TEMP%\dist" --differ "%RUNNER_TEMP%\differ"
+
+      # two builds that differ are kept: without them nobody can say afterwards what was different
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: differing-builds
+          path: ${{ runner.temp }}/differ
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # as long as the reports of the runs that used it are read: a crash is looked at in this very file
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: finished-file
+          path: ${{ runner.temp }}/dist/jjnet-*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: No trial paths in the program
+        shell: bash
+        run: python picture/options.py "$(ls "$RUNNER_TEMP"/dist/jjnet-*.exe)"
+
+  # the picture as a program of its own, with the trial options: whoever works on it builds it this way, and cargo never does. The path that build.bat itself
+  # has for Visual Studio is that of another computer, so the tools are set up before it
+  alone:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: build.bat, with the trial options
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set VS=%%i
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call picture\build.bat "%RUNNER_TEMP%\picture-check.exe" check || exit /b 1
+          if not exist "%RUNNER_TEMP%\picture-check.exe" exit /b 1
+
+      - name: They are in it
+        shell: bash
+        run: python -c "import sys; sys.exit('--ag-klasor\0'.encode('utf-16-le') not in open(sys.argv[1], 'rb').read())" "$RUNNER_TEMP/picture-check.exe"
+
+  suite:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      - uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'build.rs') }}
+
+      - name: Rust tests
+        shell: bash
+        run: python -X utf8 tests/cargo_test.py --release --locked --no-fail-fast
+
+  # on a computer of its own: a red Rust test must not hide what is wrong with the file
+  libraries:
+    needs: file
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
+          rustc --version
+
+      # what `suite` left there on main
+      - uses: actions/cache/restore@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'build.rs') }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: finished-file
+          path: dist
+
+      - name: Libraries loaded at their first use, in the finished file
+        shell: bash
+        run: JJ_FINISHED_FILE="$(ls "$PWD"/dist/jjnet-*.exe)" cargo test --release --locked --test delay_load -- --nocapture
+
+  # the program in each language, and on each of the two Windows that GitHub has
+  picture:
+    needs: file
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { language: tr, os: windows-2022 }
+          - { language: en, os: windows-2025 }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: finished-file
+          path: dist
+
+      - name: Every room, beside a real node
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+        run: python tests/picture_trials.py "$(ls dist/jjnet-*.exe)" --mouse --language ${{ matrix.language }}
+
+      # the screen at each red step, and what the picture and the nodes wrote
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: screens-${{ matrix.language }}
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # one name for all of it. A job that was skipped or ran out of time is no success, although GitHub shows a skipped one without red.
+  # Not in a run that was cancelled: with always() the old run would keep the new one of the same branch waiting until this job has found a computer (27 minutes
+  # once). A run that somebody cancelled by hand therefore leaves this check skipped, and GitHub lets that pass: start it again before merging
+  windows:
+    if: ${{ !cancelled() }}
+    needs: [texts, file, alone, suite, libraries, picture]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job went well
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done

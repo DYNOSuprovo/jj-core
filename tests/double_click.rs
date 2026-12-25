@@ -2,7 +2,7 @@
 // tested in src/own_console.rs; that scripts and terminals see the help text as before, in tests/join_program.rs.
 // Run: cargo test --release --test double_click
 mod common;
-use common::Dir;
+use common::{node_port, went_well, Dir};
 use jj_core::double_click::{decide, nodes, remember, running, waiting, Then, ELSEWHERE};
 use jj_core::own_folders::{list, whose, yes, Whose};
 use jj_core::{join::Record, rules};
@@ -130,11 +130,11 @@ fn a_yes_is_written_down_by_the_program() {
     // to read is no yes, whatever stands behind it
     assert_eq!(folder(&["--asked", "1"])["whose"], Value::Null);
     let shown = folder(&[])["digest"].as_str().unwrap().to_string();
-    for a in [vec!["folder-yes", at], vec!["folder-yes", at, ""], vec!["folder-yes", at, &"0".repeat(64)], vec!["folder-yes", "nowhere", &shown], vec!["folder-yes", at, &shown, "more"]] { assert!(!run(&a).status.success(), "{a:?}"); }
+    for a in [vec!["folder-yes", at], vec!["folder-yes", at, ""], vec!["folder-yes", at, &"0".repeat(64)], vec!["folder-yes", "nowhere", &shown], vec!["folder-yes", at, &shown, "more"]] { assert!(!went_well(run(&a).status), "{a:?}"); }
     assert_eq!(folder(&[])["whose"], Value::Null);
     // the folder changes between the summary and the yes
     Record::keep(&dir, &[("reward", &address())]).unwrap();
-    assert!(!run(&["folder-yes", at, &shown]).status.success());
+    assert!(!went_well(run(&["folder-yes", at, &shown]).status));
     let shown = folder(&[])["digest"].as_str().unwrap().to_string();
     assert!(run(&["folder-yes", at, &shown]).status.success());
     assert_eq!(folder(&[])["whose"], "asked");
@@ -301,7 +301,7 @@ fn a_start_notes_only_what_it_read_and_wrote_itself() {
     for by_another in [false, true] {
         let f = d.0.join(format!("zincir-{by_another}"));
         std::fs::create_dir_all(&f).unwrap();
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let port = node_port();
         Record { node: vec![("port".into(), port.to_string())], ..Default::default() }.save(&f).unwrap();
         jj_core::own_folders::made(&l, &f).unwrap();
         let peer = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -331,7 +331,7 @@ fn with_the_checks_a_node_starts_only_in_a_folder_as_it_was_shown() {
     let state = d.0.join("state");
     let l = state.join(if cfg!(windows) { "JJ" } else { "jj" }).join("folders.json");
     let f = d.0.join("zincir-9");
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = node_port();
     made(&f, "refuse-1", port);
     let refused = |what: &str| {
         let o = ends(std::process::Command::new(env!("CARGO_BIN_EXE_jjnet")).args(["node", "--check-entry", "1", "--mine", "0", "--data"]).arg(&f).env("LOCALAPPDATA", &state).env("XDG_STATE_HOME", &state));
@@ -377,9 +377,9 @@ fn the_nodes_own_writes_are_no_change_by_another_hand() {
         }
         p
     };
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let port = node_port();
     let height = || jj_core::client::get_json(&format!("http://127.0.0.1:{port}/status")).and_then(|s| s["yukseklik"].as_i64()).unwrap_or(-1);
-    let stop = |f: &Path, mut p: Running| { jj_core::stop::stop(&[("data".to_string(), f.to_string_lossy().into_owned()), ("port".into(), port.to_string())].into()).unwrap(); p.0.wait().unwrap(); };
+    let stop = |f: &Path, mut p: Running| { jj_core::stop::stop(&[("data".to_string(), f.to_string_lossy().into_owned()), ("port".into(), port.to_string())].into()).unwrap(); assert!(went_well(p.0.wait().unwrap())); };
     let f = d.0.join("zincir");
     std::fs::create_dir_all(&f).unwrap();
     Record { node: vec![("port".into(), port.to_string()), ("mine".into(), "1".into()), ("network".into(), "own-writes-1".into()), ("block-time".into(), "200".into())], ..Default::default() }.save(&f).unwrap();

@@ -1,5 +1,5 @@
-// Name bridge, Unstoppable Domains names (.polygon, .crypto, .x ...): Rust nodes on this machine, ports 7981-7983,
-// mock Polygon (7995) and mock Ethereum (7996) read endpoints, temporary folder. Does not touch the live network.
+// Name bridge, Unstoppable Domains names (.polygon, .crypto, .x ...): Rust nodes on this machine, free ports,
+// mock Polygon and mock Ethereum read endpoints, temporary folder. Does not touch the live network.
 // Usage: node tests/e2e/bridge-ud-test.mjs [--live]      (--live: also reads a well-known name from real Polygon and Ethereum)
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
@@ -10,10 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
 import { writeAddress } from './lib/address.mjs';
 import { joinArgs } from './lib/rules.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
 const NODE = bin('node'), TOOL = bin('bridge-tool'), WALLET = bin('wallet');
+const [A, B, C, POLYGON, ETHEREUM] = await freePorts(5);
 const tmp = mkdtempSync(join(tmpdir(), 'jj-bridge-ud-test-')), procs = new Map();
 let passed = 0, failed = 0;
 const check = (name, cond, extra = '') => { if (cond) { passed++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (extra ? '  -> ' + extra : '')); } };
@@ -24,7 +26,7 @@ const u = (port) => 'http://127.0.0.1:' + port;
 const tool = (...a) => spawnSync(TOOL, a, { encoding: 'utf8' }).stdout.trim();
 const start = (port, options) => { const d = join(tmp, 'v' + port); mkdirSync(d, { recursive: true }); const s = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', d, '--discovery-interval', '2', '--peer-interval', '2', '--difficulty', '8', '--mine', '0', ...options], { stdio: 'ignore' }); procs.set(port, s); return s; };
 const until = async (cond, timeout) => { const t = Date.now(); while (Date.now() - t < timeout) { if (await cond()) return Date.now() - t; await sleep(300); } return -1; };
-const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
+const ready = (port) => started(procs.get(port), port, async () => !!(await get(u(port) + '/tip')));
 
 // ---- mock read endpoints. Table: "registry address|token id" -> owner. With no record the contract reverts (as on the real network).
 const UD_POLYGON = '0xa9a6a3626993d487d2dbda3173cf58ca1a9d9e9f', UD_ETHEREUM = '0x049aba7510f45ba5b64ea9e658e342f904db358d', UD_LEGACY = '0xd1e5b0ff1287aa9f9a268759062e4ab08b9dacbe', ENS = '0x00000000000c2e074ec69a0dfb2997ba6c7d2e1e', ENS_REGISTRAR = '0x57f1887a8bf19b14fc0df6fd9b2acc9af147ea85', RESOLVER = '0x00000000000000000000000000000000000000c0';
@@ -43,9 +45,9 @@ const server = (net, port) => http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, ...answer }));
   });
 }).listen(port, '127.0.0.1');
-const mocks = [server('polygon', 7995), server('ethereum', 7996)];
+const mocks = [server('polygon', POLYGON), server('ethereum', ETHEREUM)];
 const setOwner = (net, registry, name, address) => { const k = net + '|' + registry + '|' + tool('node', name); address ? table.set(k, address) : table.delete(k); };
-const [A, B, C] = [7981, 7982, 7983], PRPC = 'http://127.0.0.1:7995', ERPC = 'http://127.0.0.1:7996';
+const PRPC = 'http://127.0.0.1:' + POLYGON, ERPC = 'http://127.0.0.1:' + ETHEREUM;
 
 try {
   const selftest = spawnSync(TOOL, ['selftest'], { encoding: 'utf8' });

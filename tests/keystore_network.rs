@@ -1,5 +1,7 @@
 // A keystore made in a window (`words`, then `create` with them), and one that belongs to a single network.
 // Run: cargo test --release --test keystore_network
+mod common;
+use common::went_well;
 use jj_core::services::write_address;
 use jj_core::wallet::{account, new_mnemonic, open_keystore, seed};
 use serde_json::{json, Value};
@@ -24,7 +26,7 @@ fn run(d: &Dir, command: &[&str], options: Value, words: Option<&str>) -> (bool,
     let mut p = Command::new(env!("CARGO_BIN_EXE_jjnet")).env("JJ_DATA", &d.0).env("JJ_INPUT", "json").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     p.stdin.take().unwrap().write_all(record.to_string().as_bytes()).unwrap();
     let o = p.wait_with_output().unwrap();
-    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+    (went_well(o.status), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
 /// a node of which only the network's name matters; also: the paths it was asked for
 fn node(rules: Value) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -71,7 +73,7 @@ fn words_are_no_option_and_not_for_a_terminal_command() {
     let d = Dir::new("option");
     let w = new_mnemonic();
     let o = Command::new(env!("CARGO_BIN_EXE_jjnet")).args(["words"]).env("JJ_DATA", &d.0).env_remove("JJ_INPUT").stdin(Stdio::null()).output().unwrap();
-    assert!(!o.status.success() && o.stdout.is_empty());
+    assert!(!went_well(o.status) && o.stdout.is_empty());
     // given as an option they are not used: the keystore gets words of its own
     let (ok, out) = run(&d, &["create"], json!({ "words": w }), None);
     assert!(ok, "{out}");

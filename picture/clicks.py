@@ -2,11 +2,11 @@
 
 attacks.py calls single paths of a check build; nobody clicks there, and the windows that only a click opens are not opened. Here the program runs as a
 user starts it, and after each click it must still run and show what the click opens. No node is asked, and nothing that is opened is pressed, except
-"Windows açılınca başla" in a check build (its entry is another one, Software\\JJDeneme).
+"Windows açılınca başla" in a check build (its entry is another one, Software\\JJDeneme). What is behind the windows, with a node: tests/picture_trials.py.
 Without --mouse: on a desktop of its own, which nobody sees, by the messages that Windows sends for a click. With --mouse: the mouse itself moves and
 clicks on the screen, and every window that covers the picture is minimized: never on a computer that somebody uses, only on the runners.
 Only then is it certain which window a left click opens: the program asks Windows where the mouse is.
-The program for users keeps its settings in the user's folder, so it is taken only where CI=true is set; a check build has a folder of its own.
+The program for users keeps its settings in the user's folder, so it is taken only on a computer that GitHub lends for one job; a check build has a folder of its own.
 Exit code 0: all of it opened and the program still ran.
 """
 import ctypes
@@ -22,7 +22,7 @@ import tempfile
 import time
 
 IDLE = 0x40
-RIGHT, LEFT, LEFT_DOWN, ICON, AGAIN, CANCEL, COMMAND, KEY_DOWN, ENTER = 0x205, 0x202, 0x201, 0x8007, 0x8009, 0x1F, 0x111, 0x100, 0x0D
+RIGHT, LEFT, LEFT_DOWN, ICON, CANCEL, COMMAND, KEY_DOWN, ENTER = 0x205, 0x202, 0x201, 0x8007, 0x1F, 0x111, 0x100, 0x0D
 user, kernel = ctypes.WinDLL('user32', use_last_error=True), ctypes.WinDLL('kernel32', use_last_error=True)
 user.CreateDesktopW.restype = w.HANDLE
 user.CreateDesktopW.argtypes = [w.LPCWSTR, w.LPCWSTR, ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.c_void_p]
@@ -40,10 +40,10 @@ kernel.SetErrorMode(3)
 user.SetProcessDPIAware()
 
 mouse = '--mouse' in sys.argv
-exe = pathlib.Path([a for a in sys.argv[1:] if a != '--mouse'][0]).resolve()
+exe = pathlib.Path([a for a in sys.argv[1:] if not a.startswith('--')][0]).resolve()
 check_build = '--ag-klasor\0'.encode('utf-16-le') in exe.read_bytes()
-if (mouse or not check_build) and os.environ.get('CI') != 'true':
-    sys.exit('the mouse, and the program for users, only on a computer that nobody uses (CI=true)')
+if (mouse or not check_build) and (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) != ('true', 'github-hosted'):
+    sys.exit('the mouse, and the program for users, only on a computer that GitHub lends for one job')
 work = pathlib.Path(tempfile.mkdtemp(prefix='jj-clicks-'))
 os.environ['LOCALAPPDATA'] = str(work / 'state')
 with socket.socket() as s:  # a port at which nobody answers
@@ -70,6 +70,16 @@ def windows(pid):
 
     user.EnumDesktopWindows(desk, FOUND(one), 0)
     return out
+
+
+def said(good, what, more=''):
+    """one line for a trial; a red one also stands beside the run on GitHub"""
+    global bad
+    bad += not good
+    print('ok ' if good else 'BAD', what, '' if good else more, flush=True)
+    if not good and os.environ.get('CI') == 'true':
+        print(f'::error::{what}: {more}'.replace('\n', '%0A'), flush=True)
+    return good
 
 
 def start():
@@ -99,7 +109,7 @@ class PROCESS(ctypes.Structure):
 def run(line):
     s, p = STARTUPINFO(), PROCESS()
     s.cb, s.desktop = ctypes.sizeof(s), None if mouse else name
-    if not kernel.CreateProcessW(None, ctypes.create_unicode_buffer(subprocess.list2cmdline(line)), None, None, False, IDLE, None, str(work), ctypes.byref(s), ctypes.byref(p)):
+    if not kernel.CreateProcessW(None, ctypes.create_unicode_buffer(line if isinstance(line, str) else subprocess.list2cmdline(line)), None, None, False, IDLE, None, str(work), ctypes.byref(s), ctypes.byref(p)):
         raise ctypes.WinError(ctypes.get_last_error())
     return p
 
@@ -152,8 +162,12 @@ def units():
 def click(h, right, middle=False):
     x, y = place(h, middle)
     if mouse:
-        user.SetCursorPos(x, y)
-        time.sleep(0.3)
+        for _ in range(20):
+            user.SetCursorPos(x, y)
+            time.sleep(0.3)
+            if user.WindowFromPoint(w.POINT(x, y)) == h:
+                break
+            x, y = place(h, middle)  # the pixel has moved on meanwhile: the click would go to whatever lies below
         for flag in ((0x8, 0x10) if right else (0x2, 0x4)):
             user.mouse_event(flag, 0, 0, 0, None)
             time.sleep(0.1)
@@ -168,7 +182,6 @@ def click(h, right, middle=False):
 
 def trial(what, act, opens):
     """a program of its own for each click: act(window), then a window of one of the classes `opens` must be there and the program must run on"""
-    global bad
     p = start()
     try:
         h = until(p, lambda: windows(p.pid).get(main))
@@ -181,10 +194,7 @@ def trial(what, act, opens):
                 user.PostMessageW(h, CANCEL, 0, 0)
             time.sleep(1.5)
         ended = p.ended()
-        good = bool(got) and ended is None
-        bad += not good
-        print('ok ' if good else 'BAD', what, '' if good else f'ended with {ended:#x}' if ended is not None else f'nothing opened; there are {list(windows(p.pid))}', flush=True)
-        return
+        said(bool(got) and ended is None, what, f'ended with {ended:#x}' if ended is not None else f'nothing opened; there are {list(windows(p.pid))}')
     finally:
         p.stop()
 
@@ -206,25 +216,40 @@ def start_with_windows(h):
     user.PostMessageW(user.GetDlgItem(t, line_of_start()), KEY_DOWN, ENTER, 0)  # Enter on a line presses that line
 
 
+def started_again(h):
+    """a second start of the same file: it says so to the first one and ends by itself, with 0. A second start that crashes says nothing"""
+    p = start()
+    code = p.ended(20000)
+    if code is None:
+        p.stop()
+    said(code == 0, 'a second start ends by itself', 'it goes on' if code is None else f'ended with {code:#x}')
+
+
 def line_of_start():
     text = ''.join(f.read_text(encoding='utf-8') for f in pathlib.Path(__file__).parent.glob('*.h'))
     return int(re.search(r'\bKT_BAS = (\d+)', text)[1]) + 10
 
 
 MENU, NETWORK, ROOM, ICON_WINDOW = '#32768', 'JJDurum', 'JJOda', 'JJTepsi'
-trial('right click on a line: the menu', lambda h: click(h, True), [MENU])
-trial('right click on the middle: the menu', lambda h: click(h, True, True), [MENU])
-trial('click on the middle: the state of the network', lambda h: click(h, False, True), [NETWORK] if mouse else [NETWORK, ROOM])
-trial('click on a colour: its room', lambda h: click(h, False), [ROOM] if mouse else [NETWORK, ROOM])
-trial('right click on the icon: the menu', icon(RIGHT), [MENU])
-trial('click on the icon: its window', icon(LEFT), [ICON_WINDOW])
-trial('the program is started again: the same window', lambda h: user.PostMessageW(h, AGAIN, 0, 0), [ICON_WINDOW])
-if check_build:
-    trial('start with Windows, on and off', start_with_windows, [ICON_WINDOW])
-    text = (work / 'jj-gunluk.txt').read_text(encoding='utf-8', errors='replace')
-    wrote = len(re.findall(r'(?:acilista baslama|start with Windows): .* 0$', text, re.M))
-    bad += wrote != 2
-    print('ok ' if wrote == 2 else 'BAD', f'and Windows took both: {wrote}')
-print('every click went well' if not bad else f'{bad} clicks did not')
-shutil.rmtree(work, ignore_errors=True)
-sys.exit(bool(bad))
+
+
+def clicks():
+    trial('right click on a line: the menu', lambda h: click(h, True), [MENU])
+    trial('right click on the middle: the menu', lambda h: click(h, True, True), [MENU])
+    trial('click on the middle: the state of the network', lambda h: click(h, False, True), [NETWORK] if mouse else [NETWORK, ROOM])
+    trial('click on a colour: its room', lambda h: click(h, False), [ROOM] if mouse else [NETWORK, ROOM])
+    trial('right click on the icon: the menu', icon(RIGHT), [MENU])
+    trial('click on the icon: its window', icon(LEFT), [ICON_WINDOW])
+    trial('the program is started again: the same window', started_again, [ICON_WINDOW])
+    if check_build:
+        trial('start with Windows, on and off', start_with_windows, [ICON_WINDOW])
+        text = (work / 'jj-gunluk.txt').read_text(encoding='utf-8', errors='replace')
+        wrote = len(re.findall(r'(?:acilista baslama|start with Windows): .* 0$', text, re.M))
+        said(wrote == 2, 'and Windows took both', f'{wrote}')
+
+
+if __name__ == '__main__':
+    clicks()
+    print('every click went well' if not bad else f'{bad} clicks did not')
+    shutil.rmtree(work, ignore_errors=True)
+    sys.exit(bool(bad))

@@ -4,6 +4,8 @@
 //
 // The wallet reads `minFee` from the node it talks to. These tests run the real program against a small fake node that asks for any fee
 // and keeps every transaction it receives. The keystore and the identity are made here, in a temporary directory.
+mod common;
+use common::went_well;
 use jj_core::chain::{MIN_FEE, UNIT};
 use jj_core::services::Identity;
 use jj_core::wallet::{account, seed, write_keystore};
@@ -80,7 +82,7 @@ impl Setup {
         // a command that needs no input (`names`) may be done before it is written
         if let Err(e) = p.stdin.take().unwrap().write_all(input.as_bytes()) { assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}"); }
         let o = p.wait_with_output().unwrap();
-        Out { ok: o.status.success(), stdout: String::from_utf8_lossy(&o.stdout).into(), stderr: String::from_utf8_lossy(&o.stderr).into() }
+        Out { ok: went_well(o.status), stdout: String::from_utf8_lossy(&o.stdout).into(), stderr: String::from_utf8_lossy(&o.stderr).into() }
     }
     fn run(&self, args: &[&str]) -> Out {
         let mut c = self.program();
@@ -344,7 +346,7 @@ fn at_a_terminal_the_wallet_asks_and_only_yes_pays() {
                 if typed == no && screen.contains(question) { master.write_all(format!("{reply}\n").as_bytes()).unwrap(); typed += 1; }
             }
         }
-        assert_eq!(child.wait().unwrap().success(), word == "yes", "{screen}");
+        assert_eq!(went_well(child.wait().unwrap()), word == "yes", "{screen}");
         assert_eq!((typed, s.fees()), (2, paid), "{screen}");
     }
 }

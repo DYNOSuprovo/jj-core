@@ -2,6 +2,7 @@
 //   cargo test --release --test node_memory -- --ignored --nocapture
 // It makes chains with 5 finality members and one prober, starts the real program on each, and reads /proc. One worker thread of the test, no peers, no mining.
 #![cfg(target_os = "linux")]
+mod common;
 use jj_core::chain::{find_work, payouts_sorted, sha, Chain, Config};
 use jj_core::finality::{self as fin, Link, Vote};
 use jj_core::wallet::{account_from_seed, Account};
@@ -79,8 +80,9 @@ fn sweep_memory_of_a_whole_node() {
         let start = || {
             let log = std::fs::File::create(dir.join("log.txt")).unwrap();
             let t = Instant::now();
-            let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_jjnet")).args(["node", "--port", "8931", "--mine", "0", "--data"]).arg(&dir).stdin(std::process::Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
-            while height(8931) != Some(blocks) {
+            let port = common::node_port();
+            let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_jjnet")).args(["node", "--port", &port.to_string(), "--mine", "0", "--data"]).arg(&dir).stdin(std::process::Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
+            while height(port) != Some(blocks) {
                 let ended = c.try_wait().unwrap();
                 if ended.is_some() || t.elapsed() > Duration::from_secs(1500) { let _ = c.kill(); panic!("{:?}: {}", ended, std::fs::read_to_string(dir.join("log.txt")).unwrap()); }
                 std::thread::sleep(Duration::from_millis(200));

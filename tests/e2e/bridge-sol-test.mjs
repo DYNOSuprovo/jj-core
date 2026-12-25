@@ -1,4 +1,4 @@
-// Name bridge, .sol names (Solana Name Service): Rust nodes on this machine, ports 7901-7903, mock Solana read endpoint (7939), temporary folder.
+// Name bridge, .sol names (Solana Name Service): Rust nodes on this machine, free ports, mock Solana read endpoint, temporary folder.
 // A Solana wallet signature is ed25519: the record carries the signer address, the node verifies the signature against it, then reads the name's owner from Solana. Does not touch the live network.
 // Usage: node tests/e2e/bridge-sol-test.mjs [--live]      (--live: also reads a well-known name from real Solana)
 import { spawn, spawnSync } from 'node:child_process';
@@ -10,10 +10,12 @@ import { fileURLToPath } from 'node:url';
 import { wallet } from './lib/protocol.mjs';
 import { writeAddress } from './lib/address.mjs';
 import { joinArgs } from './lib/rules.mjs';
+import { freePorts, started } from './lib/ports.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const bin = (name) => join(ROOT, 'target', 'release', name + (process.platform === 'win32' ? '.exe' : ''));
 const NODE = bin('node'), TOOL = bin('bridge-tool');
+const [A, B, C, MOCK] = await freePorts(4);
 const tmp = mkdtempSync(join(tmpdir(), 'jj-bridge-sol-test-')), procs = new Map();
 let passed = 0, failed = 0;
 const check = (name, cond, extra = '') => { if (cond) { passed++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (extra ? '  -> ' + extra : '')); } };
@@ -24,7 +26,7 @@ const u = (port) => 'http://127.0.0.1:' + port;
 const tool = (...a) => spawnSync(TOOL, a, { encoding: 'utf8' }).stdout.trim();
 const start = (port, options) => { const d = join(tmp, 'v' + port); mkdirSync(d, { recursive: true }); const s = spawn(NODE, ['--port', String(port), '--name', 'd' + port, '--data', d, '--discovery-interval', '2', '--peer-interval', '2', '--difficulty', '8', '--mine', '0', ...options], { stdio: 'ignore' }); procs.set(port, s); return s; };
 const until = async (cond, timeout) => { const t = Date.now(); while (Date.now() - t < timeout) { if (await cond()) return Date.now() - t; await sleep(300); } return -1; };
-const ready = (port) => until(async () => !!(await get(u(port) + '/tip')), 30000);
+const ready = (port) => started(procs.get(port), port, async () => !!(await get(u(port) + '/tip')));
 
 // ---- mock Solana: getAccountInfo(name account). Table: name account -> { program, parent, owner }. Record: parent (32 bytes) + owner (32) + class (32).
 const NAME_PROGRAM = 'namesLPneVptA9Z5rqUDD9tMTWEJwofgaYwp8cawRkX', ROOT_SOL = '58PwtjSDuFHuUkYjH9BYnnQKHfwo9reZhC2zMJv9JPkx', OTHER = '11111111111111111111111111111111';
@@ -38,9 +40,9 @@ const mock = http.createServer((req, res) => {
     const value = k ? { data: [Buffer.concat([bytes(k.parent), bytes(k.owner), Buffer.alloc(32)]).toString('base64'), 'base64'], executable: false, lamports: 1, owner: k.program, rentEpoch: 0 } : null;
     res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: rq.id, result: { context: { slot: 1 }, value } }));
   });
-}).listen(7939, '127.0.0.1');
+}).listen(MOCK, '127.0.0.1');
 const setOwner = (name, owner, extra = {}) => { const h = tool('sol-account', name); owner ? table.set(h, { program: NAME_PROGRAM, parent: ROOT_SOL, owner, ...extra }) : table.delete(h); };
-const [A, B, C] = [7901, 7902, 7903], SRPC = 'http://127.0.0.1:7939';
+const SRPC = 'http://127.0.0.1:' + MOCK;
 
 try {
   const selftest = spawnSync(TOOL, ['selftest'], { encoding: 'utf8' });

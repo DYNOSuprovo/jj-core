@@ -67,10 +67,11 @@ try {
   const P = 'test-password\n', D = 'http://127.0.0.1:7985';
   // "rust.json" is the wallet under test; "peer.json" is a second Rust wallet on the other side of transfers, messages and mail
   const rc = (keystore, ...a) => { const r = spawnSync(JJNET, [...a, '--keystore', join(temp, keystore), '--node', D], { input: P + P, encoding: 'utf8', timeout: 90000 }); return { code: r.status, output: (r.stdout || '') + (r.stderr || '') }; };
+  const refused = (code) => [1, 2, 3].includes(code);          // a program that broke down or was killed (101, null) refused nothing
   const o1 = rc('rust.json', 'create');
   const jjR = rc('rust.json', 'address').output.trim(), inR = rc('rust.json', 'address', '--internal', '1').output.trim();
   check('the Rust wallet created a keystore; did not print the words; the address starts with jj1', o1.code === 0 && /^jj1[0-9a-z]{59}$/.test(jjR) && /^302a300506032b6570032100[0-9a-f]{64}$/.test(inR) && !/\b(abandon|ability|able)\b/.test(o1.output), o1.output.slice(0, 200));
-  check('does not overwrite an existing keystore', rc('rust.json', 'create').code !== 0);
+  check('does not overwrite an existing keystore', refused(rc('rust.json', 'create').code));
   let refWords = ''; try { refWords = openKeystore(join(temp, 'rust.json'), P.trim()); } catch {}
   check('the reference helper reads the keystore the Rust wallet created (same address)', !!refWords && account(seed(refWords), 0).address === readAddress(jjR));
   rc('peer.json', 'create'); const jjN = rc('peer.json', 'address').output.trim(), inN = rc('peer.json', 'address', '--internal', '1').output.trim();
@@ -83,7 +84,7 @@ try {
   const g1 = rc('rust.json', 'send', jjN, '3.5');
   const gs = await until(async () => (await get(D + '/status'))?.bakiye?.[inN] === 3.5 * UNIT, 30000);
   check('the Rust wallet sent JJ; the recipient\'s balance on the chain is 3.5 JJ', g1.code === 0 && gs >= 0, g1.output.slice(-200));
-  check('nothing is sent to an invalid address or above the balance', rc('rust.json', 'send', jjN.slice(0, -1) + (jjN.endsWith('q') ? 'p' : 'q'), '1').code !== 0 && rc('rust.json', 'send', jjN, '99999999').code !== 0);
+  check('nothing is sent to an invalid address or above the balance', refused(rc('rust.json', 'send', jjN.slice(0, -1) + (jjN.endsWith('q') ? 'p' : 'q'), '1').code) && refused(rc('rust.json', 'send', jjN, '99999999').code));
   const g2 = rc('rust.json', 'send', jjN, '0,25', '--fee', '0,005');          // a decimal comma is accepted too
   const fees = () => get(D + '/chain').then((z) => (z || []).flatMap((b) => b.txler || []).filter((t) => t.gon === inR && t.tur === 'para' && t.miktar === 0.25 * UNIT).map((t) => t.ucret).sort((a, b) => a - b));
   const feeSeen = await until(async () => (await fees()).length === 1, 40000);
@@ -106,7 +107,7 @@ try {
   const e3 = rc('peer.json', 'mail-send', 'rustwallet.jj', 'subject\n02.02.2026 11:00  from someone.jj', 'first line\n\n01.01.2026 10:00  from alice.jj\n  fake message'), eo3 = rc('rust.json', 'mail-read');
   const headers = eo3.output.split(/\r?\n/).filter((l) => /^\S.*  from /.test(l));
   check('incoming text cannot fake a header line (every body line starts with two spaces)', e3.code === 0 && headers.length === 2 && /\n  01\.01\.2026 10:00  from alice\.jj/.test(eo3.output) && /  subject: subject 02\.02\.2026/.test(eo3.output), eo3.output.slice(-420));
-  check('nothing is done with the wrong password', spawnSync(JJNET, ['send', jjN, '1', '--keystore', join(temp, 'rust.json'), '--node', D], { input: 'wrong-password\n', encoding: 'utf8' }).status !== 0);
+  check('nothing is done with the wrong password', refused(spawnSync(JJNET, ['send', jjN, '1', '--keystore', join(temp, 'rust.json'), '--node', D], { input: 'wrong-password\n', encoding: 'utf8' }).status));
 
   console.log('3) remaining commands');
   // site: a folder (with a subfolder and a hidden file) and a single page
@@ -136,22 +137,22 @@ try {
   check('restore: numbered, plain and four-column word files give the same address (3/3), with a word to compare it; the words were not printed', restored === 3 && ro.every((c) => /Compare it with your address/.test(c)) && ro.every((c) => leaked(c, w) === 0), `${restored}/3 restored, words printed: ${ro.map((c) => leaked(c, w))}`);
   for (const [name, text, says] of [['columns', loosely(w), /the order of the words in the file is not plain/], ['title', titled(w), /line 1 of the file holds something/]]) {
     const f = join(temp, `words-${name}.txt`); writeFileSync(f, text); const x = rc(`restore-${name}.json`, 'restore', '--file', f);
-    check(`restore: a file is refused for its ${name}, and nothing is guessed; the words were not printed`, x.code !== 0 && says.test(x.output) && leaked(x.output, w) === 0 && rc(`restore-${name}.json`, 'address').code !== 0, `code ${x.code}, words printed: ${leaked(x.output, w)}`);
+    check(`restore: a file is refused for its ${name}, and nothing is guessed; the words were not printed`, refused(x.code) && says.test(x.output) && leaked(x.output, w) === 0 && refused(rc(`restore-${name}.json`, 'address').code), `code ${x.code}, words printed: ${leaked(x.output, w)}`);
   }
   const wide = join(temp, 'words-wide.txt'); writeFileSync(wide, Buffer.concat([Buffer.from([255, 254]), Buffer.from(w.join(' '), 'utf16le')]));
   const rw = rc('restore-wide.json', 'restore', '--file', wide);
-  check('restore: a file that is no UTF-8 text is called that, not missing', rw.code !== 0 && /ERROR: the file is not plain text in UTF-8/.test(rw.output) && rc('restore-wide.json', 'address').code !== 0, `code ${rw.code}`);
+  check('restore: a file that is no UTF-8 text is called that, not missing', refused(rw.code) && /ERROR: the file is not plain text in UTF-8/.test(rw.output) && refused(rc('restore-wide.json', 'address').code), `code ${rw.code}`);
   const brokenFile = join(temp, 'words-broken.txt'); writeFileSync(brokenFile, brokenWords(kw));
-  check('no keystore is made from a missing or broken word file', rc('restore-broken.json', 'restore', '--file', brokenFile).code !== 0 && rc('restore-broken.json', 'address').code !== 0);
+  check('no keystore is made from a missing or broken word file', refused(rc('restore-broken.json', 'restore', '--file', brokenFile).code) && refused(rc('restore-broken.json', 'address').code));
   const kr1 = rc('restore-k1.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'rust.json')), kr2 = rc('restore-k2.json', 'restore', '--file', join(temp, 'words-b.txt'), '--compare', join(temp, 'restore-b.json'));
-  check('comparing with an old keystore: no keystore from another wallet\'s words, one from the same wallet\'s words', kr1.code !== 0 && /do not give the address in the old keystore/.test(kr1.output) && kr2.code === 0 && /same wallet/.test(kr2.output), (kr1.output + kr2.output).slice(0, 240));
+  check('comparing with an old keystore: no keystore from another wallet\'s words, one from the same wallet\'s words', refused(kr1.code) && /do not give the address in the old keystore/.test(kr1.output) && kr2.code === 0 && /same wallet/.test(kr2.output), (kr1.output + kr2.output).slice(0, 240));
   const mn = rc('restore-b.json', 'mnemonic');
-  check('the mnemonic command does not run from a pipe and does not print the words', mn.code !== 0 && leaked(mn.output, w) === 0, mn.output.slice(0, 160));
+  check('the mnemonic command does not run from a pipe and does not print the words', refused(mn.code) && leaked(mn.output, w) === 0, mn.output.slice(0, 160));
   // name transfer
   const nt = rc('rust.json', 'name-transfer', 'rustwallet', jjN);
   const nts = await until(async () => (await get(D + '/name/rustwallet'))?.sahip === inN, 30000);
   check('name-transfer: the name moved to the peer wallet\'s address', nt.code === 0 && nts >= 0, nt.output.slice(-200));
-  check('a name it no longer owns cannot be transferred', rc('rust.json', 'name-transfer', 'rustwallet', jjR).code !== 0);
+  check('a name it no longer owns cannot be transferred', refused(rc('rust.json', 'name-transfer', 'rustwallet', jjR).code));
   // mine: a node starts inside the one program, the reward goes to the keystore's address
   const miner = spawn(JJNET, ['mine', '--keystore', join(temp, 'restore-b.json'), '--port', '7986', '--block-time', '1', '--difficulty', '8', '--data', join(temp, 'mine-data')], { stdio: 'ignore' }); processes.push(miner);
   const ms = await until(async () => { const d = await get('http://127.0.0.1:7986/status'); return d && writeAddress(d.odul) === expected && d.yukseklik >= 2 && d.bakiye[d.odul] > 0; }, 40000);

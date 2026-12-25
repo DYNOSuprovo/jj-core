@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -40,7 +40,7 @@ jobs:
         run: cargo build --release
 
       - name: Rust tests
-        run: cargo test --release
+        run: python3 tests/cargo_test.py --release
 
       # fuzz/ is its own workspace, so `cargo test` never compiles it; without this a changed signature is only noticed at night
       - name: Fuzz targets still compile
@@ -106,7 +106,7 @@ jobs:
         run: cargo test --release --test spec_vectors -- --nocapture
 
       - name: Rust tests
-        run: cargo test --release --no-fail-fast
+        run: python3 tests/cargo_test.py --release --no-fail-fast
 
       - name: Two nodes over the switch to RandomX, three nodes with finality v2
         run: |
