@@ -498,9 +498,16 @@ static void durumAc(int bas) { // bas: the first note to show (if they do not al
                 enCok = (mi.rcWork.bottom - mi.rcWork.top - 16) / temel - 160; // of the notes that do not fit the screen only the number is written
     // The texts are measured with the letters they are drawn with. How large those are depends on the height of the window, and that on the texts: measured again until both agree
     float s = panelOlcek(mi, 720, 400);
-    for (int tur = 0; tur < 6; tur++) {
+    std::vector<float> yer; // two scales can take turns, each asking for the other because a line breaks elsewhere: from the third round on no text gives a place back, so it ends
+    for (int tur = 0; tur < 30; tur++) {
+      size_t kacinci = 0;
       auto F = [&](float v) { return (float)lroundf(v * s); };
-      auto boy = [&](const std::wstring& t, const wchar_t* yazi, float harf, float gen) { return ceilf(yaziBoyu(t, yazi, F(harf), F(gen)) / s) + 1; };
+      auto boy = [&](const std::wstring& t, const wchar_t* yazi, float harf, float gen) {
+        const float b = ceilf(yaziBoyu(t, yazi, F(harf), F(gen)) / s) + 1;
+        if (kacinci == yer.size()) yer.push_back(b);
+        float& onceki = yer[kacinci++];
+        return onceki = tur > 2 ? std::max(onceki, b) : b;
+      };
       durumYer.clear();
       durumKalan = 0;
       komut = false;
@@ -529,7 +536,7 @@ static void durumAc(int bas) { // bas: the first note to show (if they do not al
       }
       const float yeni = panelOlcek(mi, 720, y + 114);
       if (yeni == s) break;
-      s = tur < 4 ? yeni : std::min(s, yeni);
+      s = yeni;
     }
   }
   const float dugmeY = y + 12;

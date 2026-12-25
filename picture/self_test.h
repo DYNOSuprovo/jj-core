@@ -785,7 +785,8 @@ static int kendiniDene(const std::wstring& yol) {
     agVar = true;
     std::string olmaz;
     for (const char* s : {"0.2.0", "0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name"})
-      for (int dpi = 96, boy = 40; dpi <= 192; dpi += 4, boy += 9) { // where a line breaks depends on the scale: many scales, many lengths
+      for (int kez = 0; kez < 75; kez++) {
+        const int dpi = 96 + kez % 25 * 4, boy = 40 + kez % 25 * 9 + kez / 25 * 4; // where a line breaks depends on the scale: many scales, many lengths
         agSurum = s;
         const std::wstring uc = D(L"JJ ağı bu bilgisayarda çalışmıyor. Başlat menüsündeki JJ ile aç.");
         agNotlar[0].uzun = (uc + L" " + uc + L" " + uc + L" " + uc + L" " + uc).substr(0, boy);
@@ -797,7 +798,7 @@ static int kendiniDene(const std::wstring& yol) {
         for (size_t i = 0; i < durumYer.size(); i++)
           iyi = iyi && yaziBoyu(durumNot[i].kisa, L"Segoe UI", F(18), F(584)) <= F(durumYer[i].kisaYuk + 4) && yaziBoyu(durumNot[i].uzun, L"Segoe UI", F(15), F(583)) <= F(durumYer[i].uzunYuk + 4) &&
                 (durumNot[i].komut.empty() || yaziBoyu(durumNot[i].komut, L"Consolas", F(14), F(560)) <= F(durumYer[i].komutYuk + 4));
-        if (!iyi) olmaz += " " + std::to_string(dpi);
+        if (!iyi) olmaz += " " + std::to_string(dpi) + "/" + std::to_string(durumPan.s) + "/" + dar(durumUst);
         if (durumPencere) DestroyWindow(durumPencere);
       }
     denemeDpi = 0;
