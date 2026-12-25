@@ -283,6 +283,8 @@ struct KeyPin { key: String, seen: i64 }
 /// known to be plain peers.
 #[derive(Default, Debug)]
 pub struct PinStore { urls: BTreeMap<String, Pin>, keys: BTreeMap<String, KeyPin>, plain_until: HashMap<String, i64>, refused_plain: HashMap<String, i64>, path: Option<PathBuf> }
+/// One key for one host and port, in whatever letters they are written: an answer to another spelling is held to the same pin
+fn pin_key(url: &str) -> String { format!("http://{}", crate::names::server(url)) }
 impl PinStore {
     pub fn new(path: Option<PathBuf>) -> PinStore { PinStore { path, ..Default::default() } }
     /// peer-ids.json; a broken file is ignored (Err says so), never trusted in part
@@ -293,7 +295,10 @@ impl PinStore {
         let parsed = (|| -> Option<()> {
             let v: Value = serde_json::from_str(&text).ok()?;
             let mut urls = BTreeMap::new();
-            for (u, x) in v["pins"].as_object()? { let id = x["id"].as_str().filter(|a| is_address(a))?.to_string(); urls.insert(u.clone(), Pin { id, seen: x["seen"].as_i64()? }); }
+            for (u, x) in v["pins"].as_object()? { let id = x["id"].as_str().filter(|a| is_address(a))?.to_string(); let pin = Pin { id, seen: x["seen"].as_i64()? };
+                // two spellings from an older file: the later contact
+                let k = pin_key(u);
+                if urls.get(&k).map_or(true, |x: &Pin| x.seen < pin.seen) { urls.insert(k, pin); } }
             let mut keys = BTreeMap::new();
             for (id, x) in v["keys"].as_object()? { let k = x["key"].as_str().filter(|k| k.len() == 64 && hex::decode(k).is_ok())?.to_string(); if !is_address(id) { return None; } keys.insert(id.clone(), KeyPin { key: k, seen: x["seen"].as_i64()? }); }
             s.urls = urls; s.keys = keys; Some(())
@@ -312,28 +317,29 @@ impl PinStore {
         self.urls.retain(|_, x| now - x.seen <= PIN_EXPIRY_MS);
         self.keys.retain(|_, x| now - x.seen <= PIN_EXPIRY_MS);
     }
-    pub fn pinned(&self, url: &str, now: i64) -> bool { self.urls.get(url).map(|x| now - x.seen <= PIN_EXPIRY_MS).unwrap_or(false) }
-    pub fn pinned_id(&self, url: &str) -> Option<&str> { self.urls.get(url).map(|x| x.id.as_str()) }
+    pub fn pinned(&self, url: &str, now: i64) -> bool { self.urls.get(&pin_key(url)).map(|x| now - x.seen <= PIN_EXPIRY_MS).unwrap_or(false) }
+    pub fn pinned_id(&self, url: &str) -> Option<&str> { self.urls.get(&pin_key(url)).map(|x| x.id.as_str()) }
     pub fn pin_state(&self, url: &str, id: &str, key: &[u8; 32], now: i64) -> PinState {
         if let Some(k) = self.keys.get(id).filter(|k| now - k.seen <= PIN_EXPIRY_MS) { if k.key != hex::encode(key) { return PinState::ChangedKey; } }
-        match self.urls.get(url).filter(|x| now - x.seen <= PIN_EXPIRY_MS) { None => PinState::None, Some(x) if x.id == id => PinState::Same, Some(_) => PinState::OtherIdentity }
+        match self.urls.get(&pin_key(url)).filter(|x| now - x.seen <= PIN_EXPIRY_MS) { None => PinState::None, Some(x) if x.id == id => PinState::Same, Some(_) => PinState::OtherIdentity }
     }
     /// pins an explicit `id@URL` given by the operator (no static key yet: the first handshake records it)
-    pub fn pin_explicit(&mut self, url: &str, id: &str, now: i64) { self.urls.insert(url.to_string(), Pin { id: id.to_string(), seen: now }); }
+    pub fn pin_explicit(&mut self, url: &str, id: &str, now: i64) { self.urls.insert(pin_key(url), Pin { id: id.to_string(), seen: now }); }
+    pub fn forget(&mut self, url: &str) { self.urls.remove(&pin_key(url)); }
     /// a successful handshake: pins URL -> identity and identity -> key; true if anything new was learned
     pub fn record(&mut self, url: &str, id: &str, key: &[u8; 32], now: i64) -> bool {
-        let new = self.urls.get(url).map(|x| x.id != id).unwrap_or(true) || self.keys.get(id).map(|k| k.key != hex::encode(key)).unwrap_or(true);
-        self.urls.insert(url.to_string(), Pin { id: id.to_string(), seen: now });
+        let new = self.urls.get(&pin_key(url)).map(|x| x.id != id).unwrap_or(true) || self.keys.get(id).map(|k| k.key != hex::encode(key)).unwrap_or(true);
+        self.urls.insert(pin_key(url), Pin { id: id.to_string(), seen: now });
         self.keys.insert(id.to_string(), KeyPin { key: hex::encode(key), seen: now });
-        self.plain_until.remove(url);
-        self.refused_plain.remove(url);
+        self.plain_until.remove(&pin_key(url));
+        self.refused_plain.remove(&pin_key(url));
         new
     }
     pub fn plan(&self, url: &str, mode: Mode, now: i64) -> Plan {
         match mode {
             Mode::Off => Plan::Plain,
             Mode::Require => Plan::Noise,
-            Mode::Prefer => if self.plain_until.get(url).map(|&t| t > now).unwrap_or(false) && !self.pinned(url, now) { Plan::Plain } else { Plan::Noise },
+            Mode::Prefer => if self.plain_until.get(&pin_key(url)).map(|&t| t > now).unwrap_or(false) && !self.pinned(url, now) { Plan::Plain } else { Plan::Noise },
         }
     }
     /// the peer answered like an old node: the action, with its side effects (plain memory, refused list)
@@ -341,8 +347,8 @@ impl PinStore {
         let pin = if self.pinned(url, now) { PinState::Same } else { PinState::None };
         let a = decide(mode, Answer::OldPeer, pin);
         match a {
-            Action::Plain => { self.plain_until.insert(url.to_string(), now + PLAIN_RETRY_MS); }
-            Action::Refuse("plain-peer") => { self.refused_plain.insert(url.to_string(), now); }
+            Action::Plain => { self.plain_until.insert(pin_key(url), now + PLAIN_RETRY_MS); }
+            Action::Refuse("plain-peer") => { self.refused_plain.insert(pin_key(url), now); }
             _ => {}
         }
         a

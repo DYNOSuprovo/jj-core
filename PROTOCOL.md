@@ -668,7 +668,7 @@ Node settings only; no consensus effect (`src/peers.rs`).
 - A found peer that has not answered for 10 min (`--peer-drop <s>`) is dropped.
 - **Names.** A peer given by a name is looked up once: its group comes from that address, it is asked there, and as long as it is a peer
   it is reached there only (`--peers` entries are looked up again, at most once a minute). When it has not answered for 2 minutes its name is
-  looked up again; if the address is another one, the peer is judged anew there. Without an address a name is no outgoing peer; a name whose answer comes late is tried again in the next rounds.
+  looked up again (2 seconds at most); if the address is another one and the old one does not answer, the peer is judged anew there. Without an address a name is no outgoing peer; a name whose answer comes late is tried again in the next rounds.
 - **Warnings.** `/status` has `peerWarnings` (absent when empty), and the log has `PEER WARNING`, when no new block has arrived
   for `--stall-warn <s>` (default: 30 block times, at least 10 min), or when 2 or more outgoing peers are all in one group.
 - **Finals claimed by peers** (`src/final_claims.rs`; only with finality v2 active at the tip). `/tip` then also has `final`:
