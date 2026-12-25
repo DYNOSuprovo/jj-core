@@ -349,6 +349,16 @@ fn at_a_terminal_the_wallet_asks_and_only_yes_pays() {
     }
 }
 
+/// A node that does not say which names an address has is not a node that knows none: the picture keeps the list it has
+#[test]
+fn names_that_could_not_be_read_are_not_missing() {
+    for (code, answer, fine) in [(200, json!([]), true), (200, json!({ "hata": "busy" }), false), (0, Value::Null, false)] {
+        let s = setup_with(MIN_FEE, 1, move |_| Box::new(move |p| p.starts_with("/names/").then(|| (code, answer.clone()))));
+        let o = s.run(&["names"]);
+        assert_eq!((o.ok, o.stdout.contains("You have no name yet"), o.stderr.contains("cannot reach node")), (fine, fine, !fine), "{} {}", o.stdout, o.stderr);
+    }
+}
+
 #[test]
 fn plain_http_to_another_machine_gives_a_warning_on_stderr_only() {
     let s = setup(MIN_FEE);

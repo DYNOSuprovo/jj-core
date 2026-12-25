@@ -248,6 +248,7 @@ pub fn brings_link(dir: &Path) -> bool { BROUGHT.iter().any(|f| crate::own_folde
 /// What the node in this folder will do when it is started from the folder alone (`jjnet folder --data <dir>`), for somebody who did not make the folder. Reads only.
 /// `rewardKey`: `named` (an address stands in join.json) · `folder` (the key of the address lies in the folder: whoever made the folder has it too) · `new` (made at the first start)
 /// `seeds` and `peers`: whom it calls · `checkpoint`, `fromGenesis`: where its chain begins, or whether it believes those peers from the first block on
+/// `peers`: only what is an address of a computer; `peersInvalid`: how many entries are none. It is shown to somebody who is asked for a yes, and could be any sentence
 /// `chainBlocks`: how many blocks the folder brings along; `null`: none. A node that is started with `--check-entry 1` puts such a folder through the checks of a first start,
 /// and `checkpoint` and `fromGenesis` of the folder count for nothing there
 /// `digest`: of all that decides this (`Decides`): a yes is given for it
@@ -265,10 +266,13 @@ pub fn describe(dir: &Path, trust: &Trust) -> Result<Value, String> {
     let hash = rules.as_ref().map(rules::hash);
     let other_rules = hash.as_ref().map_or(false, |h| trust.networks.iter().any(|n| network == n.name.as_str() && !n.rules_hash.is_empty() && n.rules_hash != *h));
     let seeds = rules.as_ref().map(|r| crate::peers::seed_list(r, None)).unwrap_or_default();
+    let given: Vec<&str> = o.get("peers").map(|p| p.split(',').filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    let calls = |x: &&str| crate::node::is_peer_address(match x.split_once("@http://") { Some((id, _)) if id.len() <= 88 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c)) => &x[id.len() + 1..], _ => x }.trim_end_matches('/'));
+    let peers: Vec<&str> = given.iter().copied().filter(calls).collect();
     // a chain that is a link is not opened here; it stands in `more`
     let chain = match if crate::own_folders::link(&dir.join("zincir.jsonl")) { Ok(0) } else { crate::chain_file::blocks_in(&dir.join("zincir.jsonl")) } { Ok(n) => (n > 0).then_some(n), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e.to_string()) };
     Ok(json!({ "digest": digest, "more": more_than_brought(dir)?, "network": network, "rulesHash": hash, "otherRules": other_rules, "seeds": seeds, "checkpoint": record.checkpoint.as_ref().map(|(h, x)| json!({ "height": h, "hash": x })), "fromGenesis": record.from_genesis, "chainBlocks": chain, "mines": mines(&o),
-        "reward": reward.and_then(|a| crate::services::write_address(&a)), "rewardKey": whose, "peers": o.get("peers"), "port": o.get("port") }))
+        "reward": reward.and_then(|a| crate::services::write_address(&a)), "rewardKey": whose, "peers": o.get("peers").map(|_| peers.join(", ")), "peersInvalid": given.len() - peers.len(), "port": o.get("port") }))
 }
 
 /// what a starting node knows, once it has its rules

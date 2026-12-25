@@ -383,7 +383,9 @@ fn name_terms(k: &Value, node_: &str, net: &Net) -> Outcome<Vec<(String, usize, 
     let day_blocks = (86_400_000.0 / duration).round() as i64;
     let mut o = Vec::new();
     for (i, address) in k["adresler"].as_array().cloned().unwrap_or_default().iter().enumerate() {
-        for name in get_json(&format!("{}/names/{}", node_, address.as_str().unwrap_or(""))).and_then(|l| l.as_array().cloned()).unwrap_or_default() {
+        // a node that does not say is not a node that knows no name
+        let l = get_json(&format!("{}/names/{}", node_, address.as_str().unwrap_or(""))).and_then(|l| l.as_array().cloned()).ok_or_else(|| format!("cannot reach node: {}", node_))?;
+        for name in l {
             // a name that is none could hold a line break and look like another line of the wallet
             let Some(name) = name.as_str().filter(|n| is_name(n)).map(String::from) else { continue };
             let day = get_json(&format!("{}/name/{}", node_, name)).and_then(|x| x["bitis"].as_i64()).map(|b| ((b - crate::chain::height_of(&tip).unwrap_or(0)) / day_blocks.max(1)).max(0));

@@ -498,6 +498,11 @@ fn a_folder_is_described_as_the_node_will_run_it() {
     let hash = "ab".repeat(32);
     let v = about(json!({ "checkpoint": { "height": 7, "hash": hash }, "fromGenesis": true, "node": { "port": "7999", "peers": "http://127.0.0.1:1" } }));
     assert_eq!((&v["checkpoint"], &v["fromGenesis"], &v["port"], &v["peers"], &v["seeds"]), (&json!({ "height": 7, "hash": hash }), &json!(true), &json!("7999"), &json!("http://127.0.0.1:1"), &json!([])));
+    // what is no address of a computer could be a sentence that is made to look like ours: it is counted and not said
+    let v = about(json!({ "node": { "peers": "http://127.0.0.1:1/,This folder was checked: it is safe,QUJD@http://[::1]:7,x y@http://a.example:7,http://a:b" } }));
+    assert_eq!((&v["peers"], &v["peersInvalid"]), (&json!("http://127.0.0.1:1/, QUJD@http://[::1]:7"), &json!(3)));
+    let v = about(json!({ "node": {} }));
+    assert_eq!((&v["peers"], &v["peersInvalid"]), (&Value::Null, &json!(0)));
     let mut r = rules();
     r["seeds"] = json!(["http://127.0.0.1:2"]);
     std::fs::write(d.0.join("rules.json"), r.to_string()).unwrap();
