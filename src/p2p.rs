@@ -10,6 +10,8 @@
 //!   frames   : 2-byte big-endian length + bytes, at most 65,535 bytes; handshake messages at most 1,024 bytes and 5 seconds in all;
 //!              after the handshake the plain HTTP/1.0 request, then the response, each as data frames ended by an empty frame.
 //!              Both sides rekey (Noise REKEY) every REKEY_EVERY frames in each direction.
+//!   time     : each part of an exchange (upgrade answer and handshake; request; answer) has one end for all of it, on both sides (`Timed`):
+//!              the timeout of a socket bounds a single read only, and bytes that come one at a time would never let it run out.
 //!   modes    : --p2p-encryption off|prefer|require. A network created by this binary writes "p2pEncryption": "require" into its
 //!              rules, so new networks never fall back to plain. "prefer" is for the legacy network during migration only: under
 //!              "prefer" an ACTIVE attacker who answers 404 in a peer's place gets plain HTTP to a peer this node has never spoken
@@ -361,6 +363,39 @@ impl Context {
     }
 }
 pub enum Outcome { Response(Vec<u8>), Plain, Refused }
+/// A socket with one end for everything that is read from it and written to it. The socket's own timeout bounds a single read only: a peer that sends one
+/// byte just before each of them runs out would hold an exchange open for hours, and with it the thread that waits. Here the timeout of every read and
+/// write is cut to the time that is left, and at the end nothing more is read or written.
+pub struct Timed { s: TcpStream, step: Duration, until: Instant, read: Option<Duration>, write: Option<Duration> }
+impl Timed {
+    /// at most `step` for one read or write, and all of them over by `until`
+    pub fn new(s: TcpStream, step: Duration, until: Instant) -> Timed { Timed { s, step, until, read: None, write: None } }
+    /// the next part of the exchange, with a step and an end of its own
+    pub fn limit(&mut self, step: Duration, until: Instant) { self.step = step; self.until = until; }
+    fn left(&self) -> io::Result<Duration> {
+        match self.until.checked_duration_since(Instant::now()).map(|l| l.min(self.step)) { Some(l) if !l.is_zero() => Ok(l), _ => Err(io::Error::new(io::ErrorKind::TimedOut, "the time for this exchange is over")) }
+    }
+}
+impl Read for Timed {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let l = self.left()?;
+        if self.read != Some(l) { self.s.set_read_timeout(Some(l))?; self.read = Some(l); }
+        self.s.read(b)
+    }
+}
+impl Write for Timed {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let l = self.left()?;
+        if self.write != Some(l) { self.s.set_write_timeout(Some(l))?; self.write = Some(l); }
+        self.s.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.s.flush() }
+}
+/// The slowest line over which something large is still sent to its end, in bytes a second: the time for sending grows with the size. It is the end
+/// that grows; one write still has to move something within its step
+pub const SLOWEST_LINE: u64 = 8 * 1024;
+/// How long sending `bytes` may take at most, beyond `least`
+pub fn time_to_send(bytes: usize, least: Duration) -> Duration { least + Duration::from_secs(bytes as u64 / SLOWEST_LINE) }
 /// the upgrade request a node sends
 pub fn upgrade_request(host: &str) -> String { format!("GET /p2p HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: {}\r\n\r\n", host, UPGRADE) }
 pub const UPGRADE_RESPONSE: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: jj-noise/1\r\n\r\n";
@@ -378,11 +413,12 @@ pub fn classify_upgrade_answer(head: &str) -> Answer {
 }
 /// Sends one HTTP request to `url` (http://host:port) over Noise. Plain: the peer is an old node and the rules allow plain HTTP
 /// (the caller then sends it in plain); Refused: nothing may be sent to it now (logged and counted).
+/// Time: `duration` to connect; the upgrade answer HANDSHAKE_TIMEOUT and then the handshake HANDSHAKE_TIMEOUT; sending twice `duration` (more for a large
+/// request); the answer twice `duration`. Each is an end for the whole part (`Timed`), not for one read; one read has `duration`, 5 s at most before the request.
 pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, request_: &[u8], duration: Duration) -> Outcome {
     let refuse = |why: &str| { ctx.refused.fetch_add(1, Ordering::Relaxed); ctx.log(&format!("P2P REFUSED {} ({})", url, why)); Outcome::Refused };
-    let Ok(mut s) = TcpStream::connect_timeout(address, duration) else { return Outcome::Refused };
-    let _ = s.set_read_timeout(Some(duration.min(HANDSHAKE_TIMEOUT)));
-    let _ = s.set_write_timeout(Some(duration));
+    let Ok(s) = TcpStream::connect_timeout(address, duration) else { return Outcome::Refused };
+    let mut s = Timed::new(s, duration.min(HANDSHAKE_TIMEOUT), Instant::now() + HANDSHAKE_TIMEOUT);
     if s.write_all(upgrade_request(host).as_bytes()).is_err() { return Outcome::Refused; }
     // the answer head, byte by byte up to its blank line (no Noise byte may be consumed), at most 4 KB
     let mut head = Vec::new();
@@ -400,6 +436,7 @@ pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, reque
         }
         Answer::Failed => if head.is_empty() { Outcome::Refused } else { refuse("bad upgrade answer") },
         Answer::Upgraded => {
+            s.limit(duration.min(HANDSHAKE_TIMEOUT), Instant::now() + HANDSHAKE_TIMEOUT);
             let (mut ch, peer) = match initiate(&mut s, &ctx.local) { Ok(x) => x, Err(e) => return refuse(e) };
             {
                 let mut pins = ctx.pins.lock().unwrap();
@@ -409,9 +446,11 @@ pub fn request(ctx: &Context, address: &SocketAddr, host: &str, url: &str, reque
                     Action::Plain => return Outcome::Refused,
                 }
             }
-            let _ = s.set_read_timeout(Some(duration));
+            s.limit(duration, Instant::now() + time_to_send(request_.len(), duration * 2));
             if ch.send_message(&mut s, request_).is_err() { return Outcome::Refused; }
-            match ch.recv_message(&mut s, RESPONSE_LIMIT, Instant::now() + duration * 2) {
+            let end = Instant::now() + duration * 2;
+            s.limit(duration, end);
+            match ch.recv_message(&mut s, RESPONSE_LIMIT, end) {
                 Ok(r) => { ctx.encrypted.fetch_add(1, Ordering::Relaxed); Outcome::Response(r) }
                 Err(_) => Outcome::Refused,
             }
