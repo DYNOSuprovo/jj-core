@@ -6,6 +6,7 @@ static int kendiniDene(const std::wstring& yol) {
   int kotu = 0;
   auto bak = [&](const char* ne, bool iyi) {
     fprintf(f, "%s: %s\n", iyi ? "ok" : "BAD", ne);
+    fflush(f);
     kotu += !iyi;
   };
   // the JSON reader takes what can be read in one way only
@@ -264,6 +265,184 @@ static int kendiniDene(const std::wstring& yol) {
     DestroyWindow(takasPencere);
     CloseHandle(yaz);
     CloseHandle(oku);
+  }
+  { // a room can be left: above everything only during the passage, its panels above it, and they outlive it
+    denemeKay = 30000;
+    if (sabit.empty()) {
+      varsayilanYer();
+      boyutHesapla();
+      sabitCiz();
+    }
+    auto bekle = [](const std::function<bool()>& oldu) {
+      MSG m;
+      for (const ULONGLONG son = GetTickCount64() + 20000; !oldu() && GetTickCount64() < son; Sleep(2))
+        while (GetTickCount64() < son && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+      return oldu();
+    };
+    auto enUstte = [](HWND h) { return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0; };
+    auto ustunde = [](HWND ust, HWND alt) { // ust lies above alt
+      for (HWND h = alt; h; h = GetWindow(h, GW_HWNDPREV))
+        if (h == ust) return true;
+      return false;
+    };
+    auto gir = [&](int renk) {
+      ozellikAc(renk);
+      const bool yolda = sahne && ozPencere && enUstte(sahne) && enUstte(ozPencere);
+      return bekle([] { return odaHazir && odaYaziBitti; }) && yolda;
+    };
+    Onay o;
+    o.komut = "send";
+    o.birim = 100000000;
+    bak("a room: above everything during the passage", gir(0));
+    bak("a room: like any other window after it", sahne && ozPencere && !enUstte(sahne) && !enUstte(ozPencere));
+    bak("a room: the last check opens", onayPenceresi(0, o));
+    bak("a room: it owns the last check, which is not above every program", ozPencere && GetWindow(onayPencere, GW_OWNER) == ozPencere && !enUstte(onayPencere));
+    SetWindowPos(ozPencere, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // as a click on the room does
+    bak("a room: the last check stays above it", ustunde(onayPencere, ozPencere) && !enUstte(ozPencere));
+    HWND panel = onayPencere;
+    odaKapat();
+    bak("a room: left from the front, with the passage above everything", sahne && enUstte(sahne) && enUstte(panel) && ustunde(panel, sahne));
+    bak("a room: left, its panel is still there", bekle([] { return !sahne; }) && !ozPencere && IsWindow(panel) && onayPencere == panel && !GetWindow(panel, GW_OWNER));
+    if (onayPencere) DestroyWindow(onayPencere);
+    bool hazir = gir(1);
+    onayPenceresi(1, o);
+    panel = onayPencere;
+    hazir = hazir && GetWindow(panel, GW_OWNER) == ozPencere && gir(2);
+    bak("a room: another one opened, the panel is still there, and belongs to that one", hazir && ozRenk == 2 && IsWindow(panel) && onayPencere == panel && GetWindow(panel, GW_OWNER) == ozPencere && !enUstte(panel) && ustunde(panel, ozPencere));
+    if (onayPencere) DestroyWindow(onayPencere);
+    onayPenceresi(2, o);
+    panel = onayPencere;
+    denemeArkada = true;
+    odaKapat();
+    bak("a room: not in front, it closes at once and without the passage", !sahne && !ozPencere && !odaKapaniyor);
+    bak("a room: and its panel is still there", IsWindow(panel) && onayPencere == panel);
+    if (onayPencere) DestroyWindow(onayPencere);
+    denemeArkada = false;
+    hazir = gir(3);
+    denemeArkada = true;
+    onayPenceresi(3, o);
+    bak("a room that is not in front owns no new panel", hazir && onayPencere && !GetWindow(onayPencere, GW_OWNER) && enUstte(onayPencere));
+    if (onayPencere) DestroyWindow(onayPencere);
+    // a result that came while another program was in front is not lost with the room; one that was seen is not said again
+    odaKalan.clear();
+    odaSonuc("send", "done one", 1, simdikiKasa());
+    odaKapat();
+    bak("a room: closed from behind, its result is kept", !sahne && odaKalan == L"done one");
+    denemeArkada = false;
+    hazir = gir(1);
+    odaKalanGoster();
+    bak("the next room says it", hazir && odaDurumYazi == L"done one" && odaKalan.empty());
+    denemeArkada = true;
+    odaKapat();
+    bak("and once is enough", !sahne && odaKalan.empty());
+    denemeArkada = false;
+    hazir = gir(1);
+    denemeArkada = true;
+    odaSonuc("send", "done two", 1, simdikiKasa());
+    SendMessageW(ozPencere, WM_ACTIVATE, WA_ACTIVE, 0);
+    odaKapat();
+    bak("a result that was looked at is not kept", hazir && !sahne && odaKalan.empty());
+    denemeArkada = false;
+    // panels that are open already belong to the room that is entered; the window of a site's request to none
+    onayPenceresi(0, o);
+    {
+      std::lock_guard<std::mutex> k(kapiKilit);
+      kapiSiradaki.no = "r1";
+      kapiSiradaki.site = "defter.jj";
+      kapiSiradaki.tur = "kimlik";
+    }
+    const bool disarida = enUstte(onayPencere) && !GetWindow(onayPencere, GW_OWNER);
+    hazir = gir(0);
+    bak("a panel from outside belongs to the room that is entered", hazir && disarida && GetWindow(onayPencere, GW_OWNER) == ozPencere && !enUstte(onayPencere) && ustunde(onayPencere, ozPencere));
+    kapiPenceresiAc();
+    bak("the request of a site belongs to no room", kapiPencere && !GetWindow(kapiPencere, GW_OWNER) && enUstte(kapiPencere));
+    // the user has gone to another program during the passage: the room and its panel go below it
+    {
+      HWND baska = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, denemeKay, 0, 10, 10, nullptr, nullptr, ornek, nullptr);
+      SetWindowPos(baska, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      SetWindowPos(sahne, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      const bool once = ustunde(ozPencere, baska);
+      odaArkayaKoy(baska);
+      bak("a room goes below another program with its panel", once && ustunde(baska, onayPencere) && ustunde(onayPencere, ozPencere) && ustunde(ozPencere, sahne));
+      DestroyWindow(baska);
+    }
+    // back from another program the keyboard is where it was
+    auto gidipGel = [](HWND h) {
+      SendMessageW(h, WM_ACTIVATE, WA_INACTIVE, 0);
+      SetFocus(nullptr);
+      SendMessageW(h, WM_ACTIVATE, WA_ACTIVE, 0);
+      return GetFocus();
+    };
+    if (kapiPencere) DestroyWindow(kapiPencere);
+    SetFocus(onayAlan);
+    bak("the keyboard comes back: a panel", gidipGel(onayPencere) == onayAlan);
+    if (onayPencere) DestroyWindow(onayPencere);
+    SetFocus(ozAlan[1]);
+    bak("the keyboard comes back: a room", GetFocus() == ozAlan[1] && gidipGel(ozPencere) == ozAlan[1]);
+    SetFocus(ozAlan[1]);
+    SendMessageW(ozPencere, WM_ACTIVATE, WA_INACTIVE, 0);
+    EnableWindow(ozAlan[1], FALSE);
+    SetFocus(nullptr);
+    SendMessageW(ozPencere, WM_ACTIVATE, WA_ACTIVE, 0);
+    bak("the keyboard comes back: that field is closed, the first open one", GetFocus() == ozAlan[0]);
+    EnableWindow(ozAlan[1], TRUE);
+    // the room is switched on again before a question goes
+    static int acikti = -1;
+    const HHOOK kanca = SetWindowsHookExW(
+        WH_CBT,
+        [](int n, WPARAM w, LPARAM l) -> LRESULT {
+          wchar_t sinif[16] = L"";
+          if (n == HCBT_DESTROYWND && GetClassNameW((HWND)w, sinif, 16) && (!wcscmp(sinif, L"JJOnay") || !wcscmp(sinif, L"JJUcret"))) acikti = IsWindowEnabled(ozPencere);
+          return CallNextHookEx(nullptr, n, w, l);
+        },
+        nullptr, GetCurrentThreadId());
+    bool hepsi = kanca != nullptr;
+    for (const wchar_t* t : {L"dogru", L"vazgec"}) {
+      onayTur = t;
+      acikti = -1;
+      const bool c = onaySor(ozPencere, 0, o);
+      hepsi = hepsi && acikti == 1 && c == !wcscmp(t, L"dogru") && IsWindowEnabled(ozPencere);
+    }
+    onayTur.clear();
+    bak("the room is on again before the last check goes", hepsi);
+    hepsi = kanca != nullptr;
+    for (const wchar_t* t : {L"dugme", L"esc", L"kapat"}) {
+      ucretTur = t;
+      acikti = -1;
+      const bool c = ucretSor(ozPencere, 0, L"0.05", L"x");
+      hepsi = hepsi && acikti == 1 && c == !wcscmp(t, L"dugme") && IsWindowEnabled(ozPencere);
+    }
+    ucretTur.clear();
+    bak("the room is on again before the question about the fee goes", hepsi);
+    if (kanca) UnhookWindowsHookEx(kanca);
+    if (sahne) DestroyWindow(sahne);
+    // enlarged and above everything: the curtain goes with the picture, and comes back with it
+    {
+      const RECT ekran = gorusEkran;
+      const float o0 = ol, h0 = hedefOl;
+      ana = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, denemeKay, 0, 16, 16, nullptr, nullptr, ornek, nullptr);
+      ShowWindow(ana, SW_SHOWNOACTIVATE);
+      gorusEkran = RECT{30000, 0, 31920, 1080};
+      gorusKirp = ustte = true;
+      ol = hedefOl = 1.6f;
+      perdeAyarla();
+      yerineOtur();
+      const bool vardi = perde && IsWindowVisible(perde);
+      hazir = gir(0);
+      bak("a room: the curtain of the picture is gone", vardi && hazir && !IsWindowVisible(ana) && !IsWindowVisible(perde));
+      perdeAyarla(); // as the way of the picture to a new size does (Büyüt beside the clock)
+      yerineOtur();  // as "Hep üstte" there does
+      bak("a room: and does not come back while it is open", hazir && !IsWindowVisible(perde));
+      odaKapat();
+      bak("a room: left, the curtain is just below the picture", bekle([] { return !sahne; }) && IsWindowVisible(ana) && IsWindowVisible(perde) && ustunde(ana, perde));
+      DestroyWindow(perde);
+      DestroyWindow(ana);
+      perde = ana = nullptr;
+      gorusKirp = ustte = false;
+      ol = o0;
+      hedefOl = h0;
+      gorusEkran = ekran;
+    }
   }
   bak("an exception ends one piece of work, not the program", !korumali("test", [] { throw std::runtime_error("on purpose"); }));
   fprintf(f, kotu ? "%d BAD\n" : "all ok\n", kotu);
