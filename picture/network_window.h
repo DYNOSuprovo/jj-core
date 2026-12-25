@@ -14,7 +14,7 @@ static std::vector<DurumYer> durumYer;
 static std::wstring durumAd; // title of the window: name of the network it listens to
 static void durumCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::FontFamily aile(L"Segoe UI"), sabitYazi(L"Consolas");
-  Gdiplus::SolidBrush soluk(Gdiplus::Color(176, 255, 255, 255)), beyaz(Gdiplus::Color(255, 255, 255, 255)), koyu(Gdiplus::Color(96, 10, 4, 24));
+  Gdiplus::SolidBrush soluk(Gdiplus::Color(212, 255, 255, 255)), beyaz(Gdiplus::Color(255, 255, 255, 255)), koyu(Gdiplus::Color(96, 10, 4, 24));
   Gdiplus::StringFormat sf;
   auto F = [&](float v) { return (float)pw(P, v); };
   Gdiplus::Font fUst(&aile, F(15), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel), fKisa(&aile, F(18), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel),
@@ -116,11 +116,12 @@ static KlasorOzet klasorOzeti(const std::wstring& y, const std::vector<AgSecenek
   const std::string b = klasorBilgisi(y, true);
   if (b.empty()) return {};
   auto al = [&](const char* a, size_t en) { return genis(jsonCoz(jsonAlan(b, 0, a)), en); };
-  const std::wstring ag = al("network", 40), odul = al("reward", 80), es = al("peers", 400), kapi = al("port", 10), ozet = al("rulesHash", 64), yok = D(L"yazılı değil");
+  const std::wstring ag = al("network", 40), odul = al("reward", 80), es0 = al("peers", 400), kapi = al("port", 10), ozet = al("rulesHash", 64), yok = D(L"yazılı değil");
   const std::string kim = jsonCoz(jsonAlan(b, 0, "rewardKey")), nokta = jsonAlan(b, 0, "checkpoint"), ad = jsonCoz(jsonAlan(b, 0, "network"));
   const bool kazar = jsonAlan(b, 0, "mines") != "false";
   const long long blokSayi = jsonTam(jsonAlan(b, 0, "chainBlocks"));
-  std::wstring tohum;
+  std::wstring tohum, es = es0; // only what is an address of a computer comes here; the rest is counted
+  if (const long long n = jsonTam(jsonAlan(b, 0, "peersInvalid")); n > 0) es += (es.empty() ? L"" : L" ") + yerKoy(D(L"({1} tanesi adres değil)"), std::to_wstring(n));
   for (const std::string& t : jsonDizi(jsonAlan(b, 0, "seeds"))) tohum += (tohum.empty() ? L"" : L", ") + genis(jsonCoz(t), 100);
   tohum = kisalt(tohum, 400);
   // the name of a network that is known here, with other rules: another network that borrows the name
@@ -172,6 +173,8 @@ static float sorYuk = 0, sorTam = 0, sorKay = 0; // height of the box in units; 
 static std::wstring sorYazi;
 static void sorBak();
 static std::wstring sorSonra; // came while another one stood open
+static int sorTeker = 0; // of the wheel: what was not a whole line yet
+static bool sorAcik() { return sorPencere && sorEvetYazi; } // a question stands open, not only a word
 static float sorKutu() { return (float)pw(sorPan, sorYuk); }
 static bool sorSonda() { return sorKay + sorKutu() >= sorTam; }
 static void sorKaydir(int satir) {
@@ -202,12 +205,14 @@ static void sorCizim(Panel& P, Gdiplus::Graphics& g) {
   Gdiplus::SolidBrush soluk(Gdiplus::Color(200, 255, 255, 255));
   Gdiplus::StringFormat saga;
   saga.SetAlignment(Gdiplus::StringAlignmentFar);
-  g.DrawString(D(L"devamı var  \u00B7  tekerlekle kaydır"), -1, &f, Gdiplus::RectF(F(56), F(sorYuk + 170), F(608), F(24)), &saga, &soluk);
+  g.DrawString(D(L"devamı var  \u00B7  tekerlekle ya da ok tuşlarıyla kaydır"), -1, &f, Gdiplus::RectF(F(56), F(sorYuk + 170), F(608), F(24)), &saga, &soluk);
 }
 static void sorBak() { // has the end been on the screen?
   if (sorOkundu || !sorSonda()) return;
   sorOkundu = true;
-  if (sorEvet) {
+  if (sorEvet && GetFocus() == sorEvet) SetFocus(GetDlgItem(sorPencere, KS_HAYIR)); // it is switched off for a second, and keys that go to a dead button go nowhere
+  if (sorEvet && !sorEvetYazi) ShowWindow(sorEvet, SW_HIDE); // it was there to read on
+  else if (sorEvet) {
     SetWindowTextW(sorEvet, sorEvetYazi);
     durDugme(sorPencere, sorEvet); // the press that brought the end up is not the yes
   }
@@ -224,6 +229,7 @@ static LRESULT CALLBACK sorIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
         sorKaydir(std::max(1, (int)(sorKutu() / (pyazi(sorPan, 16) * 1.33f)) - 1));
         return 0;
       }
+      if (!sorEvetYazi) return 0;
       sorCevap = true;
       soruBitir(h, sorKapali);
     } else if (LOWORD(w) == KS_HAYIR || LOWORD(w) == IDCANCEL) soruBitir(h, sorKapali);
@@ -235,7 +241,11 @@ static LRESULT CALLBACK sorIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       InvalidateRect(sorEvet, nullptr, FALSE);
     }
     return 0;
-  case WM_MOUSEWHEEL: sorKaydir(-3 * GET_WHEEL_DELTA_WPARAM(w) / 120); return 0;
+  case WM_MOUSEWHEEL:
+    sorTeker -= 3 * GET_WHEEL_DELTA_WPARAM(w); // a touchpad sends many small steps
+    sorKaydir(sorTeker / 120);
+    sorTeker %= 120;
+    return 0;
   case WM_CLOSE: soruBitir(h, sorKapali); return 0;
   case WM_DESTROY:
     sorPencere = sorEvet = nullptr;
@@ -244,6 +254,13 @@ static LRESULT CALLBACK sorIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   return DefWindowProcW(h, m, w, l);
 }
+static bool sorTus(const MSG& m) { // the keys that move the text
+  if (m.message != WM_KEYDOWN || !sorPencere || GetAncestor(m.hwnd, GA_ROOT) != sorPencere || sorTam <= sorKutu()) return false;
+  const int sayfa = std::max(1, (int)(sorKutu() / (pyazi(sorPan, 16) * 1.33f)) - 1);
+  const int n = m.wParam == VK_UP ? -1 : m.wParam == VK_DOWN ? 1 : m.wParam == VK_PRIOR ? -sayfa : m.wParam == VK_NEXT ? sayfa : 0;
+  if (n) sorKaydir(n);
+  return n != 0;
+}
 static bool sorPenceresi(const std::wstring& yazi, const wchar_t* baslik, const wchar_t* evet) {
   sorCevap = false;
   sorOkundu = true;
@@ -251,6 +268,7 @@ static bool sorPenceresi(const std::wstring& yazi, const wchar_t* baslik, const 
   sorEvetYazi = evet;
   sorYazi = yazi;
   sorKay = 0;
+  sorTeker = 0;
   POINT f;
   GetCursorPos(&f);
   MONITORINFO mi{};
@@ -267,20 +285,23 @@ static bool sorPenceresi(const std::wstring& yazi, const wchar_t* baslik, const 
   sorPencere = sorPan.p;
   sorOkundu = sorSonda();
   HWND v = panelDugme(sorPan, evet ? D(L"Vazgeç") : D(L"Tamam"), KS_HAYIR, 1, 56, d, 170, 52);
-  if (evet) {
-    sorEvet = panelDugme(sorPan, sorOkundu ? evet : D(L"Devamını oku"), KS_EVET, 0, 244, d, 220, 52);
-    durDugme(sorPencere, sorEvet);
-  }
+  if (evet || !sorOkundu) sorEvet = panelDugme(sorPan, sorOkundu ? evet : D(L"Devamını oku"), KS_EVET, 0, 244, d, 220, 52);
+  if (evet) durDugme(sorPencere, sorEvet);
   panelCiz(sorPan);
   panelGoster(sorPan);
   if (!denemeKay) SetFocus(v);
   return true;
 }
-static bool sorSor(HWND sahip, const std::wstring& yazi, const wchar_t* baslik, const wchar_t* evet) {
-  if (sorPencere) {
-    if (!evet) sorSonra = yazi;
-    return false;
+static Yanit sorSor(HWND sahip, const std::wstring& yazi, const wchar_t* baslik, const wchar_t* evet) {
+  if (sorPencere && !evet) {
+    sorSonra = yazi;
+    return Yanit::hayir;
   }
+  if (sorAcik()) { // one question at a time: the one that stands there comes forward, and this one was not asked, which is not a no
+    if (!denemeKay) SetForegroundWindow(sorPencere);
+    return Yanit::sorulmadi;
+  }
+  if (sorPencere) DestroyWindow(sorPencere); // only a word that was read or not: the question comes first
   const bool kapat = sahip && IsWindowEnabled(sahip);
   if (kapat) EnableWindow(sahip, FALSE);
   sorKapali = kapat ? sahip : nullptr;
@@ -295,7 +316,7 @@ static bool sorSor(HWND sahip, const std::wstring& yazi, const wchar_t* baslik, 
         break;
       }
       if (m.message == WM_KEYDOWN && m.wParam == 'C' && GetKeyState(VK_CONTROL) < 0 && GetAncestor(m.hwnd, GA_ROOT) == sorPencere) panoyaKoy(sorPencere, satirlar(sorYazi)); // a refusal names a command
-      else if (!pencereIletisi(sorPencere, m)) {
+      else if (!sorTus(m) && !pencereIletisi(sorPencere, m)) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
       }
@@ -310,10 +331,10 @@ static bool sorSor(HWND sahip, const std::wstring& yazi, const wchar_t* baslik, 
     const std::wstring y = std::exchange(sorSonra, L"");
     sorSor(nullptr, y, D(L"Bilgi"), nullptr);
   }
-  return cevap;
+  return cevap ? Yanit::evet : Yanit::hayir;
 }
 // May the node of this folder be started? If this program did not make it and nobody was asked yet: the summary and the question now
-static bool klasorIzni(const std::wstring& y, bool* acilmaz) {
+static Yanit klasorIzni(const std::wstring& y, bool* acilmaz) {
   KlasorOzet o;
   const std::wstring& ozet = o.yazi;
   bool var = false;
@@ -321,24 +342,24 @@ static bool klasorIzni(const std::wstring& y, bool* acilmaz) {
     var = !klasorKimin(y).empty();
     if (!var) o = klasorOzeti(y, bilinenAglar(), false);
   });
-  if (var) return true;
+  if (var) return Yanit::evet;
   if (ozet.empty()) {
     bilgi(D(L"Bu klasör okunamadı ya da içinde bir JJ düğümü yok. Hiçbir şey değişmedi."));
-    return false;
+    return Yanit::hayir;
   }
   if (o.ozet.empty()) { // nothing to say yes to
     if (acilmaz) *acilmaz = true;
     if (denetim) gunluk("klasor acilmaz: %s", dar(ozet).c_str());
     bilgi(ozet);
-    return false;
+    return Yanit::hayir;
   }
   if (denetim) gunluk("klasor soruldu: %s", dar(ozet).c_str());
-  const bool evet = denetim ? denemeEvet == 1 : sorSor(ana, ozet, D(L"Bu düğüm açılsın mı?"), D(L"Düğümü aç"));
-  if (!evet) return false;
+  const Yanit evet = denetim ? (denemeEvet == 1 ? Yanit::evet : Yanit::hayir) : sorSor(ana, ozet, D(L"Bu düğüm açılsın mı?"), D(L"Düğümü aç"));
+  if (evet != Yanit::evet) return evet;
   bool yazildi = false;
   arkada([&] { yazildi = klasorSoruldu(y, o.ozet, o.butun); });
   if (!yazildi) bilgi(D(L"Cevabın yazılamadı ya da klasör bu arada değişti. Hiçbir şey yapılmadı; yeniden dene."));
-  return yazildi;
+  return yazildi ? Yanit::evet : Yanit::hayir;
 }
 static std::wstring klasorSor(HWND h) {
   std::wstring y;
@@ -391,7 +412,7 @@ static void agSecMenusu(HWND h, HWND dugme) {
       bilgi(D(L"Bu klasör okunamadı ya da içinde bir JJ düğümü yok. Hiçbir şey değişmedi."));
       return;
     }
-    if (!sorSor(h, ozet, D(L"Listeye eklensin mi?"), D(L"Listeye ekle"))) return;
+    if (sorSor(h, ozet, D(L"Listeye eklensin mi?"), D(L"Listeye ekle")) != Yanit::evet) return;
     std::wstring soz = klasorEkle(y, o.ozet, oldu);
     if (oldu) {
       arkada([] { agListeBak(); });

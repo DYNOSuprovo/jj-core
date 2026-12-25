@@ -330,7 +330,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
       fclose(f);
       if (!denemeCuzdan.empty()) // and started, as when it is chosen in the menu
         for (const AgSecenek& x : std::vector<AgSecenek>(agListe))
-          if (x.klasor == Ham(klasorDene) && !x.acik && (denemeEvet < 0 || denemeEvet == 2 || klasorIzni(klasorDene))) dugumBaslat(x, true);
+          if (x.klasor == Ham(klasorDene) && !x.acik && (denemeEvet < 0 || denemeEvet == 2 || klasorIzni(klasorDene) == Yanit::evet)) dugumBaslat(x, true);
     }
     return 0;
   }

@@ -48,7 +48,14 @@ static void ornekMasaustu(uint32_t* px, int w, int h) {
 }
 static bool sahneCizgiYalniz = false;
 static int denemeKay = 0, denemeSekme = 0, denemeUc = 0, denemeTikla = 0;
-static bool tepsiGonder(DWORD ne, NOTIFYICONDATAW* t) { return denetim || denemeKay ? !denemeHaberYok : Shell_NotifyIconW(ne, t) != 0; } // check build: no icon, only what Windows would get
+static bool tepsiGonder(DWORD ne, NOTIFYICONDATAW* t) {
+  if (!denetim && !denemeKay) return Shell_NotifyIconW(ne, t) != 0;
+  static bool var = false; // check build: no icon, only what Windows would say; a second one of the same name is refused
+  if (ne == NIM_DELETE) return std::exchange(var, false);
+  if (denemeHaberYok || (ne == NIM_ADD && var)) return false;
+  if (ne == NIM_ADD) var = true;
+  return true;
+}
 static std::wstring denemeYaz;
 static std::vector<uint32_t> odaEkran, odaTemel; // ekran: blurred desktop + tint · temel: with the sharp web of the colour on top (without text)
 struct OdaSatir {

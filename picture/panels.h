@@ -11,7 +11,7 @@ struct Panel {
   HBITMAP bmp = nullptr;
   uint32_t* px = nullptr;
   std::vector<uint32_t> zemin;
-  HBRUSH desen = nullptr;
+  HBRUSH desen = nullptr, kutuDesen = nullptr; // the ground of the window, and the same inside the box of a field
   HFONT yazi = nullptr, metin = nullptr;
   PanelCizim ciz = nullptr;
   HWND odak = nullptr; // odakGeri
@@ -138,6 +138,7 @@ static void panelKapat(Panel& P) {
     SecureZeroMemory(P.px, (size_t)P.g * P.y * 4);
   } // the window's image can still hold 24 words or a message
   if (P.desen) DeleteObject(P.desen);
+  if (P.kutuDesen) DeleteObject(P.kutuDesen);
   if (P.dc) DeleteDC(P.dc);
   if (P.bmp) DeleteObject(P.bmp);
   if (P.yazi) DeleteObject(P.yazi);
@@ -314,7 +315,7 @@ static bool panelOrtak(Panel& P, HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& s)
       return true;
     }
     SetBrushOrgEx(dc, -p.x, -p.y, nullptr);
-    s = (LRESULT)P.desen;
+    s = (LRESULT)(GetWindowLongW((HWND)l, GWL_STYLE) & ES_MULTILINE ? P.desen : P.kutuDesen);
     return true;
   }
   case WM_DRAWITEM:
@@ -350,6 +351,9 @@ static HWND panelAlan(Panel& P, const std::wstring& yazi, DWORD st, int kimlik, 
   WNDPROC e = (WNDPROC)SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)(WNDPROC)korunan<panelAlanIslem>);
   if (!panelAlanEski) panelAlanEski = e;
   return c;
+}
+static HWND panelGirdi(Panel& P, DWORD st, int kimlik, float x0, float x1, float y) { // a field of one line in the box of panelGirdiKutu
+  return panelAlan(P, L"", st | ES_AUTOHSCROLL, kimlik, P.yazi, x0 + 4, y + 5, x1 - x0 - 8, 32);
 }
 static HWND panelDugme(Panel& P, const wchar_t* yazi, int kimlik, int tur, float x, float y, float g, float yk) {
   HWND c = CreateWindowExW(0, L"BUTTON", yazi, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, pw(P, x), pw(P, y), pw(P, g), pw(P, yk), P.p,
@@ -397,14 +401,20 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   }
   panelZemin(P, x, y);
   P.bmp = odaYuzey(P.dc, P.g, P.y, &P.px);
-  {
+  for (HBRUSH* f : {&P.desen, &P.kutuDesen}) {
     HDC dc;
     uint32_t* px = nullptr;
     HBITMAP k = odaYuzey(dc, P.g, P.y, &px);
     memcpy(px, P.zemin.data(), P.zemin.size() * 4);
+    if (f == &P.kutuDesen) {
+      Gdiplus::Bitmap b(P.g, P.y, P.g * 4, PixelFormat32bppRGB, (BYTE*)px);
+      Gdiplus::Graphics g(&b);
+      Gdiplus::SolidBrush koyu(GIRDI_KOYU);
+      g.FillRectangle(&koyu, 0, 0, P.g, P.y);
+    }
     GdiFlush();
     DeleteDC(dc);
-    P.desen = CreatePatternBrush(k);
+    *f = CreatePatternBrush(k);
     DeleteObject(k);
   }
   P.yazi = CreateFontW(-pw(P, 22), 0, 0, 0, FW_LIGHT, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI Light");
@@ -455,7 +465,6 @@ static void panelEtiket(Panel& P, Gdiplus::Graphics& g, const std::wstring& yazi
   Gdiplus::SolidBrush b(Gdiplus::Color(224, 255, 255, 255));
   aralikliYaz(g, yazi, f, (float)pw(P, 56), (float)pw(P, y), pw(P, 16) / 10.f, b);
 }
-static void panelAltCizgi(Panel& P, Gdiplus::Graphics& g, float x0, float x1, float y) {
-  Gdiplus::Pen c(Gdiplus::Color(66, 255, 255, 255), 1.f);
-  g.DrawLine(&c, (float)pw(P, x0), (float)pw(P, y), (float)pw(P, x1), (float)pw(P, y));
+static void panelGirdiKutu(Panel& P, Gdiplus::Graphics& g, float x0, float x1, float y) { // as in the rooms
+  girdiKutusu(g, Gdiplus::RectF((float)pw(P, x0), (float)pw(P, y), (float)pw(P, x1 - x0), (float)pw(P, 42)), (float)pw(P, 10));
 }

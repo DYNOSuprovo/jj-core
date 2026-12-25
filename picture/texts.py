@@ -132,7 +132,7 @@ CONSENT = {
     'confirm.h': 'kapiCizim kapiYerYazi kapiPenceresiAc kapiIslem onayHazirla onayGecerli onayCizim onayPenceresi onaySor onayIslem ucretCizim ucretPenceresi ucretIslem ucretSor',
     'wallet_window.h': 'kasaCizim kasaAdim kasaKurBas kasaIslem',
     'swaps.h': 'takasCizim takasKur takasSartAc takasMasaAc takasIlanIsi takasAnaDugme takasGeldi takasKomut takasIslem',
-    'network_window.h': 'klasorOzeti klasorIzni agSecMenusu sorCizim sorIslem sorBak sorPenceresi sorSor sorKaydir sorKutu sorSonda',
+    'network_window.h': 'klasorOzeti klasorIzni agSecMenusu sorCizim sorIslem sorBak sorPenceresi sorSor sorKaydir sorKutu sorSonda sorTus sorAcik',
     'room.h': 'kendiSor',
     'tray.h': 'kapanCizim kapanIslem kapanPenceresi',
 }
@@ -149,8 +149,9 @@ ALLOW = {
     'kasaPan kasaPencere kasaAdimi kasaSonuc kasaKelime sinaNo kS kSec kVazgec kDosya kP1 kP2 kKur kGoster': 'likewise',
     'ozPencere ozParola ozAlan ozRenk odaNo OZELLIK odaSekme odaDurumYazi odaIste odaIsteNo panelAlanEski tepsiUzerinde': 'likewise',
     'odaBekci masaBekci kapiBekci kasaBekci': 'whether the user has left the computer: a password field is then emptied, nothing else',
+    'odaSonucSoz odaIsimListe odaYine isimBiten': 'what stands below the button and which name the list is read again for: shown afterwards, never signed',
     'isimSuruyor isimKilit isimSonuc isimKod isimAdi paraYolda kapanIs kapanDevir kapanGec kapanAg kapanEvet': 'the name that is being bought, the money on its way, and the question before that is cut off',
-    'sorPan sorPencere sorEvet sorCevap sorOkundu sorBaslik sorEvetYazi sorYuk sorTam sorKay sorYazi sorSonra': 'the window of the question about a folder: its text is given to it',
+    'sorPan sorPencere sorEvet sorCevap sorOkundu sorBaslik sorEvetYazi sorYuk sorTam sorKay sorTeker sorYazi sorSonra': 'the window of the question about a folder: its text is given to it',
     'ucretKapali onayKapali sorKapali': 'the room that a question has switched off, to be switched on when it ends',
     'ana ornek calisiyor ingilizce denetim denemeKay denemeEvet denemeSure denemeDpi': 'the program: its main window, its language, and the switches of the check build',
 }

@@ -233,7 +233,8 @@ static DWORD enCokSure(const std::string& girdi) {
 static std::string calistirIs(const Komut& komut, const std::string& girdi, DWORD& kod);
 // The program ends with 0 to 3 by itself; anything else is a crash, or somebody ended it. The user reads the sentence of the job, the log says what it was
 static void cikisYaz(const std::string& is, DWORD kod) {
-  if (kod > 3 && kod != STILL_ACTIVE) kayit("cuzdan: %s: program kendi bitmedi, cikis kodu 0x%08lx", is.c_str(), kod);
+  if (kod == STILL_ACTIVE) kayit("cuzdan: %s: cikti bitti, ama program hala calisiyor", is.c_str());
+  else if (kod > 3) kayit("cuzdan: %s: program kendi bitmedi, cikis kodu 0x%08lx", is.c_str(), kod);
 }
 static std::string isAdi(const Komut& komut, const std::string& girdi) { // the word of the command and nothing after it: that can be an address or a text
   if (girdi.empty()) return komut.is;
@@ -292,7 +293,7 @@ static std::string calistirIs(const Komut& komut, const std::string& girdi, DWOR
   CloseHandle(pi.hThread);
   if (durduruldu) {
     kod = 998;
-    kayit("cuzdan: program cevap vermedi, durduruldu");
+    kayit("cuzdan: %s: program cevap vermedi, durduruldu", isAdi(komut, girdi).c_str());
     return D("HATA: Cüzdan programı bitmedi ve durduruldu. Bir şeyin gönderilip gönderilmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak.");
   }
   cikisYaz(isAdi(komut, girdi), kod);

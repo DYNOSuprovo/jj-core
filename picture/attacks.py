@@ -90,6 +90,7 @@ def its_own_rules():
         out.unlink(missing_ok=True)
         code, _ = picture(1, '--dil', language, '--kendini-dene', out, seconds=300)
         text = out.read_text(encoding='utf-8', errors='replace') if out.exists() else 'the option does not exist'
+        print(next((x for x in text.splitlines() if x.startswith('ok: it took')), 'how long it took is not known'))
         check(f'its own rules ({language})', code == 0 and text.endswith('all ok\n'), f'{code} ' + '\n'.join(x for x in text.splitlines() if not x.startswith('ok')))
 
 
@@ -314,6 +315,12 @@ def closing():
     py.write_text((py.read_text()[:-len('sys.exit(1)\n')] + 'sys.exit(0)\n').replace("elif job[0] in ('resolve', 'address'):", f"elif job[0] == 'names':\n    n = len(open({str(listed)!r}).read())\n    open({str(listed)!r}, 'a').write('x')\n    print('abcde.jj  (account 0)' if n > 2 else 'You have no name yet. Type a name, enter your password, register it.')\nelif job[0] in ('resolve', 'address'):"))
     code, log = picture(blocks.port, '--takas-tam', 1, '--takas-dene', 'isim:abcde;bekle:20000', '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', program, '--onay-dene', 'dogru', '--dil', 'tr')
     check('a name that was bought comes into the list by itself, and it is not read for ever', code == 0 and log.count('oda listesi yine okundu: 1 satir') == 1 and len(listed.read_text()) == 4, f'{code} {len(listed.read_text())} {log[-700:]}')
+    # and one that never comes: opened, after the purchase, and with the next five blocks
+    listed.write_text('')
+    began = time.time()
+    py.write_text(py.read_text().replace('if n > 2 else', 'if n > 99 else'))
+    code, log = picture(blocks.port, '--takas-tam', 1, '--takas-dene', 'isim:abcde;bekle:32000', '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', program, '--onay-dene', 'dogru', '--dil', 'tr')
+    check('a name that never comes into the list is looked for with five blocks and no more', code == 0 and 'yine okundu' not in log and len(listed.read_text()) == 7 and time.time() - began > 28, f'{code} {len(listed.read_text())} {log[-700:]}')
     code, log = go('mesgul:50000;kapat;cikti', seconds=30)
     check('closed while a job is waited for: the program ends, and not only when the job does', code == 0 and 'mesgul' in log and 'bekleme bitti' not in log, f'{code} {log[-600:]}')
 
@@ -895,6 +902,9 @@ def bad_answers():
 
 def news():
     """a message or a mail that comes while the picture runs is said; what was there at the start, or for another wallet, is not"""
+    left = 86400 - time.time() % 86400
+    if left < 300:  # the days are counted from one date, and it must not change on the way
+        time.sleep(left + 1)
     keys = work / 'box.json'  # a keystore is only read for its address here
     wallet_of = lambda letter: keys.write_text(json.dumps({'adresler': [letter * 88]}))
     wallet_of('A')
@@ -905,6 +915,7 @@ def news():
     day_of = {hashlib.sha256(f"jj-mail-day|{'B' * 88}|{d}".encode()).hexdigest()[:24]: d for d in range(today - 40, today + 7)}
     jumped = []  # the date was moved back, and mails of days were asked for that nobody had looked at before
     ahead = []  # the date lay ahead: wallet D is seen for the first time then; how many counts were finished at that moment, and when the date was right again
+    late = []  # a day later, wallet D is counted anew and in full, and the node has got an old mail meanwhile
     first = [True]
     # wallet C is known on this computer: whatever the node has counts as new, however old it is
     (work / f"jj-okunan-{hashlib.sha256((NET + '|' + 'C' * 88).encode()).hexdigest()[:8]}.txt").write_text('0 1 1\n')
@@ -929,6 +940,10 @@ def news():
                     wallet_of('D')
                 if day == today and len(ahead) == 1:
                     ahead.append(n)
+                if day == today + 1 and len(ahead) == 2:
+                    late.append(n)
+            if day == today - 10 and late:
+                return [{'gecici': 'from ten days ago'}]
             if day is not None and day < today - 31:
                 jumped.append(n)
                 return [{'gecici': 'from long ago'}]
@@ -943,12 +958,38 @@ def news():
             return [{'gecici': f'mail {i}'} for i in ([0], [0], [0, 1], [7, 8], [7, 8])[min(n, 4)] + ([9] if len(ahead) == 2 and n > ahead[1] else [])]
         return {'/rules': {'network': NET}, '/status': status(zarf=rounds[0], kural={'network': NET})}.get(path, {})
 
-    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:100000;gun:-5;bekle:25000;gun:5;bekle:32000;gun:0;bekle:32000', '--kasa-yolu', keys, seconds=280)
+    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:100000;gun:-5;bekle:25000;gun:5;bekle:32000;gun:0;bekle:32000;gun:1;bekle:22000', '--kasa-yolu', keys, seconds=300)
     said = [line.split('] haber: ')[-1].split(' haber: ')[-1].strip() for line in log.splitlines() if ' haber: ' in line and 'takas' not in line]
     check('news: a message, then a mail, then a message for another wallet; not what was there before', code == 0 and rounds[0] >= 5 and said[:3] == ['1', '2', '1'], f'{code} {asked} {rounds} {said} {log[-700:]}')
     check('and the keystore was read while it was empty', 'kutu: cuzdan okunamadi' in log, log[-700:])
     check('and what is found after the date has jumped is no news', len(set(jumped)) > 0 and rounds[0] > max(jumped) + 1 and log.count('kutu: tarih atladi') == 3 and said[3:] in ([], ['2']), f'{said} {jumped} {rounds} {log[-700:]}')
+    check('nor is an old mail that the node gets later, on a computer that never saw this box', late and rounds[0] > late[0] and said[3:] in ([], ['2']), f'{said} {late} {rounds} {log[-700:]}')
     check('but a new mail is, also when the date lay ahead at the first look', len(ahead) == 2 and ahead[1] >= ahead[0] + 2 and rounds[0] > ahead[1] + 1 and said[3:] == ['2'], f'{said} {ahead} {rounds} {log[-700:]}')
+
+
+    # the program starts with a date that lies ahead, and the date is right again before the node has the mailbox
+    keys.write_text(json.dumps({'adresler': ['E' * 88]}))
+    began, rounds[0] = time.time(), 0
+
+    def early(h, path, body):
+        gone = time.time() - began
+        if gone < 8:
+            return {}
+        if path.startswith('/mailbox-of/'):
+            asked.append(gone)
+            return {'govde': json.dumps({'kutu': 'B' * 88})} if gone > 34 else {'hata': 'none'}
+        if path.startswith('/mail/'):
+            n = rounds[0]
+            rounds[0] += path.endswith(last)
+            return [{'gecici': f'mail {i}'} for i in range(1 + (n > 0))]
+        if path.startswith('/envelope/'):
+            return []
+        return {'/rules': {'network': NET}, '/status': status(zarf=rounds[0], kural={'network': NET})}.get(path, {})
+
+    asked.clear()
+    code, log = picture(Node(early).port, '--takas-tam', 1, '--takas-dene', 'gun:5;bekle:24000;gun:0;bekle:38000', '--kasa-yolu', keys, seconds=120)
+    said = [line.split('] haber: ')[-1].split(' haber: ')[-1].strip() for line in log.splitlines() if ' haber: ' in line and 'takas' not in line]
+    check('nor is one lost when the date was put right before the first count', code == 0 and asked and min(asked) < 20 and rounds[0] > 1 and said == ['2'], f'{code} {asked[:3]} {rounds} {said} {log[-700:]}')
 
 
 def planted_libraries():
@@ -962,9 +1003,12 @@ def planted_libraries():
     (d / 'rundll32.exe').write_bytes(b'not a program')
     p = subprocess.run([str(d / 'jjnet.exe'), '--version'], capture_output=True, creationflags=IDLE, timeout=60)
     check('libraries beside the program are not loaded: it starts', p.returncode == 0, hex(p.returncode & 0xFFFFFFFF))
-    out = work / 'planted.txt'
-    p = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag-klasor', str(work), '--kendini-dene', str(out)], creationflags=IDLE, timeout=300)
-    check('and shows its picture', p.returncode == 0, hex(p.returncode & 0xFFFFFFFF))
+    shown = work / 'planted.png'
+    try:
+        code = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag-klasor', str(work), '--izle', '3', '--sonuc', str(shown)], creationflags=IDLE, timeout=120).returncode
+    except subprocess.TimeoutExpired:
+        code = -1
+    check('and shows its picture', code == 0 and shown.exists() and shown.stat().st_size > 10000, hex(code & 0xFFFFFFFF))
 
 
 try:

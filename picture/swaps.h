@@ -548,7 +548,7 @@ static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
             : D(L"Sen JJ verirsin, öteki parayı alırsın. Kilitlemeden önce sana bütün şartlar yeniden gösterilir ve sorulur."),
         fM, 55, 316, 780, 70, true);
     yaz(yerKoy(D(L"Kaç JJ? ({1} arası)"), tutarYaz(i.en, false) + L" – " + tutarYaz(i.jj, false)), fK, 55, 410, 700, 22, true);
-    panelAltCizgi(P, g, 56, 420, 472);
+    panelGirdiKutu(P, g, 56, 420, 434);
   } else if (takasG == TG_ONAY) {
     const TakasSart& s = takasSart;
     yaz(s.adim == "lock-jj" ? D(L"VERİYORSUN") + (L"   \u00B7   " + yerKoy(D(L"ayrıca {1} ağ ücreti"), tutarYaz(s.ucret))) : std::wstring(D(L"VERİYORSUN")), fK, 55, 182,
@@ -594,23 +594,23 @@ static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
     yaz(a, fM, 55, y + 4, 785, 556 - y, true);
     yaz(yerKoy(D(L"Bu şartlar en geç {1} tarihine kadar geçerli."), takasSaat(s.son)), fK, 55, 566, 780, 22, true);
     yaz(yerKoy(D(L"Onaylamak için vereceğin tutarı yaz ({1})"), genis(s.ver.para)), fK, 55, 604, 700, 22, true);
-    panelAltCizgi(P, g, 56, 420, 664);
+    panelGirdiKutu(P, g, 56, 420, 628);
   } else if (takasG == TG_ILANVER) {
     yaz(D(L"İlan kimseyi bağlamaz ve bir şey kilitlemez. Biri kabul edince sana sorulur; bunun için masa açık olmalı. İlan 24 saat durur."), fM, 55,
         182, 785, 50, true);
     yaz(takasSatar ? D(L"Satacağın JJ") : D(L"Almak istediğin JJ"), fK, 55, 318, 360, 22, true);
-    panelAltCizgi(P, g, 56, 420, 380);
+    panelGirdiKutu(P, g, 56, 420, 342);
     yaz((takasSatar ? D(L"Hepsine karşılık istediğin tutar: ") : D(L"Hepsine karşılık vereceğin tutar: ")) + genis(TAKAS_PARA[takasParaNo].ad), fK,
         455, 318, 390, 22, true);
-    panelAltCizgi(P, g, 456, 844, 380);
+    panelGirdiKutu(P, g, 456, 844, 342);
     yaz(D(L"Kasa parolan"), fK, 55, 410, 360, 22, true);
-    panelAltCizgi(P, g, 56, 420, 472);
+    panelGirdiKutu(P, g, 56, 420, 434);
   } else if (takasG == TG_ILANIM) {
     yaz(ilanYazi(takasSecili), fO, 53, 190, 790, 40, false, false);
     yaz(yerKoy(D(L"{1} tarihine kadar tahtada durur. Geri alırsan tahtadan kalkar; süren bir takası etkilemez."), takasSaat(takasSecili.son)), fM, 55,
         236, 785, 50, true);
     yaz(D(L"Kasa parolan"), fK, 55, 410, 360, 22, true);
-    panelAltCizgi(P, g, 56, 420, 472);
+    panelGirdiKutu(P, g, 56, 420, 434);
   } else if (takasG == TG_KAPAT) {
     yaz(D(L"Takasın kilitli bir adımda. Masa açık kalırsa program gerekeni kendi yapar; pencereyi gizlemen onu durdurmaz."), fM, 55, 182, 785, 50,
         true);
@@ -631,7 +631,7 @@ static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
                              : D(L"Bu tur tamamlanamadı. Kendiliğinden yeniden denenecek.");
   if ((takasG == TG_ILANLAR || takasG == TG_TAKASLAR) && !takasYaz) {
     yaz(D(L"Kasa parolan (masa açılırken bir kez sorulur, saklanmaz)"), fK, 55, 634, 600, 22, true);
-    panelAltCizgi(P, g, 56, 420, 690);
+    panelGirdiKutu(P, g, 56, 420, 658);
   }
   if (!d.empty()) {
     const bool liste = takasG == TG_ILANLAR || takasG == TG_TAKASLAR;
@@ -677,10 +677,9 @@ static void takasKur(TakasGorunum yeni) {
     c = s;
   }
   takasYer.clear();
-  const DWORD tek = WS_TABSTOP | ES_AUTOHSCROLL;
   HWND odak = nullptr;
   auto alan = [&](int n, DWORD st, float x, float y) {
-    takasA[n] = panelAlan(P, L"", tek | st, TK_A1 + n, P.yazi, x, y, 364, 32);
+    takasA[n] = panelGirdi(P, WS_TABSTOP | st, TK_A1 + n, x, x == 456 ? 844.f : 420.f, y);
     SendMessageW(takasA[n], EM_LIMITTEXT, st & ES_PASSWORD ? 200 : 30, 0);
     if (!odak) odak = takasA[n];
   };
@@ -709,7 +708,7 @@ static void takasKur(TakasGorunum yeni) {
     if (takasBas) panelDugme(P, D(L"Öncekiler"), TK_ONCE, 0, 534, 592, 150, 36);
     if (takasDevam) panelDugme(P, D(L"Sonrakiler"), TK_SONRA, 0, 694, 592, 150, 36);
     if (!takasYaz) {
-      alan(0, ES_PASSWORD, 56, 655);
+      alan(0, ES_PASSWORD, 56, 658);
       anaD(kasasiYok(takasYerim) ? D(L"Cüzdan kur") : D(L"Masayı aç"), olur);
       panelDugme(P, D(L"Kapat"), TK_GIZLE, 0, 276, 720, 130, 52);
     } else {
@@ -717,7 +716,7 @@ static void takasKur(TakasGorunum yeni) {
       panelDugme(P, D(L"Masayı kapat"), TK_MASA, 0, 322, 720, 170, 52);
     }
   } else if (yeni == TG_ISTEK) {
-    alan(0, 0, 56, 436);
+    alan(0, 0, 56, 434);
     if (takasSecili.en.n == takasSecili.jj.n) SetWindowTextW(takasA[0], tutarYaz(takasSecili.jj, false).c_str());
     anaD(D(L"Şartları göster"));
     geri(D(L"Geri"));
@@ -729,13 +728,13 @@ static void takasKur(TakasGorunum yeni) {
   } else if (yeni == TG_ILANVER) {
     panelDugme(P, takasSatar ? D(L"JJ satıyorum") : D(L"JJ istiyorum"), TK_YON, 0, 56, 252, 200, 44);
     panelDugme(P, (std::wstring(D(L"Karşılığı: ")) + genis(TAKAS_PARA[takasParaNo].ad)).c_str(), TK_PARA, 0, 272, 252, 220, 44);
-    alan(0, 0, 56, 344);
-    alan(1, 0, 456, 344);
-    alan(2, ES_PASSWORD, 56, 436);
+    alan(0, 0, 56, 342);
+    alan(1, 0, 456, 342);
+    alan(2, ES_PASSWORD, 56, 434);
     anaD(D(L"İlanı ver"), takasAgi(takasYerim));
     geri(D(L"Geri"));
   } else if (yeni == TG_ILANIM) {
-    alan(2, ES_PASSWORD, 56, 436);
+    alan(2, ES_PASSWORD, 56, 434);
     anaD(D(L"İlanı geri al"), takasAgi(takasYerim));
     geri(D(L"Geri"));
   } else {
