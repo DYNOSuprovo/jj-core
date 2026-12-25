@@ -292,7 +292,9 @@ fn plain_words(text: &str) -> zeroize::Zeroizing<String> {
     k
 }
 /// Finds the 24 words in a file: numbered ("1. word"), in written order, or in four columns as shown on screen.
-fn mnemonic_from_file(text: &str) -> Option<String> {
+/// The checksum of a wrong order fits once in 256 times. Words without numbers that fit in more than one order are therefore refused: nobody can tell from them
+/// which wallet is meant, and the other one would be made without a sign of it.
+fn mnemonic_from_file(text: &str) -> Outcome<String> {
     let (text, l) = (zeroize::Zeroizing::new(text.to_lowercase()), word_list());
     let valid = |k: &str| to_bytes_(k).is_ok();
     // 1) numbered: by number order
@@ -321,15 +323,21 @@ fn mnemonic_from_file(text: &str) -> Option<String> {
         i += advance;
     }
     let sorted: Vec<Option<&String>> = (1..=24).map(|n| numbered.get(&n)).collect();
-    if sorted.iter().all(|x| x.is_some()) { let k = sorted.iter().map(|x| x.unwrap().as_str()).collect::<Vec<_>>().join(" "); if valid(&k) { return Some(k); } }
+    if sorted.iter().all(|x| x.is_some()) { let k = sorted.iter().map(|x| x.unwrap().as_str()).collect::<Vec<_>>().join(" "); if valid(&k) { return Ok(k); } }
+    let mut fits: Vec<zeroize::Zeroizing<String>> = Vec::new();
+    let mut try_ = |k: String| { let k = zeroize::Zeroizing::new(k); if valid(&k) && !fits.contains(&k) { fits.push(k); } };
     // 2) unnumbered: 24 consecutive words in written order
     let candidate: Vec<&str> = text.split(|c: char| !c.is_ascii_lowercase()).filter(|w| l.contains(w)).collect();
-    for p in candidate.windows(24) { let k = p.join(" "); if valid(&k) { return Some(k); } }
+    for p in candidate.windows(24) { try_(p.join(" ")); }
     // 3) unnumbered but in four columns (read row by row: 1, 7, 13, 19, 2, 8, ...): six lines with four words each, one after the other. Any other file with a
     // wrong word in it must not be tried in a second order: that would fit by chance once in 256 times, and make another wallet
     let rows: Vec<Vec<&str>> = text.lines().map(|z| z.split(|c: char| !c.is_ascii_lowercase()).filter(|w| l.contains(w)).collect::<Vec<_>>()).filter(|r| !r.is_empty()).collect();
-    for p in rows.windows(6).filter(|p| p.iter().all(|r| r.len() == 4)) { let k = (0..24).map(|n| p[n % 6][n / 6]).collect::<Vec<_>>().join(" "); if valid(&k) { return Some(k); } }
-    None
+    for p in rows.windows(6).filter(|p| p.iter().all(|r| r.len() == 4)) { try_((0..24).map(|n| p[n % 6][n / 6]).collect::<Vec<_>>().join(" ")); }
+    match fits.len() {
+        0 => Err("no valid 24 words found in the file (the words must be complete and in order)".into()),
+        1 => Ok(fits[0].to_string()),
+        _ => Err("the words in the file fit in more than one order, and each order is another wallet. Write the number before each word (1. word, 2. word, ...) and try again".into()),
+    }
 }
 /// files in a folder (path, content); names starting with a dot and node_modules are skipped
 fn read_dir_(root: &Path) -> Outcome<Vec<(String, Vec<u8>)>> {
@@ -627,7 +635,7 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
             if command == "restore" {
                 let mnemonic = match pick.get("file") {
                     // the words are read from a file: never written to the screen, the command line or a log
-                    Some(d) => mnemonic_from_file(&zeroize::Zeroizing::new(std::fs::read_to_string(d).map_err(|_| format!("file not found: {}", d))?)).map(zeroize::Zeroizing::new).ok_or("no valid 24 words found in the file (the words must be complete and in order)")?,
+                    Some(d) => mnemonic_from_file(&zeroize::Zeroizing::new(std::fs::read_to_string(d).map_err(|_| format!("file not found: {}", d))?)).map(zeroize::Zeroizing::new)?,
                     None => { let k = plain_words(&input.ask("Type your 24 words separated by spaces (hidden on screen): ", true)); to_bytes_(&k).map_err(String::from)?; k }
                 };
                 // if an old keystore with a forgotten password was set aside: no new keystore is created unless the words give its address
@@ -1222,26 +1230,36 @@ pub fn run(a: Vec<String>) -> Outcome<()> {
 mod tests {
     use super::*;
     /// 24 words, and the same words row by row as a sheet with four columns has them; taken as they stand in rows they are no valid words
-    fn sheet() -> (String, Vec<String>) {
+    /// a sheet with four columns; `both`: read row by row it fits as well
+    fn sheet(both: bool) -> (String, Vec<String>) {
         loop {
             let words = new_mnemonic();
             let w: Vec<&str> = words.split(' ').collect();
             let rows: Vec<String> = (0..6).map(|r| (0..4).map(|c| w[c * 6 + r]).collect::<Vec<_>>().join("   ")).collect();
-            if to_bytes_(&rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")).is_err() { return (words, rows); }
+            if to_bytes_(&rows.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")).is_ok() == both { return (words, rows); }
         }
     }
     #[test]
     fn words_are_read_in_column_order_only_from_a_sheet_with_columns() {
         for _ in 0..20 {
-            let (words, rows) = sheet();
-            assert_eq!(mnemonic_from_file(&rows.join("\n")), Some(words.clone()));
-            assert_eq!(mnemonic_from_file(&format!("my words:\n\n{}\n", rows.join("\n\n"))), Some(words.clone()), "a title and empty lines");
+            let (words, rows) = sheet(false);
+            assert_eq!(mnemonic_from_file(&rows.join("\n")), Ok(words.clone()));
+            assert_eq!(mnemonic_from_file(&format!("my words:\n\n{}\n", rows.join("\n\n"))), Ok(words.clone()), "a title and empty lines");
             // the same words in one line, or in other lines: somebody wrote them down like this, and they are wrong. Not another wallet by chance
             let line = rows.join(" ");
             let w: Vec<&str> = line.split_whitespace().collect();
-            for other in [line.clone(), w.join("\n"), w.chunks(6).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n"), w.chunks(8).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n")] { assert_eq!(mnemonic_from_file(&other), None, "{}", other.lines().count()); }
-            assert_eq!(mnemonic_from_file(&words), Some(words));
+            for other in [line.clone(), w.join("\n"), w.chunks(6).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n"), w.chunks(8).map(|c| c.join(" ")).collect::<Vec<_>>().join("\n")] { assert!(mnemonic_from_file(&other).is_err(), "{}", other.lines().count()); }
+            assert_eq!(mnemonic_from_file(&words), Ok(words));
         }
+    }
+    #[test]
+    fn words_that_fit_in_two_orders_make_no_wallet_until_they_are_numbered() {
+        let (words, rows) = sheet(true);
+        assert!(mnemonic_from_file(&rows.join("\n")).unwrap_err().contains("more than one order"));
+        // a word of the list in the title: with it in front the first 23 may fit as well
+        let (secret, title) = loop { let k = new_mnemonic(); let w: Vec<&str> = k.split(' ').collect(); if to_bytes_(&format!("secret {}", w[..23].join(" "))).is_ok() { let t = format!("my secret words:\n{k}\n"); break (k, t); } };
+        assert!(mnemonic_from_file(&title).unwrap_err().contains("more than one order"));
+        for k in [words, secret] { assert_eq!(mnemonic_from_file(&k.split(' ').enumerate().map(|(i, x)| format!("{}. {x}", i + 1)).collect::<Vec<_>>().join("\n")), Ok(k)); }
     }
     /// settle_fee with a user who gives this answer: the result and the question that was put
     fn at_terminal(minimum: i64, chosen: Option<i64>, answer: &str) -> (Outcome<i64>, Option<String>) {
