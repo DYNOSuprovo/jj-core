@@ -605,8 +605,7 @@ def beside_a_node(p, node, address, watched):
         raise
     before = node.height()
     step(p, 'blocks go on, and so does the picture', lambda: node.height() >= before + 5, 60)
-    c.click(body(p), False, True)
-    s = window(p, c.NETWORK)
+    s = clicked(p, lambda: c.click(body(p), False, True), c.NETWORK)
     press(p, s, STATE_NET, 'choose a network')
     window(p, c.MENU)
     key(0x1B)
