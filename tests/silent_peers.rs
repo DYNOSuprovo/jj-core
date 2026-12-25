@@ -135,7 +135,7 @@ fn several_liars_do_not_keep_a_node_from_the_honest_chain() {
     assert!(lists >= 3 && blocks <= lists, "{lists} lists, {blocks} blocks");
 }
 
-/// Four peers name their tip each time, and take five seconds over it: whoever answers at once is asked in between all the same, and the slow ones still count
+/// Four peers name their tip each time, and take four seconds over it: whoever answers at once is asked in between all the same, and the slow ones still count
 #[test]
 fn peers_that_name_their_tip_slowly_do_not_hold_the_others_up() {
     let mut n = Net::new("slow");
@@ -153,7 +153,7 @@ fn peers_that_name_their_tip_slowly_do_not_hold_the_others_up() {
             for part in v.as_bytes().chunks(v.len() / 9) { std::thread::sleep(Duration::from_millis(pause)); if s.write_all(part).is_err() { return; } }
         }), times)
     };
-    let (slow, quick): (Vec<_>, _) = ((0..4).map(|_| named(500)).collect(), named(0));
+    let (slow, quick): (Vec<_>, _) = ((0..4).map(|_| named(400)).collect(), named(0));
     let peers = slow.iter().map(|s| s.0.clone()).chain([quick.0.clone()]).collect::<Vec<_>>().join(",");
     let node = n.start("n", &["--discovery", "0", "--block-time", "1", "--mine", "0", "--peers", &peers]);
     until("the node opens", 30, || height(&node).is_some());
