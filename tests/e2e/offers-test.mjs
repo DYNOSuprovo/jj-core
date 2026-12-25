@@ -11,7 +11,8 @@ const temp = mkdtempSync(join(tmpdir(), 'jj-offers-')), PW = 'throwaway password
 let ok = 0, failed = 0;
 const check = (name, cond, extra = '') => { if (cond) { ok++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (extra ? '  -> ' + extra : '')); } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const get = async (i, p) => { try { return await (await fetch(url(i) + p)).json(); } catch { return null; } };
+/** null also while the node is still opening: then it answers with 503 and a reason, not with what was asked for */
+const get = async (i, p) => { try { const r = await fetch(url(i) + p); return r.ok ? await r.json() : null; } catch { return null; } };
 const until = async (f, seconds) => { for (let i = 0; i < seconds * 2; i++) { if (await f()) return true; await sleep(500); } return false; };
 const dir = (n) => { const d = join(temp, n); mkdirSync(d, { recursive: true }); return d; };
 const wallet = (who, i, ...args) => { const r = spawnSync(EXE, [...args, ...(i < 0 ? [] : ['--node', url(i)])], { env: { ...process.env, JJ_DATA: dir(who) }, input: PW + '\n' + PW + '\n', encoding: 'utf8', timeout: 120000 }); return { good: r.status === 0, text: r.stdout + r.stderr }; };

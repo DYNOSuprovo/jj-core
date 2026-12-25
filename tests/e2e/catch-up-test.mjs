@@ -12,7 +12,8 @@ const EXE = process.env.JJNET || join(dirname(fileURLToPath(import.meta.url)), '
 const temp = mkdtempSync(join(tmpdir(), 'jj-catch-up-')), MINER = 8255, HOME = 8256, LINE = 8257, u = (p) => 'http://127.0.0.1:' + p, DELAY = 60, BREAKS = 40;
 let ok = 0, failed = 0;
 const check = (name, cond, extra = '') => { if (cond) { ok++; console.log('  ok     ' + name); } else { failed++; console.log('  FAIL   ' + name + (extra ? '  -> ' + extra : '')); } };
-const tip = async (p) => { try { return await (await fetch(u(p) + '/tip')).json(); } catch { return null; } };
+/** null also while the node is still opening: then it answers with 503 and a reason, not with what was asked for */
+const tip = async (p) => { try { const r = await fetch(u(p) + '/tip'); return r.ok ? await r.json() : null; } catch { return null; } };
 const height = async (p) => (await tip(p))?.yukseklik ?? -1;
 // the line: every piece arrives DELAY ms later, and every BREAKS-th connection breaks off
 let connections = 0, broken = 0;

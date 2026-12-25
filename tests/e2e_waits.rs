@@ -1,6 +1,8 @@
 // The end-to-end scripts must not expect a newer block, or a newer final, after a fixed time: when the next block comes is chance. They wait for it with
 // `waitUntil` (tests/e2e/lib/wait.mjs). This test reads the scripts: after `sleep(...)` of a second or more, a height that is compared upwards in the next
 // lines is an error. A fixed wait that is right there all the same says so: `// fixed wait: <why>` on its line.
+// And an answer of a node that is still opening (503 and a reason) must not count as what was asked for: "wait until it answers" would end too early, and a
+// height that is not there is never exceeded. A script that turns "no answer" into null looks at the status too.
 // Run: cargo test --release --test e2e_waits
 use std::path::Path;
 
@@ -48,19 +50,31 @@ fn faults(text: &str) -> Vec<usize> {
     }
     out
 }
+/// a line that asks for JSON and gives null if that fails, but takes any status. Not a POST: what it is answered with is looked at, refused or not
+fn takes_any_status(line: &str) -> bool {
+    line.contains("await fetch(") && line.contains(".json()") && line.contains("catch { return null") && !line.contains("'POST'") && !["r.ok", ".status"].iter().any(|x| line.contains(x))
+}
 
 #[test]
 fn no_script_expects_a_block_after_a_fixed_time() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let (mut seen, mut bad) = (0, Vec::new());
+    let (mut seen, mut bad, mut any) = (0, Vec::new(), Vec::new());
     for dir in ["tests/e2e", "tests/e2e/lib", "scripts"] {
         for f in std::fs::read_dir(root.join(dir)).unwrap().flatten().map(|f| f.path()).filter(|f| f.extension().map_or(false, |e| e == "mjs")) {
             seen += 1;
-            for n in faults(&std::fs::read_to_string(&f).unwrap()) { bad.push(format!("{}/{}:{}", dir, f.file_name().unwrap().to_string_lossy(), n)); }
+            let text = std::fs::read_to_string(&f).unwrap();
+            for (i, _) in text.lines().enumerate().filter(|(_, l)| takes_any_status(l)) { any.push(format!("{}/{}:{}", dir, f.file_name().unwrap().to_string_lossy(), i + 1)); }
+            for n in faults(&text) { bad.push(format!("{}/{}:{}", dir, f.file_name().unwrap().to_string_lossy(), n)); }
         }
     }
     assert!(seen > 35, "only {} scripts found", seen);
     assert!(bad.is_empty(), "a height is expected to have grown after a fixed time; use waitUntil (tests/e2e/lib/wait.mjs): {:#?}", bad);
+    assert!(any.is_empty(), "an answer counts only with its status (`r.ok ? await r.json() : null`): {:#?}", any);
+}
+#[test]
+fn an_answer_without_its_status_is_found() {
+    assert!(takes_any_status("const tip = async (p) => { try { return await (await fetch(u(p) + '/tip')).json(); } catch { return null; } };"));
+    assert!(!takes_any_status("const tip = async (p) => { try { const r = await fetch(u(p) + '/tip'); return r.ok ? await r.json() : null; } catch { return null; } };"));
 }
 /// The four places that this test was written for, as they were
 #[test]
