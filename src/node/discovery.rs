@@ -198,6 +198,13 @@ mod tests {
         // another peer names it in other letters, and that is what is asked
         go(&mut d, &a, &["http://MUTE.example:1"], &["http://mute.example:1"], 90_000);
         assert_eq!(d.waiting, sent(&["http://mute.example:1"]));
+        // of one host only two are looked at in a round: the third one goes on waiting, and its count stays
+        d.waiting = sent(&["http://Mute.example:1", "http://Mute.example:2", "http://Mute.example:3"]);
+        d.late = (1..4).map(|i| (format!("mute.example:{i}"), 1)).collect();
+        go(&mut d, &a, &[], &[], 120_000);
+        let mut counts: Vec<u8> = d.late.values().copied().collect();
+        counts.sort();
+        assert_eq!((counts, d.waiting.len()), (vec![1, 2, 2], 3));
     }
     /// At the start there is no name service yet
     #[test]
