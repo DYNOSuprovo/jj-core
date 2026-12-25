@@ -30,8 +30,11 @@ impl std::fmt::Debug for Names { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) 
 impl Default for Names { fn default() -> Names { Names::new(|n| n.to_socket_addrs().ok()?.next(), KEPT) } }
 /// The names of this program, asked of the system
 pub fn system() -> Names { static NAMES: OnceLock<Names> = OnceLock::new(); NAMES.get_or_init(Names::default).clone() }
-/// `http://host:port/path` -> host:port, as a key
-fn server(url: &str) -> String { url.strip_prefix("http://").unwrap_or(url).split('/').next().unwrap_or("").to_ascii_lowercase() }
+/// `http://host:port/path` or `host:port` -> host:port as a key: large and small letters, and a port with zeros before it, make no difference
+pub fn server(url: &str) -> String {
+    let s = url.strip_prefix("http://").unwrap_or(url).split('/').next().unwrap_or("").to_ascii_lowercase();
+    match s.rsplit_once(':').and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?))) { Some((host, port)) => format!("{}:{}", host, port), None => s }
+}
 impl Names {
     /// `ask`: the lookup itself; `kept`: how long its answer is used
     pub fn new(ask: impl Fn(&str) -> Option<SocketAddr> + Send + Sync + 'static, kept: Duration) -> Names {
@@ -39,9 +42,15 @@ impl Names {
     }
     /// The address of `host:port`
     pub fn look_up(&self, name: &str, wait: Duration) -> Result<SocketAddr, Missing> {
+        let pinned = self.pinned(name);
+        pinned.map_or_else(|| self.look_past(name, wait), Ok)
+    }
+    /// The address this peer is held to
+    pub fn pinned(&self, url: &str) -> Option<SocketAddr> { self.0.pins.lock().unwrap().get(&server(url)).copied() }
+    /// The address its name has now, whatever the peer is held to
+    pub fn look_past(&self, name: &str, wait: Duration) -> Result<SocketAddr, Missing> {
         if let Ok(a) = name.parse() { return Ok(a); }
-        let (n, name, end) = (&self.0, name.to_ascii_lowercase(), Instant::now() + wait.min(WAIT));
-        if let Some(a) = n.pins.lock().unwrap().get(&name) { return Ok(*a); }
+        let (n, name, end) = (&self.0, server(name), Instant::now() + wait.min(WAIT));
         let vouched = n.vouched.lock().unwrap().contains(&name);
         let mut list = n.list.lock().unwrap();
         list.retain(|_, s| !matches!(s, State::Found(_, at) if at.elapsed() >= n.kept));
@@ -125,6 +134,7 @@ mod tests {
         let (n, asked) = names(|x| { if x.starts_with("mute") { std::thread::sleep(MS(30_000)); } Some(HERE.into()) }, KEPT);
         let seeds = (0..RUNNING).map(|i| format!("mute-seed{i}.example:1")).chain(["seed.example:1".to_string()]).collect::<Vec<_>>();
         n.vouch(seeds.iter().map(|s| format!("http://{s}")));
+        assert_eq!((RUNNING, STRANGERS), (96, 64));
         // some of the seeds are mute as well: they take nothing from the share of the strangers
         for s in &seeds[..RUNNING - STRANGERS - 1] { assert_eq!(n.look_up(s, MS(1)), Err(Missing::Later)); }
         for i in 0..STRANGERS + 10 { assert_eq!(n.look_up(&format!("mute{i}.example:1"), MS(1)), Err(Missing::Later)); }

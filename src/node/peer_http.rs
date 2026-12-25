@@ -98,13 +98,15 @@ pub(super) fn peer_json(url: &str, duration_ms: u64) -> Option<Value> { json_of(
 /// GET from a peer whose address is known (`peer_address`)
 pub(super) fn json_at(ctx: &Context, address: SocketAddr, url: &str, duration_ms: u64) -> Option<Value> { json_of(send_at(ctx, address, "GET", url, None, Duration::from_millis(duration_ms), None)) }
 /// The tip a peer names, and whether it took long over it (`SLOW_TIP`). One thread asks all peers for it, one after the other: with the name, the connection and
-/// the handshake it takes `TIP_MOST` at most
-pub(super) fn peer_tip(peer: &str) -> Option<(Value, bool)> { tip_of(p2p::context()?, peer) }
+/// the handshake it takes `TIP_MOST` at most. `all_slow`: every peer is slow or silent, so it is the own line, and each has `TIP_ALONE`: else none of them would
+/// count as answering, and all would be dropped
+pub(super) fn peer_tip(peer: &str, all_slow: bool) -> Option<(Value, bool)> { tip_of(p2p::context()?, peer, if all_slow { TIP_ALONE } else { TIP_MOST }) }
 const TIP_MOST: Duration = Duration::from_secs(6);
+const TIP_ALONE: Duration = Duration::from_secs(15);
 const SLOW_TIP: Duration = Duration::from_secs(3);
-fn tip_of(ctx: &Context, peer: &str) -> Option<(Value, bool)> {
+fn tip_of(ctx: &Context, peer: &str, most: Duration) -> Option<(Value, bool)> {
     let (begin, url, duration) = (Instant::now(), format!("{}/tip", peer), Duration::from_secs(3));
-    let answer = json_of(send_at(ctx, target(&ctx.names, &url, duration)?.2, "GET", &url, None, duration, Some(begin + TIP_MOST)))?;
+    let answer = json_of(send_at(ctx, target(&ctx.names, &url, duration)?.2, "GET", &url, None, duration, Some(begin + most)))?;
     Some((answer, begin.elapsed() > SLOW_TIP))
 }
 /// GET over Noise only, with the identity that answered (None: no Noise answer, whatever the mode allows otherwise)
@@ -310,7 +312,7 @@ mod tests {
             }); });
             url
         };
-        let ask = |mode: Mode, pause: u64| { let (c, url, t) = (ctx(mode), trickle(pause), Instant::now()); (tip_of(&c, &url).map(|x| x.1), t.elapsed()) };
+        let ask = |mode: Mode, pause: u64| { let (c, url, t) = (ctx(mode), trickle(pause), Instant::now()); (tip_of(&c, &url, TIP_MOST).map(|x| x.1), t.elapsed()) };
         assert_eq!(ask(Mode::Off, 0).0, Some(false));
         let (slow, took) = ask(Mode::Off, 70);
         assert!(slow == Some(true) && took > SLOW_TIP, "{took:?}");
@@ -327,8 +329,31 @@ mod tests {
             std::thread::sleep(Duration::from_secs(20));
         });
         let (c, t) = (ctx(Mode::Require), Instant::now());
-        assert!(tip_of(&c, &url).is_none());
+        assert!(tip_of(&c, &url, TIP_MOST).is_none());
         assert!(t.elapsed() > Duration::from_secs(5) && t.elapsed() < Duration::from_millis(7000), "{:?}", t.elapsed());
+        // 2.5 s for the upgrade, a quick handshake, and then the encrypted answer byte by byte, 6 s in all. With the longer end it counts, as slow
+        struct Drip(TcpStream);
+        impl Write for Drip {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { std::thread::sleep(Duration::from_millis(60)); self.0.write(&b[..1]) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let local = Local::new(&Identity::new_(), [2; 32], "0");
+        std::thread::spawn(move || for mut c in l.incoming().flatten() {
+            let (mut head, mut one) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") { if c.read(&mut one).unwrap_or(0) == 0 { break; } head.push(one[0]); }
+            std::thread::sleep(Duration::from_millis(2500));
+            let _ = c.write_all(p2p::UPGRADE_RESPONSE.as_bytes());
+            let Ok((mut ch, _)) = p2p::respond(&mut c, &local) else { continue };
+            if ch.recv_message(&mut c, 1 << 16, Instant::now() + Duration::from_secs(5)).is_ok() { let _ = ch.send_message(&mut Drip(c), b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\n\r\n{\"tepe\":\"x\"}"); }
+        });
+        for (most, counts) in [(TIP_MOST, false), (TIP_ALONE, true)] {
+            let t = Instant::now();
+            let tip = tip_of(&c, &url, most);
+            assert_eq!(tip.map(|x| x.1), counts.then_some(true), "{:?}", t.elapsed());
+            assert!(t.elapsed() > Duration::from_millis(5500) && t.elapsed() < Duration::from_secs(if counts { 12 } else { 8 }), "{:?}", t.elapsed());
+        }
     }
     /// Somebody asks for something large and takes it as slowly as each single write allows
     #[test]

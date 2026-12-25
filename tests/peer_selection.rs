@@ -1,13 +1,13 @@
 // Peer selection against eclipse attacks (DESIGN-GAPS 3e): network groups, the outgoing / incoming split, anchors, the seed
 // fallback and the warnings. Tests the selection logic in src/peers.rs; the node uses exactly these calls (discovery thread,
 // tip polling, /status). Run: cargo test --release --test peer_selection
-use jj_core::peers::{group_at, group_before, group_of, group_of_ip, load_anchors, save_anchors, seed_list, Known, Origin, PeerSet, PeerSettings, KNOWN_FOR_MS, KNOWN_PEERS, KNOWN_PER_GROUP, KNOWN_PER_ROUND, REFUSED_PEERS};
+use jj_core::peers::{group_at, group_before, group_of, group_of_ip, load_anchors, same, save_anchors, seed_list, split_anchors, Known, Origin, PeerSet, PeerSettings, KNOWN_FOR_MS, KNOWN_PEERS, KNOWN_PER_GROUP, KNOWN_PER_ROUND, REFUSED_PEERS};
 use serde_json::json;
 use std::net::IpAddr;
 
 const T: i64 = 1_800_000_000_000;
 
-fn set() -> PeerSet { PeerSet::new(PeerSettings::default()) }
+fn set() -> PeerSet { PeerSet::new(PeerSettings::default(), Default::default()) }
 fn add(s: &mut PeerSet, url: &str, origin: Origin) -> Result<(), &'static str> { s.admit(url, origin, group_of(url), T) }
 
 #[test]
@@ -43,13 +43,13 @@ fn outgoing_peers_come_from_distinct_groups() {
     let taken6 = (1..=50).filter(|i| add(&mut e, &format!("http://[2a00:1:{:x}::1]:7803", i), Origin::Outgoing).is_ok()).count();
     assert_eq!(taken6, 1);
     // the outgoing limit counts found peers only
-    let mut f = PeerSet::new(PeerSettings { max_outgoing: 2, ..PeerSettings::default() });
+    let mut f = PeerSet::new(PeerSettings { max_outgoing: 2, ..PeerSettings::default() }, Default::default());
     f.add_fixed("http://9.9.9.9:7803", group_of("http://9.9.9.9:7803"), T);
     assert_eq!(add(&mut f, "http://31.1.1.1:7803", Origin::Outgoing), Ok(()));
     assert_eq!(add(&mut f, "http://32.1.1.1:7803", Origin::Outgoing), Ok(()));
     assert_eq!(add(&mut f, "http://33.1.1.1:7803", Origin::Outgoing), Err("outgoing-full"));
     // the group rule can be turned off (--peer-groups 0)
-    let mut g = PeerSet::new(PeerSettings { groups: false, ..PeerSettings::default() });
+    let mut g = PeerSet::new(PeerSettings { groups: false, ..PeerSettings::default() }, Default::default());
     assert_eq!(add(&mut g, "http://8.8.1.1:7803", Origin::Outgoing), Ok(()));
     assert_eq!(add(&mut g, "http://8.8.2.2:7803", Origin::Outgoing), Ok(()));
     // local test addresses never collide
@@ -76,6 +76,13 @@ fn no_name_without_an_address_becomes_an_outgoing_peer() {
     let mut s = set();
     let taken: Vec<_> = (1..5u8).map(|i| s.admit_at(&format!("http://n{i}.example:1"), &[Origin::Outgoing], ([8, 8, i, 1], 1).into(), now)).collect();
     assert_eq!(taken, [Ok(()), Err("no-place"), Err("no-place"), Err("no-place")]);
+}
+/// At the start: those with an address are peers at once, the names go to the discovery, and none that the operator gave already
+#[test]
+fn saved_anchors_are_split_into_addresses_and_names() {
+    let v = |l: &[&str]| l.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+    let not = |a: &str| same(a, "http://HOME.example:7803");
+    assert_eq!(split_anchors(v(&["http://8.8.1.1:1", "http://home.example:7803", "http://a.example:1", "http://[2001:db8::1]:1"]), not), (v(&["http://8.8.1.1:1", "http://[2001:db8::1]:1"]), v(&["http://a.example:1"])));
 }
 /// A name without an address was no try, and it does not stand before the others for that
 #[test]
@@ -104,7 +111,7 @@ fn fixed_peers_are_kept_and_exempt_from_the_group_rule() {
 
 #[test]
 fn incoming_peers_cannot_fill_outgoing_slots() {
-    let mut s = PeerSet::new(PeerSettings { max_incoming: 4, ..PeerSettings::default() });
+    let mut s = PeerSet::new(PeerSettings { max_incoming: 4, ..PeerSettings::default() }, Default::default());
     // a flood of announcements (incoming) from many groups
     let taken = (1..=100).filter(|i| add(&mut s, &format!("http://{}.{}.1.1:7803", 40 + i / 200, i % 200), Origin::Incoming).is_ok()).count();
     assert_eq!(taken, 4, "incoming peers stop at max_incoming");
@@ -281,7 +288,7 @@ fn silent_found_peers_leave() {
 
 #[test]
 fn warnings_for_a_stalled_chain_and_a_single_group() {
-    let mut s = PeerSet::new(PeerSettings { groups: false, ..PeerSettings::default() });
+    let mut s = PeerSet::new(PeerSettings { groups: false, ..PeerSettings::default() }, Default::default());
     assert!(s.warnings(Some(1000), 600_000).is_empty());
     assert_eq!(s.warnings(Some(700_000), 600_000), ["no new block for 700 s"]);
     add(&mut s, "http://8.8.1.1:7803", Origin::Outgoing).unwrap();
