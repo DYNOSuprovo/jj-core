@@ -83,7 +83,7 @@ static void kasaCizim(Panel& P, Gdiplus::Graphics& g) {
     panelEtiket(P, g, D(L"PAROLAYI BİR DAHA YAZ"), 388);
     panelGirdiKutu(P, g, 56, 664, 410);
   }
-  g.DrawString(P.durum.c_str(), -1, &fDurum, Gdiplus::RectF(F(56), F(kasaAdimi == 1 ? 546.f : 514.f), F(608), F(52)), &sf, &acik);
+  g.DrawString(P.durum.c_str(), -1, &fDurum, Gdiplus::RectF(F(56), F(kasaAdimi == 1 ? 546.f : 514.f), F(608), F(kasaAdimi == 1 ? 52.f : 66.f)), &sf, &acik);
 }
 static void kasaDurum() {
   if (!kasaPencere || (kasaAdimi != 2 && kasaAdimi != 3 && kasaAdimi != 4)) return;

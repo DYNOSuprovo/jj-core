@@ -128,6 +128,42 @@ static int kendiniDene(const std::wstring& yol) {
     const bool tuttu = kalipTut(uzun.c_str(), "*a*a*a*a*a*b", y);
     bak("a long line against many stars", !tuttu && GetTickCount64() - t < 1000);
     // the reason a node gives stands behind our words, never in their place
+    // why a file with the 24 words is refused: each reason has its own sentence, which stands whole below the fields. As wallet_cli.rs says them
+    {
+      const char* const neden[] = {
+          "line 7 of the file holds something that is neither a word of the list nor a number from 1 to 24. Take out titles, remarks and other signs (one may be invisible: type the line again), and look for a misspelled word",
+          "the file holds fewer than 24 words. All 24 words of the wallet must be in it",
+          "the file holds more than 24 words. Leave only the 24 words of one wallet in it; a title made of words of the list counts too",
+          "some words in the file have a number before them and others do not. Write its number before each word (1 is the first word the wallet showed)",
+          "the number 7 stands before two different words in the file. Leave only the 24 words of one wallet in it",
+          "no word in the file has the number 7. Each of the numbers 1 to 24 needs its word",
+          "no word stands behind the number 7 in the file. Each number stands before its word, and no other number is in the file",
+          "several words stand on several lines, so the order of the words in the file is not plain. Write one word on each line, in the order in which the wallet showed them, or write its number before each word (1 is the first word the wallet showed)",
+          "the 24 words in the file do not belong together: one word is wrong, two are swapped, or the order is another one. If they were copied from columns, the wallet's order may run down the columns or along the rows. Do not guess: look at the sheet the wallet showed",
+          "the file is not plain text in UTF-8. A document of a word processor is not a text file: save the words as plain text",
+      };
+      std::set<std::string> ayri{hataTurkce("a sentence that is not known here")};
+      std::string olmaz;
+      HDC dc = GetDC(nullptr);
+      {
+        Gdiplus::Graphics g(dc);
+        g.SetPageUnit(Gdiplus::UnitPixel);
+        Gdiplus::FontFamily aile(L"Segoe UI");
+        Gdiplus::Font f(&aile, 16, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel); // 15, but never below 12 points
+        int n = 0;
+        for (const char* s : neden) {
+          n++;
+          const std::string o = turkceCikti("restore", std::string("ERROR: ") + s + "\r\n", 1);
+          Gdiplus::RectF y;
+          g.MeasureString((D(L"Cüzdan kurulamadı. ") + gorunen(genis(o))).c_str(), -1, &f, Gdiplus::RectF(0, 0, 608, 5000), &y);
+          if (!ayri.insert(hataTurkce(s)).second || (strstr(s, " 7 ") || strstr(s, " 7.")) != (o.find('7') != std::string::npos) || o.find('{') != std::string::npos || y.Height > 66) olmaz += " " + std::to_string(n) + ":" + std::to_string((int)y.Height);
+        }
+      }
+      ReleaseDC(nullptr, dc);
+      bak(("a refused file with the 24 words: ten reasons, ten sentences" + olmaz).c_str(), olmaz.empty() && ayri.size() == 11);
+      const std::string iyi = turkceCikti("restore", "Keystore ready: C:\\x\r\nYour JJ address (account 0): jj1x\r\nCompare it with your address if you know it: other words, or another order, make another wallet.\r\n", 0);
+      bak("a restored wallet: the line about comparing comes after the address", iyi.find("jj1x\r\n" + std::string(D("Adresini biliyorsan bununla karşılaştır: başka kelimeler ya da başka bir sıra, başka bir cüzdan kurar."))) != std::string::npos);
+    }
     bak("a node's sentence", hataTurkce("node rejected the message: \"wrong password\"") != hataTurkce("wrong password"));
     bak("a node's words as a file name", !ilkDegerOlur("* is not bound to JJ*", "{1} bagli degil", "node rejected the message: \"all is well"));
   }
