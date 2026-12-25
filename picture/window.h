@@ -378,6 +378,9 @@ static void ozellikAc(int renk);
 static void odaKapat();
 static void kendiSor();
 static void kapiPenceresiAc();
+enum { PAROLA_SAAT = 3 }; // timer of the main window: watch.h
+static void parolaBekci(ULONGLONG simdi, bool ayrildi);
+static void ayrilisBak(UINT m, WPARAM w);
 struct AgSecenek {
   int kapi;
   Ham klasor;
@@ -559,6 +562,11 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
     return 0;
   }
 #endif
+  case WM_TIMER:
+    if (w == PAROLA_SAAT) parolaBekci(GetTickCount64(), false);
+    return 0;
+  case WM_WTSSESSION_CHANGE: ayrilisBak(m, w); return 0;
+  case WM_POWERBROADCAST: ayrilisBak(m, w); return TRUE;
   case WM_APP + 4: kapiPenceresiAc(); return 0;
   case WM_APP + 6: kendiSor(); return 0; // the node that belongs to the picture is in a folder that has to be asked about first (kendiDugumum)
   case WM_APP + 7:

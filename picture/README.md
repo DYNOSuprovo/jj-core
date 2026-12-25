@@ -74,6 +74,7 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `trial.h`, `self_test.h` | check build: images and trials outside the screen; the picture tries its own rules |
 | `swaps.h` | the swap desk |
 | `tray.h` | closing, icon next to the clock |
+| `watch.h` | typed passwords go when the user leaves the computer |
 | `jj.cpp` | includes, start, options |
 
 ## Words in the names

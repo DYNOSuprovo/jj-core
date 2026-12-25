@@ -511,7 +511,7 @@ static bool onayHazirla(std::vector<std::string>& kalan, Onay& o, std::wstring& 
   }
   auto sifir = [&](const char* a) { return jsonTam(jsonAlan(k, 0, a)) == 0; };
   o.komut = kalan[0];
-  const std::wstring hesap = hesapAdi(o.yer.hesap);
+  const std::wstring hesap = hesapSoz(o.yer.hesap);
   auto resimce = [&](const std::string& yazilan) -> std::string { // found by the picture itself
     const std::string a = kucukYaz(yazilan);
     if (a.rfind("jj1", 0) == 0) {

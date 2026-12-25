@@ -229,6 +229,14 @@ static void kasaKurBas() {
   kasaPan.durum = D(L"Cüzdan kurulamadı. ") + gorunen(neden);
   panelCiz(kasaPan);
 }
+static void kasaNokta(bool nokta) { // the new password as dots, or as it was typed ("Yazdığımı göster")
+  SetWindowLongPtrW(kGoster, GWLP_USERDATA, nokta ? 2 : 3);
+  for (HWND a : {kP1, kP2}) {
+    SendMessageW(a, EM_SETPASSWORDCHAR, nokta ? 0x25CF : 0, 0);
+    InvalidateRect(a, nullptr, TRUE);
+  }
+  InvalidateRect(kGoster, nullptr, FALSE);
+}
 static LRESULT CALLBACK kasaIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
   LRESULT s;
   if (panelOrtak(kasaPan, h, m, w, l, s)) return s;
@@ -239,14 +247,7 @@ static LRESULT CALLBACK kasaIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
     if ((kim == K_P1 || kim == K_P2 || (kim >= K_SINA && kim < K_SINA + 3)) && ne == EN_CHANGE) {
       if (kasaPencere && kVazgec) kasaDurum();
     } else if (kim == K_GOSTER && ne == BN_CLICKED) {
-      bool acik = GetWindowLongPtrW(kGoster, GWLP_USERDATA) == 3;
-      SetWindowLongPtrW(kGoster, GWLP_USERDATA, acik ? 2 : 3);
-      WPARAM c = acik ? 0x25CF : 0;
-      SendMessageW(kP1, EM_SETPASSWORDCHAR, c, 0);
-      SendMessageW(kP2, EM_SETPASSWORDCHAR, c, 0);
-      InvalidateRect(kP1, nullptr, TRUE);
-      InvalidateRect(kP2, nullptr, TRUE);
-      InvalidateRect(kGoster, nullptr, FALSE);
+      kasaNokta(GetWindowLongPtrW(kGoster, GWLP_USERDATA) == 3);
     } else if (kim == K_SEC && kasaAdimi == 0) kasaAdim(4);
     else if (kim == K_SEC) {
       wchar_t yol[MAX_PATH] = L"";

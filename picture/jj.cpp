@@ -21,6 +21,7 @@
 #include <uxtheme.h>
 #include <objidl.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -69,6 +70,7 @@ using std::max;
 #include "trial.h"
 #include "swaps.h"
 #include "tray.h"
+#include "watch.h"
 #ifdef JJ_DENETIM
 #include "self_test.h"
 #endif
@@ -174,6 +176,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     else if (k == L"--satir-ac") denemeSatir = _wtoi(a[i + 1]);
     else if (k == L"--don-dene") denemeDon = a[i + 1];
     else if (k == L"--mesgul") denemeMesgul = _wtoi(a[i + 1]);
+    else if (k == L"--arada-yaz") denemeArada = a[i + 1];
     else if (k == L"--oda-degis") denemeOda = _wtoi(a[i + 1]);
     else if (k == L"--ara") denemeAra = _wtoi(a[i + 1]);
     else if (k == L"--odak") odaOdakZorla = _wtoi(a[i + 1]);
@@ -415,6 +418,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   kare();
   ShowWindow(ana, SW_SHOWNOACTIVATE);
   yerineOtur();
+  bekciKur(ana);
   if (!takasTam) tepsiKoy();
   if (ilkAcilis && tepsiVar && !denetim) {
     tepsi.uFlags = NIF_INFO;

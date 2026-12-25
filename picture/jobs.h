@@ -490,6 +490,7 @@ static int hesapNo() { // asked by every thread; the box answers only to its own
   return seciliHesap;
 }
 static std::wstring hesapAdi(int n) { return n ? D(L"Hesap ") + std::to_wstring(n) : std::wstring(D(L"Ana hesap")); } // the first account has no number for its user
+static std::wstring hesapSoz(int n) { return n ? hesapAdi(n) : std::wstring(D(L"ana hesap")); } // the same inside a sentence
 static std::wstring saatDakika(long long ms);
 static std::string agIstek(const wchar_t* yontem, const std::wstring& yol, const std::string& govde);
 static std::string kapiAnahtari(int kapi);
@@ -573,7 +574,7 @@ static const wchar_t* kazmaNotu() {
 }
 // what is said yes to: the account whose address it is, and the network
 static std::wstring kazmaSarti() {
-  return D(L"Bulunan her bloğun JJ'si ") + hesapAdi(kazmaYer.hesap) + D(L" cüzdanına yazılır (") + genis(kazmaAdres.substr(0, 9)) + D(L"…") +
+  return D(L"Bulunan her bloğun JJ'si ") + hesapSoz(kazmaYer.hesap) + D(L" cüzdanına yazılır (") + genis(kazmaAdres.substr(0, 9)) + D(L"…") +
          genis(kazmaAdres.substr(kazmaAdres.size() - 6)) + D(L").\n") + agYazi(kazmaYer) +
          D(L"\nİşlemci çalışır: bilgisayar ısınır, daha çok elektrik harcar. Diğer işlerine öncelik verilir.\nSen durdurana kadar sürer; düğüm yeniden açılınca da devam eder.");
 }
@@ -753,10 +754,16 @@ struct KimeBag {
 };
 static KimeBag kimeBag;
 static const std::wstring& odaDurumBu();
+static bool kimeBagTutar(const std::string& yazilan, const KasaYeri& yer) { // the address of this name stands on the screen, for this place
+  return !kimeBag.soz.empty() && kimeBag.yazilan == yazilan && kimeBag.yer == yer && odaDurumBu() == kimeBag.soz;
+}
+static std::wstring kimeSoz(const std::string& yazilan, const std::string& adres, const KasaYeri& yer) {
+  return yerKoy(D(L"{1} şu adres:\n"), genis(yazilan)) + genis(adres) + L"\n" + agYazi(yer) + D(L"\nAlıcının sana verdiği adresle karşılaştır. Aynıysa kasa parolanı yaz ve düğmeye bir daha bas.");
+}
 static bool kimeBagla(std::string& kime, const KasaYeri& yer) {
   const std::string yazilan = kucukYaz(kime);
   if (yazilan.rfind("jj1", 0) == 0) return true; // the user typed the address itself
-  if (!kimeBag.soz.empty() && kimeBag.yazilan == yazilan && kimeBag.yer == yer && odaDurumBu() == kimeBag.soz) {
+  if (kimeBagTutar(yazilan, yer)) {
     if (!GetWindowTextLengthW(ozParola)) {
       SetFocus(ozParola);
       return false;
@@ -780,8 +787,7 @@ static bool kimeBagla(std::string& kime, const KasaYeri& yer) {
     odaDurum(L"HATA: " + genis(neden));
     return false;
   }
-  b.soz = yerKoy(D(L"{1} şu adres:\n"), genis(yazilan)) + genis(b.adres) + L"\n" + agYazi(yer) +
-          D(L"\nAlıcının sana verdiği adresle karşılaştır. Aynıysa kasa parolanı yaz ve düğmeye bir daha bas.");
+  b.soz = kimeSoz(yazilan, b.adres, yer);
   kimeBag = b;
   odaDurum(b.soz);
   if (ozParola) SetFocus(ozParola);
@@ -815,10 +821,19 @@ static bool parolaYerDegisti() {
   odaDurum(D(L"HATA: Bu sırada ağ ya da hesap değişti. Hiçbir şey yapılmadı. Parolanın altındaki yeni haline bak, sonra yeniden dene."));
   return true;
 }
-// A message or mail has gone: its text leaves the fields, the recipient stays. Only what was sent goes: whatever was typed meanwhile is the next one
+// A message or mail has gone: its text leaves the fields, the recipient stays. Only what was sent goes. Keys are dropped while the wallet works (beklerkenCiz), so nothing
+// is typed meanwhile; the comparison is a guard for a text that has come into the field in another way
 static void gidenSil(const std::vector<std::string>& giden) { // command, recipient, the fields after it
   for (size_t k = 1; k + 1 < giden.size() && k < 3; k++)
     if (ozAlan[k] && alanOku(ozAlan[k]) == giden[k + 1]) SetWindowTextW(ozAlan[k], L"");
+}
+static int odaIste = 0; // a job of a room has the password it needs: the field is empty because of that, and nothing is asked for
+// It is not known whether a message or a mail has gone: the list of what was paid ("Hareketler") would not show it
+static std::string gonderiSozu(const std::string& c) {
+  for (const char* b : {D("Düğüm bunu aldıktan sonra cevap vermedi. Gidip gitmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak."),
+                        D("Cüzdan programı bitmedi ve durduruldu. Bir şeyin gönderilip gönderilmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak.")})
+    if (c.find(b) != std::string::npos) return D("HATA: Gidip gitmediği bilinmiyor. Yeniden gönderirsen karşı tarafa iki kez ulaşabilir.");
+  return c;
 }
 static void ozCalistir(int i) {
   if (kazmaSekmesi(OZELLIK[ozRenk].komut[i])) {
@@ -906,6 +921,13 @@ static void ozCalistir(int i) {
     SetFocus(ozParola);
     return;
   }
+  struct Iste {
+    Iste() { odaIste++; }
+    ~Iste() {
+      odaIste--;
+      if (ozPencere) PostMessageW(ozPencere, WM_COMMAND, MAKEWPARAM(O_ALAN, EN_CHANGE), 0); // the room looks again at what is missing
+    }
+  } iste;
   std::string ek;
   if (paraIsi(komut.c_str())) {
     SetWindowTextW(ozParola, L"");
@@ -956,5 +978,6 @@ static void ozCalistir(int i) {
     c = dar(saatDakika(_time64(nullptr) * 1000)) + "   \u00B7   " + c;
     if (no == odaNo) gidenSil(kalan);
   }
+  if (kod && (komut == "msg-send" || komut == "mail-send")) c = gonderiSozu(c);
   odaBitti(no, komut, c, kod, yer);
 }
