@@ -33,7 +33,7 @@ use crate::randomx::{work_value, Light};
 use crate::blocks::{Changed, ChainFile};
 use crate::finality as fin;
 use crate::votelog::{AtTip, Sync, SyncGate, VoteLog, VoteMemory};
-use crate::peers::{GroupCache, Origin, PeerSet, PeerSettings};
+use crate::peers::{PeerSet, PeerSettings};
 use crate::headers::Id;
 use crate::chain::{name_end, name_taken, block_hash, block_hash_legacy, find_work, full, height_of, work_ok, name_price, rx_blob, rx_enough, sha, Config, State, Chain, BIND_BITS, UNIT, MIN_FEE, THRESHOLD, RX_NONCE_OFFSET};
 use serde_json::{json, Map, Value};
@@ -404,11 +404,12 @@ mod offers;
 mod peer_http;
 pub use peer_http::read_rules;
 mod resync_run;
+mod discovery;
 mod service_file;
 mod totals;
 /// threads a node made by the setup mines with
 pub fn half_the_cores() -> u64 { miners::half() }
-use peer_http::{peer_address, peer_binary, peer_http, peer_json, peer_json_at, peer_tip, read_rules_plain, rules_to_compare};
+use peer_http::{peer_binary, peer_http, peer_json, peer_tip, read_rules_plain, rules_to_compare};
 
 // ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
 struct Reply { code_: u16, kind: String, body: Vec<u8>, extra: Vec<(&'static str, String)> }
@@ -524,7 +525,8 @@ fn make_request_from(main_: &mpsc::Sender<Event>, method: &str, path_: &str, bod
         if y.code_ != 599 { return Some(y); }
         if kind == 1 { break; }
         let v: Value = serde_json::from_slice(&y.body).ok()?;
-        let sender = v["kimden"].as_str().unwrap_or("");
+        // the files are fetched from there, so it has to be the address of a node and nothing else
+        let Some(sender) = v["kimden"].as_str().filter(|s| is_peer_address(s)) else { return Some(error("broken")) };
         for x in v["eksik"].as_array().cloned().unwrap_or_default() {
             let (hash_, height) = (x["ozet"].as_str().unwrap_or(""), x["boy"].as_u64().unwrap_or(0) as usize);
             match peer_binary(&format!("{}/file/{}", sender, hash_), 15000) { Some(inner) if inner.len() == height && file_hash(&inner) == hash_ => { main_.send(Event::FileEntry(inner)).ok()?; } _ => return Some(error("missing-file")) }
@@ -2437,12 +2439,20 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         max_incoming: number("max-incoming", d.max_incoming as i64).max(0) as usize, groups: o.get("peer-groups").map(|k| k != "0").unwrap_or(true), drop_after_ms: number("peer-drop", d.drop_after_ms / 1000).max(1).saturating_mul(1000) } };
     let anchors_file = data.as_ref().map(|v| v.join("anchors.json"));
     let known_file = data.as_ref().map(|v| v.join("known-peers.json"));
-    let mut group_cache = GroupCache::default();
+    let names = crate::names::system();
+    names.vouch(peers.iter().cloned());
     let mut peer_set = PeerSet::new(peer_settings);
-    if discovery_on { for a in anchors_file.as_ref().map(|f| crate::peers::load_anchors(f)).unwrap_or_default() {
-        if !peers.contains(&a) && a != self_addr { let g = group_cache.get(&a); peer_set.add_anchor(&a, g, local_time()); }
+    peer_set.names = names.clone();
+    // an anchor given by its name has to be looked up first: that is for the discovery, which tries it until the name has an address
+    let mut anchors_named = Vec::new();
+    if discovery_on { for a in anchors_file.as_ref().map(|f| crate::peers::load_anchors(f)).unwrap_or_default().into_iter().filter(|a| !peers.contains(a) && *a != self_addr) {
+        let g = crate::peers::group_before(&a);
+        if g.is_empty() { anchors_named.push(a); } else { peer_set.add_anchor(&a, g, local_time()); }
     } }
-    for e in &peers { let g = group_cache.get(e); peer_set.add_fixed(e, g, local_time()); }
+    for e in &peers {
+        let group = names.look_up(e.trim_start_matches("http://"), crate::names::WAIT).map_or_else(|_| crate::peers::group_of(e), |a| crate::peers::group_at(e, &a));
+        peer_set.add_fixed(e, group, local_time());
+    }
     let (common_peers, candidates): (Peers, Peers) = (Arc::new(Mutex::new(peer_set.all())), Arc::new(Mutex::new(Vec::new())));
     let peer_set = Arc::new(Mutex::new(peer_set));
     if let Some(v) = &data { std::fs::create_dir_all(v.join("dosya")).expect("cannot create data directory"); }
@@ -2620,7 +2630,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         for (id, url) in &peer_entries { if let Some(id) = id { if is_address(id) { pins.pin_explicit(url, id, local_time()); } else { d.write_(&format!("--peers: '{}' is not an identity address; {} is not pinned", id, url)); } } }
         let local = crate::p2p::Local::new(&d.identity, secret, &d.z.root);
         d.write_(&format!("p2p encryption: {} ({})", mode.as_str(), crate::p2p::PATTERN));
-        crate::p2p::install(crate::p2p::Context { mode, local, pins: Mutex::new(pins), name: d.name.clone(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) });
+        crate::p2p::install(crate::p2p::Context { mode, local, pins: Mutex::new(pins), names, name: d.name.clone(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) });
     }
     // the first clock measurement, over the transport just installed and before the chain is read with now_()
     if let Some(y) = clock_measure(&peers) { clock_ok = true; take_clock(&mut d.clock, y, &clock_file, &d.name); }
@@ -2929,48 +2939,21 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
         std::thread::spawn(move || {
             if !discovery_on { return; }
             let mut r = Rng::new_();
-            // read here and not at the start: a name in it is looked up, which can take a while without a network
-            let mut known = known_file.as_ref().map(|f| crate::peers::Known::load(f, &mut group_cache, local_time())).unwrap_or_default();
+            let Some(ctx5) = crate::p2p::context() else { return };
+            let mut discovery = discovery::Discovery::new(known_file.as_ref().map(|f| crate::peers::Known::load(f, local_time())).unwrap_or_default(), anchors_named);
             let report = |peer: &str| { peer_http("POST", &format!("{}/peer", peer), Some(&json!({ "kimden": self_addr5 }).to_string()), 2000); };
             let beginning = peers5.lock().unwrap().clone();
             for peer in beginning { report(&peer); }
-            let (mut first_, mut left) = (true, Vec::new());
+            let mut first_ = true;
             loop {
                 std::thread::sleep(Duration::from_secs(if first_ { 1 } else { interval5 }));
                 first_ = false;
-                // announced addresses are incoming; addresses from a peer's /peers, the known ones and the seeds (both only while
-                // outgoing peers are too few) are outgoing. Each is checked against the peer set (slots, groups) before it is probed.
                 let peer = pick(&peers5, &mut r);
                 let theirs: Vec<String> = peer.as_ref().and_then(|peer| peer_json(&format!("{}/peers", peer), 3000)).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).take(20).collect();
-                let mut found = { let set = set5.lock().unwrap(); let mut l = known.to_try(&set, local_time(), crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64); l.extend(set.seed_fallback(&seeds5)); l };
-                found.extend(theirs);
                 let announced = std::mem::take(&mut *candidates5.lock().unwrap());
-                let to_check = { let set = set5.lock().unwrap(); crate::peers::next_round(found, announced, &mut left, |u| set.contains(u), |n| (r.next_() % n as u64) as usize, |u| is_peer_address(u) && u != self_addr5) };
-                // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them. The name is looked up
-                // once; the group comes from that address, and that address is asked. None: no address
-                let look = |u: &str, origins: &[Origin]| {
-                    let address = peer_address(u, Duration::from_secs(2), !origins.contains(&Origin::Outgoing))?;
-                    let group = crate::peers::group_at(u, &address);
-                    let good = set5.lock().unwrap().place(u, origins, &group).is_some()       // the lock is taken once and released immediately
-                        && peer_json_at(address, &format!("{}/tip", u), 2000).map_or(false, |t| t["tepe"].is_string())
-                        && peer_json_at(address, &format!("{}/rules", u), 2000).map_or(false, |k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed)));
-                    Some((group, good))
-                };
-                for some in to_check.chunks(10) {
-                    // known, refused, or no place for it: nothing is looked up. The group is not known yet for all of them; it is looked at again before one is admitted
-                    let some: Vec<(&String, &[Origin])> = some.iter().map(|(u, origins)| (u, &origins[..])).filter(|(u, origins)| set5.lock().unwrap().place(u, origins, group_cache.known(u).as_deref().unwrap_or("")).is_some()).collect();
-                    let found: Vec<Option<(String, bool)>> = std::thread::scope(|s| {
-                        // no thread to be had, or one that failed: like an address that does not answer
-                        let l: Vec<_> = some.iter().map(|(u, origins)| std::thread::Builder::new().spawn_scoped(s, || look(u, origins)).ok()).collect();
-                        l.into_iter().map(|t| t.and_then(|t| t.join().ok()).flatten()).collect()
-                    });
-                    for ((u, origins), (group, good)) in some.into_iter().zip(found).filter_map(|(x, f)| Some((x, f?))) {
-                        group_cache.keep(u, &group);
-                        if !good { continue; }
-                        { let mut set = set5.lock().unwrap(); let Some(origin) = set.place(u, origins, &group) else { continue }; if set.admit(u, origin, group, local_time()).is_err() { continue; } *peers5.lock().unwrap() = set.all(); }
-                        report(u);
-                    }
-                }
+                let fits = |k: &Value| crate::rules::may_admit(&rules5, k, tip5.load(Ordering::Relaxed));
+                let around = discovery::Around { ctx: ctx5, set: &*set5, seeds: &seeds5, own: &self_addr5, fits: &fits, now_ms: local_time(), pause_ms: crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64 };
+                discovery.round(&around, theirs, announced, |n| (r.next_() % n as u64) as usize, |u| { *peers5.lock().unwrap() = set5.lock().unwrap().all(); report(u); });
                 // found peers that stopped answering leave (the --peers given by the operator stay); the anchors are saved
                 {
                     let mut set = set5.lock().unwrap();
@@ -2981,6 +2964,7 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                     let answered: Vec<(String, String, i64)> = set.outgoing().iter().filter_map(|e| Some((e.url.clone(), e.group.clone(), e.last_ok_ms?))).collect();
                     let refused: Vec<String> = set.refused.iter().cloned().collect();
                     drop(set);
+                    let known = &mut discovery.known;
                     let mut changed = known.learn(&answered, local_time());
                     for u in &refused { changed |= known.forget(u); }
                     if changed { if let Some(f) = &known_file { known.save(f); } }
@@ -3176,6 +3160,17 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
 mod tests {
     use super::*;
     use crate::wallet::{self, Padding};
+    /// The missing files of a site are fetched from the node that sent it, so its address has to be one; a name with anything else in it is not looked up
+    #[test]
+    fn files_are_fetched_from_the_address_of_a_node_only() {
+        let ask = |from: Value| {
+            let (main_, events) = mpsc::channel();
+            std::thread::spawn(move || for e in events { if let Event::Request { response, .. } = e { let _ = response.send(Answer::Now(j(599, json!({ "eksik": [{ "ozet": "00", "boy": 1 }], "kimden": from.clone() })))); } });
+            String::from_utf8(make_request(&main_, "POST", "/site", Vec::new()).unwrap().body).unwrap()
+        };
+        for from in [json!("http://127.0.0.1:1/x"), json!("http://a.example"), json!("a.example:1"), json!("http://a.example:1/file"), json!(7), Value::Null] { assert!(ask(from.clone()).contains("broken"), "{from}"); }
+        assert!(ask(json!("http://127.0.0.1:1")).contains("missing-file"));
+    }
     /// Padded envelopes (format 1) keep the four canonical fields, so the canonical-form check takes them unchanged; the
     /// default node limits take the largest padded mail and message the wallet writes by default.
     #[test]
@@ -3579,7 +3574,7 @@ mod tests {
     fn only_checked_member_signatures_are_relayed() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = format!("http://{}", listener.local_addr().unwrap());
-        crate::p2p::install(crate::p2p::Context { mode: crate::p2p::Mode::Off, local: crate::p2p::Local::new(&Identity::new_(), [7; 32], "r"), pins: Mutex::new(crate::p2p::PinStore::new(None)), name: "t".into(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) });
+        crate::p2p::install(crate::p2p::Context { mode: crate::p2p::Mode::Off, local: crate::p2p::Local::new(&Identity::new_(), [7; 32], "r"), pins: Mutex::new(crate::p2p::PinStore::new(None)), names: Default::default(), name: "t".into(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) });
         let (got, relayed) = mpsc::channel::<String>();
         std::thread::spawn(move || for mut c in listener.incoming().flatten() {
             let _ = c.set_read_timeout(Some(Duration::from_millis(300)));
