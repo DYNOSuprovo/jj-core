@@ -177,13 +177,16 @@ pub(crate) fn is_peer_address(u: &str) -> bool {
 pub(crate) fn peer_entry(entry: &str) -> Option<(Option<String>, String)> {
     let (id, url) = match entry.split_once("@http://") { Some((id, rest)) => (Some(id.to_string()), format!("http://{}", rest)), None => (None, entry.to_string()) };
     let url = url.trim_end_matches('/');
-    let plain = url.len() <= 300 && url.strip_prefix("http://")?.bytes().all(|c| c.is_ascii_alphanumeric() || b".:-_[]".contains(&c));
+    let plain = url.len() <= 300 && url.strip_prefix("http://").map_or(false, |k| k.bytes().all(|c| c.is_ascii_alphanumeric() || b".:-_[]".contains(&c) || (c == b'%' && k.starts_with('['))));
     (plain && crate::peers::host_port(url).map_or(false, |(host, _)| !host.is_empty())).then(|| (id, url.to_string()))
 }
-/// all entries of a `--peers` text: those that are called, and those that are no address
+/// all entries of a `--peers` text: those that are called, each address once, and those that are no address. If an address stands there twice, the last identity counts
 pub(crate) fn peer_entries(text: &str) -> (Vec<(Option<String>, String)>, Vec<&str>) {
-    let (mut called, mut none) = (Vec::new(), Vec::new());
-    for e in text.split(',').filter(|e| !e.is_empty()) { match peer_entry(e) { Some(p) => called.push(p), None => none.push(e) } }
+    let (mut called, mut none): (Vec<(Option<String>, String)>, _) = (Vec::new(), Vec::new());
+    for e in text.split(',').filter(|e| !e.is_empty()) {
+        let Some((id, url)) = peer_entry(e) else { none.push(e); continue };
+        match called.iter_mut().find(|c: &&mut (Option<String>, String)| c.1 == url) { Some(c) => if id.is_some() { c.0 = id }, None => called.push((id, url)) }
+    }
     (called, none)
 }
 
@@ -3332,6 +3335,9 @@ mod tests {
     }
     #[test]
     fn only_an_ipv6_address_stands_in_brackets() {
+        // the last identity of an address is the one that is pinned, and a word without one takes none away
+        let id = |p: &str| super::peer_entries(p).0.into_iter().map(|(i, u)| (i.unwrap_or_default(), u)).collect::<Vec<_>>();
+        assert_eq!(id("http://a:1,A@http://a:1,B@http://a:1/,http://a:1,C@http://b:1"), [("B".to_string(), "http://a:1".to_string()), ("C".into(), "http://b:1".into())]);
         for u in ["http://1.2.3.4:80", "http://node.example:80", "http://[2001:db8::1]:80"] { assert!(is_peer_address(u), "{u}"); }
         for u in ["http://[1.2.3.4]:80", "http://[node.example]:80", "http://[2001:db8::1:80", "http://a]b:80", "http://[[2001:db8::1]]:80"] { assert!(!is_peer_address(u), "{u}"); }
     }

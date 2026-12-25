@@ -64,12 +64,16 @@ static void boyutHesapla() {
   oy = g.oy;
 }
 static std::wstring ayarYolu() {
-  if (!agKlasor.empty()) return agKlasor + L"\\yasayan-resim.ini"; // check build: the user's settings are not touched
+  if (!agKlasor.empty()) return agKlasor + L"\\yasayan-resim.ini";
+#ifdef JJ_DENETIM
+  return L""; // a check build without a folder of its own has no settings: those of the user are neither read nor written nor deleted
+#else
   wchar_t y[MAX_PATH];
   if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, y))) return L"";
   std::wstring k = std::wstring(y) + L"\\JJ";
   CreateDirectoryW(k.c_str(), nullptr);
   return k + L"\\yasayan-resim.ini";
+#endif
 }
 static bool ilkAcilis = false; // there was no settings file: where the icon is, is said once
 static void varsayilanYer() {

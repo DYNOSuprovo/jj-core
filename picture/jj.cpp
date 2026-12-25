@@ -79,7 +79,7 @@ using std::max;
 
 #ifdef JJ_IN_JJNET
 // src/picture.rs. klasor, kapi: folder and port of the node to begin with (nullptr: none is known); yeni: the setup has just made it, otherwise the network chosen last stays
-extern "C" int jj_picture_opens() { return ekranaAcilir(); }
+extern "C" int jj_picture_opens() { return kosucu(); } // the setup: a browser that already runs shows it on the desktop of the user, wherever this program runs
 extern "C" int jj_picture(const wchar_t* klasor, int kapi, int yeni) {
   const HINSTANCE h = GetModuleHandleW(nullptr);
 #else

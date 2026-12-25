@@ -116,14 +116,27 @@ static KlasorOzet klasorOzeti(const std::wstring& y, const std::vector<AgSecenek
   const std::string b = klasorBilgisi(y, true);
   if (b.empty()) return {};
   auto al = [&](const char* a, size_t en) { return genis(jsonCoz(jsonAlan(b, 0, a)), en); };
-  const std::wstring ag = al("network", 40), odul = al("reward", 80), es0 = al("peers", 400), kapi = al("port", 10), ozet = al("rulesHash", 64), yok = D(L"yazılı değil");
+  const std::wstring ag = al("network", 40), odul = al("reward", 80), kapi = al("port", 10), ozet = al("rulesHash", 64), yok = D(L"yazılı değil");
   const std::string kim = jsonCoz(jsonAlan(b, 0, "rewardKey")), nokta = jsonAlan(b, 0, "checkpoint"), ad = jsonCoz(jsonAlan(b, 0, "network"));
   const bool kazar = jsonAlan(b, 0, "mines") != "false";
   const long long blokSayi = jsonTam(jsonAlan(b, 0, "chainBlocks"));
-  std::wstring tohum, es = es0; // only what is an address of a computer comes here; the rest is counted
-  if (const long long n = jsonTam(jsonAlan(b, 0, "peersInvalid")); n > 0) es += (es.empty() ? L"" : L" ") + yerKoy(D(L"({1} tanesi adres değil)"), std::to_wstring(n));
-  for (const std::string& t : jsonDizi(jsonAlan(b, 0, "seeds"))) tohum += (tohum.empty() ? L"" : L", ") + genis(jsonCoz(t), 100);
-  tohum = kisalt(tohum, 400);
+  // whole addresses, and how many are not shown; what is no address of a computer does not come here and is counted. The node calls none of those
+  auto kisiler = [&](const std::vector<std::string>& l, const char* olmayan) {
+    std::wstring s;
+    size_t i = 0;
+    for (; i < l.size() && (!i || s.size() + l[i].size() < 400); i++) s += (i ? L", " : L"") + genis(l[i], 300);
+    if (i < l.size()) s += L", " + yerKoy(D(L"ve {1} tane daha"), std::to_wstring(l.size() - i));
+    if (const long long n = jsonTam(jsonAlan(b, 0, olmayan)); n > 0) s += (s.empty() ? L"" : L" ") + yerKoy(D(L"({1} tanesi adres değil)"), std::to_wstring(n));
+    return s;
+  };
+  std::vector<std::string> esler, tohumlar;
+  const std::string esYazi = jsonCoz(jsonAlan(b, 0, "peers"));
+  for (size_t i = 0, j; i < esYazi.size(); i = j + 2) {
+    j = std::min(esYazi.find(", ", i), esYazi.size());
+    esler.push_back(esYazi.substr(i, j - i));
+  }
+  for (const std::string& t : jsonDizi(jsonAlan(b, 0, "seeds"))) tohumlar.push_back(jsonCoz(t));
+  const std::wstring es = kisiler(esler, "peersInvalid"), tohum = kisiler(tohumlar, "seedsInvalid");
   // the name of a network that is known here, with other rules: another network that borrows the name
   bool baska = jsonAlan(b, 0, "otherRules") == "true";
   if (!ad.empty() && !ozet.empty())
@@ -336,6 +349,9 @@ static Yanit sorSor(HWND sahip, const std::wstring& yazi, const wchar_t* baslik,
 }
 // May the node of this folder be started? If this program did not make it and nobody was asked yet: the summary and the question now
 static Yanit klasorIzni(const std::wstring& y, bool* acilmaz) {
+#ifdef JJ_DENETIM
+  denemeIzin++;
+#endif
   KlasorOzet o;
   const std::wstring& ozet = o.yazi;
   bool var = false;

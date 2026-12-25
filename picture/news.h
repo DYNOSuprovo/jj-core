@@ -120,6 +120,10 @@ static bool haberGeri(int kutu, int oda) { // true: there was one. It was read, 
     haberVar = haberVerildi = false;
     haberGonder(L"", L"");
   }
+  if (kutu & (HB_SORU | HB_TAKAS)) { // and what another thread has just said
+    std::lock_guard<std::mutex> k(haberKilit);
+    haberGelen.erase(std::remove_if(haberGelen.begin(), haberGelen.end(), [&](const Haber& h) { return takasMi(h) && !(h.kutu & ~kutu); }), haberGelen.end());
+  }
   haberIleri();
   return vardi;
 }

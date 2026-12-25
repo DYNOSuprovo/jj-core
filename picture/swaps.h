@@ -477,9 +477,12 @@ static std::wstring ilanYazi(const TakasIlan& i) {
          L"  ·  " + tutarYaz(i.oteki);
 }
 static std::wstring soruYazi(const TakasSart& s) { return yerKoy(D(L"Kararını bekliyor: {1}"), tutarYaz(s.ver) + L" \u2192 " + tutarYaz(s.al)); }
-// A swap is open and the desk is not. What is at stake: 0 it only does not go on · 1 money, but there is time · 2 money, within three hours · 3 money, now: the secret has been shown, or the hour has passed
+static std::wstring takasSoruHaberi() { return D(L"Bir takas kararını bekliyor."); }
+// A swap is open and the desk is not. What is at stake: 0 it only does not go on · 1 money, but there is time · 2 money, within three hours · 3 money, now: the secret has been shown, or the hour has passed.
+// That hour lies one before the first moment at which the lock on the JJ can end (swap_run.rs, back). Three hours after it, opening at once saves nothing any more; what is left then waits for its owner
+static const long long TAKAS_SON = 3 * 3600000LL;
 static int takasOnem(const TakasAcik& t, long long simdi) {
-  if (!t.kayip) return 0;
+  if (!t.kayip || (t.donus > 0 && simdi - t.donus >= TAKAS_SON)) return 0;
   if (t.donus <= simdi) return 3;
   return t.donus - simdi < 3 * 3600000LL ? 2 : 1;
 }
@@ -490,25 +493,37 @@ static std::wstring takasAcikHaberi(const TakasAcik& t, long long simdi) {
                  : std::wstring(D(L"Takas masası kapalı olduğu için açık takasın ilerlemiyor."));
 }
 struct TakasDendi {
-  int onem = -1;     // the most that was said about this swap
-  long long an = 0;  // and when
+  int onem = -1;                // what was said about this swap, or less if less is at stake by now
+  unsigned long long an = 0, ilk = 0; // when, and when it was first said that it is now. Of the clock that no date moves
 };
-static const long long TAKAS_YINE = 30 * 60000LL; // money, now: said again so often while the desk is closed
-// Which swap is to be spoken of now, the most urgent first; -1: none. Each swap has its own: another one that is said, or was said before, takes nothing from it
-static int takasUyar(const std::vector<TakasAcik>& l, long long simdi, std::map<std::string, TakasDendi>& dendi) {
+static const unsigned long long TAKAS_YINE = 30 * 60000ULL; // money, now: said again so often while the desk is closed
+// Which swap is to be spoken of now, the most urgent first; -1: none. Each swap has its own: another one that is said, or was said before, takes nothing from it.
+// simdi: the date, for the hours of the swaps · an: GetTickCount64
+static int takasUyar(const std::vector<TakasAcik>& l, long long simdi, unsigned long long an, std::map<std::string, TakasDendi>& dendi) {
   for (auto d = dendi.begin(); d != dendi.end();) d = std::any_of(l.begin(), l.end(), [&](const TakasAcik& t) { return t.id == d->first; }) ? std::next(d) : dendi.erase(d);
+  auto onem = [&](const TakasAcik& t) { // the secret has been shown: no hour is known, but the lock on the coins is shorter than this (deal.rs, OTHER_LOCK_MS)
+    const TakasDendi& d = dendi[t.id];
+    const int o = takasOnem(t, simdi);
+    return o == 3 && t.donus <= 0 && d.ilk && an - (d.ilk - 1) >= (unsigned long long)TAKAS_SON ? 0 : o;
+  };
   int en = -1;
   for (int i = 0; i < (int)l.size(); i++) {
-    const TakasDendi& d = dendi[l[i].id];
-    const int o = takasOnem(l[i], simdi);
-    if (d.onem >= 0 && !(o >= 2 && o > d.onem) && !(o == 3 && simdi - d.an >= TAKAS_YINE)) continue;
-    const int e = en < 0 ? -1 : takasOnem(l[en], simdi);
+    TakasDendi& d = dendi[l[i].id];
+    const int o = onem(l[i]);
+    if (o < d.onem) d.onem = o; // the date was put right, or it is over: what comes later is said again
+    if (d.onem >= 0 && !(o >= 2 && o > d.onem) && !(o == 3 && an - d.an >= TAKAS_YINE)) continue;
+    const int e = en < 0 ? -1 : onem(l[en]);
     if (o > e || (o == e && o && l[i].donus < l[en].donus)) en = i;
   }
   if (en < 0) return -1;
-  const int o = takasOnem(l[en], simdi);
+  const int o = onem(l[en]);
   for (const TakasAcik& t : l)
-    if (t.id == l[en].id || ((o == 0 || o == 3) && takasOnem(t, simdi) == o)) dendi[t.id] = {o, simdi}; // the same sentence says it for all of them
+    if (t.id == l[en].id || ((o == 0 || o == 3) && onem(t) == o)) { // the same sentence says it for all of them
+      TakasDendi& d = dendi[t.id];
+      d.onem = o;
+      d.an = an;
+      if (o == 3 && !d.ilk) d.ilk = an + 1; // 0: not yet
+    }
   return en;
 }
 static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
@@ -823,6 +838,7 @@ static void takasGeldi(const std::string& s) {
     if (!takasHazir) {
       takasHazir = true;
       takasAcikMasa = true;
+      haberGeri(HB_TAKAS); // what was said about a closed desk
       kayit("takas masasi acildi");
       takasSoz.clear();
     }
@@ -869,7 +885,7 @@ static void takasGeldi(const std::string& s) {
     for (const TakasSart& q : takasSoru) {
       const bool yeni = !var(eskiSoru, q);
       if (yeni) kayit("takas: karar bekliyor (%s)", q.adim.c_str());
-      if ((yeni || yine) && !takasOnde()) takasHaber("soru", D(L"Bir takas kararını bekliyor."), HB_SORU);
+      if ((yeni || yine) && !takasOnde()) takasHaber("soru", takasSoruHaberi(), HB_SORU);
     }
     if (takasG == TG_ONAY && takasSart.adim != "take-offer" && !takasBekler) { // are the terms on the screen still the same
       const TakasSart* yeni = nullptr;
@@ -1327,7 +1343,8 @@ static void takasDongu() {
       if (takasOku(o, t, false) && t.kilitli) l.push_back(t);
     }
     const long long simdi = _time64(nullptr) * 1000;
-    if (const int i = takasUyar(l, simdi, dendi); i >= 0) takasHaber("acik takas", takasAcikHaberi(l[i], simdi));
+    if (takasAcikMasa) continue; // opened while the swaps were read
+    if (const int i = takasUyar(l, simdi, GetTickCount64(), dendi); i >= 0) takasHaber("acik takas", takasAcikHaberi(l[i], simdi));
   }
 }
 #ifdef JJ_DENETIM

@@ -452,6 +452,7 @@ static void kendiDugumum() { // it was closed (computer switched off, or stopped
 static void agAyarYaz(const wchar_t* ad, const std::wstring& v);
 static void kurulumAc();
 #ifdef JJ_DENETIM
+static int denemeIzin = 0; // check build: how often it was asked whether the node of a folder may start
 static int denemeMesgul = 0; // check build: a job of this many ms is waited for when the question at the start is due
 #endif
 static void kendiSonra() { // the question of kendiSor comes later

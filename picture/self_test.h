@@ -1,6 +1,7 @@
-// ---------------------------------------------------------------- the picture tries its own rules (check build only: --kendini-dene <file>)
+// ---------------------------------------------------------------- the picture tries its own rules (check build only: --ag-klasor <a folder of its own> --kendini-dene <file>)
 // What a node, a site or the sender of a letter wrote must not become anything else here. What a hostile node can do from outside is in attacks.py.
 static int kendiniDene(const std::wstring& yol) {
+  if (agKlasor.empty()) return 4; // it writes and deletes settings
   FILE* f = _wfopen(yol.c_str(), L"wb");
   if (!f) return 2;
   int kotu = 0;
@@ -330,6 +331,8 @@ static int kendiniDene(const std::wstring& yol) {
       };
       agKlasor = klasor0 + L"\\yok\\yok";
       const int yazilmaz = basla() + basla();
+      agKlasor.clear();
+      bak("without a folder of its own a trial knows no settings, and not those of the user", !klasor0.empty() && ayarYolu().empty() && basla() == 0);
       agKlasor = klasor0;
       DeleteFileW(ayarYolu().c_str());
       denemeHaberYok = true;
@@ -348,7 +351,7 @@ static int kendiniDene(const std::wstring& yol) {
       ol = ol0;
       hedefOl = hedef0;
       ana = ana0;
-      std::vector<std::wstring> l{kutuYazi(1), kutuYazi(2), kutuYazi(3), isHaberYazi(0), isHaberYazi(1), isHaberYazi(2), isHaberYazi(3), D(L"Bir takas bitti."), D(L"Takas masası kapandı."), D(L"Bir takas kararını bekliyor."), takasAcikHaberi(acik(false, 0), simdi), hemen, saatli, ilkSoz};
+      std::vector<std::wstring> l{kutuYazi(1), kutuYazi(2), kutuYazi(3), isHaberYazi(0), isHaberYazi(1), isHaberYazi(2), isHaberYazi(3), D(L"Bir takas bitti."), D(L"Takas masası kapandı."), takasSoruHaberi(), takasAcikHaberi(acik(false, 0), simdi), hemen, saatli, ilkSoz};
       for (std::wstring y : l) {
         const std::wstring tam = y;
         for (wchar_t& c : y) c = (wchar_t)towlower(c);
@@ -364,14 +367,24 @@ static int kendiniDene(const std::wstring& yol) {
         std::vector<TakasAcik> l{acik(false, 0), acik(true, simdi + 9 * saat), acik(true, 0)};
         l[0].id = "a", l[1].id = "b", l[2].id = "c";
         std::string s;
-        for (int dk = 0; dk <= 9 * 60 + 40; dk += 5)
-          if (const int i = takasUyar(l, simdi + dk * 60000LL, d); i >= 0) s += (s.empty() ? "" : " ") + l[i].id + std::to_string(dk);
+        for (int dk = 0; dk <= 20 * 60; dk += 5)
+          if (const int i = takasUyar(l, simdi + dk * 60000LL, dk * 60000LL, d); i >= 0) s += (s.empty() ? "" : " ") + l[i].id + std::to_string(dk);
         bak(("each swap is said on its own, the most urgent first, and again while money can be lost now: " + s).c_str(),
-            s.rfind("c0 b5 a10 c30 c60 c90 ", 0) == 0 && s.find(" b365 ") != std::string::npos && s.find("a", 11) == std::string::npos && s.find(" c360 ") != std::string::npos && s.find(" c540 ") != std::string::npos && s.find("b540") == std::string::npos);
-        l.resize(1);
-        const bool sus = takasUyar(l, simdi, d) < 0 && d.size() == 1;
+            s == "c0 b5 a10 c30 c60 c90 c120 c150 b365 b540 b570 b600 b630 b660 b690"); // c: until its lock has surely ended; b: in its last three hours, then from its hour on for three more
+        d.clear();
+        l.assign(1, acik(true, simdi + 9 * saat));
+        s.clear();
+        for (int dk : {0, 5, 10, 365, 540}) { // at 5 the date is a day ahead
+          if (const int i = takasUyar(l, simdi + dk * 60000LL + (dk == 5 ? 9 * saat + 1 : 0), dk * 60000LL, d); i >= 0) s += " " + std::to_string(dk);
+        }
+        bak(("a date that lay ahead for a while silences no later warning:" + s).c_str(), s == " 0 5 365 540");
+        l.assign(1, acik(false, 0));
+        l[0].id = "a";
+        d.clear();
+        takasUyar(l, simdi, 0, d);
+        const bool sus = takasUyar(l, simdi, 0, d) < 0 && d.size() == 1;
         l[0].id = "e";
-        bak("one that is over is forgotten, and a new one is said", sus && takasUyar(l, simdi, d) == 0 && d.size() == 1);
+        bak("one that is over is forgotten, and a new one is said", sus && takasUyar(l, simdi, 0, d) == 0 && d.size() == 1);
       }
       { // the taskbar is that of whoever uses this computer
         wchar_t ci[64]{};
@@ -471,13 +484,23 @@ static int kendiniDene(const std::wstring& yol) {
     haberVer(-1, L"question", L"x", HB_SORU);
     haberVer(-1, L"desk", L"x", HB_TAKAS);
     takasSoru.assign(1, TakasSart{});
+    const bool hazir0 = takasHazir;
+    takasHazir = true; // a desk that has long been unlocked
     takasGeldi("{\"type\":\"state\",\"questions\":[],\"swaps\":[],\"ended\":[],\"offers\":[]}");
+    takasHazir = hazir0;
     bak("the question is gone: its notice goes, the other stays", haberVar && haberBu.kutu == HB_TAKAS && haberSira.empty());
     haberVer(-1, L"question", L"x", HB_SORU);
     tikla();
     bak("a click on a notice of the swap desk opens it, and its notices go", takasPencere && !tepsiPencere && !haberVar && haberSira.empty());
     bak("a window of a trial has no button in the taskbar", takasPencere && (GetWindowLongPtrW(takasPencere, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)) == WS_EX_TOOLWINDOW);
     if (takasPencere) DestroyWindow(takasPencere);
+    takasKapat();
+    takasHazir = false;
+    haberVer(-1, L"desk", L"x", HB_TAKAS);
+    std::thread([] { haberVer(-1, L"desk", L"y", HB_TAKAS); }).join();
+    takasGeldi("{\"type\":\"state\",\"questions\":[],\"swaps\":[],\"ended\":[],\"offers\":[]}");
+    haberGeldi();
+    bak("the desk is unlocked: what was said about a closed one goes, also what is still on its way", !haberVar && haberSira.empty());
     takasKapat();
     { // real questions
       auto soru = [](const char* takas) {
@@ -1127,8 +1150,17 @@ static int kendiniDene(const std::wstring& yol) {
       const std::wstring ilk0 = ilkKlasor;
       ilkKlasor = L"C:\\yok-boyle-klasor";
       const HWND duran = sorPencere;
+      const bool v0 = agVar;
+      agVar = false;
+      std::vector<AgSecenek> l0{{agKapi, Ham(ilkKlasor), "", false, false, -1}};
+      std::swap(agListe, l0);
+      const int n0 = denemeIzin;
+      AgSecenek b{0, Ham(), "", false, false, -1};
+      const bool sirada = kendiBul(b);
       kendiSor();
-      bak("the folder of the start is not refused while something else is being read", sorPencere == duran && sorSonra.empty());
+      bak("the folder of the start is not refused while something else is being read", sirada && denemeIzin == n0 && sorPencere == duran && sorSonra.empty());
+      std::swap(agListe, l0);
+      agVar = v0;
       sorSonra.clear();
       ilkKlasor = ilk0;
       DestroyWindow(ana);

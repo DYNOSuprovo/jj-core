@@ -117,6 +117,9 @@ def nothing_on_the_screen():
         if ci is not None:
             os.environ['CI'] = ci
     check('nor does its setup, in the browser', set_up == 3, set_up)
+    out = work / 'no-folder.txt'  # it must not get so far that settings are written: without this, those of the user would be
+    alone = subprocess.run([str(exe), 'picture', '--kendini-dene', str(out)], creationflags=IDLE, timeout=60).returncode
+    check('its own rules are not tried without a folder of their own', alone == 4 and not out.exists(), alone)
     check('a check build that is just started does not open', code == 3 and 'deneme yapisi bu ekranda acilmaz' in log and 'basladi: ' not in log, f'{code} {log[-300:]}')
 
 
@@ -502,6 +505,14 @@ def folders():
     for options, mines in [({}, True), ({'mine': False}, True), ({'mine': 'false'}, True), ({'mine': '1'}, True), ({'mine': '0'}, False)]:
         code, t = about('0' * 64, **options)
         check(f'the folder says {options}: mining is shown as the node does it', code == 0 and (('Kazma: a\u00e7\u0131k' in t or 'Mining: on' in t) == mines), f'{code} {t}')
+    many = [f'http://computer-{i}.example:7' for i in range(40)]
+    for what, options in [('peers', {'peers': ','.join(['http://a.example:1'] * 30 + many + ['no address'])}), ('seeds', {})]:
+        (f / 'rules.json').write_text(json.dumps(dict(rules, seeds=many + ['http://it was checked:1'] if what == 'seeds' else [])))
+        code, t = about('0' * 64, **options)
+        shown = t.count('.example:')
+        rest = 40 + (what == 'peers') - shown
+        check(f'a long list of {what}: each once, and how many are not shown', code == 0 and 5 < shown < 40 and any(f', {x}' in t for x in (f've {rest} tane daha (1 tanesi', f'and {rest} more (1 ')) and 'it was checked' not in t, f'{code} {t}')
+    (f / 'rules.json').write_text(json.dumps(rules))
     # a chain in the folder: said before it is added, and no reason to start the folder's node without the checks of a first start
     far = pathlib.Path(tempfile.mkdtemp(prefix='jj-attacks-far-'))  # not below the picture's own folder: that is where it keeps the networks it set up itself
     shutil.copy(f / 'rules.json', far)
