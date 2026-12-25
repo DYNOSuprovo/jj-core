@@ -1,6 +1,6 @@
 //! Compact prober records (tx kind `denemeler`, rules key `proberRecordHeight`; PROTOCOL.md "Prober records"): one signed tx per prober
 //! and round with the results for all its nodes. Here: the exact form, the list that gives a prober's nodes their numbers, and the
-//! prober's side (writing a record, and handing rounds over without losing or doubling one). What a record does to the state is in
+//! prober's side (writing a record, and handing rounds over in order). What a record does to the state is in
 //! `chain::apply_tx`.
 use crate::chain::sha;
 use crate::wallet::Account;
@@ -148,10 +148,17 @@ pub enum Answer { Taken, Refused(String), Unknown }
 /// `seq`: the sequence number it was last sent with. It stays when the result has to go out again: the earlier tx may still get in.
 struct Item { round: u64, result: Outcome, seq: Option<i64> }
 /// The results that are not in the chain yet, oldest first. With `proberRecordHeight` in the rules the prober hands everything over
-/// through it: single results below the height, then one record per block. What a node no longer has (the height came before its single
-/// results were mined, a restart, a list that changed) goes out again, and a sequence number in the chain says what does not have to.
+/// through it: single results below the height, one record per block from it on. What a node no longer has (a restart, a list that changed) goes out
+/// again, and a number below the next one in the chain says what does not have to. A result that counts as in the chain is forgotten: if another branch
+/// takes it back, the node puts the tx back into its queue.
+/// The first look at a node says which form this run writes. When the height comes, it starts over like a new run: of the rounds that an earlier look has
+/// seen, what is not in a block is given up. There is no way back in the same run: a branch that is still below the height gets nothing.
+/// Results can be lost: at that new start; by a reorg over the height; by any reorg if the nodes lose their queues before the results are in a block again; at a
+/// node that is still syncing, whose next number is an old one; and with more than `WAITING` rounds.
 #[derive(Default)]
-pub struct Outbox { items: VecDeque<Item>, next_round: u64, compact: bool, high: i64, behind: u32 }
+pub struct Outbox { items: VecDeque<Item>, next_round: u64, compact: Option<bool>, high: i64, behind: u32,
+    /// the round that came since the last look; and how many rounds there were when the last line about a node below the height was said
+    fresh: Option<u64>, said: Option<u64> }
 /// rounds that wait at most; with more the oldest is given up (the chain stands still, or the prober is not in the rules)
 pub const WAITING: u64 = 100;
 /// looks at a node whose tip is below one seen before, until it is believed (blocks were left for others, or no better node is there)
@@ -162,6 +169,7 @@ impl Outbox {
     pub fn push(&mut self, round: Vec<Outcome>) -> bool {
         let number = self.next_round;
         self.next_round += 1;
+        self.fresh = Some(number);
         self.items.extend(round.into_iter().map(|result| Item { round: number, result, seq: None }));
         let before = self.items.len();
         self.items.retain(|i| i.round + WAITING > number);
@@ -173,9 +181,18 @@ impl Outbox {
         // a node that is behind knows neither the txs of the last blocks nor, at the height, the form: a round would be lost or written twice
         if view.height < self.high && self.behind < BEHIND { self.behind += 1; return notes; }
         (self.high, self.behind) = (view.height, 0);
+        if self.compact == Some(true) && !view.compact {
+            if self.said.replace(self.next_round) != Some(self.next_round) { notes.push(format!("the next block of the node is {}, below the height for records: nothing is written until it is there again", view.height)); }
+            return notes;
+        }
+        let fresh = self.fresh.take();
         self.items.retain(|i| i.seq.map_or(true, |s| s >= view.mined));
-        // the txs of the other form can never enter now: their sequence numbers are free
-        if view.compact != self.compact { self.compact = view.compact; for i in &mut self.items { i.seq = None; } }
+        if self.compact.replace(view.compact) == Some(false) && view.compact {
+            // the height passes unseen while nothing waits; a round that no look has seen was never sent, and becomes the first record
+            let old: Vec<u64> = self.items.iter().map(|i| i.round).filter(|r| Some(*r) != fresh).collect();
+            notes.push(format!("the height for records is here; given up, because not in a block: {} results of {} rounds", old.len(), old.iter().collect::<HashSet<_>>().len()));
+            self.items.retain(|i| Some(i.round) == fresh);
+        }
         let refused = |why: &str| (why == "unauthorized" || why == "format").then(|| format!("a round was refused: {}", why));
         let mut seq = view.mined + view.waiting;
         if view.compact {
