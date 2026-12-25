@@ -407,7 +407,7 @@ mod service_file;
 mod totals;
 /// threads a node made by the setup mines with
 pub fn half_the_cores() -> u64 { miners::half() }
-use peer_http::{peer_binary, peer_http, peer_json, read_rules_plain, rules_to_compare};
+use peer_http::{peer_address, peer_binary, peer_http, peer_json, peer_json_at, read_rules_plain, rules_to_compare};
 
 // ---------------------------------------------------------------- events: the chain lives in one thread, everyone sends it events
 struct Reply { code_: u16, kind: String, body: Vec<u8>, extra: Vec<(&'static str, String)> }
@@ -2945,24 +2945,25 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 found.extend(theirs);
                 let announced = std::mem::take(&mut *candidates5.lock().unwrap());
                 let to_check = { let set = set5.lock().unwrap(); crate::peers::next_round(found, announced, &mut left, |u| set.contains(u), |n| (r.next_() % n as u64) as usize, |u| is_peer_address(u) && u != self_addr5) };
-                // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them. Looking up a name has no time limit
-                // of ours, so that is done there too
-                let look = |u: &str, origins: &[Origin], group: Option<String>| {
-                    let group = group.unwrap_or_else(|| crate::peers::group_of(u));
+                // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them. The name is looked up
+                // once; the group comes from that address, and that address is asked. None: no address
+                let look = |u: &str, origins: &[Origin]| {
+                    let address = peer_address(u, Duration::from_secs(2), !origins.contains(&Origin::Outgoing))?;
+                    let group = crate::peers::group_at(u, &address);
                     let good = set5.lock().unwrap().place(u, origins, &group).is_some()       // the lock is taken once and released immediately
-                        && peer_json(&format!("{}/tip", u), 2000).map_or(false, |t| t["tepe"].is_string())
-                        && peer_json(&format!("{}/rules", u), 2000).map_or(false, |k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed)));
-                    (group, good)
+                        && peer_json_at(address, &format!("{}/tip", u), 2000).map_or(false, |t| t["tepe"].is_string())
+                        && peer_json_at(address, &format!("{}/rules", u), 2000).map_or(false, |k| crate::rules::may_admit(&rules5, &k, tip5.load(Ordering::Relaxed)));
+                    Some((group, good))
                 };
                 for some in to_check.chunks(10) {
                     // known, refused, or no place for it: nothing is looked up. The group is not known yet for all of them; it is looked at again before one is admitted
-                    let some: Vec<(&String, &[Origin], Option<String>)> = some.iter().map(|(u, origins)| (u, &origins[..], group_cache.known(u))).filter(|(u, origins, group)| set5.lock().unwrap().place(u, origins, group.as_deref().unwrap_or("")).is_some()).collect();
+                    let some: Vec<(&String, &[Origin])> = some.iter().map(|(u, origins)| (u, &origins[..])).filter(|(u, origins)| set5.lock().unwrap().place(u, origins, group_cache.known(u).as_deref().unwrap_or("")).is_some()).collect();
                     let found: Vec<Option<(String, bool)>> = std::thread::scope(|s| {
                         // no thread to be had, or one that failed: like an address that does not answer
-                        let l: Vec<_> = some.iter().map(|(u, origins, group)| std::thread::Builder::new().spawn_scoped(s, || look(u, origins, group.clone())).ok()).collect();
-                        l.into_iter().map(|t| t.and_then(|t| t.join().ok())).collect()
+                        let l: Vec<_> = some.iter().map(|(u, origins)| std::thread::Builder::new().spawn_scoped(s, || look(u, origins)).ok()).collect();
+                        l.into_iter().map(|t| t.and_then(|t| t.join().ok()).flatten()).collect()
                     });
-                    for ((u, origins, _), (group, good)) in some.into_iter().zip(found).filter_map(|(x, f)| Some((x, f?))) {
+                    for ((u, origins), (group, good)) in some.into_iter().zip(found).filter_map(|(x, f)| Some((x, f?))) {
                         group_cache.keep(u, &group);
                         if !good { continue; }
                         { let mut set = set5.lock().unwrap(); let Some(origin) = set.place(u, origins, &group) else { continue }; if set.admit(u, origin, group, local_time()).is_err() { continue; } *peers5.lock().unwrap() = set.all(); }

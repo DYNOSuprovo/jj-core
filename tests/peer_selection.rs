@@ -1,7 +1,7 @@
 // Peer selection against eclipse attacks (DESIGN-GAPS 3e): network groups, the outgoing / incoming split, anchors, the seed
 // fallback and the warnings. Tests the selection logic in src/peers.rs; the node uses exactly these calls (discovery thread,
 // tip polling, /status). Run: cargo test --release --test peer_selection
-use jj_core::peers::{group_of, group_of_ip, load_anchors, save_anchors, seed_list, GroupCache, Known, Origin, PeerSet, PeerSettings, KNOWN_FOR_MS, KNOWN_PEERS, KNOWN_PER_GROUP, KNOWN_PER_ROUND, REFUSED_PEERS};
+use jj_core::peers::{group_at, group_of, group_of_ip, load_anchors, save_anchors, seed_list, GroupCache, Known, Origin, PeerSet, PeerSettings, KNOWN_FOR_MS, KNOWN_PEERS, KNOWN_PER_GROUP, KNOWN_PER_ROUND, REFUSED_PEERS};
 use serde_json::json;
 use std::net::IpAddr;
 
@@ -55,6 +55,28 @@ fn outgoing_peers_come_from_distinct_groups() {
     // local test addresses never collide
     let mut l = set();
     for p in 7801..7817 { assert_eq!(add(&mut l, &format!("http://127.0.0.1:{p}"), Origin::Outgoing), Ok(()), "port {p}"); }
+}
+
+/// Its group is not known, so it could stand beside one of the same network
+#[test]
+fn no_name_without_an_address_becomes_an_outgoing_peer() {
+    let (name, now) = ("http://peer.invalid:7803", T);
+    let mut s = set();
+    assert_eq!(add(&mut s, name, Origin::Outgoing), Err("no-address"));
+    s.add_anchor(name, group_of(name), now);
+    assert!(s.all().is_empty());
+    // the operator's own stays: its name may have an address later
+    s.add_fixed(name, group_of(name), now);
+    assert_eq!(s.all(), [name]);
+    // a remembered one is tried: its name is looked up again then, and it was not kept as one without an address
+    let mut k = Known::default();
+    k.learn(&[("http://other.invalid:7803".into(), group_of("http://other.invalid:7803"), now)], now);
+    assert_eq!(k.to_try(&s, now, 0), ["http://other.invalid:7803"]);
+    let mut c = GroupCache::default();
+    assert!(c.get(name).starts_with("name:") && c.known(name).is_none());
+    // with an address the group is that of the address, whatever the name says
+    assert_eq!(group_at(name, &"8.8.4.4:7803".parse().unwrap()), "v4:8.8");
+    assert_eq!(group_at("http://localhost:7801", &"127.0.0.1:7801".parse().unwrap()), group_of("http://localhost:7801"));
 }
 
 #[test]

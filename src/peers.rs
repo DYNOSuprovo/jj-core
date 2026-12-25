@@ -15,8 +15,9 @@
 //!              source, so that a network outlives its seeds. Announced addresses never get in, or a flood of them could.
 //!   warnings : no new block for a long time; all outgoing peers in one group (shown in /status `peerWarnings` and logged).
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Peer selection settings (node options; see node.rs usage).
 #[derive(Clone, Debug)]
@@ -61,14 +62,20 @@ pub(crate) fn host_port(url: &str) -> Option<(String, u16)> {
     };
     Some((host.to_string(), port.parse().ok()?))
 }
-/// Group of a peer URL. An IP literal is grouped directly; a name is resolved (blocking), and `localhost` is local.
-/// An address that cannot be resolved is its own group.
-pub fn group_of(url: &str) -> String {
+/// Group of a peer URL. An IP literal is grouped directly; a name is looked up (names.rs: not without end), and `localhost`
+/// is local. A name without an address is its own group, `name:`, and no address this node chose may have it (`PeerSet::check`).
+pub fn group_of(url: &str) -> String { group_within(url, crate::names::WAIT) }
+fn group_within(url: &str, wait: Duration) -> String {
     let Some((host, port)) = host_port(url) else { return format!("bad:{}", url) };
     if let Ok(ip) = host.parse::<IpAddr>() { return group_of_ip(&ip, port); }
     if host.eq_ignore_ascii_case("localhost") { return format!("local:localhost:{}", port); }
-    match (host.as_str(), port).to_socket_addrs().ok().and_then(|mut a| a.next()) { Some(a) => group_of_ip(&a.ip(), port), None => format!("name:{}:{}", host, port) }
+    match crate::names::look_up(&format!("{}:{}", host, port), wait, false) { Some(a) => group_of_ip(&a.ip(), port), None => format!("name:{}:{}", host, port) }
 }
+/// Group of a peer URL whose address is known already
+pub fn group_at(url: &str, address: &SocketAddr) -> String {
+    match host_port(url) { Some((host, port)) if host.eq_ignore_ascii_case("localhost") => format!("local:localhost:{}", port), _ => group_of_ip(&address.ip(), address.port()) }
+}
+fn no_address(group: &str) -> bool { group.starts_with("name:") || group.starts_with("bad:") }
 
 /// So many merely announced addresses of one host are looked at in a round
 pub const PER_HOST: usize = 2;
@@ -145,6 +152,8 @@ impl PeerSet {
         match origin {
             Origin::Incoming => if self.incoming().len() >= self.settings.max_incoming { return Err("incoming-full") },
             Origin::Outgoing => {
+                // which group it is in is not known, so the group rule could not hold
+                if no_address(group) { return Err("no-address"); }
                 let found = self.outgoing().iter().filter(|e| !self.fixed.contains(&e.url)).count();
                 if found >= self.settings.max_outgoing { return Err("outgoing-full"); }
                 if self.settings.groups && self.outgoing().iter().any(|e| e.group == group) { return Err("same-group"); }
@@ -232,6 +241,7 @@ pub const KNOWN_FIRM_MS: i64 = 3 * 86_400_000;
 /// How many are asked in one round of the discovery, and for how many rounds one that did not answer is left alone (10 rounds: 5 minutes)
 pub const KNOWN_PER_ROUND: usize = 5;
 pub const KNOWN_PAUSE_ROUNDS: i64 = 10;
+const LOAD_WAIT: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownPeer { pub url: String, pub group: String, pub last_ms: i64, tried_ms: i64 }
 /// The peers this node remembers. Only addresses; what they say is checked again each time, like everything a peer says.
@@ -267,15 +277,17 @@ impl Known {
     /// Those to ask now, while there are too few outgoing peers: not in the set, the one longest left alone first
     pub fn to_try(&mut self, set: &PeerSet, now_ms: i64, pause_ms: i64) -> Vec<String> {
         if !set.needs_outgoing() { return Vec::new(); }
-        let mut l: Vec<&mut KnownPeer> = self.peers.iter_mut().filter(|k| now_ms - k.tried_ms >= pause_ms && set.check(&k.url, Origin::Outgoing, &k.group).is_ok()).collect();
+        let mut l: Vec<&mut KnownPeer> = self.peers.iter_mut().filter(|k| now_ms - k.tried_ms >= pause_ms && set.check(&k.url, Origin::Outgoing, if no_address(&k.group) { "" } else { &k.group }).is_ok()).collect();
         l.sort_by_key(|k| (k.tried_ms, std::cmp::Reverse(k.last_ms)));
         l.into_iter().take(KNOWN_PER_ROUND).map(|k| { k.tried_ms = now_ms; k.url.clone() }).collect()
     }
     pub fn forget(&mut self, url: &str) -> bool { let n = self.peers.len(); self.peers.retain(|k| k.url != url); self.peers.len() != n }
-    /// A file that cannot be read is an empty one: the seeds are there too
+    /// A file that cannot be read is an empty one: the seeds are there too. All names together are looked up for `LOAD_WAIT` at most; the others are looked up
+    /// when they are tried
     pub fn load(path: &Path, groups: &mut GroupCache, now_ms: i64) -> Known {
+        let end = Instant::now() + LOAD_WAIT;
         let v: serde_json::Value = std::fs::read(path).ok().filter(|b| b.len() < 1_000_000).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let l: Vec<(String, String, i64)> = v["peers"].as_array().into_iter().flatten().take(KNOWN_PEERS).filter_map(|p| { let u = p["url"].as_str().filter(|u| host_port(u).is_some())?; Some((u.to_string(), groups.get(u), crate::chain::full(p.get("last"))?)) }).collect();
+        let l: Vec<(String, String, i64)> = v["peers"].as_array().into_iter().flatten().take(KNOWN_PEERS).filter_map(|p| { let u = p["url"].as_str().filter(|u| host_port(u).is_some())?; Some((u.to_string(), groups.within(u, end.saturating_duration_since(Instant::now()).min(crate::names::WAIT)), crate::chain::full(p.get("last"))?)) }).collect();
         let mut k = Known::default();
         k.learn(&l, now_ms);
         k
@@ -286,13 +298,16 @@ impl Known {
     }
 }
 
-/// Groups by peer, computed once per address (a name is resolved only the first time).
+/// Groups by peer, computed once per address (a name is looked up until it has an address).
 #[derive(Default)]
 pub struct GroupCache(HashMap<String, String>);
 impl GroupCache {
-    pub fn get(&mut self, url: &str) -> String {
-        if self.0.len() > 10_000 { self.0.clear(); }
-        self.0.entry(url.to_string()).or_insert_with(|| group_of(url)).clone()
+    pub fn get(&mut self, url: &str) -> String { self.within(url, crate::names::WAIT) }
+    fn within(&mut self, url: &str, wait: Duration) -> String {
+        if let Some(g) = self.0.get(url) { return g.clone(); }
+        let g = group_within(url, wait);
+        if !no_address(&g) { self.keep(url, &g); }
+        g
     }
     /// without looking it up: that can take long for a name
     pub fn known(&self, url: &str) -> Option<String> { self.0.get(url).cloned() }

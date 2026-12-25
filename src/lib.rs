@@ -24,6 +24,7 @@ pub mod double_click;
 #[cfg(jj_picture)]
 pub mod picture;            // the desktop program (picture/)
 pub mod peers;
+pub mod names;                // looking up a peer's name, with an end
 pub mod services;
 pub mod version;
 pub mod wire;
