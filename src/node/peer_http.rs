@@ -27,7 +27,8 @@ fn request_text(method: &str, server: &str, path_: &str, body: &str) -> String {
 fn exchange_plain(address: &SocketAddr, request: &str, duration: Duration) -> Option<(u16, Vec<u8>)> {
     exchange_within(address, request, duration, p2p::time_to_send(request.len(), duration * 2))
 }
-/// `sending`: for the whole request, as between nodes that speak encrypted (`p2p::request`)
+/// `sending`: for the whole request, as between nodes that speak encrypted (`p2p::request`). `p2p::SLOWEST_LINE` holds for this part only: the answer has
+/// its own time from the moment the system has the last piece, not from the moment the peer has it
 fn exchange_within(address: &SocketAddr, request: &str, duration: Duration, sending: Duration) -> Option<(u16, Vec<u8>)> {
     let mut b = p2p::Timed::new(TcpStream::connect_timeout(address, duration).ok()?, duration, Instant::now() + sending);
     b.write_all(request.as_bytes()).ok()?;
@@ -242,7 +243,7 @@ mod tests {
         assert_eq!(compare_rules(&c, &url, 3000), None);
         assert_eq!(plain.lock().unwrap().len(), 1);
     }
-    /// A source-level guard: no other socket or HTTP client in node.rs, and no new caller of the plain exchange here.
+    /// It takes a little all the time, so that no single write waits for long: the end of the whole request (3 s) has to stop it, not that of one write (10 s)
     #[test]
     fn a_peer_that_takes_a_request_slowly_does_not_hold_the_node() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -250,8 +251,8 @@ mod tests {
         std::thread::spawn(move || { let (mut s, _) = l.accept().unwrap(); let mut part = vec![0u8; 1 << 17]; while let Ok(n) = s.read(&mut part) { if n == 0 { return; } std::thread::sleep(Duration::from_millis(100)); } });
         let request = request_text("POST", "x", "/block", &"x".repeat(24 << 20));
         let t = Instant::now();
-        assert!(exchange_within(&address, &request, Duration::from_secs(2), Duration::from_secs(3)).is_none());
-        assert!(t.elapsed() > Duration::from_secs(2) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+        assert!(exchange_within(&address, &request, Duration::from_secs(10), Duration::from_secs(3)).is_none());
+        assert!(t.elapsed() > Duration::from_millis(2500) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     }
     /// Somebody asks for something large and takes it as slowly as each single write allows
     #[test]
@@ -277,6 +278,7 @@ mod tests {
         // whoever reads as fast as it can gets everything
         assert!(run(PLAIN_MOST, Duration::ZERO).1 > SIZE);
     }
+    /// A source-level guard: no other socket or HTTP client in node.rs, and no new caller of the plain exchange here.
     #[test]
     fn node_rs_has_no_other_way_to_reach_a_peer() {
         let node = include_str!("../node.rs");
