@@ -15,7 +15,8 @@ fn chain(h: i64, p: &Account) -> Chain {
     c.check_params().unwrap();
     Chain::new_(c)
 }
-fn next_block(z: &Chain, limit: usize) -> Value { let (mut b, w) = z.candidate(&acct(9).address, limit, 0); find_work(&mut b, w, 1, 0, u64::MAX).unwrap(); b }
+fn next_block(z: &Chain, limit: usize) -> Value { block_of(z, 9, limit) }
+fn block_of(z: &Chain, miner: u8, limit: usize) -> Value { let (mut b, w) = z.candidate(&acct(miner).address, limit, 0); find_work(&mut b, w, 1, 0, u64::MAX).unwrap(); b }
 struct Rng(u64);
 impl Rng {
     fn chance(&mut self, percent: u64) -> bool { self.next() % 100 < percent }
@@ -76,6 +77,51 @@ fn every_round_reaches_the_chain_once_and_in_order_across_the_height() {
     }
     assert!(switched_with_old_waiting > 15 && behind > 100 && lost > 100, "{} {} {}", switched_with_old_waiting, behind, lost);
 }
+/// Another miner's longer branch takes the last blocks back, also those just below the height: single results that were in one of them can
+/// not enter any more, because the new branch is already past it.
+#[test]
+fn a_round_that_a_reorg_took_back_goes_out_again() {
+    let (mut reorgs, mut back_across) = (0, 0);
+    for seed in 1..=200u64 {
+        let (p, mut r, h) = (acct(1), Rng(0x5e0f + seed * 104_729), 8 + (seed % 9) as i64);
+        let (mut a, mut b) = (chain(h, &p), chain(h, &p));              // the prober asks a; b mines a branch of its own now and then
+        let (mut late, mut out, mut wanted): (Vec<Value>, Outbox, BTreeMap<(String, usize), Vec<bool>>) = Default::default();
+        for step in 0..300 {
+            if step < 60 && r.chance(60) {
+                let round: Vec<Outcome> = (0..1 + step / 12).flat_map(|n| (0..4).map(move |w| (n, w))).map(|(n, w)| Outcome { address: node(n), work: WORKS[w], success: r.chance(70) }).collect();
+                for o in &round { wanted.entry((o.address.clone(), WORKS.iter().position(|w| *w == o.work).unwrap())).or_default().push(o.success); }
+                assert!(out.push(round));
+            }
+            let view = View::from_json(&a.probe_view(&p.address).json()).unwrap();
+            out.step(&p, &view, Some("box"), |tx| {
+                let answer = a.admit_tx(tx, 5000, 100);
+                if answer.is_none() && r.chance(50) { b.admit_tx(tx, 5000, 100); }
+                match answer { None => Answer::Taken, Some(why) => Answer::Refused(why.into()) }
+            });
+            if r.chance(50) {
+                let block = next_block(&a, 60);
+                a.add_block(&block, i64::MAX).unwrap();
+                late.push(block);
+            }
+            if step < 100 && !late.is_empty() && r.chance(15) {
+                let (singles, below) = (in_blocks(&late, "deneme"), a.height_at(&a.tip) < h);
+                while a.tip != b.tip {
+                    let block = block_of(&b, 8, if r.chance(50) { 0 } else { 60 });
+                    b.add_block(&block, i64::MAX).unwrap();
+                    a.add_block(&block, i64::MAX).unwrap();
+                }
+                late.clear();
+                reorgs += 1;
+                if singles && (!below || b.height_at(&b.tip) >= h - 1) { back_across += 1; }
+            }
+            while late.len() > 4 { b.add_block(&late.remove(0), i64::MAX).unwrap(); }
+        }
+        assert!(out.is_empty(), "seed {}: something still waits", seed);
+        assert_eq!(in_chain(&a), wanted, "seed {}", seed);
+    }
+    assert!(reorgs > 1000 && back_across > 50, "{} {}", reorgs, back_across);
+}
+fn in_blocks(blocks: &[Value], kind: &str) -> bool { blocks.iter().any(|b| b["txler"].as_array().unwrap().iter().any(|t| t["tur"] == kind)) }
 #[test]
 fn a_round_with_many_new_nodes_takes_several_blocks_and_then_one() {
     let (p, mut z, mut out) = (acct(1), chain(1, &acct(1)), Outbox::default());

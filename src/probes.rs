@@ -146,26 +146,31 @@ pub fn write(k: &Account, view: &View, round: &[Outcome], seq: i64, network: Opt
 /// what became of a tx that was sent
 pub enum Answer { Taken, Refused(String), Unknown }
 /// `seq`: the sequence number it was last sent with. It stays when the result has to go out again: the earlier tx may still get in.
-struct Item { round: u64, result: Outcome, seq: Option<i64> }
+/// `mined`: the height of the node's next block when the result was first seen in its chain. A reorg can still take it back, so it is
+/// forgotten only `SETTLED` blocks later.
+struct Item { round: u64, result: Outcome, seq: Option<i64>, mined: Option<i64> }
 /// The results that are not in the chain yet, oldest first. With `proberRecordHeight` in the rules the prober hands everything over
 /// through it: single results below the height, then one record per block. What a node no longer has (the height came before its single
-/// results were mined, a restart, a list that changed) goes out again, and a sequence number in the chain says what does not have to.
+/// results were mined, a restart, a reorg, a list that changed) goes out again, and a sequence number in the chain says what does not have to.
 #[derive(Default)]
-pub struct Outbox { items: VecDeque<Item>, next_round: u64, compact: bool, high: i64, behind: u32 }
+pub struct Outbox { items: VecDeque<Item>, next_round: u64, high: i64, behind: u32 }
 /// rounds that wait at most; with more the oldest is given up (the chain stands still, or the prober is not in the rules)
 pub const WAITING: u64 = 100;
 /// looks at a node whose tip is below one seen before, until it is believed (blocks were left for others, or no better node is there)
 const BEHIND: u32 = 60;
+/// blocks after which a result in the chain is no longer looked after
+const SETTLED: i64 = 60;
 impl Outbox {
-    pub fn is_empty(&self) -> bool { self.items.is_empty() }
+    /// nothing waits for the chain
+    pub fn is_empty(&self) -> bool { self.items.iter().all(|i| i.mined.is_some()) }
     /// false: an old round had to be given up
     pub fn push(&mut self, round: Vec<Outcome>) -> bool {
         let number = self.next_round;
         self.next_round += 1;
-        self.items.extend(round.into_iter().map(|result| Item { round: number, result, seq: None }));
-        let before = self.items.len();
+        self.items.extend(round.into_iter().map(|result| Item { round: number, result, seq: None, mined: None }));
+        let given_up = self.items.iter().any(|i| i.mined.is_none() && i.round + WAITING <= number);
         self.items.retain(|i| i.round + WAITING > number);
-        self.items.len() == before
+        !given_up
     }
     /// One step: compares with what the node has, and sends what can go now. Returns what the operator should know.
     pub fn step(&mut self, k: &Account, view: &View, network: Option<&str>, mut send: impl FnMut(&Value) -> Answer) -> Vec<String> {
@@ -173,31 +178,33 @@ impl Outbox {
         // a node that is behind knows neither the txs of the last blocks nor, at the height, the form: a round would be lost or written twice
         if view.height < self.high && self.behind < BEHIND { self.behind += 1; return notes; }
         (self.high, self.behind) = (view.height, 0);
-        self.items.retain(|i| i.seq.map_or(true, |s| s >= view.mined));
-        // the txs of the other form can never enter now: their sequence numbers are free
-        if view.compact != self.compact { self.compact = view.compact; for i in &mut self.items { i.seq = None; } }
+        // A number below the chain's: the result is in it. After a reorg it can be missing again: the node puts its tx back into the queue,
+        // but on a branch that is past the height a single result can not enter any more, so it goes out in the other form.
+        for i in &mut self.items { i.mined = if i.seq.map_or(false, |s| s < view.mined) { i.mined.or(Some(view.height)) } else { None }; }
+        self.items.retain(|i| i.mined.map_or(true, |h| view.height < h + SETTLED));
         let refused = |why: &str| (why == "unauthorized" || why == "format").then(|| format!("a round was refused: {}", why));
         let mut seq = view.mined + view.waiting;
         if view.compact {
             // a block takes one record of a prober: the next one waits until this one is in the chain
-            let Some(round) = self.items.front().map(|i| i.round).filter(|_| view.waiting == 0) else { return notes };
-            let results: Vec<Outcome> = self.items.iter().take_while(|i| i.round == round).map(|i| i.result.clone()).collect();
+            let Some(round) = self.items.iter().find(|i| i.mined.is_none()).map(|i| i.round).filter(|_| view.waiting == 0) else { return notes };
+            let results: Vec<Outcome> = self.items.iter().filter(|i| i.round == round && i.mined.is_none()).map(|i| i.result.clone()).collect();
             let (tx, later, full) = write(k, view, &results, seq, network);
             let names = |l: &[Outcome]| l.iter().map(|o| o.address.clone()).collect::<HashSet<_>>();
             let (later, full) = (names(&later), names(&full));
             if !full.is_empty() {
                 notes.push(format!("the list is full ({} nodes): the results of {} nodes are not written", view.nodes_max, full.len()));
-                self.items.retain(|i| i.round != round || !full.contains(&i.result.address));
+                self.items.retain(|i| i.round != round || i.mined.is_some() || !full.contains(&i.result.address));
             }
             let Some(tx) = tx else { return notes };
             match send(&tx) {
-                Answer::Refused(why) => if let Some(n) = refused(&why) { notes.push(n); self.items.retain(|i| i.round != round); },
-                _ => for i in self.items.iter_mut().filter(|i| i.round == round && !later.contains(&i.result.address)) { i.seq = Some(seq); },
+                Answer::Refused(why) => if let Some(n) = refused(&why) { notes.push(n); self.items.retain(|i| i.round != round || i.mined.is_some()); },
+                // a result for a later record keeps no number of a single tx: this record and those after it use these numbers up
+                _ => for i in self.items.iter_mut().filter(|i| i.round == round && i.mined.is_none()) { i.seq = (!later.contains(&i.result.address)).then_some(seq); },
             }
             return notes;
         }
         let (mut given_up, first) = (None, seq);
-        for i in self.items.iter_mut().filter(|i| i.seq.map_or(true, |s| s >= first)) {
+        for i in self.items.iter_mut().filter(|i| i.mined.is_none() && i.seq.map_or(true, |s| s >= first)) {
             let mut f = vec![("tur", json!("deneme")), ("gon", json!(k.address)), ("dugum", json!(i.result.address)), ("is", json!(i.result.work)), ("basari", json!(i.result.success)), ("sira", json!(seq))];
             if let Some(a) = network { f.push(("ag", json!(a))); }
             match send(&k.signed(f)) {
