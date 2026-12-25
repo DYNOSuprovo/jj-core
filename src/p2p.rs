@@ -352,7 +352,7 @@ impl PinStore {
 }
 
 // ---------------------------------------------------------------- node context and the client side
-pub struct Context { pub mode: Mode, pub local: Local, pub pins: Mutex<PinStore>, pub name: String, pub encrypted: AtomicU64, pub plain: AtomicU64, pub refused: AtomicU64 }
+pub struct Context { pub mode: Mode, pub local: Local, pub pins: Mutex<PinStore>, pub names: crate::names::Names, pub name: String, pub encrypted: AtomicU64, pub plain: AtomicU64, pub refused: AtomicU64 }
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 pub fn install(c: Context) -> bool { CONTEXT.set(c).is_ok() }
 pub fn context() -> Option<&'static Context> { CONTEXT.get() }

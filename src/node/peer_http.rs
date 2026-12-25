@@ -3,6 +3,7 @@
 //! p2p.rs (Noise; plain HTTP only to an old peer and only where the mode allows it) and send NOTHING while the transport is not
 //! installed yet, and `read_rules_plain`, which can read one thing only: a peer's public /rules.
 use super::{parse_parts, private_address, trusted, INCOMING, OUTGOING, PUBLIC_MODE};
+use crate::names::{Missing, Names};
 use crate::p2p::{self, Context, Outcome, Plan};
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -18,16 +19,15 @@ fn parts(url: &str) -> Option<(&str, &str)> {
     Some(match remaining.find('/') { Some(i) => (&remaining[..i], &remaining[i..]), None => (remaining, "/") })
 }
 /// `http://host:port/path` -> (host:port, path, address). A name is looked up for `duration` at most (names.rs)
-fn target(url: &str, duration: Duration) -> Option<(&str, &str, SocketAddr)> {
+fn target<'a>(names: &Names, url: &'a str, duration: Duration) -> Option<(&'a str, &'a str, SocketAddr)> {
     let (server, path_) = parts(url)?;
-    Some((server, path_, peer_address(url, duration, false)?))
+    Some((server, path_, peer_address(names, url, duration).ok()?))
 }
-/// The address behind a peer's URL. The discovery takes the group of a new peer from it and asks the peer there (`peer_json_at`), so that a name cannot
-/// stand for one address when it is judged and for another one when it is asked. `announced`: nobody but the sender vouches for this name
-pub(super) fn peer_address(url: &str, duration: Duration, announced: bool) -> Option<SocketAddr> {
-    let address = crate::names::look_up(parts(url)?.0, duration, announced)?;
-    if PUBLIC_MODE.load(Ordering::SeqCst) && private_address(&address.ip()) && !trusted(url) { return None; }      // announced address points into the internal network: not followed
-    Some(address)
+/// The address behind a peer's URL: of one that this node took in always the one it was judged by (discovery.rs)
+pub(super) fn peer_address(names: &Names, url: &str, duration: Duration) -> Result<SocketAddr, Missing> {
+    let address = names.look_up(parts(url).ok_or(Missing::None)?.0, duration)?;
+    if PUBLIC_MODE.load(Ordering::SeqCst) && private_address(&address.ip()) && !trusted(url) { return Err(Missing::None); }      // announced address points into the internal network: not followed
+    Ok(address)
 }
 fn request_text(method: &str, server: &str, path_: &str, body: &str) -> String {
     format!("{} {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", method, path_, server, body.len(), body)
@@ -70,7 +70,7 @@ fn json_of(reply: Option<(u16, Vec<u8>)>) -> Option<Value> {
 fn send(ctx: Option<&Context>, method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> {
     let ctx = ctx?;         // before the name is looked up: that is a packet too
     let duration = Duration::from_millis(duration_ms);
-    send_at(ctx, target(url, duration)?.2, method, url, body, duration, None)
+    send_at(ctx, target(&ctx.names, url, duration)?.2, method, url, body, duration, None)
 }
 /// `send` to an address that was looked up before
 fn send_at(ctx: &Context, address: SocketAddr, method: &str, url: &str, body: Option<&str>, duration: Duration, whole: Option<Instant>) -> Option<(u16, Vec<u8>)> {
@@ -96,7 +96,7 @@ fn send_at(ctx: &Context, address: SocketAddr, method: &str, url: &str, body: Op
 pub(super) fn peer_http(method: &str, url: &str, body: Option<&str>, duration_ms: u64) -> Option<(u16, Vec<u8>)> { send(p2p::context(), method, url, body, duration_ms) }
 pub(super) fn peer_json(url: &str, duration_ms: u64) -> Option<Value> { json_of(peer_http("GET", url, None, duration_ms)) }
 /// GET from a peer whose address is known (`peer_address`)
-pub(super) fn peer_json_at(address: SocketAddr, url: &str, duration_ms: u64) -> Option<Value> { json_of(send_at(p2p::context()?, address, "GET", url, None, Duration::from_millis(duration_ms), None)) }
+pub(super) fn json_at(ctx: &Context, address: SocketAddr, url: &str, duration_ms: u64) -> Option<Value> { json_of(send_at(ctx, address, "GET", url, None, Duration::from_millis(duration_ms), None)) }
 /// The tip a peer names, and whether it took long over it (`SLOW_TIP`). One thread asks all peers for it, one after the other: with the name, the connection and
 /// the handshake it takes `TIP_MOST` at most
 pub(super) fn peer_tip(peer: &str) -> Option<(Value, bool)> { tip_of(p2p::context()?, peer) }
@@ -104,7 +104,7 @@ const TIP_MOST: Duration = Duration::from_secs(6);
 const SLOW_TIP: Duration = Duration::from_secs(3);
 fn tip_of(ctx: &Context, peer: &str) -> Option<(Value, bool)> {
     let (begin, url, duration) = (Instant::now(), format!("{}/tip", peer), Duration::from_secs(3));
-    let answer = json_of(send_at(ctx, target(&url, duration)?.2, "GET", &url, None, duration, Some(begin + TIP_MOST)))?;
+    let answer = json_of(send_at(ctx, target(&ctx.names, &url, duration)?.2, "GET", &url, None, duration, Some(begin + TIP_MOST)))?;
     Some((answer, begin.elapsed() > SLOW_TIP))
 }
 /// GET over Noise only, with the identity that answered (None: no Noise answer, whatever the mode allows otherwise)
@@ -112,7 +112,7 @@ pub(super) fn peer_json_noise(url: &str, duration_ms: u64) -> Option<(Value, Str
 fn json_noise(ctx: &Context, url: &str, duration_ms: u64) -> Option<(Value, String)> {
     if ctx.mode == p2p::Mode::Off { return None; }
     let duration = Duration::from_millis(duration_ms);
-    let (server, path_, address) = target(url, duration)?;
+    let (server, path_, address) = target(&ctx.names, url, duration)?;
     let base = format!("http://{}", server);
     let request = request_text("GET", server, path_, "");
     let Outcome::Response(r) = p2p::request(ctx, &address, server, &base, request.as_bytes(), duration) else { return None };
@@ -133,7 +133,7 @@ pub(super) fn peer_binary(url: &str, duration_ms: u64) -> Option<Vec<u8>> {
 pub(super) fn read_rules_plain(peer: &str, duration_ms: u64) -> Option<Value> {
     let url = format!("{}/rules", peer);
     let duration = Duration::from_millis(duration_ms);
-    let (server, path_, address) = target(&url, duration)?;
+    let (server, path_, address) = target(&crate::names::system(), &url, duration)?;
     if path_ != "/rules" { return None; }
     json_of(exchange_plain(&address, &request_text("GET", server, path_, ""), duration, None))
 }
@@ -153,6 +153,9 @@ fn compare_rules(ctx: &Context, peer: &str, duration_ms: u64) -> Option<Value> {
     if pinned() { None } else { read_rules_plain(peer, duration_ms) }
 }
 
+/// GET from a peer by its name, with the names of `ctx`
+#[cfg(test)]
+pub(super) fn peer_json_of(ctx: &Context, url: &str) -> Option<Value> { json_of(send(Some(ctx), "GET", url, None, 3000)) }
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,7 +166,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn ctx(mode: Mode) -> Context {
-        Context { mode, local: Local::new(&Identity::new_(), [1; 32], "0"), pins: Mutex::new(PinStore::new(None)), name: "test".into(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) }
+        Context { mode, local: Local::new(&Identity::new_(), [1; 32], "0"), pins: Mutex::new(PinStore::new(None)), names: Default::default(), name: "test".into(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) }
     }
     /// an old node: 404 to /p2p, {} to anything else; records the request lines it sees
     fn old_node() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -204,15 +207,14 @@ mod tests {
         let (v, id) = json_noise(&c, &format!("{url}/tip"), 3000).unwrap();
         assert!(v["tepe"] == "x" && Some(id.as_str()) == c.pins.lock().unwrap().pinned_id(&url) && plain.lock().unwrap().is_empty());
     }
-    /// The name has no address at all: a second lookup on the way could not succeed
+    /// The name server does not answer: the request ends when its own time is over
     #[test]
-    fn a_peer_is_asked_at_the_address_it_was_judged_by() {
-        let (url, _, _) = peer_on_a_hostile_path(r#"{"tepe":"x"}"#, "{}");
-        let address = peer_address(&url, Duration::from_secs(1), true).unwrap();
-        let named = format!("http://peer.invalid:{}/tip", address.port());
-        assert!(peer_address(&named, Duration::from_secs(5), true).is_none());
-        let k = json_of(send_at(&ctx(Mode::Require), address, "GET", &named, None, Duration::from_secs(3), None)).unwrap();
-        assert_eq!(k["tepe"], "x");
+    fn a_request_waits_for_a_name_as_long_as_it_may_take() {
+        let c = Context { names: Names::new(|_| { std::thread::sleep(Duration::from_secs(20)); None }, Duration::ZERO), ..ctx(Mode::Off) };
+        let t = Instant::now();
+        assert!(send(Some(&c), "GET", "http://mute.example:1/tip", None, 300).is_none());
+        assert!(json_noise(&Context { names: c.names.clone(), ..ctx(Mode::Require) }, "http://mute.example:1/tip", 300).is_none());
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
     #[test]
     fn before_the_transport_is_installed_nothing_is_sent() {
@@ -356,13 +358,13 @@ mod tests {
     #[test]
     fn node_rs_has_no_other_way_to_reach_a_peer() {
         let node = include_str!("../node.rs");
-        for way in ["TcpStream::connect", "crate::client", "client::request", "p2p::request("] { assert!(!node.contains(way), "node.rs uses {way}: peer calls go through peer_http"); }
+        let discovery = include_str!("discovery.rs").split("#[cfg(test)]").next().unwrap();
+        for way in ["TcpStream::connect", "crate::client", "client::request", "p2p::request("] { for (file, text) in [("node.rs", node), ("discovery.rs", discovery)] { assert!(!text.contains(way), "{file} uses {way}: peer calls go through peer_http"); } }
         assert_eq!(node.matches("read_rules_plain(").count(), 1, "plain /rules read in node.rs: before the start (rules.rs load), nothing else");
         let own = include_str!("peer_http.rs").split("#[cfg(test)]").next().unwrap();
         assert_eq!(own.matches("exchange_plain(").count(), 3, "exchange_plain: its definition, send and read_rules_plain");
         assert_eq!(own.matches("TcpStream::connect").count(), 1);
-        // names: only where a lookup has an end; and the discovery asks a new peer where it has looked it up, not by its name again
-        for (file, text) in [("node.rs", node), ("peer_http.rs", own), ("peers.rs", include_str!("../peers.rs"))] { assert!(!text.contains("to_socket_addrs"), "{file}: look_up in names.rs"); }
-        assert_eq!((node.matches("peer_address(u, ").count(), node.matches("peer_json_at(address, ").count(), node.matches("group_at(u, &address)").count()), (1, 2, 1));
+        // names: only where a lookup has an end
+        for (file, text) in [("node.rs", node), ("peer_http.rs", own), ("discovery.rs", discovery), ("peers.rs", include_str!("../peers.rs"))] { assert!(!text.contains("to_socket_addrs"), "{file}: look_up in names.rs"); }
     }
 }
