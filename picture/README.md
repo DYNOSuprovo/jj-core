@@ -44,6 +44,7 @@ A node's folder decides which network it joins, whom it calls and who is paid fo
                                  program for users, with the mouse itself
     python -X utf8 ../tests/picture_trials.py <the finished jjnet.exe> --mouse --language tr|en   the program for users beside a real node: the rooms used,
                                  closing, starting with Windows. Only on the runners of GitHub (`windows.yml`, `release.yml`): it takes the mouse, the profile and settings of Windows
+    python -X utf8 shots.py <check build of jjnet.exe> <folder>   an image of every window and of the setup in both languages, to look at them together; needs Pillow, and playwright for the setup
 
 **Give people only what `scripts/repro-build.sh` made** (`docs/RELEASING.md`): it builds a commit, never a changed folder, and never with the trial options. A file from
 `build.bat` or a plain `cargo build` is for the one who built it.
