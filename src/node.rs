@@ -343,6 +343,21 @@ fn later(t: Option<Instant>, now: Instant) -> bool { t.map_or(false, |t| t > now
 /// A block by its hash from a peer; None if the peer does not give it, or gives something else
 fn block_of(peer: &str, hash_: &str) -> Option<Value> { peer_json(&format!("{}/block/{}", peer, hash_), 3000).filter(|b| b["hash"].as_str() == Some(hash_)) }
 
+/// Votes for so many blocks are in one answer of `/finality-votes`; whoever sends more is not read further
+const VOTES_LISTED: usize = 4;
+/// Waits for the sync that a block without a known parent has started; `known`: do we have the block now? It ends when the sync is over: a peer that gives
+/// a block and not what is below it does not hold the caller for the whole time. A sync has begun, or somebody else's is under way, long before `quiet`.
+fn synced(busy: &AtomicBool, known: impl Fn() -> bool, quiet: Duration, most: Duration) -> bool {
+    let (start, mut last_busy) = (Instant::now(), Instant::now());
+    loop {
+        // in this order: a sync hands its blocks over before it says that it is done
+        let now_busy = busy.load(Ordering::SeqCst);
+        if now_busy { last_busy = Instant::now(); } else if known() { return true; } else if last_busy.elapsed() >= quiet { return false; }
+        if start.elapsed() >= most { return known(); }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 // ---------------------------------------------------------------- HTTP (client)
 fn parse_parts(v: &[u8]) -> Option<Vec<u8>> {
     let (mut o, mut i) = (Vec::new(), 0usize);
@@ -1849,7 +1864,7 @@ impl Node {
                 let after: i64 = query.split('&').find_map(|p| p.strip_prefix("after=")).and_then(|x| x.parse().ok()).unwrap_or(-1);
                 let mut last_: Vec<(i64, &Id)> = self.z.finality_votes.iter().filter_map(|h| Some((self.z.blocks.at(h)?.height_field, h))).filter(|x| x.0 > after).collect();
                 last_.sort_by_key(|x| -x.0);
-                j(200, Value::Array(last_.into_iter().take(4).map(|(height, h)| (height, h.text())).map(|(height, h)| json!({ "ozet": h, "yukseklik": height, "imzalar": self.sigs.get(&h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
+                j(200, Value::Array(last_.into_iter().take(VOTES_LISTED).map(|(height, h)| (height, h.text())).map(|(height, h)| json!({ "ozet": h, "yukseklik": height, "imzalar": self.sigs.get(&h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
             }
             // the votes this node holds for one voter, highest target first, at most 64 (a node that lost its vote log asks for its own)
             (_, "/votes-of") => {
@@ -2775,13 +2790,13 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                     std::thread::sleep(Duration::from_millis(2000));
                     let peer = match pick(&peers2, &mut r) { Some(e) => e, None => continue };
                     let mut gives = true;       // after the first block that it does not give, it is asked for none of this list: each would cost the full wait
-                    for k in peer_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default() {
+                    for k in peer_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().take(VOTES_LISTED) {
                         let hash_ = match k["ozet"].as_str() { Some(o) => o.to_string(), None => continue };
                         if !ask(&main2, Query::BlockKnown(hash_.clone())) {
                             let b = match gives.then(|| block_of(&peer, &hash_)).flatten() { Some(b) => b, None => { gives = false; continue } };
                             if serve_block(&main2, b, Some(peer.clone())).as_deref() == Some("unknown-parent") {
-                                let t = Instant::now();       // syncing runs in another thread; wait until it finishes
-                                while (busy2.load(Ordering::SeqCst) || !ask(&main2, Query::BlockKnown(hash_.clone()))) && t.elapsed() < Duration::from_secs(120) { std::thread::sleep(Duration::from_millis(100)); }
+                                // syncing runs in another thread. If the block is not there after it, no other block of this list is asked for
+                                if !synced(&busy2, || ask(&main2, Query::BlockKnown(hash_.clone())), Duration::from_secs(2), Duration::from_secs(120)) { gives = false; continue; }
                             }
                         }
                         for i in k["imzalar"].as_array().cloned().unwrap_or_default() {
@@ -3268,6 +3283,22 @@ mod tests {
     fn only_an_ipv6_address_stands_in_brackets() {
         for u in ["http://1.2.3.4:80", "http://node.example:80", "http://[2001:db8::1]:80"] { assert!(is_peer_address(u), "{u}"); }
         for u in ["http://[1.2.3.4]:80", "http://[node.example]:80", "http://[2001:db8::1:80", "http://a]b:80", "http://[[2001:db8::1]]:80"] { assert!(!is_peer_address(u), "{u}"); }
+    }
+    #[test]
+    fn the_wait_for_a_sync_ends_with_the_sync() {
+        let (quiet, most) = (Duration::from_millis(400), Duration::from_secs(20));
+        let t = Instant::now();
+        assert!(synced(&AtomicBool::new(false), || true, quiet, most) && t.elapsed() < quiet);
+        // a sync that begins a little later and brings the block
+        let busy = Arc::new(AtomicBool::new(false));
+        let have = Arc::new(AtomicBool::new(false));
+        let (b, h) = (busy.clone(), have.clone());
+        std::thread::spawn(move || { let s = |ms| std::thread::sleep(Duration::from_millis(ms)); s(100); b.store(true, Ordering::SeqCst); s(1000); h.store(true, Ordering::SeqCst); b.store(false, Ordering::SeqCst); });
+        assert!(synced(&busy, || have.load(Ordering::SeqCst), quiet, most) && t.elapsed() > Duration::from_secs(1));
+        // one that brings nothing, and one that does not end
+        let t = Instant::now();
+        assert!(!synced(&AtomicBool::new(false), || false, quiet, most) && t.elapsed() < Duration::from_secs(5));
+        assert!(!synced(&AtomicBool::new(true), || false, quiet, Duration::from_secs(1)));
     }
     #[test]
     fn a_mute_peer_is_left_out_unless_all_are_mute() {
