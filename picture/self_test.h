@@ -500,6 +500,9 @@ static int kendiniDene(const std::wstring& yol) {
     bak("chosen twice: it opens", ozPencere && ozRenk == 3 && odaSecilen < 0);
     satir(0);
     bak("nothing written: it opens at once", ozPencere && ozRenk == 0);
+    const HWND ayni = ozPencere;
+    satir(0);
+    bak("its own row again, with nothing written: the same window stays", ozPencere == ayni && !odaSonuyor && !odaKapaniyor);
     bak("back in the messages", gir(1));
     oda = ozPencere;
     { // the question over the room
@@ -628,12 +631,13 @@ static int kendiniDene(const std::wstring& yol) {
     if (girdi) {
       const std::wstring p0 = denemeCuzdan;
       denemeCuzdan = L"C:\\Windows\\System32\\timeout.exe";
-      SetTimer(nullptr, 0, 1, [](HWND, UINT, UINT_PTR no, DWORD) {
+      const TIMERPROC birak = [](HWND, UINT, UINT_PTR no, DWORD) {
         KillTimer(nullptr, no);
         if (sahne) DestroyWindow(sahne);
         if (ozPencere) DestroyWindow(ozPencere);
         odaNo++;
-      });
+      };
+      PostMessageW(nullptr, WM_TIMER, SetTimer(nullptr, 0, 3600000, birak), (LPARAM)birak); // waits already when the reading begins: a timer that runs out can come after the program has ended
       odaBitti(odaNo, "send", "gitti", 0, simdikiKasa());
       denemeCuzdan = p0;
       bak("left while its list is read again: a notice", !ozPencere && hedef() == 0 && odaKalan.size() == 1 && odaKalan[0].oda == 0 && odaKalan[0].yazi == L"gitti");
@@ -642,6 +646,103 @@ static int kendiniDene(const std::wstring& yol) {
     temiz();
     odaKalan.clear();
     for (int r = 0; r < 4; r++) bak("the notice names a room and nothing else", isHaberYazi(r).find(OZELLIK[r].baslik) != std::wstring::npos && isHaberYazi(r).find(L"{1}") == std::wstring::npos);
+  }
+  // a job in the log: its word, and nothing that belongs to it
+  bak("the job of a record", isAdi(Komut({L"C:\\a\\jjnet.exe"}), "{\"parola\":\"gizli\",\"kalan\":[\"msg-send\",\"jj1q\",\"metin\"]}") == "msg-send" && isAdi(Komut({L"x"}), "{\"parola\":\"a\",\"kalan\":[\"a b\"]}").empty());
+  bak("the job of a command line", isAdi(Komut({L"C:\\a b\\jjnet.exe", L"stop", L"--data", L"C:\\x"}), "") == "stop");
+  // the state of the network: every text has its whole place, whatever the scale of Windows and however long the line at the top
+  {
+    denemeKay = 30000;
+    const bool vardi = agVar;
+    std::vector<AgNot> notlar{{D(L"Tek başına."), D(L"JJ ağı bu bilgisayarda çalışmıyor. Başlat menüsündeki JJ ile aç."), L"netsh advfirewall firewall add rule name=JJ dir=in action=allow protocol=TCP localport=7801"},
+                              {D(L"Bu bir gösteri."), D(L"Bu birkaç dakika sürebilir. Düğüm hazır olunca bakiyen ve isimlerin görünür."), L""}};
+    std::string surum = "0.2.0";
+    std::swap(agSurum, surum);
+    std::swap(agNotlar, notlar);
+    agVar = true;
+    std::string olmaz;
+    for (const char* s : {"0.2.0", "0.2.0 of-a-long-name 0.2.0 of-a-long-name 0.2.0 of-a-long-name"})
+      for (int dpi : {96, 120, 144, 192}) {
+        agSurum = s;
+        denemeDpi = dpi;
+        durumAc(0);
+        auto F = [&](float v) { return (float)pw(durumPan, v); };
+        bool iyi = durumPencere && !durumYer.empty() && yaziBoyu(durumUst, L"Segoe UI", F(15), F(608)) <= F(durumUstYuk + 4) && 142 + durumUstYuk + 20 <= durumYer[0].kisa;
+        for (size_t i = 0; i < durumYer.size(); i++)
+          iyi = iyi && yaziBoyu(durumNot[i].kisa, L"Segoe UI", F(18), F(584)) <= F(durumYer[i].kisaYuk + 4) && yaziBoyu(durumNot[i].uzun, L"Segoe UI", F(15), F(583)) <= F(durumYer[i].uzunYuk + 4) &&
+                (durumNot[i].komut.empty() || yaziBoyu(durumNot[i].komut, L"Consolas", F(14), F(560)) <= F(durumYer[i].komutYuk + 4));
+        if (!iyi) olmaz += " " + std::to_string(dpi);
+        if (durumPencere) DestroyWindow(durumPencere);
+      }
+    denemeDpi = 0;
+    agVar = vardi;
+    std::swap(agSurum, surum);
+    std::swap(agNotlar, notlar);
+    bak(("the state of the network: every text is there to its end" + olmaz).c_str(), olmaz.empty());
+  }
+  // the question about a folder
+  {
+    denemeKay = 30000;
+    const std::wstring ac = D(L"Düğümü aç"), oku = D(L"Devamını oku"), kisa = L"a\n\nb";
+    std::wstring uzun;
+    for (int i = 0; i < 120; i++) uzun += L"line " + std::to_wstring(i) + L"\n";
+    uzun += L"the end";
+    auto yazi = [](HWND h) {
+      std::wstring y((size_t)GetWindowTextLengthW(h) + 1, 0);
+      y.resize(GetWindowTextW(h, &y[0], (int)y.size()));
+      return y;
+    };
+    auto sonu = [] { // the last line is drawn: something light stands in its place
+      const float ust = 156 * sorPan.s + sorTam - sorKay, en = pyazi(sorPan, 16) * 1.33f;
+      for (int y = (int)(ust - en); y < (int)ust; y++)
+        for (int x = pw(sorPan, 76); x < pw(sorPan, 640); x++)
+          if ((sorPan.px[(size_t)y * sorPan.g + x] & 255) > 220) return true;
+      return false;
+    };
+    auto bas = [](int ne) { SendMessageW(sorPencere, WM_COMMAND, ne, 0); };
+    auto sure = [] { SendMessageW(sorPencere, WM_TIMER, DUR_SAAT, 0); };
+    bak("a folder: the question opens with its whole text", sorPenceresi(kisa, D(L"Bu düğüm açılsın mı?"), ac.c_str()) && sorYazi == kisa && sonu() && yazi(sorEvet) == ac && sorOkundu);
+    bas(KS_EVET);
+    bak("a folder: no yes in the first second, and Enter is the no", sorPencere && !sorCevap && !IsWindowEnabled(sorEvet) && LOWORD(SendMessageW(sorPencere, DM_GETDEFID, 0, 0)) == KS_HAYIR);
+    sure();
+    bas(KS_EVET);
+    bak("a folder: the yes", !sorPencere && sorCevap);
+    sorPenceresi(kisa, L"x", ac.c_str());
+    sure();
+    bas(IDCANCEL);
+    bak("a folder: Esc is a no", !sorPencere && !sorCevap);
+    sorPenceresi(uzun, L"x", ac.c_str());
+    bak("a long text: the button reads on", !sorOkundu && yazi(sorEvet) == oku && sorYazi == uzun);
+    sure();
+    int kac = 0;
+    while (sorPencere && !sorOkundu && kac < 200) bas(KS_EVET), kac++;
+    bak("a long text: the yes comes when its end was there, a second later", sorPencere && kac > 2 && kac < 200 && !sorCevap && yazi(sorEvet) == ac && !IsWindowEnabled(sorEvet) && sorSonda() && sonu());
+    bas(KS_EVET);
+    bak("a long text: the press that read on is not the yes", sorPencere && !sorCevap);
+    sure();
+    bas(KS_EVET);
+    bak("a long text: the yes after it", !sorPencere && sorCevap);
+    const HWND sahip = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 30000, 0, 9, 9, nullptr, nullptr, ornek, nullptr);
+    static HWND kimin;
+    static bool kapaliydi;
+    kimin = sahip;
+    SetTimer(nullptr, 0, 60, [](HWND, UINT, UINT_PTR no, DWORD) {
+      if (!sorPencere) return;
+      KillTimer(nullptr, no);
+      kapaliydi = !IsWindowEnabled(kimin);
+      PostMessageW(sorPencere, WM_CLOSE, 0, 0);
+    });
+    const bool cevap = sorSor(sahip, kisa, L"x", ac.c_str());
+    bak("a folder: closed is a no, and what lies below it works again", !cevap && kapaliydi && IsWindowEnabled(sahip) && !sorPencere);
+    DestroyWindow(sahip);
+  }
+  { // no node is something else than no test network
+    const KasaYeri e = takasYerim;
+    takasYerim = KasaYeri{};
+    const std::wstring yok = takasYok(takasYerim);
+    takasYerim.belli = true;
+    bak("the desk says why it is closed", yok == D(L"Düğüme ulaşılamadı. JJ ağı bu bilgisayarda çalışıyor mu?") && takasYok(takasYerim) == std::wstring(D(L"Takas şimdilik yalnız deneme ağlarında açık.")));
+    takasYerim = e;
   }
   // the last check of a swap: Enter on the button that goes back does not lock
   {
@@ -1055,6 +1156,13 @@ static int kendiniDene(const std::wstring& yol) {
       git(WTS_SESSION_UNLOCK);
       saat(1300000);
       bak("coming back takes nothing", dolu() && !odaBekci.ayrildi && odaParolaSoz.empty());
+      SetWindowTextW(ozParola, L"");
+      onayPenceresi(1, o);
+      git(WTS_SESSION_LOCK);
+      DestroyWindow(onayPencere);
+      SetWindowTextW(ozParola, L"abc");
+      saat(1300500);
+      bak("locked while the field was empty and a question open: what is typed afterwards stays", dolu() && odaParolaSoz.empty());
       onayPenceresi(1, o);
       git(WTS_SESSION_LOCK);
       saat(1301000); // unlocked, the question in front again
@@ -1288,6 +1396,32 @@ static int kendiniDene(const std::wstring& yol) {
       }
       denemeArkada = false;
       odaBekci = Bekci{};
+    }
+    { // where the messages will stand: why there are none
+      const bool vardi = agVar;
+      const std::wstring kasa = denemeKasa;
+      auto soz = [&](bool ag, const wchar_t* k) {
+        agVar = ag;
+        denemeKasa = k;
+        ac(1);
+        wchar_t t[300] = L"";
+        GetWindowTextW(ozCikti, t, 300);
+        return std::wstring(t);
+      };
+      wchar_t ben[MAX_PATH] = L"";
+      GetModuleFileNameW(nullptr, ben, MAX_PATH); // a file that is there: it is not read
+      bak("no node: the list of messages says so", soz(false, ben) == D(L"Düğüme ulaşılamadı. JJ ağı bu bilgisayarda çalışıyor mu?"));
+      bak("no wallet: it says that", soz(true, L"C:\\no\\such\\wallet.json") == D(L"Henüz cüzdanın yok."));
+      bak("both there: how to read them", soz(true, ben) == D(L"Mesajlarını görmek için Gelenler'e geç ve kasa parolanı yaz."));
+      odaSaat();
+      agVar = false;
+      odaSaat();
+      wchar_t t[300] = L"";
+      GetWindowTextW(ozCikti, t, 300);
+      bak("the node goes away: the list says so without being opened again", std::wstring(t) == D(L"Düğüme ulaşılamadı. JJ ağı bu bilgisayarda çalışıyor mu?"));
+      agVar = vardi;
+      denemeKasa = kasa;
+      ac(1);
     }
     // the address of a recipient stands on the screen to its end, also in the tallest form; screens and scales
     {

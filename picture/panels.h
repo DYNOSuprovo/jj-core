@@ -358,6 +358,11 @@ static HWND panelDugme(Panel& P, const wchar_t* yazi, int kimlik, int tur, float
   return c;
 }
 // makes the window: in the middle of the screen with the mouse, gen x yuk units. In the check build (denemeKay) it opens outside the screen and does not come to the front.
+static float panelOlcek(const MONITORINFO& mi, float gen, float yuk) { // of a window of this size on this screen: grows with the scale of Windows, fits the screen
+  const int mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+  const float s = std::clamp(std::max(std::min(mw / 1920.f, mh / 1080.f), (denemeDpi ? denemeDpi : (int)GetDpiForSystem()) / 96.f), 0.5f, 2.4f);
+  return std::max(0.5f, std::min(s, std::min((mi.rcWork.bottom - mi.rcWork.top - 24) / yuk, mw * 0.9f / gen)));
+}
 static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t* baslik, float gen, float yuk, int renk, PanelCizim ciz,
                     const POINT* kose = nullptr) {
   WNDCLASSW c{};
@@ -378,11 +383,8 @@ static bool panelAc(Panel& P, const wchar_t* sinif, WNDPROC islem, const wchar_t
   mi.cbSize = sizeof mi;
   GetMonitorInfoW(MonitorFromPoint(f, MONITOR_DEFAULTTOPRIMARY), &mi);
   RECT ca = mi.rcWork;
-  int mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
   P = Panel{};
-  P.s = std::clamp(std::max(std::min(mw / 1920.f, mh / 1080.f), GetDpiForSystem() / 96.f), 0.5f, 2.4f);
-  P.s = std::max(
-      0.5f, std::min(P.s, std::min((ca.bottom - ca.top - 24) / (float)yuk, mw * 0.9f / gen))); // grows with the scale of Windows, fits the screen
+  P.s = panelOlcek(mi, gen, yuk);
   P.g = pw(P, gen);
   P.y = std::min(pw(P, yuk), (int)(ca.bottom - ca.top) - 16);
   P.renk = renk;

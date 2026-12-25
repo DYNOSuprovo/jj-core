@@ -231,6 +231,15 @@ static DWORD enCokSure(const std::string& girdi) {
   return 600000;
 }
 static std::string calistirIs(const Komut& komut, const std::string& girdi, DWORD& kod);
+// The program ends with 0 to 3 by itself; anything else is a crash, or somebody ended it. The user reads the sentence of the job, the log says what it was
+static void cikisYaz(const std::string& is, DWORD kod) {
+  if (kod > 3 && kod != STILL_ACTIVE) kayit("cuzdan: %s: program kendi bitmedi, cikis kodu 0x%08lx", is.c_str(), kod);
+}
+static std::string isAdi(const Komut& komut, const std::string& girdi) { // the word of the command and nothing after it: that can be an address or a text
+  if (girdi.empty()) return komut.is;
+  const std::vector<std::string> k = jsonDizi(jsonAlan(girdi, 0, "kalan"));
+  return k.empty() ? "?" : harfRakam("{\"is\":" + k[0] + "}", "is");
+}
 static std::string calistir(const Komut& komut, const std::string& girdi, DWORD& kod) {
   std::string c;
   arkada([&] { c = calistirIs(komut, girdi, kod); });
@@ -286,6 +295,7 @@ static std::string calistirIs(const Komut& komut, const std::string& girdi, DWOR
     kayit("cuzdan: program cevap vermedi, durduruldu");
     return D("HATA: Cüzdan programı bitmedi ve durduruldu. Bir şeyin gönderilip gönderilmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak.");
   }
+  cikisYaz(isAdi(komut, girdi), kod);
   return cikti;
 }
 // ---- the wallet program (jjnet) writes English; here its lines become Turkish. In a pattern * is any text; in the translation {1} is that text itself, {k1} the Turkish for the node's refusal code.

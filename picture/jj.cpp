@@ -97,7 +97,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   QueryPerformanceCounter(&saatBas);
   std::wstring gezginYolu, kapiPng, ucretPng, durumPng, notYolu, kareYolu, kendiYolu, pencereYolu, kasaDeneKasa, sonucYolu, ozDenePng, ozKomut, ozA1, ozA2, ozA3,
       ozParolaDene;
-  std::wstring kapanPng, takasAdim;
+  std::wstring kapanPng, takasAdim, klasorPng;
   bool takasTam = false;
   bool acilisDene = false;
   int gecDene = 0, izleSn = 0, renkNo = 0, denemeBekle = 2800, kapiSaniye = 0;
@@ -170,6 +170,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     else if (k == L"--takas-ek") takasEk = a[i + 1];
     else if (k == L"--acilis-dene") acilisDene = true;
     else if (k == L"--klasor-dene") klasorDene = a[i + 1];
+    else if (k == L"--klasor-resim") klasorPng = a[i + 1]; // with --klasor-dene: the question about it as an image
     else if (k == L"--evet-dene") denemeEvet = _wtoi(a[i + 1]); // the folder is not added; 1: yes, 0: no to the question whether its node may start; 2: started without asking
     else if (k == L"--elle-dene") {
       denetim = true;
@@ -312,6 +313,12 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     agListeBak();
     denetim = true;
     const KlasorOzet o = baglanti(klasorDene) ? KlasorOzet{} : klasorOzeti(klasorDene, bilinenAglar(), true);
+    if (!klasorPng.empty()) {
+      denemeKay = 30000;
+      if (o.yazi.empty() || !sorPenceresi(o.yazi, D(L"Listeye eklensin mi?"), D(L"Listeye ekle"))) return 1;
+      panelGoruntu(sorPencere, klasorPng);
+      return 0;
+    }
     const std::wstring ozet = o.yazi, soz = denemeEvet < 0 ? klasorEkle(klasorDene, o.ozet, oldu) : L"";
     agListeBak();
     FILE* f = _wfopen(sonucYolu.c_str(), L"w");

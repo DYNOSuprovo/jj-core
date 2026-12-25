@@ -262,6 +262,7 @@ static bool sartOku(const std::string& o, TakasSart& s) {
          (s.ver.para == "JJ") != (s.al.para == "JJ");
 }
 static bool takasAgi(const KasaYeri& y) { return y.belli && y.deneme; } // test networks only
+static const wchar_t* takasYok(const KasaYeri& y) { return y.belli ? D(L"Takas şimdilik yalnız deneme ağlarında açık.") : D(L"Düğüme ulaşılamadı. JJ ağı bu bilgisayarda çalışıyor mu?"); }
 // Where the desk works: network, account, keystore, node. The window is drawn with this place, and whatever a press starts is started there. It changes in one function
 // only (takasYereGec), and with it goes everything that was shown or typed for the old one. It is behind the picture's choice until the timer or a press looks (takasYerEski)
 static KasaYeri takasYerim;
@@ -356,6 +357,9 @@ static bool takasSurec(const std::string& girdi) {
     CloseHandle(cikti);
     CloseHandle(hata);
     WaitForSingleObject(surec, 10000);
+    DWORD kod = 0;
+    GetExitCodeProcess(surec, &kod);
+    cikisYaz("swap-room", kod);
     CloseHandle(surec);
     takasPosta(p, TKM_BITTI, nesil, son);
   });
@@ -508,7 +512,7 @@ static void takasCizim(Panel& P, Gdiplus::Graphics& g) {
       g.DrawLine(&k, F(x + 10), F(216), F(x + 140), F(216));
     }
     if (takasG == TG_ILANLAR && takasYer.empty())
-      yaz(!takasAgi(takasYerim) ? D(L"Takas şimdilik yalnız deneme ağlarında açık.")
+      yaz(!takasAgi(takasYerim) ? takasYok(takasYerim)
           : takasIlanVar ? D(L"Şu an ilan yok. İstersen ilk ilanı sen ver.")
                          : D(L"İlanlar okunuyor…"),
           fM, 56, 244, 780, 60, true);
@@ -953,7 +957,7 @@ static void takasIlanIsi(std::vector<std::string> kalan,
                          const std::string& ek) { // post an offer, take it back: a command of its own, with its own password
   if (takasYerDegisti()) return;
   if (!takasAgi(takasYerim)) {
-    takasDe(D(L"Takas şimdilik yalnız deneme ağlarında açık."));
+    takasDe(takasYok(takasYerim));
     return;
   }
   std::string parola = alanOku(takasA[2]);

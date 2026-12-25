@@ -346,6 +346,13 @@ def a_name_that_moves():
             said = (work / 'r.txt').read_text(encoding='utf-8')
             check(f"{command} {'has gone: its text leaves the form, and the time is said' if sent else 'has not gone: its text stays'}",
                   code == 0 and f'oda alanlari: {left[0]}, {left[1]}, {left[2]} harf' in log and (said[2:3] == ':' and said[:2].isdigit()) == sent, f'{code} {left} {said} {log[-500:]}')
+    # the wallet program crashes behind a button: the log names the job and the code, and nothing that was typed
+    crash = work / 'crash.cmd'
+    crash.write_text('@exit -1073741819\n')
+    code, log = picture(node.port, '--ozellik-dene', work / 'w.png', '--renk', 1, '--bekle', 1500, '--ana-bas', 1, '--parola-dene', 'attack-pass-1', '--sonuc', work / 'r.txt',
+                        '--kasa-yolu', work / 'k.json', '--cuzdan-programi', crash, '--alan1', here, '--alan2', 'hello')
+    line = [x for x in log.splitlines() if '0xc0000005' in x and ': msg-send: ' in x]
+    check('a crash of the wallet program is in the log, with its job', code == 0 and len(line) == 1 and 'attack-pass-1' not in log and 'hello' not in line[0] and here not in line[0], f'{code} {log[-500:]}')
     # the wallet needs a while: what stands in the form by then was not sent, neither another text in this room nor the same text in the next one
     program = wallet_that_says('message sent -> x')
     py.write_text(py.read_text().replace('    sys.exit(1)\n', "    __import__('time').sleep(4 if job[0] == 'msg-send' else 0)\n    sys.exit(0 if job[0] == 'msg-send' else 1)\n"))
@@ -917,7 +924,7 @@ def news():
     said = [line.split('] haber: ')[-1].split(' haber: ')[-1].strip() for line in log.splitlines() if ' haber: ' in line and 'takas' not in line]
     check('news: a message, then a mail, then a message for another wallet; not what was there before', code == 0 and rounds[0] >= 5 and said == ['1', '2', '1'], f'{code} {asked} {rounds} {said} {log[-700:]}')
     check('and the keystore was read while it was empty', 'kutu: cuzdan okunamadi' in log, log[-700:])
-    check('and what is found after the date has jumped is no news', bool(jumped), f'{rounds} {log[-700:]}')
+    check('and what is found after the date has jumped is no news', bool(jumped) and 'kutu: tarih atladi' in log, f'{rounds} {log[-700:]}')
 
 
 def planted_libraries():

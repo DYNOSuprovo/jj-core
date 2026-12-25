@@ -326,7 +326,10 @@ static void kutuDongu() {
       }
     }
     if (adres.size() != 88) continue;
-    if (sonGun && tarihAtladi(gun - sonGun, GetTickCount64() - gunAn)) ilk = true; // other days are looked at now, and what is there is not new
+    if (sonGun && tarihAtladi(gun - sonGun, GetTickCount64() - gunAn)) { // other days are looked at now, and what is there is not new
+      ilk = true;
+      gunluk("kutu: tarih atladi");
+    }
     const bool tam = !hepsi || gun != sonGun || GetTickCount64() - hepsi > 600000;
     if (!tam && !tekrar && !okundu && zarf == agZarf && mail == agMail) continue;
     const int z = agZarf, m = agMail;

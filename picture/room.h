@@ -526,9 +526,10 @@ static bool dugumBaslat(const AgSecenek& a, bool kazmasin) {
   CloseHandle(pi.hProcess);
   return yasiyor;
 }
+static bool sorSor(HWND sahip, const std::wstring& yazi, const wchar_t* baslik, const wchar_t* evet);
 static void bilgi(const std::wstring& y) {
   kayit("ag secimi: %s", dar(y.substr(0, y.find(L'\n'))).c_str()); // without the path
-  if (!denetim && agKlasor.empty()) MessageBoxW(nullptr, y.c_str(), L"JJ", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+  if (!denetim && agKlasor.empty()) sorSor(nullptr, y, D(L"Bilgi"), nullptr);
 }
 static std::wstring agAyar(const wchar_t* ad) {
   wchar_t t[600] = L"";
@@ -2122,6 +2123,16 @@ static void odaKapat() { // leave: the fields vanish, the view draws back
   odaBas = simdiMs();
   SetTimer(sahne, ODA_SAAT, 15, nullptr);
 }
+static const wchar_t* odaBosSoz() { // where the messages or mails will stand, as long as none were read
+  if (!demo && !agVar) return agAciliyor ? D(L"Düğüm açılıyor") : D(L"Düğüme ulaşılamadı. JJ ağı bu bilgisayarda çalışıyor mu?");
+  if (kasaYok()) return D(L"Henüz cüzdanın yok.");
+  return ozRenk == 1 ? D(L"Mesajlarını görmek için Gelenler'e geç ve kasa parolanı yaz.") : D(L"Maillerini görmek için Gelen kutusu'na geç ve kasa parolanı yaz.");
+}
+static std::wstring odaBosYazi; // the one that stands there
+static void odaBosYaz() {
+  odaBosYazi = odaBosSoz();
+  SetWindowTextW(ozCikti, odaBosYazi.c_str());
+}
 static void odaSaat() {
   double simdi = simdiMs();
   if (odaAciliyor) {
@@ -2202,6 +2213,7 @@ static void odaSaat() {
       sk = k;
       sv = v;
       sbk = bk;
+      if (!ilk && ozCikti && !OZELLIK[ozRenk].acilis && !odaBosYazi.empty() && alanOku(ozCikti) == dar(odaBosYazi)) odaBosYaz(); // nothing else was written there meanwhile
       if (!ilk) odaYenile();
     }
   } // when the state of the network changes the line at the bottom is renewed
@@ -2377,8 +2389,7 @@ static LRESULT CALLBACK ozIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
       if (ozCikti) odaListeKur(o.acilis, c, yer);
       if (no != odaNo) return 0;
     } else
-      SetWindowTextW(ozCikti, ozRenk == 1 ? D(L"Mesajlarını görmek için Gelenler'e geç ve kasa parolanı yaz.")
-                                          : D(L"Maillerini görmek için Gelen kutusu'na geç ve kasa parolanı yaz."));
+      odaBosYaz();
     odaYenile();
     if (std::any_of(odaKalan.begin(), odaKalan.end(), [](const OdaKalan& k) { return k.oda == ozRenk || k.buraya; }) && !odaDurumYazi.empty()) { // before the warnings of the list
       odaKalan.push_back({ozRenk, odaDurumYazi});
@@ -2637,6 +2648,7 @@ static void ozellikAc(int renk) {
   MoveWindow(ozCik, penW - ow(154) - ow(180), ow(54), ow(180), ow(44), FALSE);
   odaCiktiYeri = RECT{ow(154), ow(448), ow(154) + ow(600), penH - ow(112)};
   ozCikti = yaziAlani(L"", WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, odaCiktiYazi);
+  if (!OZELLIK[renk].acilis) odaBosYaz(); // stands there with the room, not a moment later
   MoveWindow(ozCikti, odaCiktiYeri.left, odaCiktiYeri.top, odaCiktiYeri.right - odaCiktiYeri.left, odaCiktiYeri.bottom - odaCiktiYeri.top, FALSE);
   kazmaAcik = kazmaEvet = false;
   kazmaSakla.clear();

@@ -9,6 +9,7 @@ static HWND durumPencere = nullptr;
 static std::vector<AgNot> durumNot;
 static std::wstring durumUst;
 static int durumKalan = 0, durumBas = 0;
+static float durumUstYuk = 22; // height of the line below the title: two lines if it is long
 static std::vector<DurumYer> durumYer;
 static std::wstring durumAd; // title of the window: name of the network it listens to
 static void durumCizim(Panel& P, Gdiplus::Graphics& g) {
@@ -23,7 +24,7 @@ static void durumCizim(Panel& P, Gdiplus::Graphics& g) {
       Gdiplus::Color(255, (BYTE)(c[0] + (255 - c[0]) * 0.55f), (BYTE)(c[1] + (255 - c[1]) * 0.55f), (BYTE)(c[2] + (255 - c[2]) * 0.55f)),
       std::max(1.f, 1.8f * P.s));
   panelBaslik(P, g, D(L"JJ AĞI"), durumAd);
-  g.DrawString(durumUst.c_str(), -1, &fUst, Gdiplus::RectF(F(56), F(142), F(608), F(26)), &sf, &soluk);
+  g.DrawString(durumUst.c_str(), -1, &fUst, Gdiplus::RectF(F(56), F(142), F(608), F(durumUstYuk + 4)), &sf, &soluk);
   for (size_t i = 0; i < durumNot.size() && i < durumYer.size(); i++) {
     const DurumYer& y = durumYer[i];
     g.DrawEllipse(&halka, F(58), F(y.kisa + 8), F(9), F(9));
@@ -159,6 +160,158 @@ static std::vector<AgSecenek> bilinenAglar() {
   return agListe;
 }
 static int denemeEvet = -1; // check build: the answer to the question below
+// ---- a question or a word about a network, in a window of our own: the whole text stands in a box, and the yes works only when its end was on the screen. Enter, Esc and closing mean no.
+// Waits and returns the answer. evet: the word on the button of the yes; null: there is nothing to say yes to, only "Tamam"
+enum { KS_HAYIR = 471, KS_EVET };
+static Panel sorPan;
+static HWND sorPencere = nullptr, sorEvet = nullptr, sorKapali = nullptr;
+static bool sorCevap = false, sorOkundu = false;
+static const wchar_t* sorBaslik = L"";
+static const wchar_t* sorEvetYazi = nullptr;
+static float sorYuk = 0, sorTam = 0, sorKay = 0; // height of the box in units; height of the whole text and how far it was moved, in pixels
+static std::wstring sorYazi;
+static void sorBak();
+static std::wstring sorSonra; // came while another one stood open
+static float sorKutu() { return (float)pw(sorPan, sorYuk); }
+static bool sorSonda() { return sorKay + sorKutu() >= sorTam; }
+static void sorKaydir(int satir) {
+  const float en = (float)pyazi(sorPan, 16) * 1.33f;
+  sorKay = std::clamp(sorKay + satir * en, 0.f, std::max(0.f, sorTam - sorKutu()));
+  sorBak();
+  panelCiz(sorPan);
+  InvalidateRect(sorPencere, nullptr, FALSE);
+}
+static void sorCizim(Panel& P, Gdiplus::Graphics& g) {
+  auto F = [&](float v) { return (float)pw(P, v); };
+  panelBaslik(P, g, sorEvetYazi ? D(L"JJ AĞI") : L"JJ", sorBaslik);
+  Gdiplus::GraphicsPath yol;
+  yuvarlak(yol, Gdiplus::RectF(F(56), F(146), F(608), F(sorYuk + 20)), F(10));
+  Gdiplus::Pen c(Gdiplus::Color(58, 255, 255, 255), 1.f);
+  g.DrawPath(&c, &yol);
+  Gdiplus::FontFamily aile(L"Segoe UI");
+  { // drawn like every other text and not in a field: a field of that many lines did not always show its last ones
+    const Gdiplus::RectF kutu(F(76), F(156), F(568), sorKutu());
+    Gdiplus::SolidBrush beyaz(Gdiplus::Color(255, 255, 255, 255));
+    Gdiplus::Font f(&aile, (float)pyazi(P, 16), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    g.SetClip(kutu);
+    g.DrawString(sorYazi.c_str(), -1, &f, Gdiplus::RectF(kutu.X, kutu.Y - sorKay, kutu.Width, sorTam + 40), nullptr, &beyaz);
+    g.ResetClip();
+  }
+  if (sorOkundu) return;
+  Gdiplus::Font f(&aile, (float)pyazi(P, 13), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+  Gdiplus::SolidBrush soluk(Gdiplus::Color(200, 255, 255, 255));
+  Gdiplus::StringFormat saga;
+  saga.SetAlignment(Gdiplus::StringAlignmentFar);
+  g.DrawString(D(L"devamı var  \u00B7  tekerlekle kaydır"), -1, &f, Gdiplus::RectF(F(56), F(sorYuk + 170), F(608), F(24)), &saga, &soluk);
+}
+static void sorBak() { // has the end been on the screen?
+  if (sorOkundu || !sorSonda()) return;
+  sorOkundu = true;
+  if (sorEvet) {
+    SetWindowTextW(sorEvet, sorEvetYazi);
+    durDugme(sorPencere, sorEvet); // the press that brought the end up is not the yes
+  }
+}
+static LRESULT CALLBACK sorIslem(HWND h, UINT m, WPARAM w, LPARAM l) {
+  LRESULT s;
+  if (panelOrtak(sorPan, h, m, w, l, s)) return s;
+  switch (m) {
+  case DM_GETDEFID: return MAKELONG(KS_HAYIR, DC_HASDEFID);
+  case WM_COMMAND:
+    if (LOWORD(w) == KS_EVET) {
+      if (!sorEvet || !IsWindowEnabled(sorEvet)) return 0;
+      if (!sorOkundu) {
+        sorKaydir(std::max(1, (int)(sorKutu() / (pyazi(sorPan, 16) * 1.33f)) - 1));
+        return 0;
+      }
+      sorCevap = true;
+      soruBitir(h, sorKapali);
+    } else if (LOWORD(w) == KS_HAYIR || LOWORD(w) == IDCANCEL) soruBitir(h, sorKapali);
+    return 0;
+  case WM_TIMER:
+    if (w == DUR_SAAT) {
+      KillTimer(h, DUR_SAAT);
+      EnableWindow(sorEvet, TRUE);
+      InvalidateRect(sorEvet, nullptr, FALSE);
+    }
+    return 0;
+  case WM_MOUSEWHEEL: sorKaydir(-3 * GET_WHEEL_DELTA_WPARAM(w) / 120); return 0;
+  case WM_CLOSE: soruBitir(h, sorKapali); return 0;
+  case WM_DESTROY:
+    sorPencere = sorEvet = nullptr;
+    panelKapat(sorPan);
+    return 0;
+  }
+  return DefWindowProcW(h, m, w, l);
+}
+static bool sorPenceresi(const std::wstring& yazi, const wchar_t* baslik, const wchar_t* evet) {
+  sorCevap = false;
+  sorOkundu = true;
+  sorBaslik = baslik;
+  sorEvetYazi = evet;
+  sorYazi = yazi;
+  sorKay = 0;
+  POINT f;
+  GetCursorPos(&f);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof mi;
+  GetMonitorInfoW(MonitorFromPoint(f, MONITOR_DEFAULTTOPRIMARY), &mi);
+  float d = 0;
+  for (float s = panelOlcek(mi, 720, 700), i = 0; i < 4; i++) { // as in durumAc: the height of the text and the scale of the window depend on each other
+    sorYuk = std::clamp(ceilf(yaziBoyu(yazi, L"Segoe UI", (float)std::max(lroundf(16 * s), (long)MulDiv(12, (int)GetDpiForSystem(), 96)), (float)lroundf(568 * s)) / s) + 6, 60.f, 460.f);
+    d = 146 + sorYuk + 20 + 32;
+    s = panelOlcek(mi, 720, d + 102);
+  }
+  if (!panelAc(sorPan, L"JJSoru", korunan<sorIslem>, L"JJ", 720, d + 102, ozPencere ? ozRenk : 0, sorCizim)) return false;
+  sorTam = yaziBoyu(yazi, L"Segoe UI", (float)pyazi(sorPan, 16), (float)pw(sorPan, 568));
+  sorPencere = sorPan.p;
+  sorOkundu = sorSonda();
+  HWND v = panelDugme(sorPan, evet ? D(L"Vazgeç") : D(L"Tamam"), KS_HAYIR, 1, 56, d, 170, 52);
+  if (evet) {
+    sorEvet = panelDugme(sorPan, sorOkundu ? evet : D(L"Devamını oku"), KS_EVET, 0, 244, d, 220, 52);
+    durDugme(sorPencere, sorEvet);
+  }
+  panelCiz(sorPan);
+  panelGoster(sorPan);
+  if (!denemeKay) SetFocus(v);
+  return true;
+}
+static bool sorSor(HWND sahip, const std::wstring& yazi, const wchar_t* baslik, const wchar_t* evet) {
+  if (sorPencere) {
+    if (!evet) sorSonra = yazi;
+    return false;
+  }
+  const bool kapat = sahip && IsWindowEnabled(sahip);
+  if (kapat) EnableWindow(sahip, FALSE);
+  sorKapali = kapat ? sahip : nullptr;
+  if (sorPenceresi(yazi, baslik, evet)) {
+    MSG m;
+    while (sorPencere) {
+      if (GetMessageW(&m, nullptr, 0, 0) <= 0) {
+        if (sorPencere) DestroyWindow(sorPencere);
+        sorCevap = false;
+        sorSonra.clear();
+        PostQuitMessage(0);
+        break;
+      }
+      if (m.message == WM_KEYDOWN && m.wParam == 'C' && GetKeyState(VK_CONTROL) < 0 && GetAncestor(m.hwnd, GA_ROOT) == sorPencere) panoyaKoy(sorPencere, satirlar(sorYazi)); // a refusal names a command
+      else if (!pencereIletisi(sorPencere, m)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+      }
+    }
+  }
+  if (kapat && IsWindow(sahip)) {
+    EnableWindow(sahip, TRUE);
+    if (!denemeKay) SetForegroundWindow(sahip);
+  }
+  const bool cevap = sorCevap;
+  if (!sorSonra.empty()) {
+    const std::wstring y = std::exchange(sorSonra, L"");
+    sorSor(nullptr, y, D(L"Bilgi"), nullptr);
+  }
+  return cevap;
+}
 // May the node of this folder be started? If this program did not make it and nobody was asked yet: the summary and the question now
 static bool klasorIzni(const std::wstring& y, bool* acilmaz) {
   KlasorOzet o;
@@ -180,7 +333,7 @@ static bool klasorIzni(const std::wstring& y, bool* acilmaz) {
     return false;
   }
   if (denetim) gunluk("klasor soruldu: %s", dar(ozet).c_str());
-  const bool evet = denetim ? denemeEvet == 1 : MessageBoxW(ana, ozet.c_str(), L"JJ", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND) == IDYES;
+  const bool evet = denetim ? denemeEvet == 1 : sorSor(ana, ozet, D(L"Bu düğüm açılsın mı?"), D(L"Düğümü aç"));
   if (!evet) return false;
   bool yazildi = false;
   arkada([&] { yazildi = klasorSoruldu(y, o.ozet, o.butun); });
@@ -238,8 +391,7 @@ static void agSecMenusu(HWND h, HWND dugme) {
       bilgi(D(L"Bu klasör okunamadı ya da içinde bir JJ düğümü yok. Hiçbir şey değişmedi."));
       return;
     }
-    if (MessageBoxW(h, ozet.c_str(), L"JJ", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND) != IDYES)
-      return;
+    if (!sorSor(h, ozet, D(L"Listeye eklensin mi?"), D(L"Listeye ekle"))) return;
     std::wstring soz = klasorEkle(y, o.ozet, oldu);
     if (oldu) {
       arkada([] { agListeBak(); });
@@ -342,34 +494,29 @@ static void durumAc(int bas) { // bas: the first note to show (if they do not al
     MONITORINFO mi{};
     mi.cbSize = sizeof mi;
     GetMonitorInfoW(MonitorFromPoint(f, MONITOR_DEFAULTTOPRIMARY), &mi);
-    const float olcek = std::clamp(std::min((mi.rcMonitor.right - mi.rcMonitor.left) / 1920.f, (mi.rcMonitor.bottom - mi.rcMonitor.top) / 1080.f),
-                                   0.5f, 2.4f),
-                enCok = (mi.rcWork.bottom - mi.rcWork.top - 16) / olcek -
-                        160; // the texts are measured; of the notes that do not fit the screen only the number is written
-    HDC dc = CreateCompatibleDC(nullptr);
-    {
-      Gdiplus::Graphics g(dc);
-      g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-      Gdiplus::FontFamily aile(L"Segoe UI"), sabitYazi(L"Consolas");
-      Gdiplus::Font fUzun(&aile, 15 * olcek, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel),
-          fKisa(&aile, 18 * olcek, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel),
-          fKomut(&sabitYazi, 14 * olcek, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-      auto boy = [&](const std::wstring& t, const Gdiplus::Font& fn, float gen) {
-        Gdiplus::RectF o;
-        g.MeasureString(t.c_str(), -1, &fn, Gdiplus::RectF(0, 0, gen * olcek, 4000), &o);
-        return ceilf(o.Height / olcek) + 1;
-      };
+    const float temel = std::clamp(std::min((mi.rcMonitor.right - mi.rcMonitor.left) / 1920.f, (mi.rcMonitor.bottom - mi.rcMonitor.top) / 1080.f), 0.5f, 2.4f),
+                enCok = (mi.rcWork.bottom - mi.rcWork.top - 16) / temel - 160; // of the notes that do not fit the screen only the number is written
+    // The texts are measured with the letters they are drawn with. How large those are depends on the height of the window, and that on the texts: measured again until both agree
+    float s = panelOlcek(mi, 720, 400);
+    for (int tur = 0; tur < 6; tur++) {
+      auto F = [&](float v) { return (float)lroundf(v * s); };
+      auto boy = [&](const std::wstring& t, const wchar_t* yazi, float harf, float gen) { return ceilf(yaziBoyu(t, yazi, F(harf), F(gen)) / s) + 1; };
+      durumYer.clear();
+      durumKalan = 0;
+      komut = false;
+      durumUstYuk = boy(durumUst, L"Segoe UI", 15, 608);
+      y = 190 + durumUstYuk - boy(L"X", L"Segoe UI", 15, 608);
       for (size_t i = 0; i < durumNot.size(); i++) {
         const AgNot& n = durumNot[i];
         DurumYer d{};
         d.kisa = y;
-        d.kisaYuk = boy(n.kisa, fKisa, 580);
+        d.kisaYuk = boy(n.kisa, L"Segoe UI", 18, 584);
         d.uzun = y + d.kisaYuk + 3;
-        d.uzunYuk = boy(n.uzun, fUzun, 579);
+        d.uzunYuk = boy(n.uzun, L"Segoe UI", 15, 583);
         float alt = d.uzun + d.uzunYuk;
         if (!n.komut.empty()) {
           d.komut = alt + 10;
-          d.komutYuk = boy(n.komut, fKomut, 556);
+          d.komutYuk = boy(n.komut, L"Consolas", 14, 560);
           alt = d.komut + d.komutYuk + 22;
         }
         if (i && alt > enCok) {
@@ -380,8 +527,10 @@ static void durumAc(int bas) { // bas: the first note to show (if they do not al
         durumYer.push_back(d);
         y = alt + 20;
       }
+      const float yeni = panelOlcek(mi, 720, y + 114);
+      if (yeni == s) break;
+      s = tur < 4 ? yeni : std::min(s, yeni);
     }
-    DeleteDC(dc);
   }
   const float dugmeY = y + 12;
   if (!panelAc(durumPan, L"JJDurum", korunan<durumIslem>, D(L"JJ: ağın durumu"), 720, dugmeY + 52 + 50, ozPencere ? ozRenk : 0, durumCizim)) return;

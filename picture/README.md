@@ -71,7 +71,7 @@ One program in parts. `jj.cpp` includes them in this order, and each uses what t
 | `panels.h` | look and parts of the small windows |
 | `wallet_window.h` | making a wallet, the 24 words |
 | `confirm.h` | request of a site, fee, last check before sending |
-| `network_window.h` | state of the network |
+| `network_window.h` | state of the network, and the question about a folder |
 | `trial.h`, `self_test.h` | check build: images and trials outside the screen; the picture tries its own rules |
 | `swaps.h` | the swap desk |
 | `tray.h` | closing, icon next to the clock |

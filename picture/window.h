@@ -434,7 +434,7 @@ static void menuAc() {
   wchar_t s[200];
   swprintf(s, 200, D(L"%d blok · %d JJ basıldı · %d işlem · %d mesaj · %d mail · %d site ve isim"), blok, basilan, islemSayisi, mesajSayisi,
            mailSayisi, siteSayisi);
-  menuEkle(m, MF_STRING | MF_GRAYED, 0, s);
+  if (canli || demo) menuEkle(m, MF_STRING | MF_GRAYED, 0, s); // without a node there are no numbers yet: not known is not 0
   std::string ad, odul, surum;
   int notSayisi;
   {
