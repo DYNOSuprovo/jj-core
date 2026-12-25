@@ -334,6 +334,11 @@ mod tests {
             seen.sort();
             assert_eq!(seen, many("h.example").into_iter().filter(|u| u != peer).collect::<Vec<_>>());
         }
+        // beside new ones of its host in every round, one that waits gets its turn when chance brings it to the front
+        let (mut waiting, old) = (many("h.example"), many("h.example"));
+        let new = v(&["http://h.example:11", "http://h.example:12"]);
+        let l = next_round(vec![], new, &mut waiting, |_| false, |n| if n == 7 { 0 } else { n - 1 }, |_| true);
+        assert!(l.iter().any(|x| old.contains(&x.0)), "{l:?}");
         // a spelling that nobody can use does not stand for the good one
         assert_eq!(once_each(vec![], v(&["http://[c.example]:1", "http://c.example:1"]), |_| true).0, vec![("http://c.example:1".to_string(), vec![Origin::Incoming])]);
         // a seed that announced itself is still tried

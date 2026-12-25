@@ -50,6 +50,8 @@ pub const RX_INITIAL_WORK: f64 = 1000.0;
 /// Mined blob: the format xmrig expects (nonce at byte 39, 4 bytes, little-endian)
 pub const RX_BLOB_SIZE: usize = 76;
 pub const RX_NONCE_OFFSET: usize = 39;
+/// the most that `proberNodesMax` can be
+pub const PROBER_NODES_MOST: i64 = 20_000;
 /// Economic parameters, scheduled by height in the rules (`params`): (name, default, min, max). The default applies while no schedule entry sets it.
 /// Name commit-reveal (from config.name_commit_height on): a reveal needs a commitment mined nameCommitMinAge..=nameCommitMaxAge blocks before
 /// the reveal's block; a commitment locks a deposit, and registering a free name needs a deposit of at least nameDepositBps / 10000 of the price
@@ -95,7 +97,7 @@ pub const PARAMS: &[(&str, i64, i64, i64)] = &[
     // Compact prober records (`probes` module; read only from proberRecordHeight on). proberNodesMax: nodes a prober can have numbers
     // for; a record may have 2 bytes for each and probes::ROOM more. proberNodeIdle, proberNodeIdleRounds: a
     // prober's scores for a node are deleted once it has had no result of that prober for that many blocks and that many of its records.
-    ("proberNodesMax", 5000, 1, 20_000),
+    ("proberNodesMax", 5000, 1, PROBER_NODES_MOST),
     ("proberNodeIdle", 10_080, 1, 1_000_000),
     ("proberNodeIdleRounds", 50, 2, 100_000),
     // Locked swaps (`swap` module; read only from swapHeight on). swapMin: the least amount of a lock; addresses are free, so this is what bounds
