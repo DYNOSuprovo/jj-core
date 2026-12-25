@@ -231,3 +231,42 @@ fn a_peer_without_blocks_is_not_dropped() {
     on.store(false, Ordering::SeqCst);
     until("it is dropped", 40, || !has(&node, &peer));
 }
+
+/// A peer votes for blocks whose chain the node does not have, and gives what is below them one by one, each after two seconds. The search takes its time; the
+/// node goes on asking for votes meanwhile, and in the end it has the chain
+#[test]
+fn votes_for_blocks_without_a_chain_do_not_hold_the_node() {
+    let mut n = Net::new("orphans");
+    let other = n.start("o", &["--discovery", "0", "--block-time", "1"]);
+    until("the other chain has blocks", 90, || height(&other) >= Some(14));
+    let (mut chain, mut hash) = (Vec::new(), get_json(&format!("{other}/tip")).unwrap()["tepe"].as_str().unwrap().to_string());
+    while let Some(b) = get_json(&format!("{other}/block/{hash}")).filter(|b| b["yukseklik"].as_i64() > Some(0)) {
+        let below = b["onceki"].as_str().unwrap().to_string();
+        chain.push((hash, b));
+        hash = below;
+    }
+    let top = chain[0].1["yukseklik"].as_i64();
+    assert!(chain.len() >= 10, "{} blocks", chain.len());
+    std::fs::create_dir_all(n.dir.join("v")).unwrap();
+    std::fs::copy(n.dir.join("o").join("rules.json"), n.dir.join("v").join("rules.json")).unwrap();
+    let lists = Arc::new(Mutex::new(Vec::new()));
+    let l = lists.clone();
+    let votes = Value::Array(chain.iter().step_by(2).map(|(h, b)| json!({ "ozet": h, "yukseklik": b["yukseklik"], "imzalar": [] })).collect()).to_string();
+    let peer = fake(move |mut s| {
+        let mut line = String::new();
+        let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+        let v = if line.contains(" /finality-votes") { l.lock().unwrap().push(Instant::now()); Some(votes.clone()) }
+            else { chain.iter().position(|(h, _)| line.contains(&format!("/block/{h} "))).map(|i| { if i > 0 { std::thread::sleep(Duration::from_secs(2)); } chain[i].1.to_string() }) };
+        let _ = match v {
+            Some(v) => write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}", v.len()),
+            None => write!(s, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+        };
+    });
+    let node = n.start("v", &["--discovery", "0", "--mine", "0", "--peers", &peer]);
+    until("the node opens", 30, || height(&node).is_some());
+    until("it has the chain", 90, || height(&node) == top);
+    let lists = lists.lock().unwrap();
+    let gaps: Vec<_> = lists.windows(2).map(|w| w[1] - w[0]).collect();
+    println!("until it had the chain, between two lists: {gaps:?}");
+    assert!(gaps.len() >= 3 && gaps.iter().all(|g| *g < Duration::from_secs(12)), "{gaps:?}");
+}

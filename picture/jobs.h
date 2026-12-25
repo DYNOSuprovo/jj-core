@@ -216,6 +216,8 @@ static void kutuSay() {
     yeniKutu[n] = y;
   }
 }
+static std::set<uint64_t> kutuBilinen[2]; // counted since the start, for this wallet: none of these is news again, whatever the node or the date of the computer does
+static bool kutuSus[2] = {false, false};  // the box has just been read: what came while it was read stands in the room already and is no news (with the lock held)
 static void kutuBasla(int n) {
   std::lock_guard<std::mutex> k(kutuKilit);
   kutuAnlik[n] = kutuVar[n];
@@ -223,8 +225,10 @@ static void kutuBasla(int n) {
 static void kutuOkundu(int n) {
   std::lock_guard<std::mutex> k(kutuKilit);
   for (const auto& v : kutuAnlik[n]) kutuOkunan[n].insert(v);
+  kutuSus[n] = true;
   kutuYaz();
   kutuSay();
+  if (ana) PostMessageW(ana, WM_APP + 12, 0, n + 1); // its notice goes
 }
 static bool kutuGetir(const char* yol, const std::string& etiket, long long gun, std::map<uint64_t, long long>& out) {
   const std::string c = agIstek(L"GET", yolu(ham(yol + etiket)), "");
@@ -236,10 +240,30 @@ static bool kutuGetir(const char* yol, const std::string& etiket, long long gun,
     }
   return true;
 }
+// 1 a message, 2 a mail has come. With the lock held, after a count. The first count after a start, or for another wallet, is no news; nor is the one after a box was read
+static int kutuArtan(bool ilk, long long enEski = 0) { // enEski: what is older than this day is no news
+  int ne = 0;
+  for (int n = 0; n < 2; n++) {
+    for (const auto& v : kutuVar[n])
+      if (kutuBilinen[n].insert(v.first).second && !ilk && v.second >= enEski && !kutuSus[n] && !kutuOkunan[n].count(v.first)) ne |= 1 << n;
+    kutuSus[n] = false;
+  }
+  return ne;
+}
+static bool tarihAtladi(long long gun, ULONGLONG ms) { return std::abs(gun - (long long)(ms / 86400000)) > 1; } // more days than have gone by (sleep counts as time): the date of the computer was put right
+static bool kutuSuskun() {
+  std::lock_guard<std::mutex> k(kutuKilit);
+  return kutuSus[0] || kutuSus[1];
+}
+static std::atomic<int> denemeGun{0}; // check build: the date of the computer is this many days off
 static void kutuDongu() {
   std::string onceki;
+  std::wstring oncekiKasa;
+  long long enEski = 0;
+  bool ilk = true;
   int zarf = -1, mail = -1;
   long long sonGun = 0;
+  ULONGLONG gunAn = 0;
   bool tekrar = false;
   ULONGLONG hepsi = 0, son = 0;
   for (; calisiyor; Sleep(1000)) {
@@ -248,7 +272,8 @@ static void kutuDongu() {
     if (demo || !agVar || !agAdiBu(ad, isaret)) continue;
     const std::wstring kasa = cuzdanKasasi();
     if (kasa.empty()) continue;
-    if (GetTickCount64() - son < 8000 && son) continue;
+    const bool okundu = kutuSuskun(); // count at once: the shorter the time, the less passes for read
+    if (GetTickCount64() - son < 8000 && son && !okundu) continue;
     {
       std::string k = jsonDosya(kasa);
       const std::vector<std::string> l = k.empty() || k[0] != '{' ? std::vector<std::string>() : jsonDizi(jsonAlan(k, 0, "adresler"));
@@ -256,10 +281,17 @@ static void kutuDongu() {
       sil(k);
     } // only an address that is plainly written there is read
     son = GetTickCount64();
-    const long long gun = _time64(nullptr) / 86400;
+    const long long gun = _time64(nullptr) / 86400 + denemeGun;
     const std::string bu = ad + "|" + adres;
+    if (adres.size() != 88 && kasa == oncekiKasa && !onceki.compare(0, ad.size() + 1, ad + "|") && GetFileAttributesW(kasa.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      gunluk("kutu: cuzdan okunamadi");
+      continue;
+    } // it could not be read just now: it is still the same wallet
     if (bu != onceki) {
       onceki = bu;
+      oncekiKasa = kasa;
+      enEski = gun - 1; // on a computer that never saw this box, what the node still gets from the days before is no news
+      ilk = true;
       zarf = mail = -1;
       hepsi = 0;
       std::lock_guard<std::mutex> k(kutuKilit);
@@ -267,7 +299,10 @@ static void kutuDongu() {
         kutuVar[n].clear();
         kutuOkunan[n].clear();
         kutuAnlik[n].clear();
+        kutuBilinen[n].clear();
+        kutuSus[n] = false;
       }
+      PostMessageW(ana, WM_APP + 12, 0, 3); // what was said was about the other wallet
       kutuEskiler.clear();
       kutuDosya.clear();
       kutuSay();
@@ -275,6 +310,7 @@ static void kutuDongu() {
       if (adres.size() == 88 && !ay.empty()) {
         kutuDosya = ay.substr(0, ay.find_last_of(L'\\')) + L"\\jj-okunan-" + genis(kutuOzet(bu).substr(0, 8)) + L".txt";
         if (FILE* f = _wfopen(kutuDosya.c_str(), L"rb")) {
+          enEski = 0;
           char t[600];
           while (fgets(t, sizeof t, f)) {
             int n;
@@ -290,8 +326,9 @@ static void kutuDongu() {
       }
     }
     if (adres.size() != 88) continue;
+    if (sonGun && tarihAtladi(gun - sonGun, GetTickCount64() - gunAn)) ilk = true; // other days are looked at now, and what is there is not new
     const bool tam = !hepsi || gun != sonGun || GetTickCount64() - hepsi > 600000;
-    if (!tam && !tekrar && zarf == agZarf && mail == agMail) continue;
+    if (!tam && !tekrar && !okundu && zarf == agZarf && mail == agMail) continue;
     const int z = agZarf, m = agMail;
     const std::string b = agIstek(L"GET", L"/mailbox-of/" + yolu(ham(adres)), "");
     const size_t kok = b.find('{');
@@ -300,14 +337,12 @@ static void kutuDongu() {
       continue;
     }
     const std::string g = jsonCoz(jsonAlan(b, kok, "govde")), kutu = !jsonDogru(g) ? "" : jsonCoz(jsonAlan(g, 0, "kutu"));
-    if (kutu.size() != 88) {
-      zarf = z;
-      mail = m;
-      tekrar = false;
-      hepsi = GetTickCount64();
-      sonGun = gun;
+    if (kutu.size() != 88) { // no mailbox yet, or this node does not have it yet: the first count of envelopes is still to come. Looked at again soon, so that what comes after it is news
+      tekrar = true;
+      std::lock_guard<std::mutex> k(kutuKilit);
+      kutuSus[0] = kutuSus[1] = false;
       continue;
-    } // no mailbox yet: nobody can write
+    }
     std::string eskiler;
     {
       std::lock_guard<std::mutex> k(kutuKilit);
@@ -333,6 +368,7 @@ static void kutuDongu() {
     zarf = z;
     mail = m;
     sonGun = gun;
+    gunAn = GetTickCount64();
     if (tam) hepsi = GetTickCount64();
     std::lock_guard<std::mutex> k(kutuKilit);
     std::map<uint64_t, long long>* yeni[2] = {&yz, &ym};
@@ -347,6 +383,8 @@ static void kutuDongu() {
     }
     const int e0 = yeniKutu[0], e1 = yeniKutu[1];
     kutuSay();
+    if (const int ne = kutuArtan(ilk, enEski)) PostMessageW(ana, WM_APP + 12, ne, 0);
+    ilk = false;
     if (e0 != yeniKutu[0] || e1 != yeniKutu[1]) kayit(D("kutu: okunmamis %d mesaj, %d mail"), yeniKutu[0].load(), yeniKutu[1].load());
   }
 }
@@ -489,6 +527,9 @@ static int hesapNo() { // asked by every thread; the box answers only to its own
   }
   return seciliHesap;
 }
+static std::wstring hesapAdi(int n) { return n ? D(L"Hesap ") + std::to_wstring(n) : std::wstring(D(L"Ana hesap")); } // the first account has no number for its user
+static std::wstring hesapSoz(int n) { return n ? hesapAdi(n) : std::wstring(D(L"ana hesap")); } // the same inside a sentence
+static std::wstring saatDakika(long long ms);
 static std::string agIstek(const wchar_t* yontem, const std::wstring& yol, const std::string& govde);
 static std::string kapiAnahtari(int kapi);
 static const wchar_t* odaAlanEtiketi(int i);
@@ -571,7 +612,7 @@ static const wchar_t* kazmaNotu() {
 }
 // what is said yes to: the account whose address it is, and the network
 static std::wstring kazmaSarti() {
-  return D(L"Bulunan her bloğun JJ'si Hesap ") + std::to_wstring(kazmaYer.hesap) + D(L" cüzdanına yazılır (") + genis(kazmaAdres.substr(0, 9)) + D(L"…") +
+  return D(L"Bulunan her bloğun JJ'si ") + hesapSoz(kazmaYer.hesap) + D(L" cüzdanına yazılır (") + genis(kazmaAdres.substr(0, 9)) + D(L"…") +
          genis(kazmaAdres.substr(kazmaAdres.size() - 6)) + D(L").\n") + agYazi(kazmaYer) +
          D(L"\nİşlemci çalışır: bilgisayar ısınır, daha çok elektrik harcar. Diğer işlerine öncelik verilir.\nSen durdurana kadar sürer; düğüm yeniden açılınca da devam eder.");
 }
@@ -751,10 +792,16 @@ struct KimeBag {
 };
 static KimeBag kimeBag;
 static const std::wstring& odaDurumBu();
+static bool kimeBagTutar(const std::string& yazilan, const KasaYeri& yer) { // the address of this name stands on the screen, for this place
+  return !kimeBag.soz.empty() && kimeBag.yazilan == yazilan && kimeBag.yer == yer && odaDurumBu() == kimeBag.soz;
+}
+static std::wstring kimeSoz(const std::string& yazilan, const std::string& adres, const KasaYeri& yer) {
+  return yerKoy(D(L"{1} şu adres:\n"), genis(yazilan)) + genis(adres) + L"\n" + agYazi(yer) + D(L"\nAlıcının sana verdiği adresle karşılaştır. Aynıysa kasa parolanı yaz ve düğmeye bir daha bas.");
+}
 static bool kimeBagla(std::string& kime, const KasaYeri& yer) {
   const std::string yazilan = kucukYaz(kime);
   if (yazilan.rfind("jj1", 0) == 0) return true; // the user typed the address itself
-  if (!kimeBag.soz.empty() && kimeBag.yazilan == yazilan && kimeBag.yer == yer && odaDurumBu() == kimeBag.soz) {
+  if (kimeBagTutar(yazilan, yer)) {
     if (!GetWindowTextLengthW(ozParola)) {
       SetFocus(ozParola);
       return false;
@@ -778,8 +825,7 @@ static bool kimeBagla(std::string& kime, const KasaYeri& yer) {
     odaDurum(L"HATA: " + genis(neden));
     return false;
   }
-  b.soz = yerKoy(D(L"{1} şu adres:\n"), genis(yazilan)) + genis(b.adres) + L"\n" + agYazi(yer) +
-          D(L"\nAlıcının sana verdiği adresle karşılaştır. Aynıysa kasa parolanı yaz ve düğmeye bir daha bas.");
+  b.soz = kimeSoz(yazilan, b.adres, yer);
   kimeBag = b;
   odaDurum(b.soz);
   if (ozParola) SetFocus(ozParola);
@@ -812,6 +858,40 @@ static bool parolaYerDegisti() {
   SetWindowTextW(ozParola, L"");
   odaDurum(D(L"HATA: Bu sırada ağ ya da hesap değişti. Hiçbir şey yapılmadı. Parolanın altındaki yeni haline bak, sonra yeniden dene."));
   return true;
+}
+// A message or mail has gone: its text leaves the fields, the recipient stays. Only what was sent goes. Keys are dropped while the wallet works (beklerkenCiz), so nothing
+// is typed meanwhile; the comparison is a guard for a text that has come into the field in another way
+static void gidenSil(const std::vector<std::string>& giden) { // command, recipient, the fields after it
+  for (size_t k = 1; k + 1 < giden.size() && k < 3; k++)
+    if (ozAlan[k] && alanOku(ozAlan[k]) == giden[k + 1]) SetWindowTextW(ozAlan[k], L"");
+}
+static int odaIste = 0, odaIsteNo = 0; // a job has the password it needs, and in which room (odaNo) it began: the field there is empty because of that, and nothing is asked for
+static int isteBasla() { // gives back what isteBitti puts there again
+  odaIste++;
+  return std::exchange(odaIsteNo, odaNo);
+}
+static void isteBitti(int once) {
+  odaIste--;
+  odaIsteNo = once;
+  if (ozPencere) PostMessageW(ozPencere, WM_COMMAND, MAKEWPARAM(O_ALAN, EN_CHANGE), 0); // the room looks again at what is missing
+}
+struct Iste {
+  const int once = isteBasla();
+  Iste() = default;
+  ~Iste() { isteBitti(once); }
+  Iste(const Iste&) = delete;
+};
+static bool odaIste_() { return odaIste && odaIsteNo == odaNo; } // the room that is open works
+static const wchar_t* isimSuruyorSozu() { return D(L"Bir isim zaten alınıyor; bitince burada yazar."); }
+#ifdef JJ_DENETIM
+static std::function<std::wstring()> denemeKlasor; // check build: in place of the dialog in which a folder is chosen
+#endif
+// It is not known whether a message or a mail has gone: the list of what was paid ("Hareketler") would not show it
+static std::string gonderiSozu(const std::string& c) {
+  for (const char* b : {D("Düğüm bunu aldıktan sonra cevap vermedi. Gidip gitmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak."),
+                        D("Cüzdan programı bitmedi ve durduruldu. Bir şeyin gönderilip gönderilmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak.")})
+    if (c.find(b) != std::string::npos) return D("HATA: Gidip gitmediği bilinmiyor. Yeniden gönderirsen karşı tarafa iki kez ulaşabilir.");
+  return c;
 }
 static void ozCalistir(int i) {
   if (kazmaSekmesi(OZELLIK[ozRenk].komut[i])) {
@@ -863,15 +943,22 @@ static void ozCalistir(int i) {
       SetFocus(ozParola);
       return;
     }
+    const Iste iste; // before the dialog: a password that is in use is not emptied with the sentence that it has to be typed again (watch.h)
     BROWSEINFOW bi{};
     bi.hwndOwner = ozPencere;
     bi.lpszTitle = D(L"Site klasörünü seç (içinde index.html olmalı)");
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    PIDLIST_ABSOLUTE secilen = SHBrowseForFolderW(&bi);
-    if (!secilen) return;
     wchar_t yol[MAX_PATH] = L"";
-    SHGetPathFromIDListW(secilen, yol);
-    CoTaskMemFree(secilen);
+#ifdef JJ_DENETIM
+    if (denemeKlasor) wcscpy_s(yol, denemeKlasor().c_str());
+    else
+#endif
+    {
+      PIDLIST_ABSOLUTE secilen = SHBrowseForFolderW(&bi);
+      if (!secilen) return;
+      SHGetPathFromIDListW(secilen, yol);
+      CoTaskMemFree(secilen);
+    }
     if (!yol[0] || no != odaNo) return; // left meanwhile: nothing goes out
     odaDurum(D(L"Site yayınlanıyor…"));
     HCURSOR imlec = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
@@ -879,6 +966,10 @@ static void ozCalistir(int i) {
     SetCursor(imlec);
     if (no == odaNo) SetWindowTextW(ozParola, L"");
     odaBitti(no, "site-publish", c, kod, yer);
+    return;
+  }
+  if (komut == "name-register" && isimSuruyor) { // before anything is typed for it
+    odaDurum(isimSuruyorSozu());
     return;
   }
   std::vector<std::string> kalan{komut};
@@ -899,20 +990,22 @@ static void ozCalistir(int i) {
     SetFocus(ozParola);
     return;
   }
+  const Iste iste;
   std::string ek;
   if (paraIsi(komut.c_str())) {
     SetWindowTextW(ozParola, L"");
     std::wstring hata;
     odaDurum(D(L"Şartlar düğümden okunuyor…"));
     if (!onayAl(kalan, ek, hata, ozPencere, ozRenk, yer)) {
-      if (no == odaNo) odaDurum(hata);
+      if (hata != D(L"Vazgeçildi. Hiçbir şey gönderilmedi.")) odaBitti(no, komut, dar(hata), 1, yer); // refused after the yes: said like any other result, wherever the user is by now
+      else if (no == odaNo) odaDurum(hata);
       return;
     }
   }
   if (komut ==
       "name-register") { // with the two-step rule for names it waits a few blocks: the work goes on in the background and the window does not freeze (WM_APP + 5 brings the result)
     if (isimSuruyor.exchange(true)) {
-      if (no == odaNo) odaDurum(D(L"Bir isim zaten alınıyor; bitince burada yazar."));
+      if (no == odaNo) odaDurum(isimSuruyorSozu());
       return;
     }
     {
@@ -945,5 +1038,10 @@ static void ozCalistir(int i) {
   std::string c = komut == "#sayfa" ? sayfaYayinla(kalan[1], kalan[2], parola, kod, yer) : cuzdanKomutu(kalan, parola, kod, ek, yer);
   SetCursor(imlec);
   if (!parola.empty() && no == odaNo) SetWindowTextW(ozParola, L""); // after every piece of work the password is asked again
+  if (!kod && (komut == "msg-send" || komut == "mail-send")) {
+    c = dar(saatDakika(_time64(nullptr) * 1000)) + "   \u00B7   " + c;
+    if (no == odaNo) gidenSil(kalan);
+  }
+  if (kod && (komut == "msg-send" || komut == "mail-send")) c = gonderiSozu(c);
   odaBitti(no, komut, c, kod, yer);
 }
