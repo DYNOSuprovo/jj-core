@@ -115,7 +115,7 @@ for f in ('kazmaBas', 'kazmaAyar'):
     t = body('jobs.h', f)
     if not 0 <= t.find('= odaNo;') < t.find('kapiAnahtari('):
         bad.append(f'jobs.h: {f}: the number of the room is taken after a wait')
-if '(D(L"Bir isim zaten alınıyor' not in (t := (here / 'jobs.h').read_text(encoding='utf-8')) or 'if (no == odaNo) odaDurum(D(L"Bir isim zaten' not in t:
+if 'isimSuruyor.exchange(true)) {\n      if (no == odaNo) odaDurum(isimSuruyorSozu());' not in (here / 'jobs.h').read_text(encoding='utf-8'):
     bad.append('jobs.h: a name that is being bought already: said in whatever room is open')
 if not re.search(r'if \([^\n]*\boda != odaNo\b', body('room.h', 'odaListeKur')):
     bad.append('room.h: odaListeKur: does not look whether the room is still the same')
@@ -143,11 +143,12 @@ ALLOW = {
     'takasIlan takasAcik takasBenim takasBenAdres takasSoru': 'the lists of the swap desk: read for takasYerim and cleared with it (takasYereGec, takasKapat)',
     'takasYerNo takasNesil takasNo takasHazir takasIlanVar takasIlanOkunuyor takasPostasi takasPostaKilit takasAcikMasa takasSayi': 'to which place, desk or question an answer belongs',
     'takasG takasPan takasPencere takasA takasYaz takasBekler takasBas takasDevam takasYer takasSatar takasParaNo takasSartIlk takasRed takasCikis': 'the window of the desk: view, fields, buttons',
-    'takasSoz takasSorun takasSonDurum takasEk': 'its sentences',
+    'takasSoz takasParolaSoz takasSorun takasSonDurum takasEk': 'its sentences',
     'onayPan onayPencere onayAlan onayYap onayCevap onayAcildi ucretPan ucretPencere ucretKabul ucretCevap kapanPan kapanPencere': 'the other windows, likewise',
     'kapiPan kapiPencere kapiMetin kapiParola kapiIzin kapiKilit kapiBekliyor kapiCalisiyor kapiSoylendi kapiYanitKilit kapiYanitli kazmaEvet parolaDolu': 'likewise',
     'kasaPan kasaPencere kasaAdimi kasaSonuc kasaKelime sinaNo kS kSec kVazgec kDosya kP1 kP2 kKur kGoster': 'likewise',
-    'ozPencere ozParola ozAlan ozRenk odaNo OZELLIK odaSekme odaDurumYazi panelAlanEski tepsiUzerinde': 'likewise',
+    'ozPencere ozParola ozAlan ozRenk odaNo OZELLIK odaSekme odaDurumYazi odaIste odaIsteNo panelAlanEski tepsiUzerinde': 'likewise',
+    'odaBekci masaBekci kapiBekci kasaBekci': 'whether the user has left the computer: a password field is then emptied, nothing else',
     'isimSuruyor isimKilit isimSonuc isimKod isimAdi paraYolda kapanIs kapanDevir kapanGec kapanAg kapanEvet': 'the name that is being bought, the money on its way, and the question before that is cut off',
     'ucretKapali onayKapali': 'the room that a question has switched off, to be switched on when it ends',
     'ana ornek calisiyor ingilizce denetim denemeKay denemeEvet denemeSure': 'the program: its main window, its language, and the switches of the check build',
@@ -180,7 +181,7 @@ CAPTURE = {
 }
 # not looked into: what they do is no sentence that somebody agrees to
 PASS = {
-    'kayit': 'writes the log', 'gunluk': 'writes the log of the check build', 'takasHaber': 'a notice beside the clock', 'arkada': 'runs what it is given, and that is looked at where it stands. In the thread of the windows it lets their messages through until that is done, so timers and notices run in between: whoever calls it looks afterwards whether his window and his place are still the same',
+    'kayit': 'writes the log', 'gunluk': 'writes the log of the check build', 'takasHaber': 'a notice beside the clock', 'haberGeri': 'takes such a notice back', 'arkada': 'runs what it is given, and that is looked at where it stands. In the thread of the windows it lets their messages through until that is done, so timers and notices run in between: whoever calls it looks afterwards whether his window and his place are still the same',
     'isci': 'runs what it is given in a thread of its own, and that is looked at where it stands',
     'kutuBasla': 'what counts as read in the inbox', 'kutuOkundu': 'the same', 'kapat': 'closes the picture. It reads which node belongs to it and asks whether that one is to stop: that window (kapanPenceresi) is looked at itself', 'agGec': 'goes to another network: asks by itself (klasorIzni)', 'agListeBak': 'reads the list of networks again for the next menu', 'kasaPenceresiAc': 'opens the window of the wallet, which is looked at itself',
     'kasaBittiGoster': 'after the wallet is made: its result, and the list of the wallet room read again for the present place', 'odaYenile': 'draws the whole room again, with what the picture knows at this moment (node, mining, lists). What stands below its password is parolaYeriYazi, and that is looked at itself', 'odaYerlesim': 'places the fields',
