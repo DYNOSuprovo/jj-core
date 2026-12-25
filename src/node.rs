@@ -346,16 +346,24 @@ fn block_of(peer: &str, hash_: &str) -> Option<Value> { peer_json(&format!("{}/b
 
 /// Votes for so many blocks are in one answer of `/finality-votes`; whoever sends more is not read further
 const VOTES_LISTED: usize = 4;
-/// Waits for the sync that a block without a known parent has started; `known`: do we have the block now? It ends when the sync is over: a peer that gives
-/// a block and not what is below it does not hold the caller for the whole time. A sync has begun, or somebody else's is under way, long before `quiet`.
-fn synced(busy: &AtomicBool, known: impl Fn() -> bool, quiet: Duration, most: Duration) -> bool {
-    let (start, mut last_busy) = (Instant::now(), Instant::now());
-    loop {
-        // in this order: a sync hands its blocks over before it says that it is done
-        let now_busy = busy.load(Ordering::SeqCst);
-        if now_busy { last_busy = Instant::now(); } else if known() { return true; } else if last_busy.elapsed() >= quiet { return false; }
-        if start.elapsed() >= most { return known(); }
-        std::thread::sleep(Duration::from_millis(100));
+/// So many signatures are read of one block, more than it has members, and so many are sent
+const SIGNATURES_LISTED: usize = 5000;
+/// Reads one answer of `/finality-votes`. `fetch`: get the block from the peer that sent the list; true: it is in the chain now. Nothing here waits for a block:
+/// if one does not come, or what is below it has to be looked for first, no other block of this list is asked for, and the signatures are handed on all the
+/// same. The node keeps those of a missing block until it comes (`EarlySigs`). Each signature is checked here, outside the thread that takes the blocks; a peer
+/// passes on only what it has checked itself, so after a false one nothing more of the list is read.
+fn read_votes(list: &[Value], known: impl Fn(&str) -> bool, mut fetch: impl FnMut(&str, i64) -> bool, mut pass_on: impl FnMut(&str, &str, &str)) {
+    let mut gives = true;
+    for k in list.iter().take(VOTES_LISTED) {
+        let hash_ = match k["ozet"].as_str() { Some(o) if lower_hex(o, 64) => o, _ => continue };
+        if gives && !known(hash_) { gives = fetch(hash_, height_of(k).unwrap_or(i64::MAX)); }
+        let mut signers = HashSet::new();
+        for i in k["imzalar"].as_array().into_iter().flatten().take(SIGNATURES_LISTED) {
+            let (address, sig) = match (i["adres"].as_str(), i["imza"].as_str()) { (Some(a), Some(s)) if is_address(a) && lower_hex(s, 128) => (a, s), _ => return };
+            if !signers.insert(address) { continue; }
+            if !crate::chain::sig_valid(address, sig, format!("kilit|{}", hash_).as_bytes()) { return; }
+            pass_on(hash_, address, sig);
+        }
     }
 }
 
@@ -1865,7 +1873,7 @@ impl Node {
                 let after: i64 = query.split('&').find_map(|p| p.strip_prefix("after=")).and_then(|x| x.parse().ok()).unwrap_or(-1);
                 let mut last_: Vec<(i64, &Id)> = self.z.finality_votes.iter().filter_map(|h| Some((self.z.blocks.at(h)?.height_field, h))).filter(|x| x.0 > after).collect();
                 last_.sort_by_key(|x| -x.0);
-                j(200, Value::Array(last_.into_iter().take(VOTES_LISTED).map(|(height, h)| (height, h.text())).map(|(height, h)| json!({ "ozet": h, "yukseklik": height, "imzalar": self.sigs.get(&h).map(|l| l.iter().map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
+                j(200, Value::Array(last_.into_iter().take(VOTES_LISTED).map(|(height, h)| (height, h.text())).map(|(height, h)| json!({ "ozet": h, "yukseklik": height, "imzalar": self.sigs.get(&h).map(|l| l.iter().take(SIGNATURES_LISTED).map(|(a, i)| json!({ "adres": a, "imza": i })).collect::<Vec<_>>()).unwrap_or_default() })).collect()))
             }
             // the votes this node holds for one voter, highest target first, at most 64 (a node that lost its vote log asks for its own)
             (_, "/votes-of") => {
@@ -2784,26 +2792,18 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
             });
         }
         if d.finality_on {
-            let (main2, peers2, busy2, finality_height2) = (main_.clone(), common_peers.clone(), d.busy.clone(), finality_height.clone());
+            let (main2, peers2, busy2, finality_height2, tip2) = (main_.clone(), common_peers.clone(), d.busy.clone(), finality_height.clone(), tip_height.clone());
             std::thread::spawn(move || {
                 let mut r = Rng::new_();
                 loop {
                     std::thread::sleep(Duration::from_millis(2000));
                     let peer = match pick(&peers2, &mut r) { Some(e) => e, None => continue };
-                    let mut gives = true;       // after the first block that it does not give, it is asked for none of this list: each would cost the full wait
-                    for k in peer_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().take(VOTES_LISTED) {
-                        let hash_ = match k["ozet"].as_str() { Some(o) => o.to_string(), None => continue };
-                        if !ask(&main2, Query::BlockKnown(hash_.clone())) {
-                            let b = match gives.then(|| block_of(&peer, &hash_)).flatten() { Some(b) => b, None => { gives = false; continue } };
-                            if serve_block(&main2, b, Some(peer.clone())).as_deref() == Some("unknown-parent") {
-                                // syncing runs in another thread. If the block is not there after it, no other block of this list is asked for
-                                if !synced(&busy2, || ask(&main2, Query::BlockKnown(hash_.clone())), Duration::from_secs(2), Duration::from_secs(120)) { gives = false; continue; }
-                            }
-                        }
-                        for i in k["imzalar"].as_array().cloned().unwrap_or_default() {
-                            let _ = main2.send(Event::Sig { hash_: hash_.clone(), address: i["adres"].as_str().unwrap_or("").into(), sig: i["imza"].as_str().unwrap_or("").into(), sender: Some(peer.clone()) });
-                        }
-                    }
+                    let list = peer_json(&format!("{}/finality-votes?after={}", peer, finality_height2.load(Ordering::Relaxed)), 3000).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                    read_votes(&list, |h| ask(&main2, Query::BlockKnown(h.to_string())), |h, height| {
+                        // while blocks are being fetched, one far above ours would only be thrown away again: its chain can not be looked for now
+                        if busy2.load(Ordering::SeqCst) && height > tip2.load(Ordering::Relaxed) + 1 { return false; }
+                        block_of(&peer, h).map_or(false, |b| matches!(serve_block(&main2, b, Some(peer.clone())).as_deref(), None | Some("exists")))
+                    }, |h, address, sig| { let _ = main2.send(Event::Sig { hash_: h.into(), address: address.into(), sig: sig.into(), sender: Some(peer.clone()) }); });
                 }
             });
         }
@@ -2904,14 +2904,12 @@ pub fn run_with(mut o: HashMap<String, String>, trust: &crate::join::Trust) {
                 first_ = false;
                 // announced addresses are incoming; addresses from a peer's /peers, the known ones and the seeds (both only while
                 // outgoing peers are too few) are outgoing. Each is checked against the peer set (slots, groups) before it is probed.
-                let mut announced: Vec<String> = candidates5.lock().unwrap().drain(..).chain(left.drain(..)).collect();
-                { let set = set5.lock().unwrap(); announced.retain(|u| !set.contains(u)); }
                 let peer = pick(&peers5, &mut r);
                 let theirs: Vec<String> = peer.as_ref().and_then(|peer| peer_json(&format!("{}/peers", peer), 3000)).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter().filter_map(|x| x.as_str().map(String::from)).take(20).collect();
                 let mut found = { let set = set5.lock().unwrap(); let mut l = known.to_try(&set, local_time(), crate::peers::KNOWN_PAUSE_ROUNDS * 1000 * interval5 as i64); l.extend(set.seed_fallback(&seeds5)); l };
                 found.extend(theirs);
-                for i in (1..announced.len()).rev() { announced.swap(i, (r.next_() % (i as u64 + 1)) as usize); }      // of many of one host some have to wait: not always the same
-                let to_check; (to_check, left) = crate::peers::once_each(found, announced, |u| is_peer_address(u) && u != self_addr5);
+                let announced = std::mem::take(&mut *candidates5.lock().unwrap());
+                let to_check = { let set = set5.lock().unwrap(); crate::peers::next_round(found, announced, &mut left, |u| set.contains(u), |n| (r.next_() % n as u64) as usize, |u| is_peer_address(u) && u != self_addr5) };
                 // Ten at a time: an address where nobody answers costs two seconds or more, and anybody can announce fifty of them. Looking up a name has no time limit
                 // of ours, so that is done there too
                 let look = |u: &str, origins: &[Origin], group: Option<String>| {
@@ -3287,20 +3285,32 @@ mod tests {
         for u in ["http://[1.2.3.4]:80", "http://[node.example]:80", "http://[2001:db8::1:80", "http://a]b:80", "http://[[2001:db8::1]]:80"] { assert!(!is_peer_address(u), "{u}"); }
     }
     #[test]
-    fn the_wait_for_a_sync_ends_with_the_sync() {
-        let (quiet, most) = (Duration::from_millis(400), Duration::from_secs(20));
-        let t = Instant::now();
-        assert!(synced(&AtomicBool::new(false), || true, quiet, most) && t.elapsed() < quiet);
-        // a sync that begins a little later and brings the block
-        let busy = Arc::new(AtomicBool::new(false));
-        let have = Arc::new(AtomicBool::new(false));
-        let (b, h) = (busy.clone(), have.clone());
-        std::thread::spawn(move || { let s = |ms| std::thread::sleep(Duration::from_millis(ms)); s(100); b.store(true, Ordering::SeqCst); s(1000); h.store(true, Ordering::SeqCst); b.store(false, Ordering::SeqCst); });
-        assert!(synced(&busy, || have.load(Ordering::SeqCst), quiet, most) && t.elapsed() > Duration::from_secs(1));
-        // one that brings nothing, and one that does not end
-        let t = Instant::now();
-        assert!(!synced(&AtomicBool::new(false), || false, quiet, most) && t.elapsed() < Duration::from_secs(5));
-        assert!(!synced(&AtomicBool::new(true), || false, quiet, Duration::from_secs(1)));
+    fn a_list_of_votes_is_read_without_waiting_and_not_further_than_needed() {
+        let hash = |n: usize| format!("{n:064x}");
+        let who: Vec<Identity> = (0..3).map(|_| Identity::new_()).collect();
+        let sig = |i: usize, n: usize| json!({ "adres": who[i].address, "imza": who[i].sign_(format!("kilit|{}", hash(n)).as_bytes()) });
+        let entry = |n: usize, sigs: Vec<Value>| json!({ "ozet": hash(n), "yukseklik": n, "imzalar": sigs });
+        // which blocks were asked for, and whose signatures for which block went on. `have`: is here; `gives`: the peer gives it, and it goes into the chain
+        let read = |list: &[Value], have: &[usize], gives: &[usize]| {
+            let (mut asked, mut passed) = (Vec::new(), Vec::new());
+            read_votes(list, |h| have.iter().any(|n| hash(*n) == h), |h, n| { assert_eq!(h, hash(n as usize)); asked.push(n as usize); gives.contains(&(n as usize)) },
+                |h, a, _| passed.push((usize::from_str_radix(h, 16).unwrap(), who.iter().position(|w| w.address == a).unwrap())));
+            (asked, passed)
+        };
+        // the first block does not come: the second is not asked for, and all signatures go on, also those of the missing blocks
+        let list = [entry(9, vec![sig(0, 9)]), entry(8, vec![sig(1, 8)]), entry(7, vec![sig(2, 7)])];
+        assert_eq!(read(&list, &[8], &[]), (vec![9], vec![(9, 0), (8, 1), (7, 2)]));
+        assert_eq!(read(&list, &[8], &[9, 7]).0, [9, 7]);
+        // four entries of a list, also when some of them say nothing
+        let long: Vec<Value> = (0..3).map(|_| json!({ "ozet": "x" })).chain([entry(5, vec![]), entry(4, vec![sig(0, 4)])]).collect();
+        assert_eq!(read(&long, &[], &[5, 4]), (vec![5], vec![]));
+        // one signature of each signer; after a false one, or something that is none, nothing more is read
+        assert_eq!(read(&[entry(3, vec![sig(0, 3), sig(0, 3), sig(1, 3)])], &[3], &[]).1, [(3, 0), (3, 1)]);
+        for bad in [json!({ "adres": who[1].address, "imza": "0".repeat(128) }), sig(1, 2), json!(0)] {
+            assert_eq!(read(&[entry(3, vec![sig(0, 3), bad, sig(2, 3)]), entry(2, vec![sig(0, 2)])], &[3, 2], &[]).1, [(3, 0)]);
+        }
+        let many: Vec<Value> = (0..SIGNATURES_LISTED).map(|_| sig(0, 3)).chain([sig(1, 3)]).collect();
+        assert_eq!(read(&[entry(3, many)], &[3], &[]).1, [(3, 0)]);
     }
     #[test]
     fn a_mute_peer_is_left_out_unless_all_are_mute() {

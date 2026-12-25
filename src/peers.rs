@@ -79,7 +79,7 @@ pub const LEFT: usize = 100;
 /// merely announced: that makes it harder to send this node to many ports of a third one. The host is taken as it is written, so somebody who has many names for one
 /// machine is not held up by this. A test network on one machine is not squeezed. Second: those that have to wait for another round, `LEFT` at most; an
 /// honest node may announce itself only once.
-pub fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str) -> bool) -> (Vec<(String, Vec<Origin>)>, Vec<String>) {
+fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str) -> bool) -> (Vec<(String, Vec<Origin>)>, Vec<String>) {
     let (mut out, mut left): (Vec<(String, Vec<Origin>)>, Vec<String>) = Default::default();
     let mut at: HashMap<(String, u16), usize> = HashMap::new();
     let mut of_host: HashMap<String, usize> = HashMap::new();
@@ -99,6 +99,15 @@ pub fn once_each(found: Vec<String>, announced: Vec<String>, good: impl Fn(&str)
         }
     }
     (out, left)
+}
+/// The addresses of the next round (`once_each`). `waiting`: those left over from the last one; they come in again, with the newly announced ones, and it then holds
+/// those that have to wait now. `known`: is it a peer already? `chance(n)`: a number below n; of many of one host it is not always the same that wait
+pub fn next_round(found: Vec<String>, announced: Vec<String>, waiting: &mut Vec<String>, known: impl Fn(&str) -> bool, mut chance: impl FnMut(usize) -> usize, good: impl Fn(&str) -> bool) -> Vec<(String, Vec<Origin>)> {
+    let mut all: Vec<String> = announced.into_iter().chain(waiting.drain(..)).filter(|u| !known(u)).collect();
+    for i in (1..all.len()).rev() { all.swap(i, chance(i + 1)); }
+    let (now, later) = once_each(found, all, good);
+    *waiting = later;
+    now
 }
 
 #[derive(Clone, Debug)]
@@ -314,6 +323,17 @@ mod tests {
         assert_eq!(once_each(vec![], many("h.example"), |_| true).1, many("h.example")[2..]);
         let flood: Vec<String> = (1..=500).map(|p| format!("http://h.example:{p}")).collect();
         assert_eq!(once_each(vec![], flood, |_| true).1.len(), LEFT);
+        // announced once, all five are looked at: two, two and one; one that is a peer by then is not
+        for (peer, rounds) in [("", [2, 2, 1, 0]), ("http://h.example:3", [2, 2, 0, 0])] {
+            let (mut waiting, mut new, mut seen) = (Vec::new(), many("h.example"), Vec::new());
+            for n in rounds {
+                let l = next_round(vec![], std::mem::take(&mut new), &mut waiting, |u| u == peer, |n| n / 2, |_| true);
+                assert_eq!(l.len(), n);
+                seen.extend(l.into_iter().map(|x| x.0));
+            }
+            seen.sort();
+            assert_eq!(seen, many("h.example").into_iter().filter(|u| u != peer).collect::<Vec<_>>());
+        }
         // a spelling that nobody can use does not stand for the good one
         assert_eq!(once_each(vec![], v(&["http://[c.example]:1", "http://c.example:1"]), |_| true).0, vec![("http://c.example:1".to_string(), vec![Origin::Incoming])]);
         // a seed that announced itself is still tried

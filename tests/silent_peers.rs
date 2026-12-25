@@ -232,31 +232,31 @@ fn a_peer_without_blocks_is_not_dropped() {
     until("it is dropped", 40, || !has(&node, &peer));
 }
 
-/// A peer votes for blocks that hang on nothing: it gives each of them and not what is below. The node looks for that, gives up, and goes on with its other
-/// work: it must not wait two minutes for every such block
+/// A peer votes for blocks whose chain the node does not have, and gives what is below them one by one, each after two seconds. The search takes its time; the
+/// node goes on asking for votes meanwhile, and in the end it has the chain
 #[test]
 fn votes_for_blocks_without_a_chain_do_not_hold_the_node() {
     let mut n = Net::new("orphans");
     let other = n.start("o", &["--discovery", "0", "--block-time", "1"]);
     until("the other chain has blocks", 90, || height(&other) >= Some(14));
-    // every second block of it, from the tip down
-    let (mut given, mut hash) = (Vec::new(), get_json(&format!("{other}/tip")).unwrap()["tepe"].as_str().unwrap().to_string());
-    for i in 0..10 {
-        let b = get_json(&format!("{other}/block/{hash}")).expect("a block of the chain");
+    let (mut chain, mut hash) = (Vec::new(), get_json(&format!("{other}/tip")).unwrap()["tepe"].as_str().unwrap().to_string());
+    while let Some(b) = get_json(&format!("{other}/block/{hash}")).filter(|b| b["yukseklik"].as_i64() > Some(0)) {
         let below = b["onceki"].as_str().unwrap().to_string();
-        if i % 2 == 0 { given.push((hash, b)); }
+        chain.push((hash, b));
         hash = below;
     }
+    let top = chain[0].1["yukseklik"].as_i64();
+    assert!(chain.len() >= 10, "{} blocks", chain.len());
     std::fs::create_dir_all(n.dir.join("v")).unwrap();
     std::fs::copy(n.dir.join("o").join("rules.json"), n.dir.join("v").join("rules.json")).unwrap();
-    let (lists, blocks) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
-    let (l, c, first) = (lists.clone(), blocks.clone(), given[0].0.clone());
-    let votes = Value::Array(given.iter().map(|(h, _)| json!({ "ozet": h, "imzalar": [] })).collect()).to_string();
+    let lists = Arc::new(Mutex::new(Vec::new()));
+    let l = lists.clone();
+    let votes = Value::Array(chain.iter().step_by(2).map(|(h, b)| json!({ "ozet": h, "yukseklik": b["yukseklik"], "imzalar": [] })).collect()).to_string();
     let peer = fake(move |mut s| {
         let mut line = String::new();
         let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
         let v = if line.contains(" /finality-votes") { l.lock().unwrap().push(Instant::now()); Some(votes.clone()) }
-            else { given.iter().find(|(h, _)| line.contains(&format!("/block/{h} "))).map(|(h, b)| { if *h == first { c.fetch_add(1, Ordering::SeqCst); } b.to_string() }) };
+            else { chain.iter().position(|(h, _)| line.contains(&format!("/block/{h} "))).map(|i| { if i > 0 { std::thread::sleep(Duration::from_secs(2)); } chain[i].1.to_string() }) };
         let _ = match v {
             Some(v) => write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{v}", v.len()),
             None => write!(s, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
@@ -264,10 +264,9 @@ fn votes_for_blocks_without_a_chain_do_not_hold_the_node() {
     });
     let node = n.start("v", &["--discovery", "0", "--mine", "0", "--peers", &peer]);
     until("the node opens", 30, || height(&node).is_some());
-    until("asked for its votes four times", 90, || lists.lock().unwrap().len() >= 4);
-    // it did take the bait each time: the block came, and what is below it was looked for
-    assert!(blocks.load(Ordering::SeqCst) >= 3, "{} blocks", blocks.load(Ordering::SeqCst));
-    let gaps: Vec<_> = lists.lock().unwrap().windows(2).map(|w| w[1] - w[0]).collect();
-    println!("between two lists: {gaps:?}");
-    assert!(gaps[0] > Duration::from_secs(4), "nothing was looked for: {gaps:?}");
+    until("it has the chain", 90, || height(&node) == top);
+    let lists = lists.lock().unwrap();
+    let gaps: Vec<_> = lists.windows(2).map(|w| w[1] - w[0]).collect();
+    println!("until it had the chain, between two lists: {gaps:?}");
+    assert!(gaps.len() >= 3 && gaps.iter().all(|g| *g < Duration::from_secs(12)), "{gaps:?}");
 }
