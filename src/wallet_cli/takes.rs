@@ -4,7 +4,7 @@ use super::*;
 use crate::offers::{rest, OFFER_BITS};
 use crate::swap_run::Keys;
 use crate::takes::{declined, Take, Turn, TAKE_MS};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -84,11 +84,24 @@ pub(super) struct Talk {
     holder: HashMap<String, String>,
     /// request -> when its address was looked at, and whether the coins were there
     looks: HashMap<String, (Instant, Option<bool>)>,
-    /// own takes of offers to buy that wait for the maker's first word. The wallet has no file for them yet, only this
-    waits: HashMap<String, Waits>,
+    /// own takes of offers to buy, up to the own yes: the wallet has no file for them before that, only this
+    waits: BTreeMap<String, Waits>,
 }
-/// `gone`: since when the node does not hold it any more
-struct Waits { name: String, maker: String, until: i64, item: Option<Value>, gone: Option<Instant> }
+/// `take`: as the node held it last. `gone`: since when the node answers without it
+struct Waits { name: String, take: Take, item: Option<Value>, gone: Option<Instant> }
+impl Waits {
+    /// Why a take that the node does not hold is given up now; None: not yet. `declined`: the maker has declined this address for the offer. Only what was seen
+    /// is said: that a take is gone does not tell why
+    fn end(&self, now: i64, declined: bool) -> Option<&'static str> {
+        let t = &self.take;
+        if declined && !t.answered() { return Some("The maker of the offer has declined. Nothing of yours is locked."); }
+        if t.until() <= now { return Some("The time for this is over. Nothing of yours is locked."); }
+        if self.gone.map_or(true, |g| g.elapsed() < GONE) { return None; }
+        Some(if t.answered() { "Your node does not hold this any more. Nothing of yours is locked. If it comes back, this finds it: swaps --watch 1" }
+            else if t.offer.offer.until <= now { "The offer has run out, and no answer came. Nothing of yours is locked." }
+            else { "Your node does not hold this any more, and no answer came. Nothing of yours is locked. If a yes still comes, this finds it: swaps --watch 1" })
+    }
+}
 /// A take that the maker has not answered leaves a node together with its offer, and the maker's yes changes the offer: a node that hears of the new offer
 /// before the yes has neither for a while. It asks its peers for the yes every few seconds, and the wallet looks every 15 s.
 const GONE: Duration = Duration::from_secs(60);
@@ -172,25 +185,34 @@ impl Desk<'_> {
         let network = self.net.signs()?.unwrap_or("");
         let (mut open, mut fresh, mut alive) = (0, 0, HashSet::new());
         let kept = read_swaps(self.keystore)?;
-        let answer = get_json(&format!("{}/takes/{}", self.node_, me)).unwrap_or_default();
+        let answer = crate::client::request("GET", &format!("{}/takes/{}", self.node_, me), None, 5000).and_then(|(_, b)| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_default();
+        // A node that does not answer, or not with a list, has not said that it holds nothing: then everything stays as it is. A network without swaps has none
+        let silent = !answer["takes"].is_array() && answer["hata"] != "swaps";
+        if silent { open += 1; talk.say("node", "", "Your JJ node does not answer. What is open here stays open, and this program asks again."); } else { talk.said.remove("node"); }
         let list = answer["takes"].as_array().cloned().unwrap_or_default();
         let nos: Vec<Value> = answer["declined"].as_array().cloned().unwrap_or_default();
         let mut waiting: Vec<(String, Option<Take>, Step)> = Vec::new();
         let list: Vec<Take> = list.iter().take(500).filter_map(|v| Take::read(v).ok()).filter(|t| t.until() > now && t.offer.offer.network == network && open_coin(&t.offer.offer.coin).is_ok()).collect();
         let asks: HashSet<String> = list.iter().filter_map(|t| t.ask()).map(|a| a.id()).collect();
-        talk.holder.retain(|_, a| asks.contains(a));
-        talk.looks.retain(|a, _| asks.contains(a));
+        if !silent {
+            talk.holder.retain(|_, a| asks.contains(a));
+            talk.looks.retain(|a, _| asks.contains(a));
+        }
         let mut looks = LOOKS_PER_ROUND;
-        // a take that is answered has its question or its file; one that is not there, and was not answered, may come back with the answer
-        for t in &list { if t.answered() { talk.waits.remove(&t.id()); } }
+        // after the own yes there is a file, and the swap goes on from there
+        let locked = |t: &Take| t.ask().map_or(false, |a| kept.iter().any(|k| k.salt.is_some() && k.ask == a));
+        talk.waits.retain(|_, w| !locked(&w.take));
+        // one that the node does not hold may come back, with the answer
         let held: HashSet<String> = list.iter().map(|t| t.id()).collect();
+        // a decline names one take and ends all that this address has said to the offer
+        let ended: HashSet<String> = talk.waits.iter().filter(|(id, w)| nos.iter().any(|v| declined(v, id, w.take.maker()))).map(|(_, w)| w.take.offer.offer.id()).collect();
         for (id, mut w) in std::mem::take(&mut talk.waits) {
-            if held.contains(&id) { talk.waits.insert(id, w); continue; }
-            if nos.iter().any(|v| declined(v, &id, &w.maker)) { talk.say(&id, &w.name, "The maker of the offer has declined. Nothing of yours is locked."); continue; }
-            if w.until <= now { talk.say(&id, &w.name, "The maker has not answered in time. Nothing of yours is locked."); continue; }
-            if w.gone.get_or_insert_with(Instant::now).elapsed() >= GONE { talk.say(&id, &w.name, "The offer was changed or taken back, and no answer came. Nothing of yours is locked."); continue; }
-            open += 1;
-            talk.open.extend(w.item.clone());
+            if !held.contains(&id) {
+                w.gone = if silent { None } else { w.gone.or_else(|| Some(Instant::now())) };
+                if let Some(why) = w.end(now, ended.contains(&w.take.offer.offer.id())) { talk.say(&id, &w.name, why); continue; }
+                open += 1;
+                talk.open.extend(w.item.clone());
+            }
             talk.waits.insert(id, w);
         }
         for t in list {
@@ -204,7 +226,7 @@ impl Desk<'_> {
                     let filed = kept.iter().any(|k| self.before_payment(k) && (t.ask().as_ref() == Some(&k.ask) || k.notes.get("take") == Some(&json!(id))));
                     let shown = if self.data && !filed { Some(item(&id, t.buyer() == me, t.jj(), t.other(), &t.offer.offer.coin, "waiting-for-answer", t.until())?) } else { None };
                     talk.open.extend(shown.clone());
-                    if t.taker() == me && !t.offer.offer.sells && !t.answered() { talk.waits.insert(id.clone(), Waits { name: format!("{} against {}", a, b), maker: t.maker().into(), until: t.until(), item: shown, gone: None }); }
+                    if t.taker() == me && !t.offer.offer.sells && !t.answered() { talk.waits.insert(id.clone(), Waits { name: format!("{} against {}", a, b), take: t.clone(), item: shown, gone: None }); }
                     talk.say(&id, &format!("{} against {}", a, b), &format!("waiting for the answer of {} until {}. Nothing of yours is locked for this yet.", address_text(if t.maker() == me { t.taker() } else { t.maker() }), date_text(t.until())));
                 }
                 // the answer comes into the swap's file: from here on the lock on the chain counts, not the board
@@ -222,6 +244,7 @@ impl Desk<'_> {
                     if t.maker() == me && Book::open(self.keystore)?.agreed(&t.offer.offer).map_or(true, |a| a + t.jj() > t.offer.offer.jj) { continue; }
                     if let (Turn::Lock(a), true, true) = (&turn, watch, t.maker() == me) { match self.judge(talk, &t, a, &kept, &mut looks) { Judged::Fine => {} Judged::Later => { open += 1; continue; } Judged::Declined => continue } }
                     open += 1;
+                    if t.taker() == me && !t.offer.offer.sells { let (a, b) = self.amounts(t.jj(), t.other(), &t.offer.offer.coin)?; talk.waits.insert(id, Waits { name: format!("{} against {}", a, b), take: t.clone(), item: None, gone: None }); }
                     waiting.push((t.last_id(), Some(t), match turn { Turn::Lock(a) => Step::Lock(a), _ => Step::Request }));
                 }
             }
@@ -267,6 +290,8 @@ impl Desk<'_> {
             if !self.data { println!("\n{}", self.terms(talk.count, take.as_ref(), &step, fee)?); }
             talk.questions.push(Question { number: talk.count, key, take, step, fee });
         }
+        // the node says nothing: a question from the board stays until its time is over or this wallet has said yes to it
+        if silent { for q in &talk.questions { if q.take.as_ref().map_or(false, |t| t.until() > now && !locked(t) && !kept.iter().any(|k| k.notes.get("take") == Some(&json!(t.id())))) { alive.insert(q.key.clone()); } } }
         for q in talk.questions.iter().filter(|q| !alive.contains(&q.key)) { out!(self, "{}  Number {} is not open any more.", date_text(now), q.number); }
         talk.questions.retain(|q| alive.contains(&q.key));
         // an own offer that stands is a reason to stay on
@@ -444,4 +469,33 @@ fn pause(typed: Option<&Receiver<String>>, time: Duration) -> Option<String> {
     let end = Instant::now() + time;
     match typed.map(|r| r.recv_timeout(time)) { Some(Ok(line)) => return Some(line), Some(Err(RecvTimeoutError::Timeout)) => {} _ => std::thread::sleep(end.saturating_duration_since(Instant::now())) }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::UNIT;
+    use crate::offers::Offer;
+    use crate::wallet::account_from_seed;
+
+    #[test]
+    fn why_a_take_is_given_up() {
+        let (maker, taker, now) = (account_from_seed([1; 32]), account_from_seed([2; 32]), 1_800_000_000_000);
+        let p = Offer { network: "t".into(), maker: maker.address.clone(), slot: 0, sells: false, jj: UNIT, least: UNIT, coin: "NIM-test".into(), other: 70, made: now, until: now + 60_000 }.post(&maker, OFFER_BITS);
+        let take = Take::new(&p, UNIT, String::new(), String::new(), &taker, now).unwrap();
+        let mut w = Waits { name: String::new(), take: take.clone(), item: None, gone: None };
+        let says = |w: &Waits, at: i64, no: bool, x: &str| assert!(w.end(now + at, no).map_or(x.is_empty(), |s| !x.is_empty() && s.contains(x)), "{:?}, not {:?}", w.end(now + at, no), x);
+        says(&w, 1, false, "");
+        says(&w, 1, true, "has declined");
+        // a node that says nothing: only the time ends it
+        says(&w, TAKE_MS - 1, false, "");
+        says(&w, TAKE_MS, false, "The time for this is over");
+        w.gone = Some(Instant::now());
+        says(&w, 1, false, "");
+        w.gone = Instant::now().checked_sub(GONE);
+        says(&w, 1, false, "no answer came. Nothing of yours is locked. If a yes");
+        says(&w, 60_000, false, "The offer has run out");
+        w.take = take.answer(String::new(), String::new(), &maker, now);
+        says(&w, 1, true, "If it comes back");
+    }
 }

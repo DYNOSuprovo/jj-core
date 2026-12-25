@@ -122,7 +122,7 @@ impl Wallet {
     fn type_(&mut self, l: &str) { writeln!(self.input.as_ref().unwrap(), "{}", l).unwrap(); }
     fn text(&self) -> String { self.text.lock().unwrap().clone() }
     fn see(&self, what: &str, seconds: u64) { let t = Instant::now(); while !self.text().contains(what) { assert!(t.elapsed().as_secs() < seconds, "waited {} s for \"{}\" in:\n{}", seconds, what, self.text()); std::thread::sleep(Duration::from_millis(200)); } }
-    fn ended(&mut self) -> bool { let r = self.p.wait().unwrap(); std::thread::sleep(Duration::from_millis(300)); r.success() }
+    fn ended(&mut self) -> bool { let t = Instant::now(); let r = loop { if let Some(r) = self.p.try_wait().unwrap() { break r; } assert!(t.elapsed().as_secs() < 90, "it does not end:\n{}", self.text()); std::thread::sleep(Duration::from_millis(100)); }; std::thread::sleep(Duration::from_millis(300)); r.success() }
 }
 
 /// 3 of 5 JJ: the other coins arrive, the JJ arrive, and 2 JJ stay on the board
@@ -235,12 +235,66 @@ fn a_take_whose_offer_is_taken_back_ends_with_a_word() {
     taker.type_("yes");
     taker.see("waiting for the answer of", 60);
     assert!(s.wallet(true, &["offer-cancel"]).ended());
-    taker.see("The offer was changed or taken back, and no answer came. Nothing of yours is locked.", 150);
+    let t = Instant::now();
+    taker.see("Your node does not hold this any more, and no answer came. Nothing of yours is locked.", 150);
+    assert!(t.elapsed() > Duration::from_secs(55), "given up after {:?}", t.elapsed());
     assert!(taker.ended(), "{}", taker.text());
 }
+/// The node does not answer for longer than a take is waited for: that says nothing about the take. Then the yes comes, the question is asked, the node is
+/// silent again, and the question is still there and takes its yes.
+#[test]
+fn a_node_that_does_not_answer_ends_nothing() {
+    let s = setup("silent", "NIM-test", false);
+    assert!(s.wallet(true, &["offer-post", "buy", "5", "NIM-test", "70", "--least", "2"]).ended());
+    until("the offer at the other node", 30, || s.offers(1).len() == 1);
+    let address = jj_core::services::write_address(&s.maker.address).unwrap();
+    let mut maker = s.wallet(true, &["swaps", "--watch", "1"]);
+    maker.see("Waiting for somebody to take it", 30);
+    let hides = Arc::new(Hides { busy: AtomicBool::new(true), ..Default::default() });
+    let mut taker = s.wallet_at(&relay(s.ports[1], hides.clone()), false, &["offer-take", &address, "3"]);
+    let silent = |n: usize| { hides.times.store(0, SeqCst); hides.on.store(true, SeqCst); until("the program has asked its silent node", 60 + 15 * n as u64, || hides.times.load(SeqCst) >= n); };
+    taker.see("Type yes to take the offer", 30);
+    taker.type_("yes");
+    taker.see("waiting for the answer of", 60);
+    maker.see("type: yes 1", 60);
+    silent(6);
+    assert!(taker.p.try_wait().unwrap().is_none(), "{}", taker.text());
+    assert_eq!(taker.text().matches("Your JJ node does not answer.").count(), 1, "said once:\n{}", taker.text());
+    hides.on.store(false, SeqCst);
+    maker.type_("yes 1");
+    taker.see("type: yes 1", 60);
+    silent(2);
+    assert!(taker.p.try_wait().unwrap().is_none() && !taker.text().contains("is not open any more"), "{}", taker.text());
+    hides.on.store(false, SeqCst);
+    taker.type_("yes 1");
+    taker.see("The JJ are being locked", 60);
+}
+/// The maker declines one of two takes of the same offer by the same person: that ends both, at once and with the reason
+#[test]
+fn a_decline_ends_every_take_of_that_offer() {
+    let s = setup("no", "NIM-test", false);
+    assert!(s.wallet(true, &["offer-post", "buy", "5", "NIM-test", "70", "--least", "2"]).ended());
+    until("the offer at the other node", 30, || s.offers(1).len() == 1);
+    let address = jj_core::services::write_address(&s.maker.address).unwrap();
+    let mut maker = s.wallet(true, &["swaps", "--watch", "1"]);
+    maker.see("Waiting for somebody to take it", 30);
+    let mut takers = Vec::new();
+    for amount in ["2", "3"] {
+        let mut t = s.wallet(false, &["offer-take", &address, amount]);
+        t.see("Type yes to take the offer", 30);
+        t.type_("yes");
+        t.see("waiting for the answer of", 60);
+        takers.push(t);
+    }
+    maker.see("type: yes 2", 60);
+    // both programs have seen both takes
+    for t in &takers { until("both takes", 60, || t.text().matches("waiting for the answer of").count() == 2); }
+    maker.type_("no 1");
+    for t in &mut takers { until("the reason, for both", 40, || t.text().matches("The maker of the offer has declined. Nothing of yours is locked.").count() == 2); assert!(t.ended(), "{}", t.text()); }
+}
 #[derive(Default)]
-struct Hides { on: AtomicBool, times: AtomicUsize }
-/// passes every request on to the node; while `on`, the list of takes is empty
+struct Hides { on: AtomicBool, times: AtomicUsize, busy: AtomicBool }
+/// passes every request on to the node; while `on`, the list of takes is empty, or, with `busy`, not given
 fn relay(port: u16, h: Arc<Hides>) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -254,9 +308,9 @@ fn pass(mut s: TcpStream, port: u16, h: &Hides) -> Option<()> {
     let mut b = vec![0; length];
     r.read_exact(&mut b).ok()?;
     if h.on.load(SeqCst) && head.starts_with("GET /takes/") {
-        let v = json!({ "time": now(), "takes": [], "declined": [] }).to_string();
+        let (code, v) = if h.busy.load(SeqCst) { ("503 Service Unavailable", json!({ "hata": "opening" }).to_string()) } else { ("200 OK", json!({ "time": now(), "takes": [], "declined": [] }).to_string()) };
         h.times.fetch_add(1, SeqCst);
-        return write!(s, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", v.len(), v).ok();
+        return write!(s, "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", code, v.len(), v).ok();
     }
     let mut n = TcpStream::connect(("127.0.0.1", port)).ok()?;
     // the node closes after its answer, whatever the program asked for: so the end of the answer is seen
