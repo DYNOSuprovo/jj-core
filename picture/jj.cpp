@@ -21,6 +21,7 @@
 #include <uxtheme.h>
 #include <objidl.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <random>
@@ -62,6 +64,7 @@ using std::max;
 #include "records.h"
 #include "passage.h"
 #include "room.h"
+#include "news.h"
 #include "panels.h"
 #include "wallet_window.h"
 #include "confirm.h"
@@ -69,6 +72,7 @@ using std::max;
 #include "trial.h"
 #include "swaps.h"
 #include "tray.h"
+#include "watch.h"
 #ifdef JJ_DENETIM
 #include "self_test.h"
 #endif
@@ -178,6 +182,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     else if (k == L"--satir-ac") denemeSatir = _wtoi(a[i + 1]);
     else if (k == L"--don-dene") denemeDon = a[i + 1];
     else if (k == L"--mesgul") denemeMesgul = _wtoi(a[i + 1]);
+    else if (k == L"--arada-yaz") denemeArada = a[i + 1];
     else if (k == L"--oda-degis") denemeOda = _wtoi(a[i + 1]);
     else if (k == L"--ara") denemeAra = _wtoi(a[i + 1]);
     else if (k == L"--odak") odaOdakZorla = _wtoi(a[i + 1]);
@@ -430,13 +435,10 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
   kare();
   ShowWindow(ana, SW_SHOWNOACTIVATE);
   yerineOtur();
+  bekciKur(ana);
   if (!takasTam) tepsiKoy();
   if (ilkAcilis && tepsiVar && !denetim) {
-    tepsi.uFlags = NIF_INFO;
-    wcscpy(tepsi.szInfoTitle, D(L"JJ çalışıyor"));
-    wcscpy(tepsi.szInfo, D(L"Resimdeki bir renge tıklayınca o bölüm açılır. Bütün ayarlar saatin yanındaki JJ simgesinde: ona tıkla."));
-    tepsi.dwInfoFlags = NIIF_USER;
-    Shell_NotifyIconW(NIM_MODIFY, &tepsi);
+    haberVer(-1, D(L"JJ çalışıyor"), D(L"Resimdeki bir renge tıklayınca o bölüm açılır. Bütün ayarlar saatin yanındaki JJ simgesinde: ona tıkla."));
     ayarYaz();
   }
   kayit("basladi: merkez %d,%d · olcek %.3f · kaynak %s", merkezX, merkezY, ol, demo ? D("taklit (--demo)") : D("dugum"));

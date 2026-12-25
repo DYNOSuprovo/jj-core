@@ -449,6 +449,7 @@ static const Ceviri HATA_CUMLE[] = {
     {"*.jj belongs to someone else: *", "{1}.jj başkasının: {2}"},
     {"*.jj is not registered", "{1}.jj kayıtlı değil."},
     {"this network has no name-transfer rule", "Bu ağda isim devri yok."},
+    {"*.jj does not belong to this account (account 0); owner: *", "{1}.jj bu hesabın değil (Ana hesap). Sahibi: {2}"},
     {"*.jj does not belong to this account (account *); owner: *", "{1}.jj bu hesabın değil (hesap {2}). Sahibi: {3}"},
     {"the name is already on this account", "İsim zaten bu hesapta."},
     {"no index.html in the folder *", "Klasörde index.html yok. Sitenin açılış sayfası bu adla olmalı."},
@@ -498,13 +499,15 @@ static const Ceviri SONUC_CUMLE[] = {
     {"Your site is live (* files, * KB). Address: *", "Siten yayında ({1} dosya, {2} KB). Adresi: {3}"},
     {"Your page is live. Address: *", "Sayfan yayında. Adresi: {1}"},
     {"You have no name yet. *", "Henüz ismin yok. Bir isim yaz, parolanı gir, al."},
+    {"WARNING: the name *.jj expires in * days (account 0); *",
+     "UYARI: {1}.jj isminin süresi {2} gün sonra doluyor (Ana hesap). Uzatmak için aynı ismi yeniden al."},
     {"WARNING: the name *.jj expires in * days (account *); *",
      "UYARI: {1}.jj isminin süresi {2} gün sonra doluyor (hesap {3}). Uzatmak için aynı ismi yeniden al."},
     {"note: * could not be re-verified on its network just now *",
      "Not: {1} şu an kendi ağında yeniden doğrulanamadı; bağlı olduğu JJ adresine gönderiliyor."},
     {"The words give the address of the old keystore: same wallet.", "Kelimeler eski kasanın adresini veriyor: aynı cüzdan."},
     {"Keystore ready: *", "Kasan hazır: {1}"},
-    {"Your JJ address (account 0): *", "JJ adresin (hesap 0): {1}"},
+    {"Your JJ address (account 0): *", "JJ adresin (Ana hesap): {1}"},
 };
 // Every * takes as little as it can and the last piece has to stand at the end: one pass, however long the line is.
 static bool kalipTut(const char* l, const char* k, std::vector<std::string>& y) {

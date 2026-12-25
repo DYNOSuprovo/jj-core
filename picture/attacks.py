@@ -4,6 +4,7 @@ The build needs JJ_PICTURE_CHECK=1 (see README.md); options.py is for the other 
 off the screen, against a node of its own. Exit code 0: every attack came to nothing.
 """
 import ctypes
+import hashlib
 import http.server
 import json
 import os
@@ -87,7 +88,7 @@ def its_own_rules():
     out = work / 'self.txt'
     for language in ('tr', 'en'):  # whatever the language of this computer is
         out.unlink(missing_ok=True)
-        code, _ = picture(1, '--dil', language, '--kendini-dene', out)
+        code, _ = picture(1, '--dil', language, '--kendini-dene', out, seconds=300)
         text = out.read_text(encoding='utf-8', errors='replace') if out.exists() else 'the option does not exist'
         check(f'its own rules ({language})', code == 0 and text.endswith('all ok\n'), f'{code} ' + '\n'.join(x for x in text.splitlines() if not x.startswith('ok')))
 
@@ -296,6 +297,7 @@ def closing():
             (6, 'isim:abcde;kapat;bekle:9000;kapan:0;kapat;cikti', 1, 'the name is bought while the question stands there: the question goes')]:
         code, log = go(steps, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', wallet_that_says('ERROR: x', wait=wait), '--onay-dene', 'dogru')
         check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times, f'{code} {log[-600:]}')
+        check('and no password is missing meanwhile', 'takas-dene: isim, eksik: ' in log and 'eksik: Kasa' not in log, log[-600:])
     # money that is on its way: the same question, and it can be answered while the window waits for the wallet program. Windows itself is told why it should not end now
     slow, address = wallet_that_says('ERROR: x', wait=50), wallet('address', '0').stdout.decode().strip()
     for language, steps, times, what in [
@@ -303,6 +305,7 @@ def closing():
             ('en', 'gonder:{};aggec;bekle:700;kapan:473;kapat;bekle:700;enter:474', 2, 'another network while a payment is sent: asked')]:
         code, log = go(steps.format(address), '--dil', language, '--parola-dene', 'attack-pass-1', '--kasa-yolu', work / 'k.json', '--cuzdan-programi', slow, '--onay-dene', 'dogru', seconds=40)
         check(what, code == 0 and (log.count(asked) or log.count('asked first')) == times and (work / 'jobs.txt').read_text().split()[-1] == 'send', f'{code} {log[-600:]}')
+        check('and no password is missing meanwhile', 'takas-dene: odeme, eksik: .' in log, log[-600:])
     code, log = go('mesgul:50000;kapat;cikti', seconds=30)
     check('closed while a job is waited for: the program ends, and not only when the job does', code == 0 and 'mesgul' in log and 'bekleme bitti' not in log, f'{code} {log[-600:]}')
 
@@ -330,6 +333,29 @@ def a_name_that_moves():
             sent = [json.loads(x) for x in (work / 'whole.txt').read_text().splitlines()] if (work / 'whole.txt').exists() else []
             sent = [x for x in sent if x[0] == command]
             check(f'{command} to a name, pressed {presses} times', here in log and (not sent if presses == 1 else [x[1] for x in sent] == [here]), f'{code} {sent} {log[-500:]}')
+    # what was sent leaves the form and nothing else does; when it has not gone the text stays
+    for command, colour, line, fields in [('msg-send', 1, 'message sent -> x', (here, 'hello')), ('mail-send', 2, 'mail delivered -> x', (here, 'a subject', 'hello'))]:
+        for sent in (True, False):
+            program = wallet_that_says(line if sent else 'ERROR: x')
+            if sent:
+                py.write_text(py.read_text().replace('    sys.exit(1)\n', "    sys.exit(0 if job[0] == 'mail-send' or job[0] == 'msg-send' else 1)\n"))
+            more = [x for i, f in enumerate(fields) for x in (f'--alan{i + 1}', f)]
+            code, log = picture(node.port, '--ozellik-dene', work / 'w.png', '--renk', colour, '--bekle', 1500, '--ana-bas', 1, '--parola-dene', 'attack-pass-1', '--sonuc', work / 'r.txt',
+                                '--kasa-yolu', work / 'k.json', '--cuzdan-programi', program, *more)
+            left = [len(fields[0]), *([0] * (len(fields) - 1) if sent else map(len, fields[1:])), 0][:3]
+            said = (work / 'r.txt').read_text(encoding='utf-8')
+            check(f"{command} {'has gone: its text leaves the form, and the time is said' if sent else 'has not gone: its text stays'}",
+                  code == 0 and f'oda alanlari: {left[0]}, {left[1]}, {left[2]} harf' in log and (said[2:3] == ':' and said[:2].isdigit()) == sent, f'{code} {left} {said} {log[-500:]}')
+    # the wallet needs a while: what stands in the form by then was not sent, neither another text in this room nor the same text in the next one
+    program = wallet_that_says('message sent -> x')
+    py.write_text(py.read_text().replace('    sys.exit(1)\n', "    __import__('time').sleep(4 if job[0] == 'msg-send' else 0)\n    sys.exit(0 if job[0] == 'msg-send' else 1)\n"))
+    for what, more, left in [('another text', ('--arada-yaz', 'the next one'), (62, 12, 0)), ('another room', ('--oda-degis', 1), (0, 5, 0))]:
+        code, log = picture(node.port, '--ozellik-dene', work / 'w.png', '--renk', 1, '--bekle', 1500, '--ana-bas', 1, '--parola-dene', 'attack-pass-1', '--sonuc', work / 'r.txt',
+                            '--kasa-yolu', work / 'k.json', '--cuzdan-programi', program, '--alan1', here, '--alan2', 'hello', *more)
+        said = (work / 'r.txt').read_text(encoding='utf-8')
+        check(f'a message has gone and {what} stands there by then: it stays', code == 0 and said[2:3] == ':' and said[:2].isdigit() and f'oda alanlari: {left[0]}, {left[1]}, {left[2]} harf' in log and (what == 'another room' or 'arada: is 1, eksik: ' + chr(10) in log), f'{code} {log[-700:]}')
+    code, log = picture(node.port, '--takas-tam', 1, '--takas-dene', 'bekle:1000')
+    check('the picture listens to whether its user leaves the computer', code == 0 and 'bekci: oturum dinleniyor' in log, f'{code} {log[-500:]}')
 
 
 NOT_COUNTED = ('klas\u00f6rde yazan say\u0131lmaz', 'what the folder says does not count')
@@ -850,6 +876,50 @@ def bad_answers():
     check('rubbish of every kind', code == 0 and turn[0] > len(rubbish), f'{code} {turn[0]} {log[-300:]}')
 
 
+def news():
+    """a message or a mail that comes while the picture runs is said; what was there at the start, or for another wallet, is not"""
+    keys = work / 'box.json'  # a keystore is only read for its address here
+    wallet_of = lambda letter: keys.write_text(json.dumps({'adresler': [letter * 88]}))
+    wallet_of('A')
+    asked, rounds = [0], [0]  # how often the first mailbox was asked for; how many counts are finished
+    last = hashlib.sha256(('jj-mail|' + 'B' * 88).encode()).hexdigest()[:24]  # the last thing a count asks for
+
+    today = int(time.time()) // 86400
+    long_ago = {hashlib.sha256(f"jj-mesaj|{'B' * 88}|{d}".encode()).hexdigest()[:24] for d in range(today - 12, today - 8)}
+    jumped = []  # the date was moved back, and the box of those days was asked for
+
+    def read_again():
+        time.sleep(14)
+        wallet_of('A')
+
+    def answers(h, path, body):
+        n = rounds[0]
+        if path.startswith('/mailbox-of/'):
+            asked[0] += 1
+            return {'hata': 'none'} if asked[0] < 3 else {'govde': json.dumps({'kutu': 'B' * 88})}  # this node gets the mailbox later
+        if path.startswith('/envelope/'):
+            if path[10:] in long_ago:
+                jumped.append(path)
+                return [{'gecici': 'from long ago'}]
+            return [{'gecici': f'message {i}'} for i in ([0], [0, 1], [0, 1], [5, 6, 7], [5, 6, 7, 8])[min(n, 4)]]
+        if path.startswith('/mail/'):
+            if path.endswith(last):
+                rounds[0] += 1
+                if n == 1:  # for a moment the keystore cannot be read, and a mail comes meanwhile
+                    keys.write_text('')
+                    threading.Thread(target=read_again).start()
+                if n == 2:
+                    wallet_of('C')
+            return [{'gecici': f'mail {i}'} for i in ([0], [0], [0, 1], [7, 8], [7, 8])[min(n, 4)]]
+        return {'/rules': {'network': NET}, '/status': status(zarf=rounds[0], kural={'network': NET})}.get(path, {})
+
+    code, log = picture(Node(answers).port, '--takas-tam', 1, '--takas-dene', 'bekle:100000;gun:-5;bekle:25000', '--kasa-yolu', keys, seconds=190)
+    said = [line.split('] haber: ')[-1].split(' haber: ')[-1].strip() for line in log.splitlines() if ' haber: ' in line and 'takas' not in line]
+    check('news: a message, then a mail, then a message for another wallet; not what was there before', code == 0 and rounds[0] >= 5 and said == ['1', '2', '1'], f'{code} {asked} {rounds} {said} {log[-700:]}')
+    check('and the keystore was read while it was empty', 'kutu: cuzdan okunamadi' in log, log[-700:])
+    check('and what is found after the date has jumped is no news', bool(jumped), f'{rounds} {log[-700:]}')
+
+
 def planted_libraries():
     """a download folder can hold a library that is no library of ours"""
     d = work / 'downloads'
@@ -862,12 +932,12 @@ def planted_libraries():
     p = subprocess.run([str(d / 'jjnet.exe'), '--version'], capture_output=True, creationflags=IDLE, timeout=60)
     check('libraries beside the program are not loaded: it starts', p.returncode == 0, hex(p.returncode & 0xFFFFFFFF))
     out = work / 'planted.txt'
-    p = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag-klasor', str(work), '--kendini-dene', str(out)], creationflags=IDLE, timeout=60)
+    p = subprocess.run([str(d / 'jjnet.exe'), 'picture', '--ag-klasor', str(work), '--kendini-dene', str(out)], creationflags=IDLE, timeout=300)
     check('and shows its picture', p.returncode == 0, hex(p.returncode & 0xFFFFFFFF))
 
 
 try:
-    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, side_by_side, bad_answers, closing):
+    for attack in (planted_libraries, its_own_rules, sites, requests, the_unnamed_chain, a_name_that_moves, the_place_changes, folders, strangers, side_by_side, bad_answers, news, closing):
         if len(sys.argv) < 3 or attack.__name__ in sys.argv[2:]:
             attack()
 finally:

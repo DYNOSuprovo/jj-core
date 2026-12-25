@@ -2239,11 +2239,34 @@ fn page_refused(method: &str, route: &str, host: Option<&str>, origin: Option<&s
     let same = |x: &str| host.map(|h| host_is_ours(h) && x.strip_prefix("http://").and_then(|r| r.split('/').next()).map(|r| r.eq_ignore_ascii_case(h)).unwrap_or(false)).unwrap_or(false);
     !(route == "/bind" && origin.map(same).unwrap_or(false) && referer.map(same).unwrap_or(true))
 }
-fn connection(mut b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: Arc<AtomicBool>, bridge: Arc<BridgeConfig>) {
-    let _ = b.set_read_timeout(Some(Duration::from_secs(if public { 5 } else { 10 })));
-    let _ = b.set_write_timeout(Some(Duration::from_secs(if public { 10 } else { 60 })));
-    let who = if public { b.peer_addr().ok().map(|a| public_key_of(&a.ip())) } else { None };
-    if serve_http(&mut b, &main_, gateway, public, clock_offset, &ready, &bridge, who, true, !gateway) { serve_noise(b, &main_, public, clock_offset, &ready, &bridge, who); }
+/// What an answer is written to. `answer`: so many bytes are to follow; from here on they have a time of their own
+trait Caller: Read + Write { fn answer(&mut self, bytes: usize); }
+/// a request that came encrypted: its answer is collected first, and `serve_noise` gives it its time
+impl Caller for crate::p2p::Duplex { fn answer(&mut self, _: usize) {} }
+/// A plain connection. `step`: for one write; `most`: for a whole answer, however large it is
+struct Plain { s: crate::p2p::Timed, step: Duration, most: Duration }
+impl Read for Plain { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.s.read(b) } }
+impl Write for Plain { fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.s.write(b) } fn flush(&mut self) -> std::io::Result<()> { self.s.flush() } }
+impl Caller for Plain { fn answer(&mut self, bytes: usize) { self.s.limit(self.step, Instant::now() + time_to_answer(bytes, self.step, self.most)); } }
+/// for one write of a plain answer: on the public port, and on the ports for this computer
+const PUBLIC_STEP: u64 = 10;
+const LOCAL_STEP: u64 = 60;
+/// The longest time for a plain answer. Longer than between nodes (ANSWER_MOST): whoever fetches a page or a file over a slow line does wait, and nobody can
+/// go on in the middle of a file. So the largest file there can be, with its head, still comes over the slowest line on every port. /chain can be larger
+/// than any file; only the operator's own port gives it, and it has no more time than this either
+const PLAIN_MOST: Duration = Duration::from_secs(LOCAL_STEP + FILE_LIMIT as u64 / crate::p2p::SLOWEST_LINE + 1);
+/// the time for a plain answer of so many bytes
+fn time_to_answer(bytes: usize, step: Duration, most: Duration) -> Duration { crate::p2p::time_to_send(bytes, step).min(most) }
+fn connection(b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: Arc<AtomicBool>, bridge: Arc<BridgeConfig>) {
+    connection_(b, main_, gateway, public, clock_offset, ready, bridge, PLAIN_MOST)
+}
+/// The request has 20 s in all on the public port (`serve_http` asks for that too, between two reads). Elsewhere only programs of this computer or of its owner call
+fn connection_(b: TcpStream, main_: mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: Arc<AtomicBool>, bridge: Arc<BridgeConfig>, most: Duration) {
+    let peer = b.peer_addr().ok();
+    let (read, whole) = if public { (5, 20) } else { (10, 3600) };
+    let mut b = Plain { s: crate::p2p::Timed::new(b, Duration::from_secs(read), Instant::now() + Duration::from_secs(whole)), step: Duration::from_secs(if public { PUBLIC_STEP } else { LOCAL_STEP }), most };
+    let who = if public { peer.map(|a| public_key_of(&a.ip())) } else { None };
+    if serve_http(&mut b, &main_, gateway, public, clock_offset, &ready, &bridge, who, true, !gateway) { serve_noise(b.s.into_inner(), &main_, public, clock_offset, &ready, &bridge, who); }
 }
 /// Nobody who asks waits this long for an answer (the longest wait is twice 20 s), so none is sent for longer
 const ANSWER_MOST: Duration = Duration::from_secs(120);
@@ -2297,7 +2320,7 @@ fn big_block(bytes: usize, limit: usize) -> Option<String> {
     static SEEN: Mutex<BigBlocks> = Mutex::new(BigBlocks { said: None, silent: 0 });
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).note(bytes, limit, Instant::now())
 }
-fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>, plain_net: bool, allow_upgrade: bool) -> bool {
+fn serve_http<S: Caller>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: bool, public: bool, clock_offset: i64, ready: &AtomicBool, bridge: &Arc<BridgeConfig>, who: Option<std::net::IpAddr>, plain_net: bool, allow_upgrade: bool) -> bool {
     let started = std::time::Instant::now(); let skip_ = |t: &std::time::Instant| public && t.elapsed() > Duration::from_secs(20);      // on the public port, a connection writing slowly is dropped after 20 seconds
     const HEADER_LIMIT: usize = 16384;      // the whole header block, its closing blank line included
     let (mut buffer, mut read_bytes) = (Vec::<u8>::new(), [0u8; 16384]);
@@ -2343,6 +2366,7 @@ fn serve_http<S: Read + Write>(b: &mut S, main_: &mpsc::Sender<Event>, gateway: 
     start.push_str("\r\n");
     INCOMING.fetch_add((start_end + 4 + height) as u64, Ordering::Relaxed);
     OUTGOING.fetch_add((start.len() + reply.body.len()) as u64, Ordering::Relaxed);
+    b.answer(start.len() + reply.body.len());
     let _ = b.write_all(start.as_bytes()).and_then(|_| b.write_all(&reply.body));
     false
 }
@@ -4097,5 +4121,24 @@ mod tests {
         }
         for path_ in ["/tip", "/rules", "/pending", "/name-list"] { let (code_, head, _) = http("main", "GET", path_, &[("Host", "127.0.0.1:7801")], ""); assert!(code_ == 200 && head.contains("access-control-allow-origin: *"), "{}", path_); }
         assert!(http("gateway", "GET", "/.jj/ag", &[("Host", "127.0.0.1:7811")], "").1.contains("access-control-allow-origin: *"), "the home page reads the network status from another origin");
+    }
+    #[test]
+    fn the_time_of_a_plain_answer_grows_with_its_size() {
+        let (s, public, local) = (Duration::from_secs, Duration::from_secs(PUBLIC_STEP), Duration::from_secs(LOCAL_STEP));
+        assert_eq!(time_to_answer(0, public, PLAIN_MOST), s(10));
+        assert_eq!(time_to_answer(1 << 20, public, PLAIN_MOST), s(10 + 128));
+        assert_eq!(time_to_answer(1 << 30, public, PLAIN_MOST), PLAIN_MOST);
+        // the largest file with its head comes whole over the slowest line, on every port
+        for step in [public, local] { assert_eq!(time_to_answer(FILE_LIMIT + 1000, step, PLAIN_MOST), step + s(640)); }
+        // and an answer announces its head and its body, before the first byte of it
+        struct Call { input: std::io::Cursor<Vec<u8>>, out: usize, announced: Vec<(usize, usize)> }
+        impl Read for Call { fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.input.read(b) } }
+        impl Write for Call { fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.out += b.len(); Ok(b.len()) } fn flush(&mut self) -> std::io::Result<()> { Ok(()) } }
+        impl Caller for Call { fn answer(&mut self, bytes: usize) { self.announced.push((self.out, bytes)); } }
+        let (main_, events) = mpsc::channel();
+        std::thread::spawn(move || for e in events { if let Event::Request { response, .. } = e { let _ = response.send(Answer::Now(Reply { code_: 200, kind: "x".into(), body: vec![b'x'; 100_000], extra: vec![] })); } });
+        let mut c = Call { input: std::io::Cursor::new(b"GET /tip HTTP/1.0\r\n\r\n".to_vec()), out: 0, announced: vec![] };
+        serve_http(&mut c, &main_, false, true, 0, &AtomicBool::new(true), &Default::default(), None, true, true);
+        assert!(c.out > 100_000 && c.announced == [(0, c.out)], "{:?}, {} written", c.announced, c.out);
     }
 }

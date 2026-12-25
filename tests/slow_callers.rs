@@ -1,6 +1,6 @@
 // A caller that sends a byte now and then: the node ends the connection when the time for that part is over, however the bytes come. And an honest caller on
 // a slow line still gets the time that a part has. A node runs for each test, some seconds on free ports of 127.0.0.1, in a temporary folder.
-// Run: cargo test --release --test slow_callers   (about 30 s)
+// Run: cargo test --release --test slow_callers   (about 50 s)
 use jj_core::p2p;
 use jj_core::services::Identity;
 use std::io::{Read, Write};
@@ -104,4 +104,13 @@ fn a_request_has_its_own_time_and_no_more() {
     frame.extend([0u8; 1000]);
     let took = kept(c, &frame, s(1), s(40));
     assert!(took.map_or(false, |t| t > s(16) && t < s(26)), "kept for {:?}; a request on the public port has 20 s\n{}", took, n.said());
+}
+#[test]
+fn a_plain_request_that_comes_slowly_does_not_keep_its_connection() {
+    let (n, s) = (node(), Duration::from_secs);
+    // one byte a second, the last one after 19 s, and then nothing: the read that waits for the next one ends with the time of the request (20 s),
+    // not with its own five seconds
+    let c = TcpStream::connect(("127.0.0.1", n.public)).unwrap();
+    let took = kept(c, &b"GET /tip HTTP/1.0\r\nHost: x\r\n\r\n"[..20], s(1), s(40));
+    assert!(took.map_or(false, |t| t > s(16) && t < s(23)), "kept for {:?}; a request on the public port has 20 s\n{}", took, n.said());
 }
