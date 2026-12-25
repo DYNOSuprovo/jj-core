@@ -5,7 +5,7 @@ throwaway one on a free port, its coins are worth nothing. Tried are: the pictur
 needs something first without it; mining and its settings; the desk for swaps with its 3 tabs; a wallet from 24 words; closing by the menu and by the icon, with a node of the picture's
 own and without; starting with Windows. After every step the program must still run and answer, and what a job should have done is read where it was done: from the
 node, the list in the room, the clipboard, the page as a browser gets it. Of the wallet's program the picture logs the exit code only when a name is bought: that it broke
-down after it had sent, written or published something is not seen here.
+down after it had sent something or handed over a name is not seen here.
 Not tried here: the icon itself (the message that Windows sends for it is posted); a wallet from new words to its end; an offer that is placed; a page from a folder (the choice is given up); the box for the account, "Answer", "Back to
 the list" and the wheel in a room; the icon's lines for size, place, log and the network. The program uses the language, Windows the number format of the other one: a
 number that is read or written by what Windows says stands out.
@@ -727,7 +727,6 @@ def violet(p, node, mine, other):
     step(p, 'the name is ours', lambda: owner(), 180)
     first = owner()
     step(p, 'and the program that bought it ended well', lambda: re.search(r'(?:isim alma bitti, kod|registering a name ended, code) 0\b', written()), 60)
-    list_has_lines(p, o, 'the name stands in the list')
     tab(p, o, 1, 'page')
     main_button(p, o, 'a page, with nothing typed')
     fill(p, o, FIELD + 1, 'Deneme ığüşöç', 'title')
@@ -735,6 +734,8 @@ def violet(p, node, mine, other):
     fill(p, o, PASS, PASSWORD, 'password')
     press(p, o, MAIN, 'publish')
     step(p, 'the node has the page', lambda: any(x.get('sahip') == first for x in ask(node.port, '/sites') or []), 90)
+    # the room reads its list again only if the program that published ended with 0. After the purchase it reads it too, but that is a block too early: the name is not in it
+    list_has_lines(p, o, 'publishing ended well, and the name stands in the list')
     answers(p, 'after publishing')
     by_name, by_address = (f'{x}.localhost:{node.port + 10}' for x in (f'{name}.jj', mine))
     typed = lambda site: all(x in page(node, site) for x in ('Deneme ığüşöç', 'second line'))  # noqa: E731
