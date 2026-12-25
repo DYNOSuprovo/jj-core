@@ -13,6 +13,8 @@ use std::time::Duration;
 /// How long a new address may take for its name, and for each of the two questions
 const NAME: Duration = Duration::from_secs(2);
 const QUESTION_MS: u64 = 2000;
+/// For an answer that should be here already
+const HERE: Duration = Duration::from_millis(100);
 /// An announced name whose address does not come in time is looked at in so many further rounds: the node behind it may announce itself only once
 const LATE: u8 = 2;
 /// A saved anchor that does not answer is tried for so long from the time it has an address
@@ -23,28 +25,32 @@ enum Seen { At(SocketAddr, bool), Without(Missing) }
 /// have an address
 #[derive(Default)]
 pub(super) struct Discovery { pub known: Known, waiting: Vec<String>, late: HashMap<String, u8>, anchors: Vec<(String, Option<i64>)> }
-/// What a round needs to know. `fits`: may a node with these rules be a peer? `pause_ms`: for a remembered peer that did not answer
-pub(super) struct Around<'a> { pub ctx: &'a Context, pub set: &'a Mutex<PeerSet>, pub seeds: &'a [String], pub own: &'a str, pub fits: &'a (dyn Fn(&Value) -> bool + Sync), pub now_ms: i64, pub pause_ms: i64 }
+/// What a round needs to know. `fits`: may a node with these rules be a peer? `now`: the time, in milliseconds. `pause_ms`: for a remembered peer that did not answer
+pub(super) struct Around<'a> { pub ctx: &'a Context, pub set: &'a Mutex<PeerSet>, pub seeds: &'a [String], pub own: &'a str, pub fits: &'a (dyn Fn(&Value) -> bool + Sync), pub now: &'a dyn Fn() -> i64, pub pause_ms: i64 }
 
 impl Discovery {
     pub fn new(known: Known, anchors: Vec<String>) -> Discovery { Discovery { known, anchors: anchors.into_iter().map(|u| (u, None)).collect(), ..Default::default() } }
-    /// `theirs`: from the /peers of a peer; `announced`: by the nodes themselves; `chance(n)`: a number below n. `came(url)` is called for each new peer at once
-    pub fn round(&mut self, a: &Around, theirs: Vec<String>, announced: Vec<String>, chance: impl FnMut(usize) -> usize, mut came: impl FnMut(&str)) {
+    /// `theirs`: from the /peers of a peer; `announced`: by the nodes themselves; `chance(n)`: a number below n. `changed` is called at once when the set has changed, with the new peer if there is one
+    pub fn round(&mut self, a: &Around, theirs: Vec<String>, mut announced: Vec<String>, chance: impl FnMut(usize) -> usize, mut changed: impl FnMut(Option<&str>)) {
+        let now_ms = (a.now)();
+        let moved = self.moved(a, now_ms, &mut announced);
+        if !moved.is_empty() { changed(None); }
         let place = |u: &str, origins: &[Origin], group: &str| a.set.lock().unwrap().place(u, origins, group).is_some();
         let (to_check, fixed) = {
             let set = a.set.lock().unwrap();
-            self.anchors.retain(|(u, since)| !set.contains(u) && since.map_or(true, |t| a.now_ms - t < ANCHOR_MS));
+            self.anchors.retain(|(u, since)| !set.contains(u) && since.map_or(true, |t| now_ms - t < ANCHOR_MS));
             a.ctx.names.vouch(set.fixed.iter().cloned().chain(a.seeds.iter().cloned()).chain(self.known.peers.iter().map(|k| k.url.clone())).chain(self.anchors.iter().map(|x| x.0.clone())));
             // the anchors, the remembered ones and the seeds (both only while outgoing peers are too few) and addresses from a peer are outgoing; announced ones
             // are incoming. Each is checked against the peer set (slots, groups) before it is asked
             let mut found: Vec<String> = self.anchors.iter().map(|x| x.0.clone()).collect();
-            found.extend(self.known.to_try(&set, a.now_ms, a.pause_ms));
+            found.extend(self.known.to_try(&set, now_ms, a.pause_ms));
             found.extend(set.seed_fallback(a.seeds));
-            found.extend(theirs);
-            (next_round(found, announced, &mut self.waiting, |u| set.contains(u), chance, |u| is_peer_address(u) && u != a.own), set.fixed_without_address())
+            found.extend(theirs.into_iter().filter(|u| !moved.contains(u)));
+            found.extend(moved);
+            (next_round(found, announced, &mut self.waiting, |u| set.contains(u), chance, |u| is_peer_address(u) && u != a.own), set.fixed_named())
         };
         // the tip poll asks for these names all the time, so the answer is here if there is one
-        for u in fixed { if let Ok(address) = peer_address(&a.ctx.names, &u, Duration::from_millis(100)) { a.set.lock().unwrap().set_group(&u, group_at(&u, &address)); } }
+        for u in fixed { if let Ok(address) = peer_address(&a.ctx.names, &u, HERE) { a.set.lock().unwrap().set_group(&u, group_at(&u, &address)); } }
         let mut late = HashMap::new();
         let look = |u: &str, origins: &[Origin]| {
             let address = match peer_address(&a.ctx.names, u, NAME) { Ok(x) => x, Err(why) => return Seen::Without(why) };
@@ -64,11 +70,11 @@ impl Discovery {
             for ((u, origins), seen) in some.into_iter().zip(seen).filter_map(|(x, s)| Some((x, s?))) {
                 match seen {
                     Seen::At(address, good) => {
-                        if let Some(x) = self.anchors.iter_mut().find(|x| x.0 == *u) { x.1.get_or_insert(a.now_ms); }
-                        if good && a.set.lock().unwrap().admit_at(u, origins, address, a.now_ms).is_ok() { came(u); }
+                        if let Some(x) = self.anchors.iter_mut().find(|x| x.0 == *u) { x.1.get_or_insert(now_ms); }
+                        if good && a.set.lock().unwrap().admit_at(u, origins, address, (a.now)()).is_ok() { changed(Some(u)); }
                     }
                     Seen::Without(why) => {
-                        self.known.not_tried(u, a.now_ms, a.pause_ms);
+                        self.known.not_tried(u, now_ms, a.pause_ms);
                         let times = self.late.get(u).copied().unwrap_or(0);
                         if why == Missing::Later && origins.contains(&Origin::Incoming) && times < LATE { late.insert(u.clone(), times + 1); self.waiting.push(u.clone()); }
                     }
@@ -78,6 +84,18 @@ impl Discovery {
         // counted for those that still wait, also beyond the addresses of their host
         self.late.retain(|u, _| self.waiting.contains(u));
         self.late.extend(late);
+    }
+    /// Peers that fell silent and whose names have another address by now leave, and are judged at the new one in this round. Those that were outgoing are given
+    /// back, the others are put to the announced ones. The lookup is begun here, and its answer may be used in the next round only: nobody waits for it
+    fn moved(&self, a: &Around, now_ms: i64, announced: &mut Vec<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        let quiet = a.set.lock().unwrap().quiet(now_ms);
+        for (u, origin, held) in quiet {
+            if !a.ctx.names.look_past(&crate::names::server(&u), HERE).map_or(false, |x| x != held) { continue; }
+            a.set.lock().unwrap().remove(&u);
+            if origin == Origin::Outgoing { out.push(u); } else { announced.push(u); }
+        }
+        out
     }
 }
 
@@ -110,14 +128,13 @@ mod tests {
         (address, asked)
     }
     fn around(names: Names) -> (Context, Mutex<PeerSet>) {
-        let mut set = PeerSet::new(PeerSettings::default());
-        set.names = names.clone();
+        let set = PeerSet::new(PeerSettings::default(), names.clone());
         (Context { mode: Mode::Off, local: Local::new(&Identity::new_(), [1; 32], "0"), pins: Mutex::new(PinStore::new(None)), names, name: "t".into(), encrypted: AtomicU64::new(0), plain: AtomicU64::new(0), refused: AtomicU64::new(0) }, Mutex::new(set))
     }
     fn go(d: &mut Discovery, (ctx, set): &(Context, Mutex<PeerSet>), theirs: &[&str], announced: &[&str], now_ms: i64) -> Vec<String> {
         let v = |l: &[&str]| l.iter().map(|u| u.to_string()).collect();
         let mut new = Vec::new();
-        d.round(&Around { ctx, set, seeds: &[], own: "http://own.example:1", fits: &|_| true, now_ms, pause_ms: 300_000 }, v(theirs), v(announced), |_| 0, |u| new.push(u.to_string()));
+        d.round(&Around { ctx, set, seeds: &[], own: "http://own.example:1", fits: &|_| true, now: &|| now_ms, pause_ms: 300_000 }, v(theirs), v(announced), |_| 0, |u| new.extend(u.map(String::from)));
         new
     }
     fn set(a: &(Context, Mutex<PeerSet>)) -> std::sync::MutexGuard<'_, PeerSet> { a.1.lock().unwrap() }
@@ -144,10 +161,12 @@ mod tests {
     #[test]
     fn a_late_name_is_looked_at_again_but_not_for_ever() {
         let (address, asked) = node();
-        let a = around(Names::new(move |n| { std::thread::sleep(if n.starts_with("mute") { Duration::from_secs(60) } else { NAME + Duration::from_millis(700) }); Some(address) }, Duration::from_secs(60)));
+        let go_on = Arc::new(AtomicBool::new(false));
+        let g = go_on.clone();
+        let a = around(Names::new(move |n| { while n.starts_with("mute") || !g.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)); } Some(address) }, Duration::from_secs(60)));
         let mut d = Discovery::default();
         assert!(go(&mut d, &a, &[], &[NAMED, "http://mute.example:1"], 0).is_empty() && asked.lock().unwrap().is_empty());
-        std::thread::sleep(Duration::from_secs(1));
+        go_on.store(true, Ordering::SeqCst);
         assert_eq!(go(&mut d, &a, &[], &[], 30_000), [NAMED]);
         assert_eq!(d.waiting, ["http://mute.example:1"]);
         go(&mut d, &a, &[], &[], 60_000);
@@ -173,6 +192,51 @@ mod tests {
         go(&mut d, &a, &[], &[], ANCHOR_MS);
         assert!(d.anchors.is_empty());
     }
+    /// Somebody announces the name of the operator's own peer in capitals. It is no second peer, and the first one is not held to an address
+    #[test]
+    fn a_fixed_peer_announced_in_other_letters_is_not_held_to_an_address() {
+        let ((first, asked1), (second, asked2), moved) = (node(), node(), Arc::new(AtomicBool::new(false)));
+        let m = moved.clone();
+        let a = around(Names::new(move |_| Some(if m.load(Ordering::SeqCst) { second } else { first }), Duration::ZERO));
+        set(&a).add_fixed(NAMED, crate::peers::group_of(NAMED), 0);
+        for name in ["http://PEER.example:7803", "http://peer.example:07803"] { assert!(go(&mut Discovery::default(), &a, &[name], &[name], 0).is_empty(), "{name}"); }
+        assert_eq!((set(&a).all(), a.0.names.pinned(NAMED)), (vec![NAMED.to_string()], None));
+        moved.store(true, Ordering::SeqCst);
+        assert!(peer_json_of(&a.0, &format!("{NAMED}/time")).is_some());
+        assert_eq!((asked1.lock().unwrap().len(), asked2.lock().unwrap().len()), (0, 1));
+        // if it were in the set all the same, it would leave without a pin behind it
+        set(&a).remove("http://PEER.example:7803");
+        assert!(set(&a).all().is_empty() && set(&a).fixed.is_empty());
+    }
+    /// The name of a peer has another address. After two minutes of silence it is judged there; one that is silent at its old address stays
+    #[test]
+    fn a_silent_peer_whose_name_has_moved_is_judged_at_its_new_address() {
+        let ((first, _), (second, asked2), moved) = (node(), node(), Arc::new(AtomicBool::new(false)));
+        for announced in [false, true] {
+            moved.store(false, Ordering::SeqCst);
+            let m = moved.clone();
+            let a = around(Names::new(move |_| Some(if m.load(Ordering::SeqCst) { second } else { first }), Duration::from_millis(500)));
+            let mut d = Discovery::default();
+            assert_eq!(if announced { go(&mut d, &a, &[], &[NAMED], 0) } else { go(&mut d, &a, &[NAMED], &[], 0) }, [NAMED]);
+            for _ in 0..3 { assert!(go(&mut d, &a, &[], &[], 300_000).is_empty()); std::thread::sleep(Duration::from_millis(200)); }
+            assert_eq!(set(&a).all(), [NAMED]);
+            moved.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(go(&mut d, &a, &[], &[], 119_999).is_empty(), "silent for less than two minutes");
+            let (t, before) = (std::time::Instant::now(), asked2.lock().unwrap().len());
+            while go(&mut d, &a, &[], &[], 120_000).is_empty() { assert!(t.elapsed() < Duration::from_secs(20)); std::thread::sleep(Duration::from_millis(20)); }
+            assert_eq!((a.0.names.pinned(NAMED), asked2.lock().unwrap().len() - before), (Some(second), 2));
+            assert_eq!(set(&a).entries.iter().map(|e| (e.origin, e.added_ms)).collect::<Vec<_>>(), [(if announced { Origin::Incoming } else { Origin::Outgoing }, 120_000)]);
+        }
+    }
+    /// A round can take long: a peer counts as heard from the moment it was taken in
+    #[test]
+    fn a_peer_taken_in_late_in_a_round_is_no_older_than_that() {
+        let ((address, _), clock) = (node(), std::sync::atomic::AtomicI64::new(0));
+        let a = around(Names::new(move |_| Some(address), Duration::ZERO));
+        Discovery::default().round(&Around { ctx: &a.0, set: &a.1, seeds: &[], own: "", fits: &|_| { true }, now: &|| clock.fetch_add(700_000, Ordering::SeqCst), pause_ms: 1 }, vec![NAMED.into()], vec![], |_| 0, |_| {});
+        assert!(set(&a).entries[0].added_ms > 0);
+    }
     /// What a stranger or another peer names is counted; what this node knows from elsewhere is not
     #[test]
     fn only_the_names_this_node_knows_from_elsewhere_are_not_counted() {
@@ -181,17 +245,23 @@ mod tests {
         let mut known = Known::default();
         known.learn(&[(url("known"), "v4:9.9".into(), 1)], 1);
         let mut d = Discovery::new(known, vec![url("anchor")]);
-        d.round(&Around { ctx: &a.0, set: &a.1, seeds: &[url("seed")], own: "", fits: &|_| true, now_ms: 0, pause_ms: 1 }, vec![url("theirs")], vec![url("announced")], |_| 0, |_| {});
+        d.round(&Around { ctx: &a.0, set: &a.1, seeds: &[url("seed")], own: "", fits: &|_| true, now: &|| 0, pause_ms: 1 }, vec![url("theirs")], vec![url("announced")], |_| 0, |_| {});
         for (n, vouched) in [("fixed", true), ("known", true), ("anchor", true), ("seed", true), ("theirs", false), ("announced", false)] { assert_eq!(a.0.names.vouches(&url(n)), vouched, "{n}"); }
     }
     /// The operator's own peer had no address at the start; when it has one, nobody of its network is taken in beside it
     #[test]
     fn a_fixed_peer_gets_its_group_when_its_name_has_an_address() {
-        let a = around(Names::new(|_| Some(([8, 8, 1, 1], 7803).into()), Duration::ZERO));
+        let second = Arc::new(AtomicBool::new(false));
+        let s = second.clone();
+        let a = around(Names::new(move |_| Some(([8, if s.load(Ordering::SeqCst) { 9 } else { 8 }, 1, 1], 7803).into()), Duration::from_millis(1500)));
         set(&a).add_fixed(NAMED, crate::peers::group_of(NAMED), 0);
         assert_eq!(set(&a).check("http://8.8.2.2:1", Origin::Outgoing, "v4:8.8"), Ok(()));
-        go(&mut Discovery::default(), &a, &[], &[], 0);
+        let until = |group: &str| { let t = std::time::Instant::now(); while set(&a).outgoing()[0].group != group { assert!(t.elapsed() < Duration::from_secs(30), "{group}"); go(&mut Discovery::default(), &a, &[], &[], 0); } };
+        until("v4:8.8");
         assert_eq!(set(&a).check("http://8.8.2.2:1", Origin::Outgoing, "v4:8.8"), Err("same-group"));
-        assert!(set(&a).fixed_without_address().is_empty());
+        // and it follows the name
+        second.store(true, Ordering::SeqCst);
+        until("v4:8.9");
+        assert_eq!(set(&a).check("http://8.8.2.2:1", Origin::Outgoing, "v4:8.8"), Ok(()));
     }
 }
