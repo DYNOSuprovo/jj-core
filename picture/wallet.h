@@ -231,6 +231,16 @@ static DWORD enCokSure(const std::string& girdi) {
   return 600000;
 }
 static std::string calistirIs(const Komut& komut, const std::string& girdi, DWORD& kod);
+// The program ends with 0 to 3 by itself; anything else is a crash, or somebody ended it. The user reads the sentence of the job, the log says what it was
+static void cikisYaz(const std::string& is, DWORD kod) {
+  if (kod == STILL_ACTIVE) kayit("cuzdan: %s: cikti bitti, ama program hala calisiyor", is.c_str());
+  else if (kod > 3) kayit("cuzdan: %s: program kendi bitmedi, cikis kodu 0x%08lx", is.c_str(), kod);
+}
+static std::string isAdi(const Komut& komut, const std::string& girdi) { // the word of the command and nothing after it: that can be an address or a text
+  if (girdi.empty()) return komut.is;
+  const std::vector<std::string> k = jsonDizi(jsonAlan(girdi, 0, "kalan"));
+  return k.empty() ? "?" : harfRakam("{\"is\":" + k[0] + "}", "is");
+}
 static std::string calistir(const Komut& komut, const std::string& girdi, DWORD& kod) {
   std::string c;
   arkada([&] { c = calistirIs(komut, girdi, kod); });
@@ -283,9 +293,10 @@ static std::string calistirIs(const Komut& komut, const std::string& girdi, DWOR
   CloseHandle(pi.hThread);
   if (durduruldu) {
     kod = 998;
-    kayit("cuzdan: program cevap vermedi, durduruldu");
+    kayit("cuzdan: %s: program cevap vermedi, durduruldu", isAdi(komut, girdi).c_str());
     return D("HATA: Cüzdan programı bitmedi ve durduruldu. Bir şeyin gönderilip gönderilmediği bilinmiyor; yeniden denemeden önce Hareketler'e bak.");
   }
+  cikisYaz(isAdi(komut, girdi), kod);
   return cikti;
 }
 // ---- the wallet program (jjnet) writes English; here its lines become Turkish. In a pattern * is any text; in the translation {1} is that text itself, {k1} the Turkish for the node's refusal code.
@@ -412,6 +423,27 @@ static const Ceviri HATA_CUMLE[] = {
     {"no such account in the keystore", "Kasada bu numarada bir hesap yok."},
     {"this computer already has a JJ keystore: *", "Bu bilgisayarda zaten bir JJ kasası var; üstüne yazılmaz."},
     {"file not found: *", "Dosya okunamadı: {1}"},
+    // a file with the 24 words that is refused. wallet_cli.rs, mnemonic_from_file; nothing of the file is in these
+    {"line * of the file holds something that is neither a word of the list nor a number from 1 to 24*",
+     "Dosyanın {1}. satırında listedeki kelimelerden ya da 1-24 arası sayılardan olmayan bir şey var: başlık, not, görünmeyen bir işaret ya da yanlış yazılmış bir kelime. O satırı yeniden yaz."},
+    {"the file holds fewer than 24 words*",
+     "Dosyada 24 kelimeden az var. Cüzdanın 24 kelimesinin hepsi dosyada olmalı."},
+    {"the file holds more than 24 words*",
+     "Dosyada 24 kelimeden fazla var. Yalnız bir cüzdanın 24 kelimesini bırak; listedeki kelimelerden oluşan bir başlık da sayılır."},
+    {"some words in the file have a number before them and others do not*",
+     "Dosyada bazı kelimelerin önünde numara var, bazılarında yok. Her kelimenin önüne numarasını yaz (1, cüzdanın gösterdiği ilk kelime)."},
+    {"the number * stands before two different words in the file*",
+     "Dosyada {1} numarası iki ayrı kelimenin önünde duruyor. Yalnız bir cüzdanın 24 kelimesini bırak."},
+    {"no word in the file has the number *. Each*",
+     "Dosyada {1} numaralı kelime yok. 1 ile 24 arasındaki her numaranın kelimesi olmalı."},
+    {"no word stands behind the number * in the file*",
+     "Dosyada {1} numarasından sonra kelime gelmiyor. Her numara kendi kelimesinin önünde durmalı; dosyada başka sayı olmamalı."},
+    {"several words stand on several lines*",
+     "Birden çok satırda yan yana kelimeler var, bu yüzden sıraları belli değil. Cüzdanın gösterdiği sırayla her satıra bir kelime yaz ya da her kelimenin önüne numarasını koy."},
+    {"the 24 words in the file do not belong together*",
+     "Dosyadaki 24 kelime birbirini tutmuyor: biri yanlış ya da sıra başka. Sütunlardan yazdıysan sıra yukarıdan aşağı da olabilir, soldan sağa da. Tahmin etme; yazdığın kâğıda bak."},
+    {"the file is not plain text in UTF-8*",
+     "Dosya düz metin (UTF-8) değil. Word gibi bir programın belgesi okunmaz; kelimeleri düz metin olarak kaydet."},
     {"no valid 24 words found in the file*", "Dosyada geçerli 24 kelime bulunamadı (kelimeler eksiksiz ve sırayla olmalı)."},
     {"wrong number of words", "Kelime sayısı yanlış; 24 kelime olmalı."},
     {"the words do not match (bad checksum)", "Kelimeler birbirini tutmuyor; biri yanlış ya da sırası karışmış."},
@@ -508,6 +540,7 @@ static const Ceviri SONUC_CUMLE[] = {
     {"The words give the address of the old keystore: same wallet.", "Kelimeler eski kasanın adresini veriyor: aynı cüzdan."},
     {"Keystore ready: *", "Kasan hazır: {1}"},
     {"Your JJ address (account 0): *", "JJ adresin (Ana hesap): {1}"},
+    {"Compare it with your address if you know it*", "Adresini biliyorsan bununla karşılaştır: başka kelimeler ya da başka bir sıra, başka bir cüzdan kurar."},
 };
 // Every * takes as little as it can and the last piece has to stand at the end: one pass, however long the line is.
 static bool kalipTut(const char* l, const char* k, std::vector<std::string>& y) {

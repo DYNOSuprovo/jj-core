@@ -6,7 +6,7 @@ static std::wstring kapanKlasor, kapanDurum;
 static std::wstring kapanAd = L"JJ"; // the node that is asked about: its folder, its port, and what its network is called
 static int kapanKapi = 0;
 static bool pencereAcik() {
-  return ozPencere || kasaPan.p || kapiPan.p || ucretPan.p || onayPan.p || durumPan.p || kapanPan.p || takasPan.p;
+  return ozPencere || kasaPan.p || kapiPan.p || ucretPan.p || onayPan.p || durumPan.p || sorPan.p || kapanPan.p || takasPan.p;
 } // the language does not change while it is open: half of it would stay in the old one
 // ---------------------------------------------------------------- the window of the icon in the notification area: what the right-click menu does, as a plain list. Closes on a click elsewhere or with Esc.
 static Panel tepsiPan;

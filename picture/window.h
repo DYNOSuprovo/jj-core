@@ -64,12 +64,16 @@ static void boyutHesapla() {
   oy = g.oy;
 }
 static std::wstring ayarYolu() {
-  if (!agKlasor.empty()) return agKlasor + L"\\yasayan-resim.ini"; // check build: the user's settings are not touched
+  if (!agKlasor.empty()) return agKlasor + L"\\yasayan-resim.ini";
+#ifdef JJ_DENETIM
+  return L""; // a check build without a folder of its own has no settings: those of the user are neither read nor written nor deleted
+#else
   wchar_t y[MAX_PATH];
   if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, y))) return L"";
   std::wstring k = std::wstring(y) + L"\\JJ";
   CreateDirectoryW(k.c_str(), nullptr);
   return k + L"\\yasayan-resim.ini";
+#endif
 }
 static bool ilkAcilis = false; // there was no settings file: where the icon is, is said once
 static void varsayilanYer() {
@@ -305,6 +309,8 @@ static void gorusGuncelle(
 static NOTIFYICONDATAW tepsi{};
 static UINT tepsiYeniden = 0;
 static bool tepsiVar = false;
+static bool denemeHaberYok = false; // check build: Windows takes nothing for the icon
+static bool tepsiGonder(DWORD ne, NOTIFYICONDATAW* t);
 static std::wstring yeniYazi() { // unread messages and mail in words: "2 yeni mesaj · 1 yeni mail"
   std::wstring y;
   const int m = yeniKutu[0], l = yeniKutu[1];
@@ -336,11 +342,13 @@ static void tepsiYaz() {
   if (wcscmp(t, tepsi.szTip)) {
     wcscpy(tepsi.szTip, t);
     tepsi.uFlags = NIF_TIP;
-    Shell_NotifyIconW(NIM_MODIFY, &tepsi);
+    tepsiGonder(NIM_MODIFY, &tepsi);
   }
 }
 static void haberYeniden();
-static void tepsiKoy() {
+static void tepsiKoy() { // at the start, when the taskbar is there anew, and again as long as Windows does not take it (haberBak)
+  static int dendi = -1;
+  if (tepsi.hIcon) DestroyIcon(tepsi.hIcon);
   tepsi = NOTIFYICONDATAW{};
   tepsi.cbSize = sizeof tepsi;
   tepsi.hWnd = ana;
@@ -349,9 +357,12 @@ static void tepsiKoy() {
   tepsi.uCallbackMessage = WM_APP + 7;
   tepsi.hIcon = (HICON)LoadImageW(ornek, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
   wcscpy(tepsi.szTip, L"JJ");
-  tepsiVar = Shell_NotifyIconW(NIM_ADD, &tepsi) != 0;
+  tepsiGonder(NIM_DELETE, &tepsi); // one that is still there would be in the way of the new one
+  tepsiVar = tepsiGonder(NIM_ADD, &tepsi);
+  const DWORD hata = GetLastError();
   if (!tepsiYeniden) tepsiYeniden = RegisterWindowMessageW(L"TaskbarCreated");
-  kayit(tepsiVar ? D("bildirim alani simgesi kondu") : D("bildirim alani simgesi KONAMADI (hata %lu)"), GetLastError());
+  if (dendi != (int)tepsiVar) kayit(tepsiVar ? D("bildirim alani simgesi kondu") : D("bildirim alani simgesi KONAMADI (hata %lu)"), hata);
+  dendi = tepsiVar;
   haberYeniden();
 }
 static void kare() {
@@ -386,7 +397,7 @@ static void kapiPenceresiAc();
 static void kutuHaber(int ne);
 enum { HB_MESAJ = 1, HB_MAIL = 2, HB_SONUC = 4, HB_SORU = 8, HB_TAKAS = 16 }; // news.h: a message, a mail, work that has ended, a question of the swap desk, anything else of that desk
 static void haberVer(int oda, const wchar_t* ust, const std::wstring& y, int kutu = 0);
-static void haberGeri(int kutu, int oda = -1);
+static bool haberGeri(int kutu, int oda = -1);
 static void haberGeldi();
 static void odaSec(int renk);
 static bool haberTiklandi(UINT ne);
@@ -434,7 +445,7 @@ static void menuAc() {
   wchar_t s[200];
   swprintf(s, 200, D(L"%d blok · %d JJ basıldı · %d işlem · %d mesaj · %d mail · %d site ve isim"), blok, basilan, islemSayisi, mesajSayisi,
            mailSayisi, siteSayisi);
-  menuEkle(m, MF_STRING | MF_GRAYED, 0, s);
+  if (canli || demo) menuEkle(m, MF_STRING | MF_GRAYED, 0, s); // without a node there are no numbers yet: not known is not 0
   std::string ad, odul, surum;
   int notSayisi;
   {
@@ -701,7 +712,7 @@ static LRESULT CALLBACK anaIslem(HWND h, UINT m, WPARAM w, LPARAM l) { // grab a
     return 0;
   case WM_DESTROY:
     if (tepsiVar) {
-      Shell_NotifyIconW(NIM_DELETE, &tepsi);
+      tepsiGonder(NIM_DELETE, &tepsi);
       tepsiVar = false;
     }
     PostQuitMessage(0);
